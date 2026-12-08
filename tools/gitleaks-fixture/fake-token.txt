@@ -1,0 +1,3 @@
+# Synthetic GitHub token for the secret scanner self-check in CI. It was never
+# issued and grants no access. The scanner must report it; see .gitleaks.toml.
+token = "ghp_FAKEtokenFORsecretSCANNERselfCHECK01"
