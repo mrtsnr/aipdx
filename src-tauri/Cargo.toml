@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [lib]
 name = "aipdx_lib"
 # Desktop only: the staticlib/cdylib outputs of the template exist for mobile targets.
