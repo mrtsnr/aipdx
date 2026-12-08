@@ -5,25 +5,27 @@
 use aipdx_core as _;
 #[cfg(target_os = "linux")]
 use ashpd as _;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Context, Manager};
 use tauri_plugin_opener as _;
+
+pub mod identity;
 
 /// Label of the only application window.
 const MAIN_WINDOW_LABEL: &str = "main";
 
-/// Builds and runs the Tauri application.
+/// Builds and runs the Tauri application with the given context.
 ///
 /// # Panics
 ///
 /// Panics when the Tauri runtime fails to start.
-pub fn run() {
+pub fn run(context: Context) {
     tauri::Builder::default()
         // Registered first so a second launch is handed over before anything else starts.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running the Tauri application");
 }
 
