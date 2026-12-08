@@ -1,0 +1,6 @@
+[env]
+# ts-rs writes the TypeScript bindings of the shared types here when
+# `cargo test -p aipdx-core --features ts` runs. A value already set in the
+# environment wins, which is how tools/bindings/check-ts-bindings.sh generates
+# into a scratch directory.
+TS_RS_EXPORT_DIR = { value = "src/lib/gen", relative = true }
