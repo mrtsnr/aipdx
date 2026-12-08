@@ -67,6 +67,11 @@ export function sanitizeMarkdownHtml(html: string): SanitizedHtml {
   return purifier.sanitize(html, CONFIG) as SanitizedHtml
 }
 
+/** A copy of the settings passed to DOMPurify, so tests can pin every list in them. */
+export function sanitizerConfig(): Config {
+  return structuredClone(CONFIG)
+}
+
 function keepValue(event: UponSanitizeAttributeHookEvent, value: string | null): void {
   if (value === null) {
     event.keepAttr = false

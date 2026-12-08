@@ -1,5 +1,6 @@
+import DOMPurify from 'dompurify'
 import { describe, expect, it } from 'vitest'
-import { sanitizeMarkdownHtml } from './sanitize'
+import { sanitizeMarkdownHtml, sanitizerConfig } from './sanitize'
 
 const ALLOWED_TAGS = new Set([
   'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
@@ -125,6 +126,82 @@ describe('sanitizeMarkdownHtml: DOM clobbering', () => {
   })
 })
 
+describe('sanitizer settings', () => {
+  // Growing any of these lists is a security decision: change this test on purpose, never to make it pass.
+  it('passes exactly these lists and switches to DOMPurify', () => {
+    expect(sanitizerConfig()).toEqual({
+      ALLOWED_TAGS: [
+        'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
+        'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
+      ],
+      ALLOWED_ATTR: ['class', 'href', 'start', 'title'],
+      FORBID_TAGS: [
+        'style', 'link', 'meta', 'iframe', 'form', 'button', 'video', 'audio', 'source', 'track',
+        'picture', 'svg', 'math', 'textarea', 'select', 'details', 'dialog',
+      ],
+      FORBID_ATTR: ['style', 'background', 'srcset', 'poster', 'action', 'ping'],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
+    })
+  })
+
+  it('hands out a copy, so the settings in use cannot be changed from outside', () => {
+    sanitizerConfig().ALLOWED_TAGS?.push('iframe')
+    expect(sanitizerConfig().ALLOWED_TAGS).not.toContain('iframe')
+    expect(clean('<iframe src="https://evil.example/"></iframe><p>a</p>')).toBe('<p>a</p>')
+  })
+
+  it('keeps the forbid lists effective when the allow lists grow', () => {
+    const config = sanitizerConfig()
+    const forbiddenTags = config.FORBID_TAGS ?? []
+    const forbiddenAttributes = config.FORBID_ATTR ?? []
+    const grown = {
+      ...config,
+      ALLOWED_TAGS: [...(config.ALLOWED_TAGS ?? []), ...forbiddenTags],
+      ALLOWED_ATTR: [...(config.ALLOWED_ATTR ?? []), ...forbiddenAttributes],
+    }
+    const html =
+      forbiddenTags.map((tag) => `<${tag}>x</${tag}>`).join('') +
+      `<p ${forbiddenAttributes.map((name) => `${name}="https://evil.example/"`).join(' ')}>a</p>`
+    const output = DOMPurify().sanitize(html, grown)
+    const fragment = parse(output)
+    expect(fragment.querySelectorAll(forbiddenTags.join(','))).toHaveLength(0)
+    for (const name of forbiddenAttributes) expect(fragment.querySelector(`[${name}]`)).toBeNull()
+  })
+})
+
+describe('sanitizeMarkdownHtml: names the app uses', () => {
+  // DOMPurify itself only drops ids that shadow a document or form property; these do not.
+  it.each(['app', 'markdown', 'main', 'x'])('drops id and name "%s"', (name) => {
+    expect(clean(`<p id="${name}">a</p><a name="${name}" href="#b">b</a><h2 id="${name}">c</h2>`)).toBe(
+      '<p>a</p><a href="#b">b</a><h2>c</h2>',
+    )
+  })
+
+  it('cannot shadow the element the app mounts on', () => {
+    const mount = document.createElement('div')
+    mount.id = 'app'
+    const content = document.createElement('div')
+    content.innerHTML = clean('<p id="app">fake</p><a name="app">fake</a>')
+    document.body.append(mount, content)
+    try {
+      expect(document.getElementById('app')).toBe(mount)
+      expect(document.querySelectorAll('#app, [name="app"]')).toHaveLength(1)
+    } finally {
+      mount.remove()
+      content.remove()
+    }
+  })
+})
+
+describe('sanitizeMarkdownHtml: link targets', () => {
+  it('drops target, rel and download so a link cannot open a new browsing context', () => {
+    expect(
+      clean('<a href="https://example.com/" target="_blank" rel="opener" download="x">x</a><a href="#a" target="_top">y</a>'),
+    ).toBe('<a href="https://example.com/">x</a><a href="#a">y</a>')
+  })
+})
+
 describe('sanitizeMarkdownHtml: links', () => {
   it('keeps a #fragment exactly as written', () => {
     expect(clean('<a href="#Section 2">x</a>')).toBe('<a href="#Section 2">x</a>')
@@ -175,5 +252,18 @@ describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
 
   it('drops a class attribute that has no allowed class left', () => {
     expect(clean('<p class="app-shell">x</p>')).toBe('<p>x</p>')
+  })
+
+  // Each allowed class shape must match the whole name: no prefix, no suffix.
+  it.each([
+    'xshiki', 'shikix', 'app-shiki', 'shiki-x',
+    'xshiki-themes', 'shiki-themesx',
+    'xgithub-light', 'github-lightx', 'app-github-dark', 'github-dark-x',
+    'x__shiki_a1', '__shiki_a1-app', '__shiki_A1', '__shiki_',
+    'xline', 'linex', 'app-line',
+    'app-language-x', 'xlanguage-ts', 'language-ts/app', 'language-', 'language-ts!',
+  ])('drops the class "%s"', (name) => {
+    expect(clean(`<span class="${name}">x</span>`)).toBe('<span>x</span>')
+    expect(clean(`<code class="${name} line">x</code>`)).toBe('<code class="line">x</code>')
   })
 })
