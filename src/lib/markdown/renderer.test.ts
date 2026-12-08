@@ -38,8 +38,17 @@ describe('code blocks', () => {
     expect(output.html).toMatch(/^<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+"/u)
     expect(output.html).not.toContain('style=')
     expect(output.html).toContain('&#x3C;b>')
-    expect(output.css).toMatch(/^\.__shiki_[0-9a-z]+\{color:#[0-9A-Fa-f]+;--shiki-dark:#[0-9A-Fa-f]+/u)
+    expect(output.css).toMatch(/^\.__shiki_[0-9a-z]+\{--shiki-light:#[0-9A-Fa-f]+;--shiki-dark:#[0-9A-Fa-f]+/u)
     expect(output.errors).toEqual([])
+  })
+
+  it('writes both themes as variables and no colour of its own', async () => {
+    const output = await render(fence('md', '# h *i* **b**\n`x`') + fence('ts', 'let a = 1 // c'))
+    const declarations = output.css.split(/[{};]/u).filter((part) => part.includes(':'))
+    expect(declarations.length).toBeGreaterThan(0)
+    for (const declaration of declarations) expect(declaration).toMatch(/^--shiki-(?:light|dark)/u)
+    expect(output.css).toContain('--shiki-light-bg:')
+    expect(output.css).toContain('--shiki-dark-bg:')
   })
 
   it('loads a grammar outside the startup set on first use', async () => {

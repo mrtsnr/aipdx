@@ -49,6 +49,8 @@ export async function createShikiHighlighter(): Promise<CodeHighlighter> {
       const html = core.codeToHtml(code, {
         lang: name,
         themes: THEMES,
+        // Both themes as variables; the page picks one with light-dark(), like the design tokens.
+        defaultColor: false,
         transformers: [styles],
         tokenizeMaxLineLength: MAX_TOKENIZED_LINE_LENGTH,
       })
