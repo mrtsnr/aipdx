@@ -107,7 +107,9 @@ describe('ShikiStyleSheet', () => {
   })
 
   it('accepts the class CSS Shiki writes for every startup language', async () => {
-    const render = createMarkdownRenderer(await createShikiHighlighter())
+    const highlighter = await createShikiHighlighter()
+    for (const lang of STARTUP_LANGUAGES) await highlighter.prepareLanguage(lang)
+    const render = createMarkdownRenderer(highlighter)
     const sample = '# heading *em* **strong** [l](u)\n// note\nif (x) { return "s" + 1 } else <a>b</a> true null'
     const output = await render(STARTUP_LANGUAGES.map((lang) => `\`\`\`${lang}\n${sample}\n\`\`\`\n`).join(''))
     expect(output.html.match(/<pre class="shiki /gu)).toHaveLength(STARTUP_LANGUAGES.length)
