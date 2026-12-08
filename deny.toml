@@ -1,0 +1,109 @@
+# cargo-deny configuration: advisories, licenses, banned crates and allowed sources.
+#
+# The ban list is a gate against known HTTP, TLS and WebSocket crates. It catches a
+# dependency that would bring a network client or server into the application; it
+# does not prove that the application makes no network calls (zbus transports,
+# libsoup and `std::net` do not show up in crate names). That proof is a syscall
+# trace of the built binary.
+
+[graph]
+# Release targets only. Tauri pulls an HTTP client on mobile targets, which are not
+# shipped, so the gate is evaluated on these four triples. Keep the list in sync
+# with `tools/golden/cargo-tree-golden.sh`.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+# Default features only; opt-in features (such as end-to-end test support) are
+# outside the gate.
+all-features = false
+no-default-features = false
+features = []
+exclude-dev = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Every entry names one advisory and why it cannot be fixed yet. Remove an entry
+# as soon as the dependency that pins the affected crate moves on.
+ignore = [
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained only, merged into zbus 6; ashpd 0.13, tauri-plugin-opener and tauri-plugin-single-instance still require zbus 5" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained only, merged into zbus 6; ashpd 0.13, tauri-plugin-opener and tauri-plugin-single-instance still require zbus 5" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained only, merged into zbus 6; ashpd 0.13, tauri-plugin-opener and tauri-plugin-single-instance still require zbus 5" },
+]
+
+[licenses]
+# Derived from the Tauri dependency tree of the four targets above; each entry is
+# needed by at least one crate.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Tauri's dependency tree carries a few duplicated crates (for example
+# `windows-sys` and `syn`); they are reported, not rejected. The bundled SQLite
+# library must stay single: Cargo itself refuses a second `libsqlite3-sys`
+# because both would link `sqlite3`.
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    # HTTP clients and servers.
+    { crate = "reqwest", reason = "HTTP client; the application makes no network requests" },
+    { crate = "hyper", reason = "HTTP implementation; the application makes no network requests" },
+    { crate = "hyper-util", reason = "HTTP implementation; the application makes no network requests" },
+    { crate = "h2", reason = "HTTP/2 implementation; the application makes no network requests" },
+    { crate = "h3", reason = "HTTP/3 implementation; the application makes no network requests" },
+    { crate = "quinn", reason = "QUIC transport; the application makes no network requests" },
+    { crate = "ureq", reason = "HTTP client; the application makes no network requests" },
+    { crate = "curl", reason = "HTTP client; the application makes no network requests" },
+    { crate = "curl-sys", reason = "HTTP client; the application makes no network requests" },
+    { crate = "isahc", reason = "HTTP client; the application makes no network requests" },
+    { crate = "attohttpc", reason = "HTTP client; the application makes no network requests" },
+    { crate = "minreq", reason = "HTTP client; the application makes no network requests" },
+    { crate = "surf", reason = "HTTP client; the application makes no network requests" },
+    { crate = "tower-http", reason = "HTTP middleware; the application makes no network requests" },
+    { crate = "axum", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "actix-web", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "warp", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "tiny_http", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "rouille", reason = "HTTP server; the application opens no network sockets" },
+    # WebSocket.
+    { crate = "tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "tokio-tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "async-tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
+    # TLS.
+    { crate = "rustls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "tokio-rustls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "native-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "tokio-native-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "async-native-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "openssl", reason = "TLS stack; the application makes no network requests" },
+    { crate = "openssl-sys", reason = "TLS stack; the application makes no network requests" },
+    { crate = "boring", reason = "TLS stack; the application makes no network requests" },
+    # DNS resolvers.
+    { crate = "hickory-resolver", reason = "DNS resolver; the application resolves no host names" },
+    { crate = "trust-dns-resolver", reason = "DNS resolver; the application resolves no host names" },
+    # Network-capable crates that are allowed only through the listed parents.
+    { crate = "soup3", wrappers = ["webkit2gtk", "wry"], reason = "libsoup binding; allowed only as the WebKitGTK webview's own dependency" },
+    { crate = "zbus", wrappers = ["ashpd", "tauri-plugin-opener", "tauri-plugin-single-instance"], reason = "D-Bus client; allowed only for the desktop portal, link opening and the single-instance lock" },
+]
+# Not banned on purpose: `http`, `url` and `cookie` are used for their types only
+# (URLs, requests and responses of the custom `tauri://` protocol). The `net`
+# features of `tokio` and `mio` come from the single-instance plugin today; their
+# dependency paths are compared against `tools/golden/` instead of being banned.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
