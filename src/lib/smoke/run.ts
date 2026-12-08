@@ -5,7 +5,14 @@
  */
 import { reportedErrors } from '../ipc'
 import { framesPerSecond, MIN_SCROLL_FPS, passIf, rounded, type CheckResult } from './checks'
-import { budgetRestartCheck, clientChecks, directWorkerChecks, reportsCheck } from './markdown-probes'
+import {
+  budgetRestartCheck,
+  cancelCheck,
+  clientChecks,
+  directWorkerChecks,
+  longBlockFallbackCheck,
+  reportsCheck,
+} from './markdown-probes'
 import {
   cssSupportCheck,
   identityChecks,
@@ -44,7 +51,10 @@ export async function runSmokeChecks(env: SmokeEnvironment, publish: (results: r
       return clientChecks(env.scratch)
     }],
     ['markdown-direct', directWorkerChecks],
+    ['markdown-cancel', cancelCheck],
     ['markdown-reports', () => reportsCheck(reportsBefore)],
+    // Runs after the report count: a block past the budget reports the overrun on purpose.
+    ['markdown-long-block-fallback', longBlockFallbackCheck],
     ['page-network', pageNetworkChecks],
     ['worker-network', workerNetworkChecks],
     ['scripts', scriptChecks],
