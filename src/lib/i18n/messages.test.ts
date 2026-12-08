@@ -52,6 +52,13 @@ describe('plural', () => {
     expect(fixtureTranslator.plural('results', 1, { query: 'grep' })).toBe('1 results for grep')
   })
 
+  it('returns the key itself for a plural key that is not in the dictionary', () => {
+    const lookup = fixtureTranslator.plural as (key: string, count: number) => string
+    expect(lookup('no.such.key', 2)).toBe('no.such.key')
+    expect(lookup('constructor', 2)).toBe('constructor')
+    expect(lookup('greeting', 2)).toBe('greeting')
+  })
+
   it('uses the rules of the given locale', () => {
     const forms = { items: { one: 'one', few: 'few', many: 'many', other: 'other' } } as const
     const polish = createTranslator(forms, 'pl')
