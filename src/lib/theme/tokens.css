@@ -1,0 +1,36 @@
+/*
+ * Design tokens. The theme module sets data-theme on <html>; the light set is also
+ * the default before it runs. Colour values are plain hex so the contrast test can read them.
+ */
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --color-bg: #ffffff;
+  --color-surface: #f6f8fa;
+  --color-border: #d1d9e0;
+  --color-text: #1f2328;
+  --color-text-muted: #59636e;
+  --color-accent: #0969da;
+  --color-danger: #d1242f;
+  --color-focus: #0969da;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-bg: #0d1117;
+  --color-surface: #151b23;
+  --color-border: #3d444d;
+  --color-text: #f0f6fc;
+  --color-text-muted: #9198a1;
+  --color-accent: #4493f8;
+  --color-danger: #f85149;
+  --color-focus: #4493f8;
+}
+
+:root {
+  --font-ui: system-ui, sans-serif;
+  --font-mono: ui-monospace, monospace;
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+}
