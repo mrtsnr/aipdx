@@ -1,19 +1,31 @@
 name: CI
 
 # Pull requests run without a base branch filter, so stacked pull requests are
-# checked too. The macOS and Windows tests run only after a merge to main and on a
-# manual run while the repository is private (runner minutes).
+# checked too. The select-jobs job decides which jobs run: everything after a merge
+# to main; on pull requests everything but the macOS and Windows tests (runner
+# minutes while the repository is private), and only the secret scan when the
+# change touches documentation alone; on a manual run the jobs chosen in the form.
+# The ci-result job fails unless every selected job passed and every other job was
+# skipped; it is the one check to require on pull requests.
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: Jobs to run
+        type: choice
+        options: [all, linux, core-tests]
+        default: all
 
 permissions:
   contents: read
 
-# A newer push to the same pull request or branch cancels the older run; runs on
-# main all finish, so every merge gets a complete result.
+# A newer run of the same pull request or branch cancels the older one while it is
+# in progress, except on main. GitHub still keeps only one pending run per group:
+# when several merges land while a run on main is in progress, the runs waiting
+# behind it are replaced by the newest, so an intermediate merge may get no run.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -28,8 +40,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  select-jobs:
+    name: Select jobs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      lint_test: ${{ steps.select.outputs.lint_test }}
+      distro_build: ${{ steps.select.outputs.distro_build }}
+      core_tests: ${{ steps.select.outputs.core_tests }}
+      gitleaks: ${{ steps.select.outputs.gitleaks }}
+    steps:
+      # The merge commit of a pull request and its first parent, the base branch.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select jobs
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DISPATCH_JOBS: ${{ inputs.jobs }}
+        run: tools/ci/select-jobs.sh
+
   lint-test:
     name: Lint and test (Ubuntu 24.04)
+    needs: select-jobs
+    if: needs.select-jobs.outputs.lint_test == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -161,6 +200,8 @@ jobs:
 
   distro-build:
     name: Build (${{ matrix.name }})
+    needs: select-jobs
+    if: needs.select-jobs.outputs.distro_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     container:
@@ -238,7 +279,8 @@ jobs:
 
   core-tests:
     name: Core tests (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: select-jobs
+    if: needs.select-jobs.outputs.core_tests == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     # The built-in bash shell resolves to Git Bash on Windows; it stops on errors and
@@ -267,6 +309,8 @@ jobs:
 
   gitleaks:
     name: Secret scan
+    needs: select-jobs
+    if: needs.select-jobs.outputs.gitleaks == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -309,3 +353,29 @@ jobs:
 
       - name: Scan the full history
         run: gitleaks git --no-banner --redact --config .gitleaks.toml .
+
+  ci-result:
+    name: CI result
+    needs: [select-jobs, lint-test, distro-build, core-tests, gitleaks]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # A job skipped by its condition counts as passed for a required check, so
+      # each result is compared with the selection.
+      - name: Check that every selected job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r '
+            .["select-jobs"] as $select
+            | to_entries[]
+            | (if .key == "select-jobs" or $select.outputs[.key | gsub("-"; "_")] == "true"
+               then "success" else "skipped" end) as $expected
+            | "\(.key) \(.value.result) \($expected)"' <<< "$NEEDS" > "$RUNNER_TEMP/results"
+          failed=false
+          while read -r job result expected; do
+            echo "$job: $result (expected $expected)"
+            [[ $result == "$expected" ]] || failed=true
+          done < "$RUNNER_TEMP/results"
+          [[ $failed == false ]]
