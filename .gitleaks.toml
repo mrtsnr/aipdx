@@ -1,10 +1,14 @@
 # Secret scan configuration for the repository (pre-commit hook and CI).
-# All built-in rules stay active; only the self-check fixture is exempt, by exact
-# path, so that the CI self-check can keep a token the scanner must find without
-# the history scan failing on it.
+# All built-in rules stay active. The only exemption is the synthetic token of the
+# CI self-check, and only where both conditions hold: the finding is in the fixture
+# file (exact path) and its secret is exactly that token. Any other secret added to
+# the fixture file is still reported, and so is the token anywhere else.
 [extend]
 useDefault = true
 
 [[allowlists]]
 description = "Synthetic token of the scanner self-check (tools/ci/gitleaks-self-check.sh)"
+condition = "AND"
 paths = ['''^tools/gitleaks-fixture/fake-token\.txt$''']
+regexTarget = "secret"
+regexes = ['''^ghp_FAKEtokenFORsecretSCANNERselfCHECK01$''']
