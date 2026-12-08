@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_ROUTE, formatRoute, HashRouter, parseHash, type NavigableRoute } from './router.svelte'
 
 const SESSION_ID = '0b6f2c1e-4d3a-4f7b-9c2d-1a2b3c4d5e6f'
@@ -151,5 +151,35 @@ describe('HashRouter', () => {
     window.history.replaceState(null, '', '#/usage')
     window.dispatchEvent(new HashChangeEvent('hashchange'))
     expect(router.current).toEqual({ name: 'days' })
+  })
+})
+
+describe('the smoke page address', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  it('opens the smoke page in development and debug builds', () => {
+    expect(parseHash('#/__smoke')).toEqual({ name: 'smoke' })
+    expect(formatRoute({ name: 'smoke' })).toBe('#/__smoke')
+    expect(parseHash('#/smoke')).toEqual(NOT_FOUND)
+  })
+
+  it('is not found in a release build', async () => {
+    vi.stubEnv('DEV', false)
+    vi.stubEnv('TAURI_ENV_DEBUG', 'false')
+    vi.resetModules()
+    const release = await import('./router.svelte')
+    expect(release.SMOKE_PAGE_ENABLED).toBe(false)
+    expect(release.parseHash('#/__smoke')).toEqual(NOT_FOUND)
+  })
+
+  it('exists in a debug build of the app', async () => {
+    vi.stubEnv('DEV', false)
+    vi.stubEnv('TAURI_ENV_DEBUG', 'true')
+    vi.resetModules()
+    const debug = await import('./router.svelte')
+    expect(debug.parseHash('#/__smoke')).toEqual({ name: 'smoke' })
   })
 })

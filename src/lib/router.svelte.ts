@@ -6,6 +6,9 @@
  * percent-decoded and `+` stays `+`. Ids are lower-case UUIDs, the form the backend uses;
  * any other spelling is not found. Page addresses ignore their query, and a session address
  * ignores parameters other than `msg`; a repeated `msg` makes the address not found.
+ *
+ * `#/__smoke` exists only in debug and development builds; elsewhere it is not found, and the
+ * check below folds to `false` at build time so release bundles carry neither route nor page.
  */
 
 /** Top-level pages, each reached at `#/<name>`. */
@@ -13,9 +16,13 @@ const PAGE_NAMES = ['days', 'projects', 'search', 'usage', 'settings'] as const
 
 type PageName = (typeof PAGE_NAMES)[number]
 
+/** True in debug builds of the app and under the development server. */
+export const SMOKE_PAGE_ENABLED: boolean = import.meta.env.TAURI_ENV_DEBUG === 'true' || import.meta.env.DEV
+
 export type Route =
   | { readonly name: PageName }
   | { readonly name: 'session'; readonly sessionId: string; readonly messageId: string | null }
+  | { readonly name: 'smoke' }
   | { readonly name: 'notFound' }
 
 export type RouteName = Route['name']
@@ -32,6 +39,8 @@ const QUERY_SEPARATOR = '?'
 const PARAM_SEPARATOR = '&'
 const VALUE_SEPARATOR = '='
 const SESSION_SEGMENT = 'session'
+const SMOKE_SEGMENT = '__smoke'
+const SMOKE_ROUTE: NavigableRoute = { name: 'smoke' }
 const MESSAGE_PARAM = 'msg'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
@@ -48,6 +57,7 @@ export function parseHash(hash: string): Route {
   const path = queryStart === -1 ? address : address.slice(0, queryStart)
   const query = queryStart === -1 ? '' : address.slice(queryStart + 1)
   const [first, ...rest] = path.slice(PATH_SEPARATOR.length).split(PATH_SEPARATOR)
+  if (rest.length === 0 && SMOKE_PAGE_ENABLED && first === SMOKE_SEGMENT) return SMOKE_ROUTE
   if (rest.length === 0) return PAGES.get(first) ?? NOT_FOUND
   if (first === SESSION_SEGMENT && rest.length === 1) return parseSession(rest[0], query)
   return NOT_FOUND
@@ -55,6 +65,7 @@ export function parseHash(hash: string): Route {
 
 /** The `location.hash` value that leads to `route`. */
 export function formatRoute(route: NavigableRoute): string {
+  if (SMOKE_PAGE_ENABLED && route.name === SMOKE_ROUTE.name) return `${HASH_PREFIX}${PATH_SEPARATOR}${SMOKE_SEGMENT}`
   if (route.name !== SESSION_SEGMENT) return `${HASH_PREFIX}${PATH_SEPARATOR}${route.name}`
   const path = `${HASH_PREFIX}${PATH_SEPARATOR}${SESSION_SEGMENT}${PATH_SEPARATOR}${encodeURIComponent(route.sessionId)}`
   if (route.messageId === null) return path
