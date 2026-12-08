@@ -8,8 +8,8 @@
 #
 # Usage: tools/bindings/check-ts-bindings.sh [--update]
 # With --update, src/lib/gen is replaced by the generated files instead.
-# Exit status: 0 when the files match (or were updated), 1 when they differ or cargo
-# fails, 2 on a usage error.
+# Exit status: 0 when the files match (or were updated), 1 when they differ, cargo
+# fails or no type was generated, 2 on a usage error.
 set -euo pipefail
 
 readonly USAGE="usage: $0 [--update]"
@@ -18,7 +18,8 @@ readonly USAGE="usage: $0 [--update]"
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 readonly ROOT=$root
 readonly GEN_DIR="$ROOT/src/lib/gen"
-readonly SCRATCH="${CARGO_TARGET_DIR:-$ROOT/target}/ts-bindings-check"
+# Always inside the repository, whatever the caller's directory and environment are.
+readonly SCRATCH="$ROOT/target/ts-bindings-check"
 # ts-rs names the test that writes a type `export_bindings_<type name>`.
 readonly EXPORT_TEST_PREFIX=export_bindings_
 
@@ -38,13 +39,32 @@ case $# in
         ;;
 esac
 
+# Cargo resolves a relative CARGO_TARGET_DIR against the directory it starts in; make
+# it absolute before leaving the caller's directory so that it keeps its meaning.
+if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
+    export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
+fi
+# Run cargo from the repository so that it reads the repository's .cargo/config.toml.
+CDPATH='' cd -- "$ROOT"
+# These ts-rs settings change the generated text; the committed files use the defaults.
+unset TS_RS_LARGE_INT TS_RS_IMPORT_EXTENSION TS_RS_USE_V11_HASHMAP
+
 rm -rf -- "$SCRATCH"
 mkdir -p -- "$SCRATCH"
 
-# The environment value overrides the default output directory of .cargo/config.toml.
+# The absolute path overrides both the caller's TS_RS_EXPORT_DIR and the default of
+# .cargo/config.toml.
 if ! TS_RS_EXPORT_DIR="$SCRATCH" cargo test --manifest-path "$ROOT/Cargo.toml" --locked \
     --quiet -p aipdx-core --features ts --lib -- "$EXPORT_TEST_PREFIX" >/dev/null; then
     echo "check-ts-bindings: generating the TypeScript types failed" >&2
+    exit 1
+fi
+
+# A test filter that matches no test still succeeds; never compare with or copy an
+# empty result.
+if [[ -z $(find "$SCRATCH" -type f -name '*.ts' -print -quit) ]]; then
+    echo "check-ts-bindings: cargo generated no TypeScript files into $SCRATCH;" \
+        "src/lib/gen was not checked or changed" >&2
     exit 1
 fi
 
