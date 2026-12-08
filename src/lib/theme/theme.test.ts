@@ -1,20 +1,19 @@
-import type { Theme } from '@tauri-apps/api/window'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { reportedErrors } from '../ipc'
+import { reportedErrors, type WindowTheme } from '../ipc'
 import { startThemeSync, THEME_ATTRIBUTE, THEME_UNAVAILABLE, type ThemeSource } from './theme'
 
 interface FakeWindowTheme {
   readonly source: ThemeSource
   readonly unlisten: ReturnType<typeof vi.fn>
-  emit(theme: Theme): void
-  resolveInitial(theme: Theme | null): void
+  emit(theme: WindowTheme): void
+  resolveInitial(theme: WindowTheme | null): void
 }
 
 function fakeSource(): FakeWindowTheme {
   const unlisten = vi.fn()
-  let handler: ((theme: Theme) => void) | null = null
-  let resolveInitial: (theme: Theme | null) => void = () => {}
-  const initial = new Promise<Theme | null>((resolve) => {
+  let handler: ((theme: WindowTheme) => void) | null = null
+  let resolveInitial: (theme: WindowTheme | null) => void = () => {}
+  const initial = new Promise<WindowTheme | null>((resolve) => {
     resolveInitial = resolve
   })
   return {

@@ -4,14 +4,22 @@
  * unset and `tokens.css` follows `prefers-color-scheme` on its own.
  */
 
-import { getCurrentWindow, type Theme } from '@tauri-apps/api/window'
-import { reportError, type ErrorCode, type ErrorComponent } from '../ipc'
+import {
+  onWindowThemeChanged,
+  reportError,
+  windowTheme,
+  type ErrorCode,
+  type ErrorComponent,
+  type WindowTheme,
+} from '../ipc'
 
 export interface ThemeSource {
   /** The current window theme; `null` when the platform does not report one. */
-  readonly windowTheme: () => Promise<Theme | null>
-  readonly onWindowThemeChanged: (handler: (theme: Theme) => void) => Promise<() => void>
+  readonly windowTheme: () => Promise<WindowTheme | null>
+  readonly onWindowThemeChanged: (handler: (theme: WindowTheme) => void) => Promise<() => void>
 }
+
+const WINDOW_THEME_SOURCE: ThemeSource = { windowTheme, onWindowThemeChanged }
 
 export const THEME_ATTRIBUTE = 'data-theme'
 export const THEME_UNAVAILABLE = 'theme.window_unavailable' satisfies ErrorCode
@@ -19,11 +27,11 @@ export const THEME_UNAVAILABLE = 'theme.window_unavailable' satisfies ErrorCode
 const THEME_COMPONENT = 'theme' satisfies ErrorComponent
 
 /** Starts following the window theme; returns the function that stops it. */
-export function startThemeSync(root: HTMLElement, source: ThemeSource = tauriThemeSource()): () => void {
+export function startThemeSync(root: HTMLElement, source: ThemeSource = WINDOW_THEME_SOURCE): () => void {
   let stopped = false
   let unlisten: (() => void) | null = null
 
-  const apply = (theme: Theme | null): void => {
+  const apply = (theme: WindowTheme | null): void => {
     if (theme === null) root.removeAttribute(THEME_ATTRIBUTE)
     else root.setAttribute(THEME_ATTRIBUTE, theme)
   }
@@ -45,13 +53,5 @@ export function startThemeSync(root: HTMLElement, source: ThemeSource = tauriThe
   return () => {
     stopped = true
     unlisten?.()
-  }
-}
-
-function tauriThemeSource(): ThemeSource {
-  return {
-    windowTheme: () => getCurrentWindow().theme(),
-    onWindowThemeChanged: (handler) =>
-      getCurrentWindow().onThemeChanged(({ payload }) => handler(payload)),
   }
 }

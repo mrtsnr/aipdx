@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-// Hoisted so every fresh copy of the module under test sees the same mock.
+// Hoisted so every fresh copy of the module under test sees the same mocks.
 const invokeMock = vi.hoisted(() => vi.fn())
+const currentWindow = vi.hoisted(() => ({ theme: vi.fn(), onThemeChanged: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }))
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => currentWindow }))
 
 const SECRET = 'transcript text that must not travel'
 
@@ -232,5 +234,36 @@ describe('reportError', () => {
       record.code = SECRET
     }).toThrow(TypeError)
     expect(reportedErrors()).toEqual([{ code: CODE, component: COMPONENT }])
+  })
+})
+
+describe('window theme', () => {
+  it('reads the theme of the current window', async () => {
+    const { windowTheme } = await loadIpc()
+    currentWindow.theme.mockResolvedValueOnce('dark')
+    await expect(windowTheme()).resolves.toBe('dark')
+  })
+
+  it('passes the payload of each theme change to the handler and returns the unlisten function', async () => {
+    const { onWindowThemeChanged } = await loadIpc()
+    const unlisten = vi.fn()
+    currentWindow.onThemeChanged.mockResolvedValueOnce(unlisten)
+    const handler = vi.fn()
+    await expect(onWindowThemeChanged(handler)).resolves.toBe(unlisten)
+    const [[listener]] = currentWindow.onThemeChanged.mock.calls as [[(event: { payload: string }) => void]]
+    listener({ payload: 'light' })
+    expect(handler).toHaveBeenCalledWith('light')
+  })
+
+  it('rejects instead of throwing when there is no app window', async () => {
+    const { windowTheme, onWindowThemeChanged } = await loadIpc()
+    currentWindow.theme.mockImplementationOnce(() => {
+      throw new TypeError('no window')
+    })
+    currentWindow.onThemeChanged.mockImplementationOnce(() => {
+      throw new TypeError('no window')
+    })
+    await expect(windowTheme()).rejects.toThrow(TypeError)
+    await expect(onWindowThemeChanged(() => {})).rejects.toThrow(TypeError)
   })
 })

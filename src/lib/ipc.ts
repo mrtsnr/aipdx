@@ -1,9 +1,50 @@
 /**
  * The only way the UI talks to the Rust side, and the only error path of the UI.
+ * This is the one module that imports `@tauri-apps/api`: commands go through `invokeCommand`,
+ * and the window theme, which the Tauri window API reads over IPC, goes through the functions
+ * below. A test keeps every other module off the Tauri packages.
  * There is no fallback transport: outside the app window every command fails.
  */
 
 import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+
+/**
+ * Backend commands, as named in the command surface of the architecture. A command added on
+ * the Rust side adds its name here and its function to this module; generated bindings can
+ * replace this list later.
+ */
+export type CommandName =
+  | 'index_status'
+  | 'list_projects'
+  | 'list_sessions'
+  | 'get_session'
+  | 'get_record_body'
+  | 'search'
+  | 'get_activity'
+  | 'get_usage'
+  | 'list_setting_sources'
+  | 'get_effective_settings'
+  | 'read_source'
+  | 'get_prefs'
+  | 'set_prefs'
+  | 'pick_root_dir'
+  | 'rebuild_index'
+  | 'purge_gone'
+  | 'copy_resume_command'
+  | 'list_parse_issues'
+  | 'export_csv'
+  | 'import_price_table'
+  | 'reveal_in_file_manager'
+  | 'open_external'
+  | 'reveal_value'
+  | 'export_archive'
+  | 'restore_backup'
+  | 'reset_index'
+  | 'smoke_info'
+
+/** The colour scheme of the app window as the desktop reports it. */
+export type WindowTheme = 'light' | 'dark'
 
 /** Kind given to failures whose payload does not carry a usable kind. */
 export const UNKNOWN_ERROR_KIND = 'unknown'
@@ -33,10 +74,10 @@ const KNOWN_COMPONENTS: ReadonlySet<string> = new Set(ERROR_COMPONENTS)
 
 /** A failed command. Keeps the command name and the error kind; the backend message is dropped. */
 export class IpcError extends Error {
-  readonly command: string
+  readonly command: CommandName
   readonly kind: string
 
-  constructor(command: string, kind: string) {
+  constructor(command: CommandName, kind: string) {
     super(`${command}: ${kind}`)
     this.name = 'IpcError'
     this.command = command
@@ -64,12 +105,22 @@ const UNKNOWN_REPORT: StoredErrorReport = Object.freeze({
 const reports: StoredErrorReport[] = []
 
 /** Runs a backend command; a rejection becomes an `IpcError` carrying only its kind. */
-export async function invokeCommand<T>(command: string, args?: InvokeArgs): Promise<T> {
+export async function invokeCommand<T>(command: CommandName, args?: InvokeArgs): Promise<T> {
   try {
     return await invoke<T>(command, args)
   } catch (error) {
     throw new IpcError(command, errorKind(error))
   }
+}
+
+/** The current window theme; `null` when the platform does not report one. Rejects outside the app. */
+export async function windowTheme(): Promise<WindowTheme | null> {
+  return getCurrentWindow().theme()
+}
+
+/** Calls `handler` on every window theme change; resolves to the function that stops it. */
+export async function onWindowThemeChanged(handler: (theme: WindowTheme) => void): Promise<() => void> {
+  return getCurrentWindow().onThemeChanged(({ payload }) => handler(payload))
 }
 
 /**
