@@ -20,8 +20,6 @@ export interface RenderRequest {
   markdown: string
   /** Grammars to load before rendering; empty for an ordinary block. */
   languages: string[]
-  /** Languages to leave plain without reporting them as missing. */
-  plainLanguages: string[]
 }
 
 export interface ReadyMessage {
@@ -53,8 +51,7 @@ export function isRenderRequest(data: unknown): data is RenderRequest {
     data.type === 'render' &&
     Number.isSafeInteger(data.id) &&
     typeof data.markdown === 'string' &&
-    isLanguageList(data.languages) &&
-    isLanguageList(data.plainLanguages)
+    isLanguageList(data.languages)
   )
 }
 

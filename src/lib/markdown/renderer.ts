@@ -19,23 +19,14 @@ export interface RenderOutput {
   missingLanguages: string[]
 }
 
-export interface RenderOptions {
-  /** Bundled grammars to load before rendering. */
-  readonly languages: readonly string[]
-  /** Languages to leave plain without reporting them as missing. */
-  readonly plainLanguages: readonly string[]
-}
-
-export type MarkdownRenderer = (markdown: string, options?: RenderOptions) => Promise<RenderOutput>
-
-const NO_OPTIONS: RenderOptions = { languages: [], plainLanguages: [] }
+/** Renders a block, first loading the given bundled grammars (none for an ordinary block). */
+export type MarkdownRenderer = (markdown: string, languages?: readonly string[]) => Promise<RenderOutput>
 
 /** What one render collects while markdown-it calls the highlighter. */
 interface RenderState {
   readonly css: string[]
   readonly errors: Set<WorkerErrorCode>
   readonly missing: Set<string>
-  readonly plain: ReadonlySet<string>
 }
 
 /** Builds a renderer; without a highlighter code blocks stay plain, escaped text. */
@@ -43,17 +34,12 @@ export function createMarkdownRenderer(highlighter: CodeHighlighter | null): Mar
   const md = new MarkdownIt({ html: false, linkify: true })
   md.linkify.set({ fuzzyEmail: false })
 
-  return async (markdown, options = NO_OPTIONS) => {
+  return async (markdown, languages = []) => {
     const env = {}
     const tokens = md.parse(markdown, env)
-    const state: RenderState = {
-      css: [],
-      errors: new Set(),
-      missing: new Set(),
-      plain: new Set(options.plainLanguages),
-    }
+    const state: RenderState = { css: [], errors: new Set(), missing: new Set() }
     if (highlighter !== null) {
-      await loadLanguages(highlighter, options.languages, state.errors)
+      await loadLanguages(highlighter, languages, state.errors)
       md.set({ highlight: (code, info) => highlightBlock(highlighter, code, info, state) })
     }
     const html = md.renderer.render(tokens, md.options, env)
@@ -100,7 +86,7 @@ function highlightBlock(highlighter: CodeHighlighter, code: string, info: string
 
 // A name the messages cannot carry (a non-Latin alias) just stays plain.
 function noteMissing(name: string, state: RenderState): void {
-  if (state.plain.has(name) || !isLanguageName(name) || state.missing.size >= MAX_LANGUAGES_PER_MESSAGE) return
+  if (!isLanguageName(name) || state.missing.size >= MAX_LANGUAGES_PER_MESSAGE) return
   state.missing.add(name)
 }
 

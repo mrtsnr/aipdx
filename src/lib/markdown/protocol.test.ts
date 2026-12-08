@@ -3,13 +3,11 @@ import { isLanguageName, isRenderRequest, MAX_LANGUAGES_PER_MESSAGE, parseWorker
 
 describe('isRenderRequest', () => {
   it('accepts a render request', () => {
-    expect(isRenderRequest({ type: 'render', id: 1, markdown: '# a', languages: [], plainLanguages: [] })).toBe(true)
-    expect(
-      isRenderRequest({ type: 'render', id: 1, markdown: '# a', languages: ['zig', 'c++'], plainLanguages: ['f#'] }),
-    ).toBe(true)
+    expect(isRenderRequest({ type: 'render', id: 1, markdown: '# a', languages: [] })).toBe(true)
+    expect(isRenderRequest({ type: 'render', id: 1, markdown: '# a', languages: ['zig', 'c++', 'f#'] })).toBe(true)
   })
 
-  const request = { type: 'render', id: 1, markdown: 'a', languages: [], plainLanguages: [] }
+  const request = { type: 'render', id: 1, markdown: 'a', languages: [] }
 
   it.each([
     null,
@@ -22,7 +20,7 @@ describe('isRenderRequest', () => {
     { ...request, markdown: undefined },
     { ...request, languages: 'zig' },
     { ...request, languages: ['Zig'] },
-    { ...request, plainLanguages: ['../x'] },
+    { ...request, languages: ['../x'] },
     { ...request, languages: ['zig', 'zig'] },
     { ...request, languages: Array.from({ length: MAX_LANGUAGES_PER_MESSAGE + 1 }, (_, index) => `l${index}`) },
   ])(

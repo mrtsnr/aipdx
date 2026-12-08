@@ -61,17 +61,12 @@ describe('code blocks', () => {
   })
 
   it('loads the requested grammars before rendering', async () => {
-    const output = await render(fence('zig', 'const x: u8 = 1;'), { languages: ['zig'], plainLanguages: [] })
+    const output = await render(fence('zig', 'const x: u8 = 1;'), ['zig'])
     expect(output.html).toMatch(/^<pre class="shiki /u)
     expect(output.missingLanguages).toEqual([])
     expect((await render(fence('zig', 'var y = 2;'))).missingLanguages).toEqual([])
   })
 
-  it('does not report a language the caller keeps plain', async () => {
-    const output = await render(fence('nim', 'echo 1'), { languages: [], plainLanguages: ['nim'] })
-    expect(output.html).toBe('<pre><code class="language-nim">echo 1\n</code></pre>\n')
-    expect(output.missingLanguages).toEqual([])
-  })
 
   it.each(['no-such-language', 'constructor', '__proto__', 'toString'])(
     'leaves a %s block as escaped plain code',
@@ -133,12 +128,9 @@ describe('grammar loading', () => {
       loads.push(name)
       return false
     }
-    const output = await createMarkdownRenderer(highlighter)(fence('lazy-a', '1') + fence('lazy-b', '2'), {
-      languages: ['lazy-a'],
-      plainLanguages: ['lazy-b'],
-    })
+    const output = await createMarkdownRenderer(highlighter)(fence('lazy-a', '1') + fence('lazy-b', '2'), ['lazy-a'])
     expect(loads).toEqual(['lazy-a'])
-    expect(output.missingLanguages).toEqual(['lazy-a'])
+    expect(output.missingLanguages).toEqual(['lazy-a', 'lazy-b'])
   })
 })
 
@@ -155,10 +147,7 @@ describe('highlighter failures', () => {
   }
 
   it('falls back to plain code and reports codes only', async () => {
-    const output = await createMarkdownRenderer(failing)(fence('broken', 'a') + fence('ts', 'b'), {
-      languages: ['broken'],
-      plainLanguages: [],
-    })
+    const output = await createMarkdownRenderer(failing)(fence('broken', 'a') + fence('ts', 'b'), ['broken'])
     expect(output.html).toBe(
       '<pre><code class="language-broken">a\n</code></pre>\n<pre><code class="language-ts">b\n</code></pre>\n',
     )
