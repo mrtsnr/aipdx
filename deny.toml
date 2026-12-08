@@ -57,7 +57,10 @@ confidence-threshold = 0.8
 # library must stay single: Cargo itself refuses a second `libsqlite3-sys`
 # because both would link `sqlite3`.
 multiple-versions = "warn"
-wildcards = "allow"
+# Every registry dependency names a version; only unpublished path dependencies
+# inside the workspace may leave it out.
+wildcards = "deny"
+allow-wildcard-paths = true
 # Sorted by name within each group.
 deny = [
     # HTTP clients, servers and RPC frameworks.
