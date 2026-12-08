@@ -21,13 +21,14 @@ readonly TARGETS=(
     x86_64-pc-windows-msvc
 )
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+# An empty CDPATH keeps `cd` from printing the directory into `root`.
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 readonly ROOT=$root
 readonly GOLDEN_DIR="$ROOT/tools/golden"
 
-# Prints the inverted feature tree of one crate for all targets, without colours and
-# with the checkout path replaced, so the output does not depend on the terminal or
-# on where the repository lives.
+# Prints the inverted feature tree of one crate for all targets, without colours, with
+# UTF-8 tree lines and with the checkout path replaced, so the output does not depend
+# on the terminal settings or on where the repository lives.
 feature_tree() {
     local crate=$1 target tree
     local target_args=()
@@ -36,7 +37,7 @@ feature_tree() {
     done
     # `|| return` keeps a cargo failure fatal even where the caller tests the result.
     tree=$(cargo tree --manifest-path "$ROOT/Cargo.toml" --locked --color never \
-        -e features -i "$crate" "${target_args[@]}") || return
+        --charset utf8 -e features -i "$crate" "${target_args[@]}") || return
     printf '%s\n' "${tree//"$ROOT"/<workspace>}"
 }
 
