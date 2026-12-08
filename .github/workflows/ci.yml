@@ -74,8 +74,11 @@ jobs:
       - name: Install front-end dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check CSP settings
+      - name: Check Tauri security settings
         run: tools/ci/check-csp.sh
+
+      - name: Check capabilities
+        run: tools/ci/check-capabilities.sh
 
       - name: Check Rust formatting
         run: cargo fmt --all --check
@@ -297,7 +300,12 @@ jobs:
       # Fails when the scanner does not report the synthetic token, scanned outside
       # the repository configuration.
       - name: Check that gitleaks reports the fixture token
-        run: tools/ci/gitleaks-self-check.sh "$RUNNER_TEMP"
+        run: tools/ci/gitleaks-self-check.sh builtin "$RUNNER_TEMP"
+
+      # Fails when the repository configuration no longer reports the same token
+      # under a path its exemption does not cover.
+      - name: Check that the repository configuration reports the fixture token
+        run: tools/ci/gitleaks-self-check.sh repository "$RUNNER_TEMP"
 
       - name: Scan the full history
         run: gitleaks git --no-banner --redact --config .gitleaks.toml .
