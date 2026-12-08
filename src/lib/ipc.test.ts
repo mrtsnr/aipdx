@@ -12,6 +12,26 @@ const loadIpc = async () => {
   return import('./ipc')
 }
 
+/** Every value reachable from `root` through own properties, enumerable or not, symbols included. */
+function reachableValues(root: unknown): unknown[] {
+  const found: unknown[] = []
+  const pending: unknown[] = [root]
+  const seen = new Set<unknown>()
+  while (pending.length > 0) {
+    const value = pending.pop()
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null || seen.has(value)) continue
+    seen.add(value)
+    for (const key of Reflect.ownKeys(value)) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(value, key)
+      const child: unknown = descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined
+      found.push(child)
+      pending.push(child)
+    }
+  }
+  return found
+}
+
+
 describe('invokeCommand', () => {
   beforeEach(() => {
     invokeMock.mockReset()
@@ -35,12 +55,53 @@ describe('invokeCommand', () => {
   })
 
   it.each([
+    ['a backend error object', { kind: 'not_found', message: SECRET, detail: { path: SECRET } }],
+    ['an Error with a cause', Object.assign(new Error(SECRET, { cause: new Error(SECRET) }), { kind: 'io' })],
+  ])('carries nothing of %s', async (_case, rejection) => {
+    const { invokeCommand, IpcError } = await loadIpc()
+    invokeMock.mockRejectedValueOnce(rejection)
+    const error = await invokeCommand('get_session').catch((e: unknown) => e)
+    expect(Object.getPrototypeOf(error)).toBe(IpcError.prototype)
+    expect((error as Error).cause).toBeUndefined()
+    const ownNames = Object.getOwnPropertyNames(error).filter((name) => name !== 'stack')
+    expect(ownNames.sort()).toEqual(['command', 'kind', 'message', 'name'])
+    expect(Object.getOwnPropertySymbols(error)).toEqual([])
+    const reachable = reachableValues(error)
+    expect(reachable).not.toContain(rejection)
+    expect(reachable.filter((value) => typeof value === 'string' && value.includes(SECRET))).toEqual([])
+    expect(String((error as Error).stack)).not.toContain(SECRET)
+    expect((error as Error).toString()).not.toContain(SECRET)
+  })
+
+  it.each([
     ['a plain string', SECRET],
     ['an Error', new Error(SECRET)],
     ['null', null],
     ['a kind that is free text', { kind: SECRET }],
     ['a kind that is not a string', { kind: 42 }],
     ['an inherited kind', Object.create({ kind: 'not_found' })],
+    [
+      'a kind getter that throws',
+      {
+        get kind(): string {
+          throw new Error(SECRET)
+        },
+      },
+    ],
+    [
+      'a proxy that throws',
+      new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor: () => {
+            throw new Error(SECRET)
+          },
+          get: () => {
+            throw new Error(SECRET)
+          },
+        },
+      ),
+    ],
   ])('maps a rejection with %s to the unknown kind', async (_case, rejection) => {
     const { invokeCommand, UNKNOWN_ERROR_KIND } = await loadIpc()
     invokeMock.mockRejectedValueOnce(rejection)

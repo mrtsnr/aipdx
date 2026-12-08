@@ -87,12 +87,16 @@ export function reportedErrors(): readonly StoredErrorReport[] {
   return [...reports]
 }
 
+// A getter or proxy that throws yields the unknown kind, so its error cannot escape.
 function errorKind(error: unknown): string {
-  if (typeof error !== 'object' || error === null || !Object.hasOwn(error, 'kind')) {
+  if (typeof error !== 'object' || error === null) return UNKNOWN_ERROR_KIND
+  try {
+    if (!Object.hasOwn(error, 'kind')) return UNKNOWN_ERROR_KIND
+    const { kind } = error as { readonly kind: unknown }
+    return typeof kind === 'string' && IDENTIFIER.test(kind) ? kind : UNKNOWN_ERROR_KIND
+  } catch {
     return UNKNOWN_ERROR_KIND
   }
-  const { kind } = error as { readonly kind: unknown }
-  return typeof kind === 'string' && IDENTIFIER.test(kind) ? kind : UNKNOWN_ERROR_KIND
 }
 
 // Reads each field once; a getter or proxy that throws yields an unknown report, not its error.
