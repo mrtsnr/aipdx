@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   attemptResult,
+  cancelHeld,
   caughtUpWithinBudgets,
   framesPerSecond,
   isDebugIdentity,
   isSafeLinkTarget,
   refusedByPolicy,
+  restartsBounded,
   rounded,
   summarize,
   unexpectedMarkup,
@@ -148,5 +150,34 @@ describe('caughtUpWithinBudgets', () => {
   it('fails a render again that stayed plain or ran past the block budget', () => {
     expect(caughtUpWithinBudgets({ ...times, againHighlighted: false }, budgets)).toBe(false)
     expect(caughtUpWithinBudgets({ ...times, againMs: 500 }, budgets)).toBe(false)
+  })
+})
+
+describe('cancelHeld', () => {
+  it('accepts deliveries of the new content only after the cancel', () => {
+    expect(cancelHeld(['old-first', 'new-first', 'new-update'], 1, 'old', 'new')).toBe(true)
+    expect(cancelHeld(['new-first'], 0, 'old', 'new')).toBe(true)
+  })
+
+  it('fails an old delivery after the cancel, wherever it lands', () => {
+    expect(cancelHeld(['old-first', 'new-first', 'old-update', 'new-update'], 1, 'old', 'new')).toBe(false)
+    expect(cancelHeld(['new-first', 'old-update'], 0, 'old', 'new')).toBe(false)
+  })
+
+  it('fails when the new content never arrived', () => {
+    expect(cancelHeld(['old-first'], 1, 'old', 'new')).toBe(false)
+    expect(cancelHeld([], 0, 'old', 'new')).toBe(false)
+  })
+})
+
+describe('restartsBounded', () => {
+  it('allows one start plus one restart per overrun', () => {
+    expect(restartsBounded(1, 2)).toBe(true)
+    expect(restartsBounded(3, 2)).toBe(true)
+  })
+
+  it('fails a restart loop and a worker that never started', () => {
+    expect(restartsBounded(4, 2)).toBe(false)
+    expect(restartsBounded(0, 2)).toBe(false)
   })
 })

@@ -76,6 +76,20 @@ export function caughtUpWithinBudgets(times: CatchUpTimes, budgets: MarkdownBudg
   )
 }
 
+/**
+ * True when nothing of a cancelled render arrived after the cancel (`cancelledAt` deliveries had
+ * been seen by then) and the last delivery belongs to the content that replaced it.
+ */
+export function cancelHeld(deliveries: readonly string[], cancelledAt: number, staleTag: string, freshTag: string): boolean {
+  const afterCancel = deliveries.slice(cancelledAt)
+  return afterCancel.every((tag) => !tag.startsWith(staleTag)) && (afterCancel.at(-1)?.startsWith(freshTag) ?? false)
+}
+
+/** True when a block past the budget restarted the worker at most once per allowed overrun. */
+export function restartsBounded(workerStarts: number, maxOverruns: number): boolean {
+  return workerStarts >= 1 && workerStarts <= 1 + maxOverruns
+}
+
 /** Refused by the policy: the attempt failed and the engine reported a violation for its host. */
 export function refusedByPolicy(outcome: AttemptOutcome): boolean {
   return outcome.failed && outcome.violations > 0
