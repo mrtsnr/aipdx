@@ -1,0 +1,125 @@
+/**
+ * Results of the smoke page and the pure rules that turn measurements into PASS or FAIL.
+ * Every check reports facts (numbers, names, flags) that show why it passed or failed; the
+ * page prints them and puts them in `data-*` attributes for headless runs.
+ */
+import type { SmokeInfo } from '../gen/SmokeInfo'
+import type { AttemptOutcome } from './attempts'
+
+/**
+ * `info` rows record a measurement that has no pass mark of its own; `unavailable` rows could not
+ * be measured in this build (for example a debug-only command that is not registered).
+ */
+export type CheckStatus = 'pass' | 'fail' | 'info' | 'unavailable'
+
+export type Facts = Readonly<Record<string, string | number | boolean>>
+
+export interface CheckResult {
+  readonly id: string
+  readonly status: CheckStatus
+  readonly facts: Facts
+}
+
+export interface Summary {
+  readonly pass: number
+  readonly fail: number
+  readonly unavailable: number
+  readonly info: number
+}
+
+/** Lowest frame rate the virtual list has to hold while it scrolls. */
+export const MIN_SCROLL_FPS = 55
+
+/** Suffix of the debug identifier; debug builds keep their data apart from release builds. */
+export const DEBUG_IDENTIFIER_SUFFIX = '.dev'
+
+const PATH_SEPARATORS = /[/\\]/u
+const MS_PER_SECOND = 1_000
+/** Measurements are shown to one decimal place. */
+const DISPLAY_SCALE = 10
+
+export function passIf(condition: boolean): CheckStatus {
+  return condition ? 'pass' : 'fail'
+}
+
+/** Refused by the policy: the attempt failed and the engine reported a violation for its host. */
+export function refusedByPolicy(outcome: AttemptOutcome): boolean {
+  return outcome.failed && outcome.violations > 0
+}
+
+/** The check row of one network attempt. */
+export function attemptResult(id: string, outcome: AttemptOutcome): CheckResult {
+  return {
+    id,
+    status: passIf(refusedByPolicy(outcome)),
+    facts: {
+      failed: outcome.failed,
+      ending: outcome.ending,
+      violations: outcome.violations,
+      directive: outcome.directive,
+    },
+  }
+}
+
+/**
+ * The check row of an attempt made in a worker. WebKit reports no violation events there, so a
+ * failed attempt also counts as refused when the worker's policy was shown to be in force.
+ */
+export function workerAttemptResult(id: string, outcome: AttemptOutcome, policyInForce: boolean): CheckResult {
+  const row = attemptResult(id, outcome)
+  const refused = outcome.failed && (outcome.violations > 0 || policyInForce)
+  return { ...row, status: passIf(refused), facts: { ...row.facts, policyInForce } }
+}
+
+/** True for the debug identity: identifier ends in `.dev` and the data directory is named after it. */
+export function isDebugIdentity(info: SmokeInfo): boolean {
+  const lastSegment = info.data_dir.split(PATH_SEPARATORS).filter((part) => part !== '').at(-1)
+  return info.identifier.endsWith(DEBUG_IDENTIFIER_SUFFIX) && lastSegment === info.identifier
+}
+
+/** Frames per second over the frame timestamps (milliseconds); 0 with fewer than two frames. */
+export function framesPerSecond(timestamps: readonly number[]): number {
+  if (timestamps.length < 2) return 0
+  const elapsed = timestamps[timestamps.length - 1] - timestamps[0]
+  return elapsed > 0 ? ((timestamps.length - 1) * MS_PER_SECOND) / elapsed : 0
+}
+
+/** Rounds a measurement to one decimal place for display. */
+export function rounded(value: number): number {
+  return Math.round(value * DISPLAY_SCALE) / DISPLAY_SCALE
+}
+
+export function summarize(results: readonly CheckResult[]): Summary {
+  const count = (status: CheckStatus): number => results.filter((result) => result.status === status).length
+  return { pass: count('pass'), fail: count('fail'), unavailable: count('unavailable'), info: count('info') }
+}
+
+/**
+ * Element and attribute names under `root` that are not on the allow lists. Used after sanitized
+ * HTML has been parsed again by the live document, which is where mutation XSS would show.
+ */
+export function unexpectedMarkup(
+  root: ParentNode,
+  allowedTags: ReadonlySet<string>,
+  allowedAttributes: ReadonlySet<string>,
+): string[] {
+  const found: string[] = []
+  for (const element of root.querySelectorAll('*')) {
+    const tag = element.localName
+    if (!allowedTags.has(tag)) found.push(tag)
+    for (const attribute of element.attributes) {
+      if (!allowedAttributes.has(attribute.name)) found.push(`${tag}@${attribute.name}`)
+    }
+  }
+  return found
+}
+
+/** True when `href` is an in-page fragment or an `https:` address. */
+export function isSafeLinkTarget(href: string): boolean {
+  if (href.startsWith('#')) return true
+  try {
+    return new URL(href).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
