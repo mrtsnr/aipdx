@@ -1,0 +1,28 @@
+[package]
+name = "app"
+version = "0.1.0"
+description = "Read-only viewer for Claude Code session history and configuration"
+license = "MIT"
+edition = "2024"
+rust-version = "1.99"
+
+[lib]
+name = "app_lib"
+# Desktop only: the staticlib/cdylib outputs of the template exist for mobile targets.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-single-instance = "2.5.5"
+# Crate only: its free functions open links and reveal files. The plugin is never
+# registered, so the webview gets no opener script and no opener permission.
+tauri-plugin-opener = "2.7.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Desktop portal (OpenURI) client. The default tokio feature would switch zbus to
+# tokio and clash with the blocking zbus calls made by other dependencies.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri"] }
