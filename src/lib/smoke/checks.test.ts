@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   attemptResult,
+  caughtUpWithinBudgets,
   framesPerSecond,
   isDebugIdentity,
   isSafeLinkTarget,
@@ -123,5 +124,29 @@ describe('isSafeLinkTarget', () => {
     expect(isSafeLinkTarget('javascript:alert(1)')).toBe(false)
     expect(isSafeLinkTarget('tauri://localhost/')).toBe(false)
     expect(isSafeLinkTarget('relative/path')).toBe(false)
+  })
+})
+
+describe('caughtUpWithinBudgets', () => {
+  const budgets = { blockMs: 500, languageMs: 5_000 }
+  const times = { firstMs: 12, firstPlain: true, prepared: true, prepareMs: 900, againMs: 80, againHighlighted: true }
+
+  it('accepts a plain first render, a preparation and a highlighted render again, each in budget', () => {
+    expect(caughtUpWithinBudgets(times, budgets)).toBe(true)
+  })
+
+  it('fails a first render that was already highlighted or slow', () => {
+    expect(caughtUpWithinBudgets({ ...times, firstPlain: false }, budgets)).toBe(false)
+    expect(caughtUpWithinBudgets({ ...times, firstMs: 500 }, budgets)).toBe(false)
+  })
+
+  it('fails a preparation that did not succeed or ran past its budget', () => {
+    expect(caughtUpWithinBudgets({ ...times, prepared: false }, budgets)).toBe(false)
+    expect(caughtUpWithinBudgets({ ...times, prepareMs: 5_000 }, budgets)).toBe(false)
+  })
+
+  it('fails a render again that stayed plain or ran past the block budget', () => {
+    expect(caughtUpWithinBudgets({ ...times, againHighlighted: false }, budgets)).toBe(false)
+    expect(caughtUpWithinBudgets({ ...times, againMs: 500 }, budgets)).toBe(false)
   })
 })
