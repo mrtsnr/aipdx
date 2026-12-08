@@ -8,7 +8,9 @@
 # strings in the binary and in the front-end build output.
 #
 # Every marker must still occur in the sources (file contents or paths), so that a
-# rename fails here instead of silently turning the check into a no-op.
+# rename fails here instead of silently turning the check into a no-op. For the same
+# reason the inputs must look like a build: the binary must carry the application
+# identifier and the front-end output must have a non-empty index.html.
 #
 # Usage: tools/ci/check-release-artifacts.sh <binary> <frontend-dist-dir>
 # Exit status: 0 when no marker is found, 1 when one is found or an input is
@@ -20,6 +22,8 @@ readonly USAGE="usage: $0 <binary> <frontend-dist-dir>"
 # route of the smoke page and the name of its probe worker.
 readonly MARKERS=(commands/smoke.rs smoke_info __smoke probe-worker)
 readonly SOURCE_DIRS=(src src-tauri/src)
+readonly MAIN_CONFIG=src-tauri/tauri.conf.json
+readonly FRONTEND_ENTRY=index.html
 
 if (($# != 2)); then
     echo "$USAGE" >&2
@@ -32,12 +36,12 @@ readonly DIST_DIR=$2
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 readonly ROOT=$root
 
-if [[ ! -f $BINARY ]]; then
+if [[ ! -f $BINARY || ! -s $BINARY ]]; then
     echo "error: no binary at $BINARY" >&2
     exit 1
 fi
-if [[ ! -d $DIST_DIR ]]; then
-    echo "error: no front-end build output at $DIST_DIR" >&2
+if [[ ! -d $DIST_DIR || ! -s $DIST_DIR/$FRONTEND_ENTRY ]]; then
+    echo "error: no front-end build output with $FRONTEND_ENTRY at $DIST_DIR" >&2
     exit 1
 fi
 
@@ -59,8 +63,14 @@ marker_in_sources() {
 }
 
 source_paths=$(git -C "$ROOT" ls-files -- "${SOURCE_DIRS[@]}")
+identifier=$(jq -er '.identifier' "$ROOT/$MAIN_CONFIG")
 binary_strings=$(strings -a "$BINARY")
 dist_paths=$(cd -- "$DIST_DIR" && find . -type f)
+
+if ! grep -qF -e "$identifier" <<< "$binary_strings"; then
+    echo "error: $BINARY does not carry the application identifier $identifier" >&2
+    exit 1
+fi
 
 for marker in "${MARKERS[@]}"; do
     if ! marker_in_sources "$marker"; then
