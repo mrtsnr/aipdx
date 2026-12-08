@@ -1,5 +1,6 @@
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import { svelteTesting } from '@testing-library/svelte/vite'
+import type { Plugin } from 'vite'
 import { defineConfig } from 'vitest/config'
 
 // Tauri expects the dev server on a fixed port; fail instead of picking another one.
@@ -20,6 +21,27 @@ const WATCH_IGNORED = [
   '**/xtask/**',
   '**/flatpak/**',
 ]
+
+// Worker chunks. Grammar chunks share bundler helpers with the worker; left in the worker's entry
+// chunk, they make every grammar chunk import the entry, and WebKit then runs the entry module a
+// second time. Everything the entry imports, grammars aside, goes to a chunk of its own instead.
+const GRAMMAR_MODULE = /@shikijs[\\/]langs[\\/]/
+const WORKER_SHARED_CHUNK = 'worker-shared'
+
+/** Fails the worker build when any chunk imports the worker's entry chunk. */
+function workerEntryImportedByNoChunk(): Plugin {
+  return {
+    name: 'worker-entry-imported-by-no-chunk',
+    generateBundle(_options, bundle) {
+      const chunks = Object.values(bundle).filter((output) => output.type === 'chunk')
+      const entries = new Set(chunks.filter((chunk) => chunk.isEntry).map((chunk) => chunk.fileName))
+      const importers = chunks.filter((chunk) =>
+        [...chunk.imports, ...chunk.dynamicImports].some((fileName) => entries.has(fileName)),
+      )
+      if (importers.length > 0) this.error(`${importers.length} worker chunks import the worker entry chunk`)
+    },
+  }
+}
 
 // Unit and component tests live next to the code they cover.
 const TEST_FILES = ['src/**/*.test.ts']
@@ -42,6 +64,19 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
+    plugins: () => [workerEntryImportedByNoChunk()],
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: (id, chunking) =>
+                GRAMMAR_MODULE.test(id) || chunking.getModuleInfo(id)?.isEntry === true ? null : WORKER_SHARED_CHUNK,
+            },
+          ],
+        },
+      },
+    },
   },
   build: {
     target:
