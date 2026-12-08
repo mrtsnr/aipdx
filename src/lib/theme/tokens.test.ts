@@ -21,15 +21,32 @@ const NON_TEXT_PAIRS = [
   ['--color-focus', '--color-surface'],
 ] as const
 
+const ROOT = ':root'
+const LIGHT_ROOT = ":root[data-theme='light']"
+const DARK_ROOT = ":root[data-theme='dark']"
+
 type Palette = ReadonlyMap<string, string>
 
-/** Colour tokens of the rule whose selector list contains `selector`. */
-function palette(css: string, selector: string): Palette {
+/** Declarations of the rule whose selector is exactly `selector`. */
+function declarations(css: string, selector: string): string {
   const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '')
-  const rules = [...withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-  const rule = rules.find(([, selectors]) => selectors.split(',').some((s) => s.trim() === selector))
+  const rule = [...withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, s]) => s.trim() === selector)
   if (rule === undefined) throw new Error(`no rule for ${selector}`)
-  return new Map([...rule[2].matchAll(/(--color-[\w-]+):\s*(#[0-9a-f]{6})\s*;/gi)].map(([, name, hex]) => [name, hex]))
+  return rule[2]
+}
+
+function colorScheme(css: string, selector: string): string | undefined {
+  return /(?:^|;)\s*color-scheme:\s*([^;]+);/.exec(declarations(css, selector))?.[1].trim()
+}
+
+/** The light and the dark palette, read from the `light-dark()` colour tokens of `:root`. */
+function palettes(css: string): { readonly light: Palette; readonly dark: Palette } {
+  const token = /(--color-[\w-]+):\s*light-dark\((#[0-9a-f]{6}),\s*(#[0-9a-f]{6})\)\s*;/gi
+  const pairs = [...declarations(css, ROOT).matchAll(token)]
+  return {
+    light: new Map(pairs.map(([, name, light]) => [name, light])),
+    dark: new Map(pairs.map(([, name, , dark]) => [name, dark])),
+  }
 }
 
 function luminance(hex: string): number {
@@ -43,21 +60,33 @@ function contrast(foreground: string, background: string): number {
   return (light + 0.05) / (dark + 0.05)
 }
 
+const { light, dark } = palettes(tokensCss)
 const themes = [
-  ['light', palette(tokensCss, ":root[data-theme='light']")],
-  ['dark', palette(tokensCss, ":root[data-theme='dark']")],
+  ['light', light],
+  ['dark', dark],
 ] as const
+
+describe('colour scheme selection', () => {
+  it('follows the system scheme in CSS when no theme is set', () => {
+    expect(colorScheme(tokensCss, ROOT)).toBe('light dark')
+  })
+
+  it('lets data-theme pin either scheme', () => {
+    expect(colorScheme(tokensCss, LIGHT_ROOT)).toBe('light')
+    expect(colorScheme(tokensCss, DARK_ROOT)).toBe('dark')
+  })
+
+  it('gives every colour token a light and a dark value', () => {
+    const colourTokens = [...tokensCss.matchAll(/(--color-[\w-]+)\s*:/g)].map(([, name]) => name)
+    expect(colourTokens.length).toBeGreaterThan(0)
+    expect([...light.keys()]).toEqual(colourTokens)
+  })
+})
 
 describe('colour tokens', () => {
   it('computes contrast like WCAG', () => {
     expect(contrast('#000000', '#ffffff')).toBeCloseTo(21)
     expect(contrast('#777777', '#ffffff')).toBeCloseTo(4.48, 2)
-  })
-
-  it('define the same tokens in both themes', () => {
-    const [[, light], [, dark]] = themes
-    expect([...dark.keys()].sort()).toEqual([...light.keys()].sort())
-    expect(light.size).toBeGreaterThan(0)
   })
 
   describe.each(themes)('%s theme', (_name, colours) => {
