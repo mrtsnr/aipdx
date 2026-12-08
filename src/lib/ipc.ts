@@ -8,13 +8,28 @@ import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
 /** Kind given to failures whose payload does not carry a usable kind. */
 export const UNKNOWN_ERROR_KIND = 'unknown'
 
-/** Replaces a report field that is not a short identifier, so free text never gets stored. */
-export const INVALID_REPORT_FIELD = 'invalid'
+/**
+ * Every error code the UI may report. Codes are fixed names, never built from runtime
+ * values, so a report cannot carry user content. A new failure adds its code here.
+ */
+export const ERROR_CODES = ['theme.window_unavailable'] as const
+
+/** Every part of the UI that reports errors. A new reporting module adds its name here. */
+export const ERROR_COMPONENTS = ['theme'] as const
+
+export type ErrorCode = (typeof ERROR_CODES)[number]
+export type ErrorComponent = (typeof ERROR_COMPONENTS)[number]
+
+/** Stored in place of a report field that is not on its list, so free text never gets stored. */
+export const UNKNOWN_REPORT_FIELD = 'unknown'
 
 const MAX_STORED_REPORTS = 100
 
-// Codes, components and error kinds are identifiers; anything else may hold user content.
+// Error kinds are identifiers; anything else may hold user content.
 const IDENTIFIER = /^[A-Za-z0-9_.:-]{1,64}$/
+
+const KNOWN_CODES: ReadonlySet<string> = new Set(ERROR_CODES)
+const KNOWN_COMPONENTS: ReadonlySet<string> = new Set(ERROR_COMPONENTS)
 
 /** A failed command. Keeps the command name and the error kind; the backend message is dropped. */
 export class IpcError extends Error {
@@ -31,11 +46,22 @@ export class IpcError extends Error {
 
 /** What the UI may record about an error: which error and where, never its text. */
 export interface ErrorReport {
-  readonly code: string
-  readonly component: string
+  readonly code: ErrorCode
+  readonly component: ErrorComponent
 }
 
-const reports: ErrorReport[] = []
+/** A recorded report; a field that was not on its list reads `unknown`. */
+export interface StoredErrorReport {
+  readonly code: ErrorCode | typeof UNKNOWN_REPORT_FIELD
+  readonly component: ErrorComponent | typeof UNKNOWN_REPORT_FIELD
+}
+
+const UNKNOWN_REPORT: StoredErrorReport = Object.freeze({
+  code: UNKNOWN_REPORT_FIELD,
+  component: UNKNOWN_REPORT_FIELD,
+})
+
+const reports: StoredErrorReport[] = []
 
 /** Runs a backend command; a rejection becomes an `IpcError` carrying only its kind. */
 export async function invokeCommand<T>(command: string, args?: InvokeArgs): Promise<T> {
@@ -47,16 +73,17 @@ export async function invokeCommand<T>(command: string, args?: InvokeArgs): Prom
 }
 
 /**
- * Records an error by code and component. Other properties of the argument are ignored.
+ * Records an error by code and component. Other properties of the argument are ignored,
+ * and a malformed argument is recorded as unknown instead of throwing.
  * Kept in memory until the backend has a command to receive reports.
  */
 export function reportError(report: ErrorReport): void {
-  reports.push({ code: identifierOrInvalid(report.code), component: identifierOrInvalid(report.component) })
+  reports.push(readReport(report))
   if (reports.length > MAX_STORED_REPORTS) reports.shift()
 }
 
-/** The most recent reports, oldest first. */
-export function reportedErrors(): readonly ErrorReport[] {
+/** The most recent reports, oldest first. The records are frozen. */
+export function reportedErrors(): readonly StoredErrorReport[] {
   return [...reports]
 }
 
@@ -68,6 +95,24 @@ function errorKind(error: unknown): string {
   return typeof kind === 'string' && IDENTIFIER.test(kind) ? kind : UNKNOWN_ERROR_KIND
 }
 
-function identifierOrInvalid(value: unknown): string {
-  return typeof value === 'string' && IDENTIFIER.test(value) ? value : INVALID_REPORT_FIELD
+// Reads each field once; a getter or proxy that throws yields an unknown report, not its error.
+function readReport(report: unknown): StoredErrorReport {
+  if (typeof report !== 'object' || report === null) return UNKNOWN_REPORT
+  try {
+    const { code, component } = report as { readonly code: unknown; readonly component: unknown }
+    return Object.freeze({
+      code: isErrorCode(code) ? code : UNKNOWN_REPORT_FIELD,
+      component: isErrorComponent(component) ? component : UNKNOWN_REPORT_FIELD,
+    })
+  } catch {
+    return UNKNOWN_REPORT
+  }
+}
+
+function isErrorCode(value: unknown): value is ErrorCode {
+  return typeof value === 'string' && KNOWN_CODES.has(value)
+}
+
+function isErrorComponent(value: unknown): value is ErrorComponent {
+  return typeof value === 'string' && KNOWN_COMPONENTS.has(value)
 }

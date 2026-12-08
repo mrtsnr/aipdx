@@ -51,42 +51,125 @@ describe('invokeCommand', () => {
 })
 
 describe('reportError', () => {
+  const CODE = 'theme.window_unavailable'
+  const COMPONENT = 'theme'
+
   it('stores only the code and the component', async () => {
     const { reportError, reportedErrors } = await loadIpc()
-    const report = { code: 'render.failed', component: 'markdown', message: SECRET, stack: SECRET }
+    const report = { code: CODE, component: COMPONENT, message: SECRET, stack: SECRET } as const
     reportError(report)
-    expect(reportedErrors()).toEqual([{ code: 'render.failed', component: 'markdown' }])
+    expect(reportedErrors()).toEqual([{ code: CODE, component: COMPONENT }])
     expect(Object.keys(reportedErrors()[0])).toEqual(['code', 'component'])
   })
 
-  it('replaces fields that are not identifiers', async () => {
-    const { reportError, reportedErrors, INVALID_REPORT_FIELD } = await loadIpc()
-    reportError({ code: SECRET, component: 'a'.repeat(65) })
-    expect(reportedErrors()).toEqual([{ code: INVALID_REPORT_FIELD, component: INVALID_REPORT_FIELD }])
+  it('accepts every listed code and component', async () => {
+    const { reportError, reportedErrors, ERROR_CODES, ERROR_COMPONENTS } = await loadIpc()
+    for (const code of ERROR_CODES) for (const component of ERROR_COMPONENTS) reportError({ code, component })
+    expect(reportedErrors()).toHaveLength(ERROR_CODES.length * ERROR_COMPONENTS.length)
+    expect(reportedErrors().map(({ code }) => code)).toEqual(expect.arrayContaining([...ERROR_CODES]))
+  })
+
+  it.each([
+    ['free text', SECRET],
+    ['a token', `ghp_${'A1b2C3d4E5'.repeat(3)}xYz123`],
+    ['a fine-grained token', `github_pat_${'11ABCDEFG0'.repeat(4)}`],
+    ['an absolute path', '/home/user/.claude/projects/x.jsonl'],
+    ['a Windows path', 'C:\\Users\\user\\notes.txt'],
+    ['a file name', 'customer-list.csv'],
+    ['a key file name', 'id_rsa'],
+    ['a single word', 'password'],
+    ['a session id', '0b6f2c1e-4d3a-4f7b-9c2d-1a2b3c4d5e6f'],
+    ['a long identifier', 'a'.repeat(65)],
+    ['a listed code with a suffix', `${CODE}_x`],
+    ['a listed code in another case', CODE.toUpperCase()],
+    ['a listed code with a trailing space', `${CODE} `],
+    ['a number', 42],
+    ['a String object', new String(CODE)],
+    ['an object with a matching toString', { toString: () => CODE }],
+  ])('stores %s as unknown in either field', async (_case, value) => {
+    const { reportError, reportedErrors, UNKNOWN_REPORT_FIELD } = await loadIpc()
+    const loose = reportError as (report: unknown) => void
+    loose({ code: value, component: COMPONENT })
+    loose({ code: CODE, component: value })
+    expect(reportedErrors()).toEqual([
+      { code: UNKNOWN_REPORT_FIELD, component: COMPONENT },
+      { code: CODE, component: UNKNOWN_REPORT_FIELD },
+    ])
+  })
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['a string', SECRET],
+    ['an Error', new Error(SECRET)],
+    [
+      'an object whose getter throws',
+      {
+        get code(): string {
+          throw new Error(SECRET)
+        },
+      },
+    ],
+    [
+      'a proxy that throws',
+      new Proxy(
+        {},
+        {
+          get: () => {
+            throw new Error(SECRET)
+          },
+        },
+      ),
+    ],
+  ])('records %s as an unknown report without throwing', async (_case, value) => {
+    const { reportError, reportedErrors, UNKNOWN_REPORT_FIELD } = await loadIpc()
+    const loose = reportError as (report: unknown) => void
+    expect(() => loose(value)).not.toThrow()
+    expect(reportedErrors()).toEqual([{ code: UNKNOWN_REPORT_FIELD, component: UNKNOWN_REPORT_FIELD }])
+  })
+
+  it('reads each field once', async () => {
+    const { reportError, reportedErrors } = await loadIpc()
+    const values = [CODE, SECRET]
+    const report = {
+      get code() {
+        return values.shift()
+      },
+      component: COMPONENT,
+    }
+    ;(reportError as (report: unknown) => void)(report)
+    expect(reportedErrors()).toEqual([{ code: CODE, component: COMPONENT }])
+    expect(values).toEqual([SECRET])
   })
 
   it('keeps the newest hundred reports', async () => {
-    const { reportError, reportedErrors } = await loadIpc()
-    for (let i = 0; i < 105; i += 1) reportError({ code: `code.${i}`, component: 'test' })
+    const { reportError, reportedErrors, UNKNOWN_REPORT_FIELD } = await loadIpc()
+    const loose = reportError as (report: unknown) => void
+    for (let i = 0; i < 105; i += 1) loose({ code: i < 5 ? 'old' : CODE, component: COMPONENT })
     const stored = reportedErrors()
     expect(stored).toHaveLength(100)
-    expect(stored[0].code).toBe('code.5')
-    expect(stored.at(-1)?.code).toBe('code.104')
+    expect(stored.map(({ code }) => code)).not.toContain(UNKNOWN_REPORT_FIELD)
   })
 
   it('writes nothing to the console', async () => {
     const { reportError } = await loadIpc()
     const methods = ['log', 'info', 'warn', 'error', 'debug'] as const
     const spies = methods.map((method) => vi.spyOn(console, method))
-    reportError({ code: 'render.failed', component: 'markdown' })
+    reportError({ code: CODE, component: COMPONENT })
+    ;(reportError as (report: unknown) => void)(null)
     spies.forEach((spy) => expect(spy).not.toHaveBeenCalled())
   })
 
-  it('hands out a copy, not the stored list', async () => {
+  it('hands out a copy of the list and frozen records', async () => {
     const { reportError, reportedErrors } = await loadIpc()
-    reportError({ code: 'a', component: 'b' })
+    reportError({ code: CODE, component: COMPONENT })
     const copy = reportedErrors() as Array<unknown>
     copy.push({ code: 'c', component: 'd' })
     expect(reportedErrors()).toHaveLength(1)
+    const record = reportedErrors()[0] as { code: string }
+    expect(() => {
+      record.code = SECRET
+    }).toThrow(TypeError)
+    expect(reportedErrors()).toEqual([{ code: CODE, component: COMPONENT }])
   })
 })

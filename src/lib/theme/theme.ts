@@ -5,7 +5,7 @@
  */
 
 import { getCurrentWindow, type Theme } from '@tauri-apps/api/window'
-import { reportError } from '../ipc'
+import { reportError, type ErrorCode, type ErrorComponent } from '../ipc'
 
 export type ColorScheme = 'light' | 'dark'
 
@@ -24,9 +24,9 @@ export interface ThemeSource {
 }
 
 export const THEME_ATTRIBUTE = 'data-theme'
-export const THEME_UNAVAILABLE = 'theme.window_unavailable'
+export const THEME_UNAVAILABLE = 'theme.window_unavailable' satisfies ErrorCode
 
-const THEME_COMPONENT = 'theme'
+const THEME_COMPONENT = 'theme' satisfies ErrorComponent
 const PREFERS_DARK_QUERY = '(prefers-color-scheme: dark)'
 
 export function resolveColorScheme(windowTheme: Theme | null, prefersDark: boolean): ColorScheme {
