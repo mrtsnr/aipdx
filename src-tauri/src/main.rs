@@ -27,9 +27,13 @@ fn main() -> ExitCode {
 /// Sets the WebKitGTK rendering workarounds chosen for this machine.
 #[cfg(target_os = "linux")]
 fn apply_render_overrides() {
-    for (name, value) in aipdx_lib::render::system_overrides() {
+    let overrides = aipdx_lib::render::system_overrides();
+    for item in &overrides {
         // SAFETY: this runs first in `main`, before Tauri, GTK or any other code
         // starts a thread, so nothing reads the environment concurrently.
-        unsafe { std::env::set_var(name, value) };
+        unsafe { std::env::set_var(item.name, item.value) };
+    }
+    if let Some(notice) = aipdx_lib::render::replaced_values_notice(&overrides) {
+        eprintln!("{notice}");
     }
 }

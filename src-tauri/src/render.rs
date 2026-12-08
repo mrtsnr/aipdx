@@ -59,36 +59,72 @@ impl GpuPaths {
     }
 }
 
-/// Environment variables to set on the running system, as `(name, value)` pairs.
+/// One environment variable to set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvOverride {
+    /// Variable name.
+    pub name: &'static str,
+    /// Value to set.
+    pub value: &'static str,
+    /// Value the user had set and safe rendering replaces at the user's request.
+    pub replaced: Option<OsString>,
+}
+
+/// Environment variables to set on the running system.
 #[must_use]
-pub fn system_overrides() -> Vec<(&'static str, &'static str)> {
+pub fn system_overrides() -> Vec<EnvOverride> {
     overrides(|name| std::env::var_os(name), &GpuPaths::system())
 }
 
-/// Environment variables to set, as `(name, value)` pairs.
+/// Environment variables to set.
 ///
-/// A variable the user already set is never overridden. The NVIDIA workarounds
-/// apply only when the NVIDIA GPU renders the window; the safe rendering escape
-/// applies on any GPU.
-pub fn overrides(
-    env: impl Fn(&str) -> Option<OsString>,
-    paths: &GpuPaths,
-) -> Vec<(&'static str, &'static str)> {
-    let mut names = safe_rendering_vars(&env);
-    if renders_on_nvidia(&env, paths) {
-        if is_wayland(&env) {
-            names.push(DISABLE_EXPLICIT_SYNC_VAR);
+/// Safe rendering is an explicit request, so it wins over a contrary value the
+/// user set for the same variable. The automatic NVIDIA workarounds never
+/// override a variable the user set; they apply only when the NVIDIA GPU renders
+/// the window, while safe rendering applies on any GPU.
+pub fn overrides(env: impl Fn(&str) -> Option<OsString>, paths: &GpuPaths) -> Vec<EnvOverride> {
+    let mut result = Vec::new();
+    for name in safe_rendering_vars(&env) {
+        match env(name) {
+            Some(value) if value == ENABLED => {}
+            replaced => result.push(EnvOverride {
+                name,
+                value: ENABLED,
+                replaced,
+            }),
         }
-        names.push(DISABLE_DMABUF_VAR);
     }
-    let mut result: Vec<(&'static str, &'static str)> = Vec::new();
-    for name in names {
-        let already_listed = result.iter().any(|(listed, _)| *listed == name);
+    for name in nvidia_vars(&env, paths) {
+        let already_listed = result.iter().any(|listed| listed.name == name);
         if env(name).is_none() && !already_listed {
-            result.push((name, ENABLED));
+            result.push(EnvOverride {
+                name,
+                value: ENABLED,
+                replaced: None,
+            });
         }
     }
     result
+}
+
+/// One line telling the user which of their own values safe rendering replaced,
+/// or `None` when it replaced none.
+#[must_use]
+pub fn replaced_values_notice(overrides: &[EnvOverride]) -> Option<String> {
+    let replaced: Vec<String> = overrides
+        .iter()
+        .filter_map(|item| {
+            let old = item.replaced.as_ref()?;
+            Some(format!("{}={:?} -> {:?}", item.name, old, item.value))
+        })
+        .collect();
+    if replaced.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{SAFE_RENDERING_VAR} replaces {}",
+        replaced.join(", ")
+    ))
 }
 
 /// Variables requested through [`SAFE_RENDERING_VAR`]; other values are ignored.
@@ -100,6 +136,18 @@ fn safe_rendering_vars(env: &impl Fn(&str) -> Option<OsString>) -> Vec<&'static 
         Some(SAFE_RENDERING_DMABUF_OFF) => vec![DISABLE_DMABUF_VAR],
         Some(SAFE_RENDERING_COMPOSITING_OFF) => vec![DISABLE_DMABUF_VAR, DISABLE_COMPOSITING_VAR],
         _ => Vec::new(),
+    }
+}
+
+/// Workarounds needed when the NVIDIA GPU renders the window.
+fn nvidia_vars(env: &impl Fn(&str) -> Option<OsString>, paths: &GpuPaths) -> Vec<&'static str> {
+    if !renders_on_nvidia(env, paths) {
+        return Vec::new();
+    }
+    if is_wayland(env) {
+        vec![DISABLE_EXPLICIT_SYNC_VAR, DISABLE_DMABUF_VAR]
+    } else {
+        vec![DISABLE_DMABUF_VAR]
     }
 }
 
@@ -196,7 +244,15 @@ mod tests {
             self
         }
 
+        /// Overrides as `(name, value)` pairs.
         fn overrides(&self) -> Vec<(&'static str, &'static str)> {
+            self.full_overrides()
+                .into_iter()
+                .map(|item| (item.name, item.value))
+                .collect()
+        }
+
+        fn full_overrides(&self) -> Vec<EnvOverride> {
             let paths = GpuPaths {
                 drm_root: self.root.path().join("drm"),
                 prime_discrete: self.root.path().join("prime-discrete"),
@@ -348,10 +404,65 @@ mod tests {
     }
 
     #[test]
-    fn safe_rendering_keeps_user_variables() {
+    fn safe_rendering_replaces_contrary_user_values() {
         let machine = hybrid()
             .var(SAFE_RENDERING_VAR, "2")
+            .var(DISABLE_DMABUF_VAR, "0")
             .var(DISABLE_COMPOSITING_VAR, "0");
+        let overrides = machine.full_overrides();
+        assert_eq!(
+            overrides,
+            [
+                EnvOverride {
+                    name: DISABLE_DMABUF_VAR,
+                    value: ENABLED,
+                    replaced: Some(OsString::from("0")),
+                },
+                EnvOverride {
+                    name: DISABLE_COMPOSITING_VAR,
+                    value: ENABLED,
+                    replaced: Some(OsString::from("0")),
+                },
+            ]
+        );
+        assert_eq!(
+            replaced_values_notice(&overrides).as_deref(),
+            Some(
+                "AIPDX_SAFE_RENDERING replaces WEBKIT_DISABLE_DMABUF_RENDERER=\"0\" -> \"1\", \
+                 WEBKIT_DISABLE_COMPOSITING_MODE=\"0\" -> \"1\""
+            )
+        );
+    }
+
+    #[test]
+    fn safe_rendering_replaces_only_the_variables_it_controls() {
+        let machine = Machine::new()
+            .gpu(0, NVIDIA, "1")
+            .var(WAYLAND_DISPLAY_VAR, "wayland-0")
+            .var(SAFE_RENDERING_VAR, "1")
+            .var(DISABLE_DMABUF_VAR, "0")
+            .var(DISABLE_EXPLICIT_SYNC_VAR, "0");
+        let overrides = machine.full_overrides();
         assert_eq!(machine.overrides(), [(DISABLE_DMABUF_VAR, ENABLED)]);
+        assert_eq!(
+            replaced_values_notice(&overrides).as_deref(),
+            Some("AIPDX_SAFE_RENDERING replaces WEBKIT_DISABLE_DMABUF_RENDERER=\"0\" -> \"1\"")
+        );
+    }
+
+    #[test]
+    fn safe_rendering_leaves_matching_user_values_alone() {
+        let machine = hybrid()
+            .var(SAFE_RENDERING_VAR, "2")
+            .var(DISABLE_COMPOSITING_VAR, ENABLED);
+        let overrides = machine.full_overrides();
+        assert_eq!(machine.overrides(), [(DISABLE_DMABUF_VAR, ENABLED)]);
+        assert_eq!(replaced_values_notice(&overrides), None);
+    }
+
+    #[test]
+    fn automatic_overrides_print_no_notice() {
+        let machine = Machine::new().gpu(0, NVIDIA, "1");
+        assert_eq!(replaced_values_notice(&machine.full_overrides()), None);
     }
 }
