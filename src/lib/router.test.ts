@@ -41,8 +41,30 @@ describe('parseHash', () => {
     ['broken percent-encoding', '#/%C3%28'],
     ['a percent-encoded page name', '#/d%61ys'],
     ['the bare session prefix', '#/session/'],
+    ['an upper-case session id', `#/session/${SESSION_ID.toUpperCase()}`],
+    ['an upper-case message anchor', `#/session/${SESSION_ID}?msg=${MESSAGE_ID.toUpperCase()}`],
+    ['a session id with a suffix', `#/session/${SESSION_ID}junk`],
+    ['a message anchor with a suffix', `#/session/${SESSION_ID}?msg=${MESSAGE_ID}junk`],
+    ['a message anchor with a prefix', `#/session/${SESSION_ID}?msg=junk${MESSAGE_ID}`],
+    ['a message anchor with a trailing newline', `#/session/${SESSION_ID}?msg=${MESSAGE_ID}%0A`],
+    ['a repeated message anchor', `#/session/${SESSION_ID}?msg=${MESSAGE_ID}&msg=${MESSAGE_ID}`],
+    ['a valid anchor followed by another', `#/session/${SESSION_ID}?msg=${MESSAGE_ID}&msg=evil`],
+    ['another anchor followed by a valid one', `#/session/${SESSION_ID}?msg=evil&msg=${MESSAGE_ID}`],
+    ['a bare message parameter', `#/session/${SESSION_ID}?msg`],
+    ['a percent-encoded message anchor', `#/session/${SESSION_ID}?msg=${MESSAGE_ID.replace('-', '%2D')}`],
   ])('maps %s to notFound', (_case, hash) => {
     expect(parseHash(hash)).toEqual(NOT_FOUND)
+  })
+
+  it.each(['?x=1', '?msg=<b>x</b>', `?msg=${MESSAGE_ID}`])('opens the page and ignores the query %s', (query) => {
+    expect(parseHash(`#/days${query}`)).toEqual({ name: 'days' })
+  })
+
+  it('ignores session parameters other than msg, including a percent-encoded msg', () => {
+    const session = { name: 'session', sessionId: SESSION_ID, messageId: null }
+    expect(parseHash(`#/session/${SESSION_ID}?q=<img>`)).toEqual(session)
+    expect(parseHash(`#/session/${SESSION_ID}?%6Dsg=${MESSAGE_ID}`)).toEqual(session)
+    expect(parseHash(`#/session/${SESSION_ID}?q=1&msg=${MESSAGE_ID}`)).toEqual({ ...session, messageId: MESSAGE_ID })
   })
 
   it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf'])(
@@ -66,6 +88,12 @@ describe('formatRoute', () => {
 
   it.each(routes)('round-trips %j through parseHash', (route) => {
     expect(parseHash(formatRoute(route))).toEqual(route)
+  })
+
+  it('encodes ids that are not UUIDs, so they cannot add path segments or parameters', () => {
+    const hash = formatRoute({ name: 'session', sessionId: '../x?msg=1', messageId: 'a&msg=b' })
+    expect(hash).toBe('#/session/..%2Fx%3Fmsg%3D1?msg=a%26msg%3Db')
+    expect(parseHash(hash)).toEqual(NOT_FOUND)
   })
 
   it('writes the documented address forms', () => {
