@@ -3,7 +3,10 @@
  * pages and `#/session/<id>?msg=<uuid>` for a transcript opened at a message.
  */
 
-type PageName = 'days' | 'projects' | 'search' | 'usage' | 'settings'
+/** Top-level pages, each reached at `#/<name>`. */
+const PAGE_NAMES = ['days', 'projects', 'search', 'usage', 'settings'] as const
+
+type PageName = (typeof PAGE_NAMES)[number]
 
 export type Route =
   | { readonly name: PageName }
@@ -26,9 +29,7 @@ const MESSAGE_PARAM = 'msg'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 // A Map, not an object literal: an address like "#/constructor" must not match a prototype key.
-const PAGES: ReadonlyMap<string, NavigableRoute> = new Map(
-  (['days', 'projects', 'search', 'usage', 'settings'] as const).map((name) => [name, { name }]),
-)
+const PAGES: ReadonlyMap<string, NavigableRoute> = new Map(PAGE_NAMES.map((name) => [name, { name }]))
 
 /** Maps a `location.hash` value to a route. An empty hash means the default page. */
 export function parseHash(hash: string): Route {
