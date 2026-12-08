@@ -150,9 +150,9 @@ function errorKind(error: unknown): string {
   }
 }
 
-// Reads each field once; a getter or proxy that throws yields an unknown report, not its error.
+// Reads each field once. A missing argument, or a getter or proxy that throws, yields an unknown
+// report instead of an error that could carry text.
 function readReport(report: unknown): StoredErrorReport {
-  if (typeof report !== 'object' || report === null) return UNKNOWN_REPORT
   try {
     const { code, component } = report as { readonly code: unknown; readonly component: unknown }
     return Object.freeze({
