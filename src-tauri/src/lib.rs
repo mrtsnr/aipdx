@@ -1,0 +1,37 @@
+//! Tauri adapter: plugin registration and the application entry point.
+
+// Linked ahead of their first caller (opening links and revealing files) so the
+// dependency graph and its supply-chain checks already cover them.
+#[cfg(target_os = "linux")]
+use ashpd as _;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_opener as _;
+
+/// Label of the only application window.
+const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Builds and runs the Tauri application.
+///
+/// # Panics
+///
+/// Panics when the Tauri runtime fails to start.
+pub fn run() {
+    tauri::Builder::default()
+        // Registered first so a second launch is handed over before anything else starts.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .run(tauri::generate_context!())
+        .expect("error while running the Tauri application");
+}
+
+/// Brings the existing main window to the front when a second instance starts.
+fn focus_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    // Best effort: a window manager may refuse either request; nothing to recover.
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
