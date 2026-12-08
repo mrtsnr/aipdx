@@ -102,6 +102,13 @@ jobs:
       - name: Clippy
         run: env -u CLIPPY_CONF_DIR cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The code behind the TypeScript bindings feature is compiled by the bindings
+      # check below but not linted there.
+      - name: Clippy with the TypeScript bindings feature
+        run: |
+          env -u CLIPPY_CONF_DIR cargo clippy --workspace --all-targets --locked \
+            --features aipdx-core/ts -- -D warnings
+
       - name: Test Rust
         run: cargo test --workspace --locked
 
