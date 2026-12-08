@@ -413,7 +413,8 @@ export function markdownClient(): MarkdownClient {
   return shared
 }
 
-function startModuleWorker(): MarkdownWorker {
+/** Starts the Markdown worker module; every Markdown worker of the app comes from here. */
+export function startModuleWorker(): MarkdownWorker {
   return new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
 }
 
