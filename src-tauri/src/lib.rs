@@ -9,6 +9,8 @@ use tauri::{AppHandle, Context, Manager};
 use tauri_plugin_opener as _;
 
 pub mod identity;
+#[cfg(target_os = "linux")]
+pub mod render;
 pub mod window;
 
 /// Label of the only application window.

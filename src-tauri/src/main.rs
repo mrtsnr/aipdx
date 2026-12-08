@@ -4,6 +4,9 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    apply_render_overrides();
+
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut context = tauri::generate_context!();
 
@@ -19,4 +22,14 @@ fn main() -> ExitCode {
 
     aipdx_lib::run(context);
     ExitCode::SUCCESS
+}
+
+/// Sets the WebKitGTK rendering workarounds chosen for this machine.
+#[cfg(target_os = "linux")]
+fn apply_render_overrides() {
+    for (name, value) in aipdx_lib::render::system_overrides() {
+        // SAFETY: this runs first in `main`, before Tauri, GTK or any other code
+        // starts a thread, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var(name, value) };
+    }
 }
