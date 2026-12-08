@@ -10,13 +10,12 @@
 #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
 #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
 
-// Declared in Cargo.toml ahead of their first callers (the index and the TypeScript
-// bindings). These lines only keep cargo's unused-dependency warning quiet until
-// then; remove each one when its crate gets a real use.
+// Declared in Cargo.toml ahead of its first caller (the index). This line only keeps
+// cargo's unused-dependency warning quiet until then; remove it when the crate gets
+// a real use.
 use rusqlite as _;
-#[cfg(feature = "ts")]
-use ts_rs as _;
 
+pub mod dto;
 pub mod export;
 pub mod index;
 pub mod pricing;
