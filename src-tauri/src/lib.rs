@@ -1,7 +1,8 @@
 //! Tauri adapter: plugin registration and the application entry point.
 
-// Linked ahead of their first caller (opening links and revealing files) so the
-// dependency graph and its supply-chain checks already cover them.
+// Linked ahead of their first callers (commands, opening links and revealing files)
+// so the dependency graph and its supply-chain checks already cover them.
+use aipdx_core as _;
 #[cfg(target_os = "linux")]
 use ashpd as _;
 use tauri::{AppHandle, Manager};
