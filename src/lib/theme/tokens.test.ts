@@ -19,7 +19,13 @@ const TEXT_PAIRS = [
 const NON_TEXT_PAIRS = [
   ['--color-focus', '--color-bg'],
   ['--color-focus', '--color-surface'],
+  ['--color-border-control', '--color-bg'],
+  ['--color-border-control', '--color-surface'],
 ] as const
+
+// Decorative separators carry no information, so the non-text contrast rule does not apply.
+// Anything a user needs to see, such as the edge of an input, uses a checked token instead.
+const DECORATIVE_TOKENS = ['--color-border']
 
 const ROOT = ':root'
 const LIGHT_ROOT = ":root[data-theme='light']"
@@ -27,10 +33,11 @@ const DARK_ROOT = ":root[data-theme='dark']"
 
 type Palette = ReadonlyMap<string, string>
 
+const withoutComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g, '')
+
 /** Declarations of the rule whose selector is exactly `selector`. */
 function declarations(css: string, selector: string): string {
-  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '')
-  const rule = [...withoutComments.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, s]) => s.trim() === selector)
+  const rule = [...withoutComments(css).matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, s]) => s.trim() === selector)
   if (rule === undefined) throw new Error(`no rule for ${selector}`)
   return rule[2]
 }
@@ -77,13 +84,19 @@ describe('colour scheme selection', () => {
   })
 
   it('gives every colour token a light and a dark value', () => {
-    const colourTokens = [...tokensCss.matchAll(/(--color-[\w-]+)\s*:/g)].map(([, name]) => name)
+    const colourTokens = [...withoutComments(tokensCss).matchAll(/(--color-[\w-]+)\s*:/g)].map(([, name]) => name)
     expect(colourTokens.length).toBeGreaterThan(0)
     expect([...light.keys()]).toEqual(colourTokens)
   })
 })
 
 describe('colour tokens', () => {
+  it('checks every colour token in a pair or lists it as decorative', () => {
+    const checked: ReadonlySet<string> = new Set([...TEXT_PAIRS, ...NON_TEXT_PAIRS].flat())
+    const unchecked = [...light.keys()].filter((token) => !checked.has(token))
+    expect(unchecked).toEqual(DECORATIVE_TOKENS)
+  })
+
   it('computes contrast like WCAG', () => {
     expect(contrast('#000000', '#ffffff')).toBeCloseTo(21)
     expect(contrast('#777777', '#ffffff')).toBeCloseTo(4.48, 2)
