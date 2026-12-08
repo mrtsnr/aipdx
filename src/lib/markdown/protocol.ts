@@ -43,7 +43,12 @@ export interface FailedMessage {
   id: number
 }
 
-export type WorkerMessage = ReadyMessage | ResultMessage | FailedMessage
+/** The worker hit an error outside a render; the main thread restarts it. */
+export interface CrashedMessage {
+  type: 'crashed'
+}
+
+export type WorkerMessage = ReadyMessage | ResultMessage | FailedMessage | CrashedMessage
 
 export function isRenderRequest(data: unknown): data is RenderRequest {
   return (
@@ -68,6 +73,8 @@ export function parseWorkerMessage(data: unknown): WorkerMessage | null {
       return typeof data.highlighting === 'boolean' ? { type: 'ready', highlighting: data.highlighting } : null
     case 'failed':
       return Number.isSafeInteger(data.id) ? { type: 'failed', id: data.id as number } : null
+    case 'crashed':
+      return { type: 'crashed' }
     case 'result':
       return parseResult(data)
     default:

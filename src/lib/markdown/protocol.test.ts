@@ -35,6 +35,7 @@ describe('parseWorkerMessage', () => {
   it('accepts the known shapes and copies only known fields', () => {
     expect(parseWorkerMessage({ type: 'ready', highlighting: true, extra: 1 })).toEqual({ type: 'ready', highlighting: true })
     expect(parseWorkerMessage({ type: 'failed', id: 2, message: 'secret' })).toEqual({ type: 'failed', id: 2 })
+    expect(parseWorkerMessage({ type: 'crashed', message: 'secret', stack: 'secret' })).toEqual({ type: 'crashed' })
     expect(
       parseWorkerMessage({
         type: 'result',
