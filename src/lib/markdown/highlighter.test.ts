@@ -40,3 +40,15 @@ describe('regex engine', () => {
     expect(scanner.findNextMatchSync('abc', 0, NO_FIND_OPTIONS)?.index).toBe(1)
   })
 })
+
+describe('language status', () => {
+  it('tells loaded, lazily loaded and unknown languages apart', async () => {
+    expect(highlighter.languageStatus('typescript')).toBe('loaded')
+    expect(highlighter.languageStatus('ts')).toBe('loaded')
+    expect(highlighter.languageStatus('constructor')).toBe('unknown')
+    expect(highlighter.languageStatus('no-such-language')).toBe('unknown')
+    expect(highlighter.languageStatus('erlang')).toBe('lazy')
+    await highlighter.ensureLanguage('erlang')
+    expect(highlighter.languageStatus('erlang')).toBe('loaded')
+  })
+})

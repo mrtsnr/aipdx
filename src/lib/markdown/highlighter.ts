@@ -20,7 +20,11 @@ export interface HighlightedCode {
   css: string
 }
 
+/** `loaded`: ready to highlight; `lazy`: a bundled grammar not loaded yet; `unknown`: no grammar. */
+export type LanguageStatus = 'loaded' | 'lazy' | 'unknown'
+
 export interface CodeHighlighter {
+  languageStatus(name: string): LanguageStatus
   /** Loads a bundled grammar on first use; false when no bundled grammar has that name. */
   ensureLanguage(name: string): Promise<boolean>
   /** Highlights with a loaded grammar; null when the language is not loaded. */
@@ -43,6 +47,10 @@ export async function createShikiHighlighter(): Promise<CodeHighlighter> {
     engine: createRegexEngine(),
   })
   return {
+    languageStatus(name) {
+      if (isLoaded(core, name)) return 'loaded'
+      return bundledLanguageLoader(name) === undefined ? 'unknown' : 'lazy'
+    },
     async ensureLanguage(name) {
       if (isLoaded(core, name)) return true
       const loader = bundledLanguageLoader(name)

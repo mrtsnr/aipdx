@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { bundledLanguages } from 'shiki/langs'
 import { bundledLanguageLoader, STARTUP_LANGUAGES, startupLanguageLoaders } from './languages'
+import { isLanguageName } from './protocol'
 
 describe('startup languages', () => {
   it('is the fixed list of 19 grammars', () => {
@@ -24,4 +26,16 @@ describe('bundledLanguageLoader', () => {
       expect(bundledLanguageLoader(name)).toBeUndefined()
     },
   )
+
+  // Names outside that form (a non-Latin alias) stay plain; the grammar must still be reachable.
+  it('can name every bundled grammar in a form the worker messages accept', () => {
+    const loaders = new Set(Object.values(bundledLanguages))
+    const reachable = new Set(
+      Object.entries(bundledLanguages)
+        .filter(([name]) => isLanguageName(name))
+        .map(([, loader]) => loader),
+    )
+    expect(loaders.size).toBeGreaterThan(STARTUP_LANGUAGES.length)
+    expect(reachable).toEqual(loaders)
+  })
 })

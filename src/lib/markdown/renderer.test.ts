@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { createShikiHighlighter, type CodeHighlighter } from './highlighter'
+import { isLanguageName, MAX_LANGUAGES_PER_MESSAGE } from './protocol'
 import { createMarkdownRenderer, type MarkdownRenderer } from './renderer'
 import { sanitizeMarkdownHtml } from './sanitize'
 
@@ -51,10 +52,25 @@ describe('code blocks', () => {
     expect(output.css).toContain('--shiki-dark-bg:')
   })
 
-  it('loads a grammar outside the startup set on first use', async () => {
-    const output = await render(fence('zig', 'const x: u8 = 1;'))
+  it('leaves a grammar outside the startup set plain and reports it missing', async () => {
+    const output = await render(fence('zig', 'const x: u8 = 1;') + fence('ts', 'let a'))
+    expect(output.html).toContain('<pre><code class="language-zig">const x: u8 = 1;\n</code></pre>')
     expect(output.html).toContain('class="shiki')
+    expect(output.missingLanguages).toEqual(['zig'])
     expect(output.errors).toEqual([])
+  })
+
+  it('loads the requested grammars before rendering', async () => {
+    const output = await render(fence('zig', 'const x: u8 = 1;'), { languages: ['zig'], plainLanguages: [] })
+    expect(output.html).toMatch(/^<pre class="shiki /u)
+    expect(output.missingLanguages).toEqual([])
+    expect((await render(fence('zig', 'var y = 2;'))).missingLanguages).toEqual([])
+  })
+
+  it('does not report a language the caller keeps plain', async () => {
+    const output = await render(fence('nim', 'echo 1'), { languages: [], plainLanguages: ['nim'] })
+    expect(output.html).toBe('<pre><code class="language-nim">echo 1\n</code></pre>\n')
+    expect(output.missingLanguages).toEqual([])
   })
 
   it.each(['no-such-language', 'constructor', '__proto__', 'toString'])(
@@ -64,6 +80,7 @@ describe('code blocks', () => {
       expect(output.html).toBe(`<pre><code class="language-${lang}">&lt;b&gt;x&lt;/b&gt;\n</code></pre>\n`)
       expect(output.css).toBe('')
       expect(output.errors).toEqual([])
+      expect(output.missingLanguages).toEqual([])
     },
   )
 
@@ -73,8 +90,61 @@ describe('code blocks', () => {
   })
 })
 
+describe('grammar loading', () => {
+  function recordingHighlighter(loaded: Set<string>, loads: string[]): CodeHighlighter {
+    return {
+      languageStatus: (name) => (loaded.has(name) ? 'loaded' : name.startsWith('lazy') ? 'lazy' : 'unknown'),
+      ensureLanguage: async (name) => {
+        loads.push(name)
+        loaded.add(name)
+        return true
+      },
+      highlight: (code) => ({ html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }),
+    }
+  }
+
+  it('never loads a grammar while rendering an ordinary block', async () => {
+    const loads: string[] = []
+    const many = Array.from({ length: 40 }, (_, index) => fence(`lazy${index}`, 'x')).join('')
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(), loads))(many)
+    expect(loads).toEqual([])
+    expect(output.html).not.toContain('class="shiki"')
+    expect(output.missingLanguages).toHaveLength(MAX_LANGUAGES_PER_MESSAGE)
+    expect(output.missingLanguages.every(isLanguageName)).toBe(true)
+  })
+
+  it('keeps a language name the messages cannot carry plain and unreported', async () => {
+    const output = await render(fence('文言', '吾有一數'))
+    expect(output.html).toBe('<pre><code class="language-文言">吾有一數\n</code></pre>\n')
+    expect(output.missingLanguages).toEqual([])
+  })
+
+  it('reports each missing language once', async () => {
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(), []))(
+      fence('lazy-a', '1') + fence('LAZY-A', '2') + fence('lazy-b', '3') + fence('other', '4'),
+    )
+    expect(output.missingLanguages).toEqual(['lazy-a', 'lazy-b'])
+  })
+
+  it('loads only the requested grammars and reports one that is still missing', async () => {
+    const loads: string[] = []
+    const highlighter = recordingHighlighter(new Set(), loads)
+    highlighter.ensureLanguage = async (name) => {
+      loads.push(name)
+      return false
+    }
+    const output = await createMarkdownRenderer(highlighter)(fence('lazy-a', '1') + fence('lazy-b', '2'), {
+      languages: ['lazy-a'],
+      plainLanguages: ['lazy-b'],
+    })
+    expect(loads).toEqual(['lazy-a'])
+    expect(output.missingLanguages).toEqual(['lazy-a'])
+  })
+})
+
 describe('highlighter failures', () => {
   const failing: CodeHighlighter = {
+    languageStatus: (name) => (name === 'ts' ? 'loaded' : 'lazy'),
     ensureLanguage: async (name) => {
       if (name === 'broken') throw new Error('grammar load failed: secret transcript text')
       return true
@@ -85,7 +155,10 @@ describe('highlighter failures', () => {
   }
 
   it('falls back to plain code and reports codes only', async () => {
-    const output = await createMarkdownRenderer(failing)(fence('broken', 'a') + fence('ts', 'b'))
+    const output = await createMarkdownRenderer(failing)(fence('broken', 'a') + fence('ts', 'b'), {
+      languages: ['broken'],
+      plainLanguages: [],
+    })
     expect(output.html).toBe(
       '<pre><code class="language-broken">a\n</code></pre>\n<pre><code class="language-ts">b\n</code></pre>\n',
     )
@@ -106,6 +179,7 @@ describe('worker output through the sanitizer', () => {
 
   it('cleans a highlighter that returns unescaped code', async () => {
     const unescaped: CodeHighlighter = {
+      languageStatus: () => 'loaded',
       ensureLanguage: async () => true,
       highlight: (code) => ({ html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }),
     }
