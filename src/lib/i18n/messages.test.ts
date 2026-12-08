@@ -6,6 +6,7 @@ const fixture = {
   total: 'Total: {amount}',
   repeated: '{name} and {name}',
   unfilled: 'Missing {nothing}',
+  named: 'Open {fileName} in {dir_2}',
   sessions: { one: '{count} session', other: '{count} sessions' },
   results: { other: '{count} results for {query}' },
 } as const satisfies Dictionary
@@ -22,6 +23,10 @@ describe('t', () => {
     expect(fixtureTranslator.t('greeting', { name: 'Ada' })).toBe('Hello, Ada!')
     expect(fixtureTranslator.t('total', { amount: 1234567 })).toBe('Total: 1,234,567')
     expect(fixtureTranslator.t('repeated', { name: 'x' })).toBe('x and x')
+  })
+
+  it('fills placeholders whose names hold capitals, digits and underscores', () => {
+    expect(fixtureTranslator.t('named', { fileName: 'a.md', dir_2: 'b' })).toBe('Open a.md in b')
   })
 
   it('keeps a placeholder that has no value, so the gap stays visible', () => {
@@ -46,6 +51,10 @@ describe('plural', () => {
     expect(fixtureTranslator.plural('sessions', 0)).toBe('0 sessions')
     expect(fixtureTranslator.plural('sessions', 2)).toBe('2 sessions')
     expect(fixtureTranslator.plural('sessions', 12345)).toBe('12,345 sessions')
+  })
+
+  it('fills {count} with the count even when the params hold another count', () => {
+    expect(fixtureTranslator.plural('sessions', 2, { count: 99 })).toBe('2 sessions')
   })
 
   it('falls back to the other form when a category is missing', () => {

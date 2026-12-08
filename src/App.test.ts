@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/svelte'
 import { flushSync } from 'svelte'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import App from './App.svelte'
 import { t } from './lib/i18n/messages'
 import { router } from './lib/router.svelte'
@@ -41,5 +41,17 @@ describe('App', () => {
     window.dispatchEvent(new HashChangeEvent('hashchange'))
     flushSync()
     expect(heading()).toBe(t('route.search'))
+  })
+
+  it('stops following the address when it is removed', () => {
+    const added = vi.spyOn(window, 'addEventListener')
+    const removed = vi.spyOn(window, 'removeEventListener')
+    const hashListeners = (spy: typeof added) =>
+      spy.mock.calls.filter(([type]) => type === 'hashchange').map(([, listener]) => listener)
+    showAddress('#/days')
+    const { unmount } = render(App)
+    expect(hashListeners(added)).toHaveLength(1)
+    unmount()
+    expect(hashListeners(removed)).toEqual(hashListeners(added))
   })
 })
