@@ -631,6 +631,108 @@ describe('MarkdownClient: new blocks before catching up', () => {
   })
 })
 
+describe('MarkdownClient: cancelling a render', () => {
+  const ELIXIR = '```elixir\nold\n```'
+
+  it('rejects with the reason and never sends a block cancelled while it waits', async () => {
+    const client = createClient()
+    const controller = new AbortController()
+    void client.render('first')
+    const cancelled = client.render('second', { signal: controller.signal })
+    controller.abort()
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+    workers[0].ready()
+    workers[0].answer('<p>first</p>')
+    expect(requests(workers[0])).toEqual(['render first'])
+  })
+
+  it('queues nothing for a signal that was aborted already', async () => {
+    const client = createClient()
+    const result = client.render('x', { signal: AbortSignal.abort() })
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    expect(workers).toHaveLength(0)
+  })
+
+  it('ignores the answer to a block cancelled while the worker renders it', async () => {
+    const client = createClient()
+    const controller = new AbortController()
+    const onUpdate = vi.fn()
+    const result = client.render(ELIXIR, { onUpdate, signal: controller.signal })
+    const [worker] = workers
+    worker.ready()
+    controller.abort()
+    worker.answer('<pre><code>old</code></pre>', '', [], ['elixir'])
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    worker.prepared()
+    expect(requests(worker)).toEqual([`render ${ELIXIR}`, 'prepare elixir'])
+    expect(onUpdate).not.toHaveBeenCalled()
+  })
+
+  it('drops the queued render again and never calls onUpdate after a cancel', async () => {
+    const client = createClient()
+    const controller = new AbortController()
+    const onUpdate = vi.fn()
+    const result = client.render(ELIXIR, { onUpdate, signal: controller.signal })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<pre><code>old</code></pre>', '', [], ['elixir'])
+    await expect(result).resolves.toEqual({ kind: 'html', html: '<pre><code>old</code></pre>' })
+    controller.abort()
+    worker.prepared()
+    expect(requests(worker)).toEqual([`render ${ELIXIR}`, 'prepare elixir'])
+    expect(onUpdate).not.toHaveBeenCalled()
+  })
+
+  it('ignores a highlighted render cancelled while the worker renders it', () => {
+    const client = createClient()
+    const controller = new AbortController()
+    const onUpdate = vi.fn()
+    void client.render(ELIXIR, { onUpdate, signal: controller.signal })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<pre><code>old</code></pre>', '', [], ['elixir'])
+    worker.prepared()
+    controller.abort()
+    worker.answer('<pre class="shiki">old</pre>')
+    expect(onUpdate).not.toHaveBeenCalled()
+  })
+
+  it('never lets a late update of old content replace the new content', async () => {
+    const client = createClient()
+    const shown: string[] = []
+    const show = (result: RenderedMarkdown) => shown.push(result.kind === 'html' ? result.html : result.text)
+    let controller = new AbortController()
+    void client.render(ELIXIR, { onUpdate: show, signal: controller.signal }).then(show)
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>old</p>', '', [], ['elixir'])
+    await Promise.resolve()
+    // The content changes: the view cancels the old render and asks for the new one.
+    controller.abort()
+    controller = new AbortController()
+    const fresh = client.render('new text', { onUpdate: show, signal: controller.signal }).then(show)
+    worker.prepared()
+    worker.answer('<p>new text</p>')
+    await fresh
+    worker.answer('<p>old-hl</p>')
+    expect(shown).toEqual(['<p>old</p>', '<p>new text</p>'])
+  })
+
+  it('delivers nothing after dispose', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    const result = client.render(ELIXIR, { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>old</p>', '', [], ['elixir'])
+    await result
+    client.dispose()
+    worker.prepared()
+    worker.answer('<p>old-hl</p>')
+    expect(onUpdate).not.toHaveBeenCalled()
+  })
+})
+
 describe('MarkdownClient: worker failures', () => {
   it('keeps the error text out of the console and the report', async () => {
     const consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((name) =>

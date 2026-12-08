@@ -72,6 +72,8 @@ export type RenderUpdate = (result: RenderedMarkdown) => void
 export interface RenderOptions {
   /** Gets the block highlighted once the grammars its first render lacked are prepared. */
   onUpdate?: RenderUpdate
+  /** Cancels the render: its queued work is dropped and nothing is delivered any more. */
+  signal?: AbortSignal
 }
 
 /** The part of `Worker` the client uses. */
@@ -95,6 +97,7 @@ interface BlockJob {
   readonly languages: readonly string[]
   readonly deliver: (result: RenderedMarkdown) => void
   readonly onUpdate?: RenderUpdate
+  readonly signal?: AbortSignal
 }
 
 /** A grammar to load and compile ahead of the blocks that use it. */
@@ -111,9 +114,9 @@ export class MarkdownClient {
   readonly #createWorker: () => MarkdownWorker
   readonly #styles: ShikiStyleSheet
   /** First renders; they go before any catching up. */
-  readonly #blocks: BlockJob[] = []
+  #blocks: BlockJob[] = []
   /** Grammars to prepare and blocks to render again, in order. */
-  readonly #catchUp: Job[] = []
+  #catchUp: Job[] = []
   /** Languages left plain for the session. */
   readonly #plainLanguages = new Set<string>()
   /** Languages prepared in the current worker. */
@@ -136,17 +139,24 @@ export class MarkdownClient {
   }
 
   /**
-   * Renders one Markdown block; never rejects. Code in a language whose grammar is not prepared
-   * yet comes back plain, and `onUpdate` later gets the block highlighted.
+   * Renders one Markdown block. Code in a language whose grammar is not prepared yet comes back
+   * plain, and `onUpdate` later gets the block highlighted. Never rejects, except with the
+   * signal's reason when `signal` aborts first; after an abort neither the promise nor `onUpdate`
+   * delivers anything, and the block's queued work is dropped.
    */
   render(markdown: string, options: RenderOptions = {}): Promise<RenderedMarkdown> {
-    const { onUpdate } = options
-    return new Promise((resolve) => {
+    const { onUpdate, signal } = options
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(signal.reason)
+        return
+      }
       if (this.#disabled) {
         resolve(asText(markdown))
         return
       }
-      this.#blocks.push({ kind: 'block', markdown, languages: [], deliver: resolve, onUpdate })
+      signal?.addEventListener('abort', () => this.#cancel(signal, reject), { once: true })
+      this.#blocks.push({ kind: 'block', markdown, languages: [], deliver: resolve, onUpdate, signal })
       this.#pump()
     })
   }
@@ -269,12 +279,12 @@ export class MarkdownClient {
   #onResult(job: BlockJob, message: ResultMessage): void {
     const result = this.#accept(message)
     if (job.languages.length === 0) {
-      job.deliver(result ?? asText(job.markdown))
+      this.#deliver(job, result ?? asText(job.markdown))
       if (result !== null) this.#catchUpOn(job, message.missingLanguages)
       return
     }
     for (const name of job.languages) this.#overruns.delete(name)
-    if (result !== null) job.deliver(result)
+    if (result !== null) this.#deliver(job, result)
   }
 
   /** Queues the preparation of the languages a first render lacked, then the block's render again. */
@@ -282,15 +292,27 @@ export class MarkdownClient {
     const languages = missing.filter((name) => !this.#plainLanguages.has(name))
     for (const language of languages) this.#queuePreparation(language)
     // Without a listener the preparations still serve later blocks; the block is not rendered again.
-    if (languages.length === 0 || block.onUpdate === undefined) return
-    const { markdown, onUpdate: deliver } = block
-    this.#catchUp.push({ kind: 'block', markdown, languages, deliver })
+    if (languages.length === 0 || block.onUpdate === undefined || block.signal?.aborted === true) return
+    const { markdown, onUpdate: deliver, signal } = block
+    this.#catchUp.push({ kind: 'block', markdown, languages, deliver, signal })
   }
 
   #queuePreparation(language: string): void {
     if (this.#preparing.has(language)) return
     this.#preparing.add(language)
     this.#catchUp.push({ kind: 'prepare', language })
+  }
+
+  #deliver(job: BlockJob, result: RenderedMarkdown): void {
+    if (job.signal?.aborted !== true) job.deliver(result)
+  }
+
+  /** Drops the queued work of a cancelled render; a request already sent is answered and ignored. */
+  #cancel(signal: AbortSignal, reject: (reason: unknown) => void): void {
+    const ownedBySignal = (job: Job) => job.kind === 'block' && job.signal === signal
+    this.#blocks = this.#blocks.filter((job) => !ownedBySignal(job))
+    this.#catchUp = this.#catchUp.filter((job) => !ownedBySignal(job))
+    reject(signal.reason)
   }
 
   #onReady(highlighting: boolean): void {
@@ -354,7 +376,7 @@ export class MarkdownClient {
       this.#preparing.delete(job.language)
       this.#plainLanguages.add(job.language)
     } else if (job.languages.length === 0) {
-      job.deliver(asText(job.markdown))
+      this.#deliver(job, asText(job.markdown))
     } else {
       this.#countOverrun(job.languages)
     }
