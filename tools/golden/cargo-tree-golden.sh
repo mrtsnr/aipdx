@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Compares the feature trees of `tokio` and `mio` with the recorded golden files.
 #
 # Their `net` features reach the application through a known dependency path today.
@@ -6,36 +6,89 @@
 # check fails, so the change gets reviewed before the golden file is updated.
 #
 # Usage: tools/golden/cargo-tree-golden.sh [--update]
-set -eu
+# Exit status: 0 when the trees match (or were updated), 1 when a tree differs or
+# cargo fails, 2 on a usage error. A failed update leaves the golden files untouched.
+set -euo pipefail
+
+readonly USAGE="usage: $0 [--update]"
+readonly CRATES=(tokio mio)
+# Same targets as the `[graph]` section of deny.toml.
+readonly TARGETS=(
+    x86_64-unknown-linux-gnu
+    aarch64-apple-darwin
+    x86_64-apple-darwin
+    x86_64-pc-windows-msvc
+)
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-golden_dir="$root/tools/golden"
-# Same release targets as the `[graph]` section of deny.toml.
-targets="x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc"
+readonly ROOT=$root
+readonly GOLDEN_DIR="$ROOT/tools/golden"
 
-# Prints the inverted feature tree of one crate for all release targets, with the
-# checkout path replaced so the output does not depend on where the repository lives.
+# Prints the inverted feature tree of one crate for all targets, without colours and
+# with the checkout path replaced, so the output does not depend on the terminal or
+# on where the repository lives.
 feature_tree() {
-    set -- "$1"
-    for target in $targets; do
-        set -- "$@" --target "$target"
+    local crate=$1 target tree
+    local target_args=()
+    for target in "${TARGETS[@]}"; do
+        target_args+=(--target "$target")
     done
-    crate=$1
-    shift
-    # Captured first so a failing `cargo tree` is not hidden behind the pipe.
-    tree=$(cargo tree --manifest-path "$root/Cargo.toml" --locked -e features -i "$crate" "$@")
-    printf '%s\n' "$tree" | sed "s|$root|<workspace>|g"
+    # `|| return` keeps a cargo failure fatal even where the caller tests the result.
+    tree=$(cargo tree --manifest-path "$ROOT/Cargo.toml" --locked --color never \
+        -e features -i "$crate" "${target_args[@]}") || return
+    printf '%s\n' "${tree//"$ROOT"/<workspace>}"
 }
 
-status=0
-for crate in tokio mio; do
-    golden="$golden_dir/$crate-features.txt"
-    if [ "${1:-}" = "--update" ]; then
-        feature_tree "$crate" >"$golden"
-        echo "updated $golden"
-    elif ! feature_tree "$crate" | diff -u "$golden" -; then
-        echo "feature tree of $crate differs from $golden" >&2
-        status=1
+# Writes the current tree of every crate into the given directory.
+write_trees() {
+    local dir=$1 crate
+    for crate in "${CRATES[@]}"; do
+        if ! feature_tree "$crate" >"$dir/$crate-features.txt"; then
+            echo "error: cargo tree failed for $crate" >&2
+            return 1
+        fi
+    done
+}
+
+# Regenerates every golden file; nothing is replaced unless all trees were produced.
+update() {
+    local crate
+    write_trees "$work_dir" || return
+    for crate in "${CRATES[@]}"; do
+        mv -f "$work_dir/$crate-features.txt" "$GOLDEN_DIR/$crate-features.txt"
+        echo "updated $GOLDEN_DIR/$crate-features.txt"
+    done
+}
+
+# Compares every current tree with its golden file.
+check() {
+    local crate golden status=0
+    write_trees "$work_dir" || return
+    for crate in "${CRATES[@]}"; do
+        golden="$GOLDEN_DIR/$crate-features.txt"
+        if ! diff -u "$golden" "$work_dir/$crate-features.txt"; then
+            echo "error: feature tree of $crate differs from $golden" >&2
+            status=1
+        fi
+    done
+    return "$status"
+}
+
+mode=check
+if (($# > 1)); then
+    echo "$USAGE" >&2
+    exit 2
+elif (($# == 1)); then
+    if [[ $1 != --update ]]; then
+        echo "$USAGE" >&2
+        exit 2
     fi
-done
-exit "$status"
+    mode=update
+fi
+
+# Created next to the golden files so the final `mv` stays on one file system.
+work_dir=$(mktemp -d "$GOLDEN_DIR/.golden.XXXXXX")
+readonly work_dir
+trap 'rm -rf -- "$work_dir"' EXIT
+
+"$mode"
