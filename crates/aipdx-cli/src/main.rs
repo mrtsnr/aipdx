@@ -1,6 +1,7 @@
 //! `aipdx-cli`: headless scans and index statistics on top of `aipdx-core`.
 
-// Linked ahead of the first subcommand so the binary already builds against the core.
+// Only keeps cargo's unused-dependency warning quiet until the first subcommand calls
+// into the core; remove it then.
 use aipdx_core as _;
 
 fn main() {

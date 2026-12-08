@@ -3,8 +3,9 @@
 //! The crate has no Tauri or async runtime dependency, so it builds and tests
 //! without WebKit. The desktop adapter and the command-line tools sit on top of it.
 
-// Linked ahead of their first callers (the index and the TypeScript bindings) so the
-// dependency graph and its supply-chain checks already cover them.
+// Declared in Cargo.toml ahead of their first callers (the index and the TypeScript
+// bindings). These lines only keep cargo's unused-dependency warning quiet until
+// then; remove each one when its crate gets a real use.
 use rusqlite as _;
 #[cfg(feature = "ts")]
 use ts_rs as _;
