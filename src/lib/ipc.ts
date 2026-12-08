@@ -56,12 +56,14 @@ export const UNKNOWN_ERROR_KIND = 'unknown'
 export const ERROR_CODES = [
   'theme.window_unavailable',
   'markdown.budget_exceeded',
+  'markdown.language_budget_exceeded',
   'markdown.worker_failed',
   'markdown.render_failed',
   'markdown.unexpected_message',
   'markdown.style_rejected',
   'markdown.highlighter_unavailable',
   'markdown.highlight_failed',
+  'markdown.language_load_failed',
   'markdown.output_too_large',
 ] as const
 

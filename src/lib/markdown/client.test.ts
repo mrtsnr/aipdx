@@ -2,13 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { reportError } from '../ipc'
 import {
   BLOCK_BUDGET_MS,
+  LANGUAGE_BUDGET_MS,
   MARKDOWN_ERRORS,
   MAX_FAILED_STARTS,
+  MAX_HIGHLIGHT_OVERRUNS,
   MAX_WORKER_CSS_LENGTH,
   MAX_WORKER_HTML_LENGTH,
   MarkdownClient,
   WORKER_START_BUDGET_MS,
   type MarkdownWorker,
+  type RenderedMarkdown,
 } from './client'
 import { createShikiHighlighter, type CodeHighlighter } from './highlighter'
 import type { WorkerRequest } from './protocol'
@@ -70,6 +73,13 @@ class FakeWorker implements MarkdownWorker {
   #dispatch(type: string, event: Event): void {
     for (const listener of this.#listeners.get(type) ?? []) listener(event)
   }
+}
+
+/** The requests a worker got, in short form: `render <markdown>` or `prepare <language>`. */
+function requests(worker: FakeWorker): string[] {
+  return worker.posted.map((request) =>
+    request.type === 'render' ? `render ${request.markdown}` : `prepare ${request.language}`,
+  )
 }
 
 let workers: FakeWorker[]
@@ -214,12 +224,27 @@ describe('MarkdownClient: output size', () => {
 
   it('shows a block as text when its HTML is too long to clean on the main thread', async () => {
     const client = createClient()
-    const result = client.render('# long')
+    const result = client.render('# long', { onUpdate: vi.fn() })
     workers[0].ready()
     workers[0].answer(`<p>${'a'.repeat(MAX_WORKER_HTML_LENGTH)}</p>`, '', [], ['zig'])
     await expect(result).resolves.toEqual({ kind: 'text', text: '# long' })
     expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.outputTooLarge])
     expect(workers[0].posted).toHaveLength(1)
+  })
+
+  it('keeps the plain version when the highlighted render is too long', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    const result = client.render('code', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<pre><code>x</code></pre>', '', [], ['zig'])
+    worker.prepared()
+    worker.answer(`<p>${'a'.repeat(MAX_WORKER_HTML_LENGTH)}</p>`)
+    await expect(result).resolves.toEqual({ kind: 'html', html: '<pre><code>x</code></pre>' })
+    expect(requests(worker)).toEqual(['render code', 'prepare zig', 'render code'])
+    expect(onUpdate).not.toHaveBeenCalled()
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.outputTooLarge])
   })
 
   it('takes no class CSS beyond the limit but still renders the block', async () => {
@@ -296,6 +321,313 @@ describe('MarkdownClient: budget', () => {
     workers[0].answer('<p>a</p>')
     await expect(result).resolves.toEqual({ kind: 'html', html: '<p>a</p>' })
     expect(reportedCodes()).toEqual([])
+  })
+})
+
+describe('MarkdownClient: grammars prepared before a block uses them', () => {
+  const CPP = '```cpp\nint main() { return 0; }\n```'
+  const PLAIN = '<pre><code class="language-cpp">int main() { return 0; }\n</code></pre>'
+  const HIGHLIGHTED = '<pre class="shiki"><code><span class="__shiki_a">int</span></code></pre>'
+  // Compiling a large grammar on first use took 0.8 to 1 s in V8 (C++, TypeScript): longer than a block may.
+  const FIRST_USE_MS = 1_000
+
+  it('shows a block plain at once, prepares its language under its own budget, then updates it', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    const result = client.render(CPP, { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer(PLAIN, '', [], ['cpp'])
+    await expect(result).resolves.toEqual({ kind: 'html', html: PLAIN })
+    expect(worker.posted.at(-1)).toEqual({ type: 'prepare', id: 2, language: 'cpp' })
+    vi.advanceTimersByTime(FIRST_USE_MS)
+    expect(worker.terminated).toBe(false)
+    worker.prepared()
+    expect(worker.posted.at(-1)).toEqual({ type: 'render', id: 3, markdown: CPP })
+    worker.answer(HIGHLIGHTED)
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: HIGHLIGHTED })
+    expect(workers).toHaveLength(1)
+    expect(reportedCodes()).toEqual([])
+  })
+
+  it('never restarts the worker for a language that is slow on first use, block after block', async () => {
+    const client = createClient()
+    const updates: RenderedMarkdown[] = []
+    client.warmUp()
+    const [worker] = workers
+    worker.ready()
+    for (let block = 0; block < 4; block += 1) {
+      const result = client.render(CPP, { onUpdate: (update) => updates.push(update) })
+      if (block === 0) {
+        worker.answer(PLAIN, '', [], ['cpp'])
+        vi.advanceTimersByTime(FIRST_USE_MS)
+        worker.prepared()
+        worker.answer(HIGHLIGHTED)
+        await expect(result).resolves.toEqual({ kind: 'html', html: PLAIN })
+      } else {
+        worker.answer(HIGHLIGHTED)
+        await expect(result).resolves.toEqual({ kind: 'html', html: HIGHLIGHTED })
+      }
+    }
+    expect(updates).toEqual([{ kind: 'html', html: HIGHLIGHTED }])
+    expect(requests(worker).filter((request) => request === 'prepare cpp')).toHaveLength(1)
+    expect(workers).toHaveLength(1)
+    expect(reportedCodes()).toEqual([])
+  })
+
+  it('renders a block again under the block budget; an overrun leaves it plain but not its language', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render(CPP, { onUpdate })
+    workers[0].ready()
+    workers[0].answer(PLAIN, '', [], ['cpp'])
+    workers[0].prepared()
+    vi.advanceTimersByTime(BLOCK_BUDGET_MS - 1)
+    expect(workers[0].terminated).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(workers[0].terminated).toBe(true)
+    expect(onUpdate).not.toHaveBeenCalled()
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.budgetExceeded])
+
+    workers[1].ready()
+    void client.render(CPP, { onUpdate })
+    workers[1].answer(PLAIN, '', [], ['cpp'])
+    expect(requests(workers[1])).toEqual([`render ${CPP}`, 'prepare cpp'])
+  })
+
+  it('keeps a language plain once its highlighted renders overrun too often in a row', () => {
+    const client = createClient()
+    for (let overrun = 0; overrun < MAX_HIGHLIGHT_OVERRUNS; overrun += 1) {
+      void client.render(CPP, { onUpdate: vi.fn() })
+      const worker = workers[overrun]
+      worker.ready()
+      worker.answer(PLAIN, '', [], ['cpp'])
+      worker.prepared()
+      vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+      expect(worker.terminated).toBe(true)
+    }
+    const last = workers[MAX_HIGHLIGHT_OVERRUNS]
+    last.ready()
+    void client.render(CPP, { onUpdate: vi.fn() })
+    last.answer(PLAIN, '', [], ['cpp'])
+    expect(requests(last)).toEqual([`render ${CPP}`])
+    expect(workers).toHaveLength(MAX_HIGHLIGHT_OVERRUNS + 1)
+  })
+
+  it('counts only overruns in a row', () => {
+    const client = createClient()
+    /** On a fresh worker: the block is plain, cpp is prepared, and its highlighted render overruns. */
+    const overrunOnce = () => {
+      const worker = workers.at(-1) as FakeWorker
+      worker.ready()
+      void client.render(CPP, { onUpdate: vi.fn() })
+      worker.answer(PLAIN, '', [], ['cpp'])
+      worker.prepared()
+      vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+    }
+    client.warmUp()
+    for (let overrun = 1; overrun < MAX_HIGHLIGHT_OVERRUNS; overrun += 1) overrunOnce()
+    // A highlighted render that gets through clears the count.
+    const worker = workers.at(-1) as FakeWorker
+    worker.ready()
+    void client.render(CPP, { onUpdate: vi.fn() })
+    worker.answer(PLAIN, '', [], ['cpp'])
+    worker.prepared()
+    worker.answer(HIGHLIGHTED)
+    void client.render('slow')
+    vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+    for (let overrun = 1; overrun < MAX_HIGHLIGHT_OVERRUNS; overrun += 1) overrunOnce()
+    const last = workers.at(-1) as FakeWorker
+    last.ready()
+    void client.render(CPP, { onUpdate: vi.fn() })
+    last.answer(PLAIN, '', [], ['cpp'])
+    expect(requests(last)).toEqual([`render ${CPP}`, 'prepare cpp'])
+  })
+
+  it('keeps a language plain for the session when preparing it runs past its budget', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render(CPP, { onUpdate })
+    workers[0].ready()
+    workers[0].answer(PLAIN, '', [], ['cpp'])
+    vi.advanceTimersByTime(LANGUAGE_BUDGET_MS - 1)
+    expect(workers[0].terminated).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(workers[0].terminated).toBe(true)
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.languageBudgetExceeded])
+
+    workers[1].ready()
+    for (let block = 0; block < 5; block += 1) {
+      const next = client.render(CPP, { onUpdate })
+      workers[1].answer(PLAIN, '', [], ['cpp'])
+      await expect(next).resolves.toEqual({ kind: 'html', html: PLAIN })
+    }
+    expect(workers).toHaveLength(2)
+    expect(requests(workers[1]).every((request) => request.startsWith('render'))).toBe(true)
+    expect(onUpdate).not.toHaveBeenCalled()
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.languageBudgetExceeded])
+  })
+
+  it('prepares each missing language on its own, then renders the block again once', () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render('two', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>plain</p>', '', [], ['zig', 'nim'])
+    worker.prepared()
+    worker.prepared()
+    worker.answer('<p>highlighted</p>')
+    expect(requests(worker)).toEqual(['render two', 'prepare zig', 'prepare nim', 'render two'])
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: '<p>highlighted</p>' })
+  })
+
+  it('prepares a language once for all the blocks that wait for it', () => {
+    const client = createClient()
+    void client.render('a', { onUpdate: vi.fn() })
+    void client.render('b', { onUpdate: vi.fn() })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>a</p>', '', [], ['zig'])
+    worker.answer('<p>b</p>', '', [], ['zig'])
+    worker.prepared()
+    worker.answer('<p>a!</p>')
+    worker.answer('<p>b!</p>')
+    expect(requests(worker)).toEqual(['render a', 'render b', 'prepare zig', 'render a', 'render b'])
+  })
+
+  it('keeps a language plain when it has no grammar to prepare', () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render(CPP, { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer(PLAIN, '', [], ['cpp'])
+    worker.prepared(false)
+    void client.render(CPP, { onUpdate })
+    worker.answer(PLAIN, '', [], ['cpp'])
+    expect(requests(worker)).toEqual([`render ${CPP}`, 'prepare cpp', `render ${CPP}`])
+    expect(onUpdate).not.toHaveBeenCalled()
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.languageLoadFailed])
+  })
+
+  it('keeps a language plain when preparing it fails in the worker', () => {
+    const client = createClient()
+    void client.render(CPP, { onUpdate: vi.fn() })
+    const [worker] = workers
+    worker.ready()
+    worker.answer(PLAIN, '', [], ['cpp'])
+    worker.send({ type: 'failed', id: 2 })
+    void client.render(CPP)
+    worker.answer(PLAIN, '', [], ['cpp'])
+    expect(requests(worker)).toEqual([`render ${CPP}`, 'prepare cpp', `render ${CPP}`])
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.languageLoadFailed])
+  })
+
+  it('updates with the languages that were prepared and keeps the others plain', () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render('two', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>plain</p>', '', [], ['zig', 'nim'])
+    worker.prepared()
+    worker.prepared(false)
+    worker.answer('<p>zig only</p>')
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: '<p>zig only</p>' })
+    void client.render('again')
+    worker.answer('<p>plain</p>', '', [], ['nim'])
+    expect(worker.posted).toHaveLength(5)
+  })
+
+  it('does not render a block again when none of its languages could be prepared', () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render(CPP, { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer(PLAIN, '', [], ['cpp'])
+    worker.prepared(false)
+    expect(requests(worker)).toEqual([`render ${CPP}`, 'prepare cpp'])
+    expect(onUpdate).not.toHaveBeenCalled()
+  })
+
+  it('keeps a language plain when the worker fails while preparing it', () => {
+    const client = createClient()
+    void client.render(CPP)
+    workers[0].ready()
+    workers[0].answer(PLAIN, '', [], ['cpp'])
+    workers[0].crash()
+    workers[1].ready()
+    void client.render(CPP)
+    workers[1].answer(PLAIN, '', [], ['cpp'])
+    expect(workers[1].posted).toHaveLength(1)
+    expect(workers).toHaveLength(2)
+  })
+
+  it('prepares without a listener but renders the block again only for one', () => {
+    const client = createClient()
+    void client.render(CPP)
+    const [worker] = workers
+    worker.ready()
+    worker.answer(PLAIN, '', [], ['cpp'])
+    worker.prepared()
+    expect(requests(worker)).toEqual([`render ${CPP}`, 'prepare cpp'])
+  })
+
+  it('skips a render again whose languages were lost with a restarted worker', () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render(CPP, { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer(PLAIN, '', [], ['cpp'])
+    void client.render('slow')
+    worker.prepared()
+    expect(requests(worker).at(-1)).toBe('render slow')
+    vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+    workers[1].ready()
+    expect(workers[1].posted).toEqual([])
+    expect(onUpdate).not.toHaveBeenCalled()
+  })
+})
+
+describe('MarkdownClient: new blocks before catching up', () => {
+  it('sends a new block before preparations and renders again that were queued first', () => {
+    const client = createClient()
+    void client.render('a', { onUpdate: vi.fn() })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>a</p>', '', [], ['zig', 'nim'])
+    void client.render('b')
+    worker.prepared()
+    expect(requests(worker)).toEqual(['render a', 'prepare zig', 'render b'])
+  })
+
+  it('makes a new block wait at most the language budget behind a preparation', () => {
+    const client = createClient()
+    void client.render('a')
+    workers[0].ready()
+    workers[0].answer('<p>a</p>', '', [], ['zig'])
+    vi.advanceTimersByTime(1)
+    void client.render('b')
+    vi.advanceTimersByTime(LANGUAGE_BUDGET_MS - 1)
+    expect(workers).toHaveLength(2)
+    workers[1].ready()
+    expect(requests(workers[1])).toEqual(['render b'])
+  })
+
+  it('makes a new block wait at most the block budget behind a render again', () => {
+    const client = createClient()
+    void client.render('a', { onUpdate: vi.fn() })
+    workers[0].ready()
+    workers[0].answer('<p>a</p>', '', [], ['zig'])
+    workers[0].prepared()
+    expect(requests(workers[0]).at(-1)).toBe('render a')
+    void client.render('b')
+    vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+    workers[1].ready()
+    expect(requests(workers[1])[0]).toBe('render b')
   })
 })
 
@@ -411,16 +743,47 @@ function realWorker(highlighter: CodeHighlighter): MarkdownWorker {
   return worker
 }
 
+/** Renders a block; resolves with its first result and its highlighted update. */
+async function renderWithUpdate(client: MarkdownClient, markdown: string): Promise<[RenderedMarkdown, RenderedMarkdown]> {
+  let deliverUpdate: (update: RenderedMarkdown) => void = () => undefined
+  const update = new Promise<RenderedMarkdown>((resolve) => {
+    deliverUpdate = resolve
+  })
+  const first = await client.render(markdown, { onUpdate: deliverUpdate })
+  return [first, await update]
+}
+
 describe('MarkdownClient with the real renderer', () => {
-  it('returns sanitized HTML with code plain while its grammar is not prepared', async () => {
+  it('returns sanitized HTML: code plain first, then highlighted with its colours adopted', async () => {
     vi.useRealTimers()
     const highlighter = await createShikiHighlighter()
     const client = new MarkdownClient({ createWorker: () => realWorker(highlighter), styles: new ShikiStyleSheet(host) })
-    const result = await client.render('```python\nprint("<b>")\n```\n<script>alert(1)</script>')
-    expect(result).toEqual({
-      kind: 'html',
-      html: '<pre><code class="language-python">print("&lt;b&gt;")\n</code></pre>\n<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>\n',
-    })
+    const [first, update] = await renderWithUpdate(client, '```python\nprint("<b>")\n```\n<script>alert(1)</script>')
+    expect(first).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre><code class="language-python">/u) })
+    expect(update.kind).toBe('html')
+    const html = update.kind === 'html' ? update.html : ''
+    expect(html).toMatch(/^<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+"><code>/u)
+    expect(html).toContain('<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>')
+    expect(html).not.toContain('style=')
+    expect(host.adoptedStyleSheets).toHaveLength(1)
     expect(reportedCodes()).toEqual([])
   })
+
+  it.each([
+    ['a startup grammar slow on first use', 'cpp', 'int main() { std::vector<int> v{1, 2}; return v.size(); }'],
+    ['a large lazily loaded grammar', 'emacs-lisp', "(defun f (x) (if (> x 1) (* x 2) 'nil))"],
+  ])('highlights %s without a restart, then highlights the next block at once', async (_name, lang, line) => {
+    vi.useRealTimers()
+    const highlighter = await createShikiHighlighter()
+    const client = new MarkdownClient({ createWorker: () => realWorker(highlighter), styles: new ShikiStyleSheet(host) })
+    const code = Array.from({ length: 5 }, (_, index) => `${line} // ${index}`).join('\n')
+    const [first, update] = await renderWithUpdate(client, `\`\`\`${lang}\n${code}\n\`\`\``)
+    expect(first).toMatchObject({ kind: 'html', html: expect.stringMatching(new RegExp(`^<pre><code class="language-${lang}">`, 'u')) })
+    expect(update).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre class="shiki /u) })
+    const next = await client.render(`\`\`\`${lang}\n${line}\n\`\`\``)
+    expect(next).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre class="shiki /u) })
+    expect(workers).toHaveLength(1)
+    expect(workers[0].terminated).toBe(false)
+    expect(reportedCodes()).toEqual([])
+  }, 30_000)
 })
