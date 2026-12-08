@@ -1,5 +1,5 @@
 import { beforeAll, expect, it, vi } from 'vitest'
-import type { WorkerMessage } from './protocol'
+import { NO_HIGHLIGHT_LIMIT, type WorkerMessage } from './protocol'
 
 // The worker entry talks to its global scope; stand-ins record what it does.
 type MessageListener = (event: { data: unknown }) => void
@@ -23,6 +23,8 @@ beforeAll(async () => {
   await vi.waitFor(() => expect(posted).toHaveLength(1))
 })
 
+const highlightLimit = NO_HIGHLIGHT_LIMIT
+
 function send(data: unknown): void {
   if (onMessage === undefined) throw new Error('worker did not listen for messages')
   onMessage({ data })
@@ -34,7 +36,7 @@ it('announces readiness once Shiki has loaded', () => {
 
 it('renders a language plain until it is prepared, then highlighted', async () => {
   const markdown = '**a**\n\n```json\n{"a": 1}\n```'
-  send({ type: 'render', id: 7, markdown })
+  send({ type: 'render', id: 7, markdown, highlightLimit })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 7 }))
   expect(posted.at(-1)).toEqual({
     type: 'result',
@@ -43,16 +45,35 @@ it('renders a language plain until it is prepared, then highlighted', async () =
     css: '',
     errors: [],
     missingLanguages: ['json'],
+    oversizedCode: 0,
   })
   send({ type: 'prepare', id: 8, language: 'json' })
   await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 8, ready: true }))
-  send({ type: 'render', id: 9, markdown })
+  send({ type: 'render', id: 9, markdown, highlightLimit })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 9 }))
   const answer = posted.at(-1)
   expect(answer).toMatchObject({ type: 'result', errors: [], missingLanguages: [] })
   if (answer?.type !== 'result') throw new Error('expected a result')
   expect(answer.html).toMatch(/^<p><strong>a<\/strong><\/p>\n<pre class="shiki /u)
   expect(answer.css).toMatch(/^\.__shiki_/u)
+})
+
+it('leaves code past the limit of the request plain, even in a prepared language', async () => {
+  const markdown = '```json\n{"a": 1}\n```'
+  send({ type: 'render', id: 14, markdown, highlightLimit: { lines: 1, length: '{"a": 1}\n'.length } })
+  await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 14 }))
+  expect(posted.at(-1)).toMatchObject({ type: 'result', oversizedCode: 0, html: expect.stringMatching(/^<pre class="shiki /u) })
+  send({ type: 'render', id: 15, markdown, highlightLimit: { lines: 0, length: 0 } })
+  await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 15 }))
+  expect(posted.at(-1)).toEqual({
+    type: 'result',
+    id: 15,
+    html: '<pre><code class="language-json">{&quot;a&quot;: 1}\n</code></pre>\n',
+    css: '',
+    errors: [],
+    missingLanguages: [],
+    oversizedCode: 1,
+  })
 })
 
 it('prepares a lazily loaded grammar and refuses a name without one', async () => {
@@ -64,10 +85,11 @@ it('prepares a lazily loaded grammar and refuses a name without one', async () =
 
 it('ignores anything that is not a known request', async () => {
   const before = posted.length
-  send({ type: 'render', id: 'x', markdown: 'a' })
+  send({ type: 'render', id: 'x', markdown: 'a', highlightLimit })
+  send({ type: 'render', id: 16, markdown: 'a' })
   send({ type: 'prepare', id: 12, language: 'Zig' })
   send('render')
-  send({ type: 'render', id: 13, markdown: 'b' })
+  send({ type: 'render', id: 13, markdown: 'b', highlightLimit })
   await vi.waitFor(() => expect(posted).toHaveLength(before + 1))
   expect(posted.at(-1)).toMatchObject({ type: 'result', id: 13 })
 })
@@ -89,7 +111,7 @@ it('starts once even when the module is evaluated again', async () => {
   const before = posted.length
   vi.resetModules()
   await import('./worker')
-  send({ type: 'render', id: 20, markdown: 'again' })
+  send({ type: 'render', id: 20, markdown: 'again', highlightLimit })
   await vi.waitFor(() => expect(posted).toHaveLength(before + 1))
   expect(posted.at(-1)).toMatchObject({ type: 'result', id: 20 })
   expect(posted.filter((message) => message.type === 'ready')).toHaveLength(1)

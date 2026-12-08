@@ -11,11 +11,16 @@
  * for the one request already running. A language whose preparation fails or runs past its
  * budget stays plain for the session, and so does one whose highlighted renders run past the
  * block budget too often in a row: no language can restart the worker over and over.
+ *
+ * Highlighting time grows with the amount of code, many times faster for some grammars than for
+ * others, so a block highlights at most a fixed amount of code by default; code past it is shown
+ * plain without being tokenized, and the caller can tell from the result.
  */
 import { reportError, type ErrorCode, type ErrorComponent } from '../ipc'
 import {
   parseWorkerMessage,
   type FailedMessage,
+  type HighlightLimit,
   type PreparedMessage,
   type ResultMessage,
   type WorkerErrorCode,
@@ -23,6 +28,8 @@ import {
 } from './protocol'
 import { sanitizeMarkdownHtml, type SanitizedHtml } from './sanitize'
 import { ShikiStyleSheet } from './styles'
+
+export { NO_HIGHLIGHT_LIMIT, type HighlightLimit } from './protocol'
 
 /** Time one render of a block may take in the worker. */
 export const BLOCK_BUDGET_MS = 500
@@ -41,6 +48,18 @@ export const MAX_HIGHLIGHT_OVERRUNS = 2
  * code is over this limit (measured in the renderer tests).
  */
 export const MAX_WORKER_HTML_LENGTH = 1_048_576
+/**
+ * Code one block highlights by default, summed over its code blocks, in UTF-16 code units. In
+ * WebKit, highlighting this much C++ (the slowest grammar measured) took under half the block
+ * budget; TypeScript, Rust, Python and JSON took a small fraction of it.
+ */
+export const MAX_HIGHLIGHT_LENGTH = 1_500
+/** Lines of code one block highlights by default; bounds code of many very short lines. */
+export const MAX_HIGHLIGHT_LINES = 100
+export const DEFAULT_HIGHLIGHT_LIMIT: Readonly<HighlightLimit> = {
+  lines: MAX_HIGHLIGHT_LINES,
+  length: MAX_HIGHLIGHT_LENGTH,
+}
 /** Longest class CSS taken from one result, in UTF-16 code units; Shiki writes a few hundred per block. */
 export const MAX_WORKER_CSS_LENGTH = 65_536
 
@@ -63,8 +82,13 @@ const WORKER_ERRORS: Record<WorkerErrorCode, ErrorCode> = {
   highlight_failed: MARKDOWN_ERRORS.highlightFailed,
 }
 
-/** Sanitized HTML for `{@html}`, or the source to show as text (`textContent`). */
-export type RenderedMarkdown = { kind: 'html'; html: SanitizedHtml } | { kind: 'text'; text: string }
+/**
+ * Sanitized HTML for `{@html}`, or the source to show as text (`textContent`). `oversizedCode`, set
+ * only when above zero, counts the code blocks left plain because they were past the highlight limit.
+ */
+export type RenderedMarkdown =
+  | { kind: 'html'; html: SanitizedHtml; oversizedCode?: number }
+  | { kind: 'text'; text: string }
 
 /** Receives a block rendered again once the grammars it lacked are prepared. */
 export type RenderUpdate = (result: RenderedMarkdown) => void
@@ -74,6 +98,11 @@ export interface RenderOptions {
   onUpdate?: RenderUpdate
   /** Cancels the render: its queued work is dropped and nothing is delivered any more. */
   signal?: AbortSignal
+  /**
+   * Code this block may highlight instead of the default limit, for example `NO_HIGHLIGHT_LIMIT`
+   * once the user asks for a long block to be highlighted. The block budget still applies.
+   */
+  highlightLimit?: HighlightLimit
 }
 
 /** The part of `Worker` the client uses. */
@@ -95,6 +124,7 @@ interface BlockJob {
   readonly markdown: string
   /** Empty for the first render; for a render again, the languages it waits for. */
   readonly languages: readonly string[]
+  readonly highlightLimit: HighlightLimit
   readonly deliver: (result: RenderedMarkdown) => void
   readonly onUpdate?: RenderUpdate
   readonly signal?: AbortSignal
@@ -145,7 +175,7 @@ export class MarkdownClient {
    * delivers anything, and the block's queued work is dropped.
    */
   render(markdown: string, options: RenderOptions = {}): Promise<RenderedMarkdown> {
-    const { onUpdate, signal } = options
+    const { onUpdate, signal, highlightLimit = DEFAULT_HIGHLIGHT_LIMIT } = options
     return new Promise((resolve, reject) => {
       if (signal?.aborted === true) {
         reject(signal.reason)
@@ -156,7 +186,7 @@ export class MarkdownClient {
         return
       }
       signal?.addEventListener('abort', () => this.#cancel(signal, reject), { once: true })
-      this.#blocks.push({ kind: 'block', markdown, languages: [], deliver: resolve, onUpdate, signal })
+      this.#blocks.push({ kind: 'block', markdown, languages: [], highlightLimit, deliver: resolve, onUpdate, signal })
       this.#pump()
     })
   }
@@ -293,8 +323,8 @@ export class MarkdownClient {
     for (const language of languages) this.#queuePreparation(language)
     // Without a listener the preparations still serve later blocks; the block is not rendered again.
     if (languages.length === 0 || block.onUpdate === undefined || block.signal?.aborted === true) return
-    const { markdown, onUpdate: deliver, signal } = block
-    this.#catchUp.push({ kind: 'block', markdown, languages, deliver, signal })
+    const { markdown, highlightLimit, onUpdate: deliver, signal } = block
+    this.#catchUp.push({ kind: 'block', markdown, languages, highlightLimit, deliver, signal })
   }
 
   #queuePreparation(language: string): void {
@@ -337,7 +367,8 @@ export class MarkdownClient {
     if (message.css.length > MAX_WORKER_CSS_LENGTH || !this.#styles.add(message.css)) {
       report(MARKDOWN_ERRORS.styleRejected)
     }
-    return { kind: 'html', html: sanitizeMarkdownHtml(message.html) }
+    const html = sanitizeMarkdownHtml(message.html)
+    return message.oversizedCode > 0 ? { kind: 'html', html, oversizedCode: message.oversizedCode } : { kind: 'html', html }
   }
 
   #onBudgetExceeded(): void {
@@ -421,7 +452,7 @@ export function startModuleWorker(): MarkdownWorker {
 function requestFor(id: number, job: Job): WorkerRequest {
   return job.kind === 'prepare'
     ? { type: 'prepare', id, language: job.language }
-    : { type: 'render', id, markdown: job.markdown }
+    : { type: 'render', id, markdown: job.markdown, highlightLimit: job.highlightLimit }
 }
 
 function budgetOf(job: Job): number {

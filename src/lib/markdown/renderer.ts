@@ -5,10 +5,19 @@
  * A block never waits for a grammar and never compiles one: code in a bundled language that is
  * not prepared yet stays plain and the language is reported as missing. The main thread then has
  * the worker prepare each such language in a request of its own and asks for the block again.
+ *
+ * Highlighting time grows with the amount of code, so a render highlights at most the code its
+ * limit allows; code blocks past it stay plain and are never tokenized.
  */
 import MarkdownIt from 'markdown-it'
 import type { CodeHighlighter } from './highlighter'
-import { isLanguageName, MAX_LANGUAGES_PER_MESSAGE, type WorkerErrorCode } from './protocol'
+import {
+  isLanguageName,
+  MAX_LANGUAGES_PER_MESSAGE,
+  NO_HIGHLIGHT_LIMIT,
+  type HighlightLimit,
+  type WorkerErrorCode,
+} from './protocol'
 
 export interface RenderOutput {
   html: string
@@ -17,27 +26,36 @@ export interface RenderOutput {
   errors: WorkerErrorCode[]
   /** Bundled languages left plain because their grammar is not prepared yet. */
   missingLanguages: string[]
+  /** Code blocks in a known language left plain because they would go past the highlight limit. */
+  oversizedCode: number
 }
 
-/** Renders a block with the grammars prepared so far. */
-export type MarkdownRenderer = (markdown: string) => RenderOutput
+/** Renders a block with the grammars prepared so far, highlighting at most `limit` of its code. */
+export type MarkdownRenderer = (markdown: string, limit?: HighlightLimit) => RenderOutput
 
 /** What one render collects while markdown-it calls the highlighter. */
 interface RenderState {
   readonly css: string[]
   readonly errors: Set<WorkerErrorCode>
   readonly missing: Set<string>
+  readonly limit: HighlightLimit
+  /** Code taken so far against the limit, highlighted now or once its grammar is prepared. */
+  lines: number
+  length: number
+  oversized: number
 }
+
+const LINE_BREAK = '\n'
 
 /** Builds a renderer; without a highlighter code blocks stay plain, escaped text. */
 export function createMarkdownRenderer(highlighter: CodeHighlighter | null): MarkdownRenderer {
   const md = new MarkdownIt({ html: false, linkify: true })
   md.linkify.set({ fuzzyEmail: false })
 
-  return (markdown) => {
+  return (markdown, limit = NO_HIGHLIGHT_LIMIT) => {
     const env = {}
     const tokens = md.parse(markdown, env)
-    const state: RenderState = { css: [], errors: new Set(), missing: new Set() }
+    const state: RenderState = { css: [], errors: new Set(), missing: new Set(), limit, lines: 0, length: 0, oversized: 0 }
     if (highlighter !== null) {
       md.set({ highlight: (code, info) => highlightBlock(highlighter, code, info, state) })
     }
@@ -47,6 +65,7 @@ export function createMarkdownRenderer(highlighter: CodeHighlighter | null): Mar
       css: state.css.join(''),
       errors: [...state.errors],
       missingLanguages: [...state.missing],
+      oversizedCode: state.oversized,
     }
   }
 }
@@ -56,6 +75,7 @@ function highlightBlock(highlighter: CodeHighlighter, code: string, info: string
   const name = languageName(info)
   if (name === '') return ''
   const status = highlighter.languageStatus(name)
+  if (status === 'unknown' || !withinLimit(code, state)) return ''
   if (status === 'pending') noteMissing(name, state)
   if (status !== 'ready') return ''
   try {
@@ -67,6 +87,24 @@ function highlightBlock(highlighter: CodeHighlighter, code: string, info: string
     state.errors.add('highlight_failed')
     return ''
   }
+}
+
+// Code in a pending language counts too, so its render once prepared stops at the same block.
+function withinLimit(code: string, state: RenderState): boolean {
+  const lines = lineCount(code)
+  if (state.lines + lines > state.limit.lines || state.length + code.length > state.limit.length) {
+    state.oversized += 1
+    return false
+  }
+  state.lines += lines
+  state.length += code.length
+  return true
+}
+
+// markdown-it ends the content of a fenced block with a line break.
+function lineCount(code: string): number {
+  const breaks = code.split(LINE_BREAK).length - 1
+  return code.endsWith(LINE_BREAK) ? breaks : breaks + 1
 }
 
 // A name the messages cannot carry (a non-Latin alias) just stays plain.

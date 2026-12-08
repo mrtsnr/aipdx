@@ -18,6 +18,21 @@ beforeAll(async () => {
   render = createMarkdownRenderer(highlighter)
 })
 
+function recordingHighlighter(ready: Set<string>, calls: string[]): CodeHighlighter {
+  return {
+    languageStatus: (name) => (ready.has(name) ? 'ready' : name.startsWith('lazy') ? 'pending' : 'unknown'),
+    prepareLanguage: async (name) => {
+      calls.push(`prepare ${name}`)
+      ready.add(name)
+      return true
+    },
+    highlight: (code, name) => {
+      calls.push(`highlight ${name}`)
+      return { html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }
+    },
+  }
+}
+
 describe('markdown-it settings', () => {
   it('keeps raw HTML in the Markdown source as text', async () => {
     const { html } = await render('<script>alert(1)</script>\n\nhi <img src="x.png" onerror="alert(1)">')
@@ -93,21 +108,6 @@ describe('code blocks', () => {
 })
 
 describe('grammar preparation', () => {
-  function recordingHighlighter(ready: Set<string>, calls: string[]): CodeHighlighter {
-    return {
-      languageStatus: (name) => (ready.has(name) ? 'ready' : name.startsWith('lazy') ? 'pending' : 'unknown'),
-      prepareLanguage: async (name) => {
-        calls.push(`prepare ${name}`)
-        ready.add(name)
-        return true
-      },
-      highlight: (code, name) => {
-        calls.push(`highlight ${name}`)
-        return { html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }
-      },
-    }
-  }
-
   it('never prepares a grammar or highlights with one that is not prepared', async () => {
     const calls: string[] = []
     const many = Array.from({ length: 40 }, (_, index) => fence(`lazy${index}`, 'x')).join('')
@@ -138,6 +138,71 @@ describe('grammar preparation', () => {
     )
     expect(calls).toEqual(['highlight lazy-a'])
     expect(output.missingLanguages).toEqual(['lazy-b'])
+  })
+})
+
+describe('highlight limit', () => {
+  const ts = (lines: number) => fence('ts', Array.from({ length: lines }, (_, index) => `let a${index} = ${index}`).join('\n'))
+  const codeOf = (lines: number) => `${Array.from({ length: lines }, (_, index) => `let a${index} = ${index}`).join('\n')}\n`
+
+  it('highlights code up to the limit and leaves the block past it plain, untokenized', async () => {
+    const limit = { lines: 3, length: codeOf(3).length }
+    const within = await render(ts(3), limit)
+    expect(within.html).toMatch(/^<pre class="shiki /u)
+    expect(within.oversizedCode).toBe(0)
+    const past = await render(ts(4), limit)
+    expect(past.html).toBe(`<pre><code class="language-ts">${codeOf(4)}</code></pre>\n`)
+    expect(past.css).toBe('')
+    expect(past.oversizedCode).toBe(1)
+  })
+
+  it('counts lines and length separately', async () => {
+    expect((await render(ts(3), { lines: 2, length: Number.MAX_SAFE_INTEGER })).oversizedCode).toBe(1)
+    expect((await render(ts(3), { lines: 99, length: codeOf(3).length - 1 })).oversizedCode).toBe(1)
+  })
+
+  it('sums the code of all blocks in one render', async () => {
+    const calls: string[] = []
+    const one = codeOf(2)
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(['lazy-a']), calls))(
+      fence('lazy-a', one.trimEnd()) + fence('lazy-a', one.trimEnd()) + fence('lazy-a', 'x'),
+      { lines: 4, length: 2 * one.length },
+    )
+    expect(calls).toEqual(['highlight lazy-a', 'highlight lazy-a'])
+    expect(output.oversizedCode).toBe(1)
+  })
+
+  it('counts code waiting for its grammar, so the render once it is prepared stops at the same block', async () => {
+    const calls: string[] = []
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(['lazy-a']), calls))(
+      fence('lazy-b', 'x') + fence('lazy-a', 'y'),
+      { lines: 1, length: Number.MAX_SAFE_INTEGER },
+    )
+    expect(calls).toEqual([])
+    expect(output.missingLanguages).toEqual(['lazy-b'])
+    expect(output.oversizedCode).toBe(1)
+  })
+
+  it('does not report a language missing for a block past the limit', async () => {
+    const output = await render(fence('zig', 'const x: u8 = 1;'), { lines: 0, length: 0 })
+    expect(output.missingLanguages).toEqual([])
+    expect(output.oversizedCode).toBe(1)
+  })
+
+  it('counts only code a grammar could highlight', async () => {
+    const output = await render(fence('no-such-language', 'x') + fence('', 'y') + '\n    indented\n', { lines: 0, length: 0 })
+    expect(output.oversizedCode).toBe(0)
+    expect((await createMarkdownRenderer(null)(fence('ts', 'let a'), { lines: 0, length: 0 })).oversizedCode).toBe(0)
+  })
+
+  it('escapes markup in code past the limit, and the sanitizer keeps it text', async () => {
+    const attack = '</code></pre><img src=x onerror="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">x</a>'
+    const { html } = await render(fence('ts', attack), { lines: 0, length: 0 })
+    expect(html).not.toMatch(/<(?:img|script|a)\b/u)
+    const clean = sanitizeMarkdownHtml(html)
+    expect(clean).toBe(
+      '<pre><code class="language-ts">&lt;/code&gt;&lt;/pre&gt;&lt;img src=x onerror="alert(1)"&gt;&lt;script&gt;alert(2)&lt;/script&gt;&lt;a href="javascript:alert(3)"&gt;x&lt;/a&gt;\n</code></pre>\n',
+    )
   })
 })
 

@@ -14,10 +14,28 @@ export const MAX_LANGUAGES_PER_MESSAGE = 32
 // Code block language names as the worker reads them: lower case, at most this long.
 const LANGUAGE_NAME = /^[0-9a-z_#+.-]{1,64}$/u
 
+/**
+ * How much code one render may highlight, summed over the block's code blocks. A code block that
+ * would go past either count stays plain, without being tokenized, and is counted as oversized.
+ */
+export interface HighlightLimit {
+  /** Lines of code. */
+  lines: number
+  /** Length of code in UTF-16 code units (string length). */
+  length: number
+}
+
+/** A limit no block reaches: every code block in a prepared language is highlighted. */
+export const NO_HIGHLIGHT_LIMIT: Readonly<HighlightLimit> = {
+  lines: Number.MAX_SAFE_INTEGER,
+  length: Number.MAX_SAFE_INTEGER,
+}
+
 export interface RenderRequest {
   type: 'render'
   id: number
   markdown: string
+  highlightLimit: HighlightLimit
 }
 
 /** Load one bundled grammar if needed and compile it, so no later render pays for that. */
@@ -43,6 +61,8 @@ export interface ResultMessage {
   errors: WorkerErrorCode[]
   /** Bundled languages left plain because their grammar is not prepared yet. */
   missingLanguages: string[]
+  /** Code blocks in a known language left plain because they would go past the highlight limit. */
+  oversizedCode: number
 }
 
 /** Answer to a prepare request; false when the language has no bundled grammar or no highlighter. */
@@ -68,7 +88,10 @@ export type WorkerMessage = ReadyMessage | ResultMessage | PreparedMessage | Fai
 export function parseWorkerRequest(data: unknown): WorkerRequest | null {
   if (!isRecord(data) || !Number.isSafeInteger(data.id)) return null
   const id = data.id as number
-  if (data.type === 'render' && typeof data.markdown === 'string') return { type: 'render', id, markdown: data.markdown }
+  if (data.type === 'render' && typeof data.markdown === 'string') {
+    const highlightLimit = parseHighlightLimit(data.highlightLimit)
+    return highlightLimit === null ? null : { type: 'render', id, markdown: data.markdown, highlightLimit }
+  }
   if (data.type === 'prepare' && isLanguageName(data.language)) return { type: 'prepare', id, language: data.language }
   return null
 }
@@ -100,10 +123,27 @@ export function parseWorkerMessage(data: unknown): WorkerMessage | null {
 }
 
 function parseResult(data: Record<string, unknown>): ResultMessage | null {
-  const { id, html, css, errors, missingLanguages } = data
+  const { id, html, css, errors, missingLanguages, oversizedCode } = data
   if (!Number.isSafeInteger(id) || typeof html !== 'string' || typeof css !== 'string') return null
-  if (!isErrorList(errors) || !isLanguageList(missingLanguages)) return null
-  return { type: 'result', id: id as number, html, css, errors: [...errors], missingLanguages: [...missingLanguages] }
+  if (!isErrorList(errors) || !isLanguageList(missingLanguages) || !isCount(oversizedCode)) return null
+  return {
+    type: 'result',
+    id: id as number,
+    html,
+    css,
+    errors: [...errors],
+    missingLanguages: [...missingLanguages],
+    oversizedCode,
+  }
+}
+
+function parseHighlightLimit(value: unknown): HighlightLimit | null {
+  if (!isRecord(value) || !isCount(value.lines) || !isCount(value.length)) return null
+  return { lines: value.lines, length: value.length }
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0
 }
 
 // Each code at most once, so one message cannot flood the error reports.

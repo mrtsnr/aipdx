@@ -8,13 +8,16 @@
 import { reportedErrors } from '../ipc'
 import {
   BLOCK_BUDGET_MS,
+  DEFAULT_HIGHLIGHT_LIMIT,
   LANGUAGE_BUDGET_MS,
   MARKDOWN_ERRORS,
   MAX_HIGHLIGHT_OVERRUNS,
   MarkdownClient,
   markdownClient,
+  NO_HIGHLIGHT_LIMIT,
   startModuleWorker,
   WORKER_START_BUDGET_MS,
+  type HighlightLimit,
   type MarkdownWorker,
   type RenderedMarkdown,
 } from '../markdown/client'
@@ -103,8 +106,8 @@ class DirectWorker {
     this.#worker.addEventListener('message', (event) => this.#onMessage(event.data))
   }
 
-  async render(markdown: string): Promise<Timed<ResultMessage>> {
-    const [answer, ms] = await this.#send((id) => ({ type: 'render', id, markdown }))
+  async render(markdown: string, highlightLimit: HighlightLimit = DEFAULT_HIGHLIGHT_LIMIT): Promise<Timed<ResultMessage>> {
+    const [answer, ms] = await this.#send((id) => ({ type: 'render', id, markdown, highlightLimit }))
     return [answer?.type === 'result' ? answer : null, ms]
   }
 
@@ -387,11 +390,11 @@ function languageBudgetsCheck(times: ReadonlyMap<string, CatchUpTimes>): CheckRe
   }
 }
 
-/** The 2 000-line block twice on the direct worker, its language prepared by then. */
+/** The 2 000-line block highlighted twice on the direct worker, its language prepared by then. */
 async function longBlockCheck(worker: DirectWorker, prepared: boolean): Promise<CheckResult> {
   const long = codeBlock(LONG_BLOCK_LANGUAGE, longCode())
-  const [result, firstRunMs] = await worker.render(long)
-  const [, secondRunMs] = await worker.render(long)
+  const [result, firstRunMs] = await worker.render(long, NO_HIGHLIGHT_LIMIT)
+  const [, secondRunMs] = await worker.render(long, NO_HIGHLIGHT_LIMIT)
   const highlightedRun = result !== null && result.html.includes(SHIKI_TOKEN)
   return {
     id: 'markdown-2000-lines',
