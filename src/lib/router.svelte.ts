@@ -40,10 +40,8 @@ export function parseHash(hash: string): Route {
   const queryStart = address.indexOf(QUERY_SEPARATOR)
   const path = queryStart === -1 ? address : address.slice(0, queryStart)
   const query = queryStart === -1 ? '' : address.slice(queryStart + 1)
-  const segments = decodeSegments(path.slice(PATH_SEPARATOR.length))
-  if (segments === null) return NOT_FOUND
-
-  const [first, ...rest] = segments
+  // Segments are compared as written: page names and UUIDs never need percent-encoding.
+  const [first, ...rest] = path.slice(PATH_SEPARATOR.length).split(PATH_SEPARATOR)
   if (rest.length === 0) return PAGES.get(first) ?? NOT_FOUND
   if (first === SESSION_SEGMENT && rest.length === 1) return parseSession(rest[0], query)
   return NOT_FOUND
@@ -104,14 +102,6 @@ function stripHashPrefix(hash: string): string {
 function isEmptyAddress(hash: string): boolean {
   const address = stripHashPrefix(hash)
   return address === '' || address === PATH_SEPARATOR
-}
-
-function decodeSegments(path: string): string[] | null {
-  try {
-    return path.split(PATH_SEPARATOR).map((segment) => decodeURIComponent(segment))
-  } catch {
-    return null
-  }
 }
 
 function parseSession(sessionId: string, query: string): Route {

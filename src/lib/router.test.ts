@@ -38,7 +38,8 @@ describe('parseHash', () => {
     ['a session with an extra segment', `#/session/${SESSION_ID}/more`],
     ['a message anchor that is not a UUID', `#/session/${SESSION_ID}?msg=<b>x</b>`],
     ['an empty message anchor', `#/session/${SESSION_ID}?msg=`],
-    ['broken percent-encoding', '#/%E0%A4%A'],
+    ['broken percent-encoding', '#/%C3%28'],
+    ['a percent-encoded page name', '#/d%61ys'],
     ['the bare session prefix', '#/session/'],
   ])('maps %s to notFound', (_case, hash) => {
     expect(parseHash(hash)).toEqual(NOT_FOUND)
