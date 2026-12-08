@@ -8,6 +8,7 @@
 
 import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import type { SmokeInfo } from './gen/SmokeInfo'
 
 /**
  * Backend commands, as named in the command surface of the architecture. A command added on
@@ -123,6 +124,11 @@ export async function invokeCommand<T>(command: CommandName, args?: InvokeArgs):
   } catch (error) {
     throw new IpcError(command, errorKind(error))
   }
+}
+
+/** Web engine version, identifier and data directory. Only debug builds register the command. */
+export async function smokeInfo(): Promise<SmokeInfo> {
+  return invokeCommand<SmokeInfo>('smoke_info')
 }
 
 /** The current window theme; `null` when the platform does not report one. Rejects outside the app. */
