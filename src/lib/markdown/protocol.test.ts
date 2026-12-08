@@ -6,7 +6,7 @@ describe('isRenderRequest', () => {
     expect(isRenderRequest({ type: 'render', id: 1, markdown: '# a' })).toBe(true)
   })
 
-  it.each([null, 'render', [], { type: 'render', id: 1.5, markdown: '' }, { type: 'render', id: 1 }, { type: 'x', id: 1, markdown: '' }])(
+  it.each([null, 'render', [], Object.assign([], { type: 'render', id: 1, markdown: 'a' }), { type: 'render', id: 1.5, markdown: '' }, { type: 'render', id: 1 }, { type: 'x', id: 1, markdown: '' }])(
     'rejects %j',
     (data) => {
       expect(isRenderRequest(data)).toBe(false)
@@ -34,6 +34,9 @@ describe('parseWorkerMessage', () => {
     { type: 'result', id: 3, html: '', css: '', errors: 'highlight_failed' },
     { type: 'result', id: 3, html: '', css: '', errors: ['tokenizer failed on: secret'] },
     { type: 'error', message: 'secret' },
+    { type: 'result', id: 3, html: '', css: '', errors: ['highlight_failed', 'highlight_failed'] },
+    Object.assign([], { type: 'ready', highlighting: true }),
+    Object.assign([], { type: 'result', id: 3, html: '', css: '', errors: [] }),
   ])('rejects %j', (data) => {
     expect(parseWorkerMessage(data)).toBeNull()
   })

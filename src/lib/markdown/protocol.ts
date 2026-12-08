@@ -62,8 +62,13 @@ export function parseWorkerMessage(data: unknown): WorkerMessage | null {
 function parseResult(data: Record<string, unknown>): ResultMessage | null {
   const { id, html, css, errors } = data
   if (!Number.isSafeInteger(id) || typeof html !== 'string' || typeof css !== 'string') return null
-  if (!Array.isArray(errors) || !errors.every(isWorkerErrorCode)) return null
+  if (!isErrorList(errors)) return null
   return { type: 'result', id: id as number, html, css, errors: [...errors] }
+}
+
+// Each code at most once, so one message cannot flood the error reports.
+function isErrorList(value: unknown): value is WorkerErrorCode[] {
+  return Array.isArray(value) && value.every(isWorkerErrorCode) && new Set(value).size === value.length
 }
 
 function isWorkerErrorCode(value: unknown): value is WorkerErrorCode {
