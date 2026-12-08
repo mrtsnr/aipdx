@@ -1,0 +1,97 @@
+import { beforeAll, expect, it, vi } from 'vitest'
+import type { WorkerMessage } from './protocol'
+
+// The worker entry talks to its global scope; stand-ins record what it does.
+type MessageListener = (event: { data: unknown }) => void
+type EventListener = (event: Event) => void
+
+let onMessage: MessageListener | undefined
+let listenerCount = 0
+const scopeListeners = new Map<string, EventListener>()
+const posted: WorkerMessage[] = []
+
+beforeAll(async () => {
+  vi.stubGlobal('addEventListener', (type: string, listener: MessageListener & EventListener) => {
+    listenerCount += 1
+    if (type === 'message') onMessage = listener
+    else scopeListeners.set(type, listener)
+  })
+  vi.stubGlobal('postMessage', (message: WorkerMessage) => {
+    posted.push(message)
+  })
+  await import('./worker')
+  await vi.waitFor(() => expect(posted).toHaveLength(1))
+})
+
+function send(data: unknown): void {
+  if (onMessage === undefined) throw new Error('worker did not listen for messages')
+  onMessage({ data })
+}
+
+it('announces readiness once Shiki has loaded', () => {
+  expect(posted[0]).toEqual({ type: 'ready', highlighting: true })
+})
+
+it('renders a language plain until it is prepared, then highlighted', async () => {
+  const markdown = '**a**\n\n```json\n{"a": 1}\n```'
+  send({ type: 'render', id: 7, markdown })
+  await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 7 }))
+  expect(posted.at(-1)).toEqual({
+    type: 'result',
+    id: 7,
+    html: '<p><strong>a</strong></p>\n<pre><code class="language-json">{&quot;a&quot;: 1}\n</code></pre>\n',
+    css: '',
+    errors: [],
+    missingLanguages: ['json'],
+  })
+  send({ type: 'prepare', id: 8, language: 'json' })
+  await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 8, ready: true }))
+  send({ type: 'render', id: 9, markdown })
+  await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 9 }))
+  const answer = posted.at(-1)
+  expect(answer).toMatchObject({ type: 'result', errors: [], missingLanguages: [] })
+  if (answer?.type !== 'result') throw new Error('expected a result')
+  expect(answer.html).toMatch(/^<p><strong>a<\/strong><\/p>\n<pre class="shiki /u)
+  expect(answer.css).toMatch(/^\.__shiki_/u)
+})
+
+it('prepares a lazily loaded grammar and refuses a name without one', async () => {
+  send({ type: 'prepare', id: 10, language: 'zig' })
+  await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 10, ready: true }))
+  send({ type: 'prepare', id: 11, language: 'no-such-language' })
+  await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 11, ready: false }))
+})
+
+it('ignores anything that is not a known request', async () => {
+  const before = posted.length
+  send({ type: 'render', id: 'x', markdown: 'a' })
+  send({ type: 'prepare', id: 12, language: 'Zig' })
+  send('render')
+  send({ type: 'render', id: 13, markdown: 'b' })
+  await vi.waitFor(() => expect(posted).toHaveLength(before + 1))
+  expect(posted.at(-1)).toMatchObject({ type: 'result', id: 13 })
+})
+
+it.each(['error', 'unhandledrejection', 'messageerror'])(
+  'keeps a %s event out of the console and tells the main thread by code only',
+  (type) => {
+    const listener = scopeListeners.get(type)
+    if (listener === undefined) throw new Error(`worker did not listen for ${type}`)
+    const event = new Event(type, { cancelable: true })
+    listener(event)
+    expect(event.defaultPrevented).toBe(true)
+    expect(posted.at(-1)).toEqual({ type: 'crashed' })
+  },
+)
+
+it('starts once even when the module is evaluated again', async () => {
+  const listeners = listenerCount
+  const before = posted.length
+  vi.resetModules()
+  await import('./worker')
+  send({ type: 'render', id: 20, markdown: 'again' })
+  await vi.waitFor(() => expect(posted).toHaveLength(before + 1))
+  expect(posted.at(-1)).toMatchObject({ type: 'result', id: 20 })
+  expect(posted.filter((message) => message.type === 'ready')).toHaveLength(1)
+  expect(listenerCount).toBe(listeners)
+})

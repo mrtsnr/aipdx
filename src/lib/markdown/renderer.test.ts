@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
+import { MAX_WORKER_HTML_LENGTH } from './client'
 import { createShikiHighlighter, type CodeHighlighter } from './highlighter'
 import { isLanguageName, MAX_LANGUAGES_PER_MESSAGE } from './protocol'
 import { createMarkdownRenderer, type MarkdownRenderer } from './renderer'
@@ -180,5 +181,28 @@ describe('worker output through the sanitizer', () => {
     )
     expect(html).toContain('onerror="alert(1)"')
     expect(sanitizeMarkdownHtml(html)).toBe('<pre class="shiki"><code><a>x</a>\n</code></pre>\n')
+  })
+})
+
+describe('output length', () => {
+  const KIB = 1024
+  const BLOCK_LENGTH = 64 * KIB
+  const ORDINARY_CODE_GROWTH = 5
+  const DENSE_CODE_GROWTH = 20
+  const fill = (line: string) => line.repeat(Math.floor(BLOCK_LENGTH / line.length))
+
+  // The main thread cleans at most MAX_WORKER_HTML_LENGTH of worker HTML; highlighting multiplies code.
+  it('keeps 64 KB of ordinary code within the length the main thread cleans', async () => {
+    const markdown = fence('typescript', fill('export function add(a: number, b: number): number { return a + b } // sum\n'))
+    const { html } = await render(markdown)
+    expect(html.length / markdown.length).toBeGreaterThan(ORDINARY_CODE_GROWTH)
+    expect(html.length).toBeLessThan(MAX_WORKER_HTML_LENGTH)
+  })
+
+  it('makes 64 KB of dense short lines longer than the main thread cleans', async () => {
+    const markdown = fence('typescript', fill('a = 1;\n'))
+    const { html } = await render(markdown)
+    expect(html.length / markdown.length).toBeGreaterThan(DENSE_CODE_GROWTH)
+    expect(html.length).toBeGreaterThan(MAX_WORKER_HTML_LENGTH)
   })
 })

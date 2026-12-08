@@ -53,10 +53,20 @@ export const UNKNOWN_ERROR_KIND = 'unknown'
  * Every error code the UI may report. Codes are fixed names, never built from runtime
  * values, so a report cannot carry user content. A new failure adds its code here.
  */
-export const ERROR_CODES = ['theme.window_unavailable'] as const
+export const ERROR_CODES = [
+  'theme.window_unavailable',
+  'markdown.budget_exceeded',
+  'markdown.worker_failed',
+  'markdown.render_failed',
+  'markdown.unexpected_message',
+  'markdown.style_rejected',
+  'markdown.highlighter_unavailable',
+  'markdown.highlight_failed',
+  'markdown.output_too_large',
+] as const
 
 /** Every part of the UI that reports errors. A new reporting module adds its name here. */
-export const ERROR_COMPONENTS = ['theme'] as const
+export const ERROR_COMPONENTS = ['theme', 'markdown'] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
 export type ErrorComponent = (typeof ERROR_COMPONENTS)[number]
