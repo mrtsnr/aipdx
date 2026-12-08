@@ -136,16 +136,19 @@ jobs:
             family: arch
     steps:
       # git before checkout (otherwise it downloads an archive without history),
-      # tar and xz for the Node and cache archives.
+      # tar and xz for the Node and cache archives, D-Bus headers for the libdbus
+      # binding that Tauri's window library builds.
       - name: Install system packages (Fedora)
         if: matrix.family == 'fedora'
         run: |
-          dnf install -y --setopt=install_weak_deps=False webkit2gtk4.1-devel gcc gcc-c++ \
-            make pkgconf-pkg-config git tar gzip xz rustup
+          dnf install -y --setopt=install_weak_deps=False webkit2gtk4.1-devel dbus-devel \
+            gcc gcc-c++ make pkgconf-pkg-config git tar gzip xz rustup
 
+      # Arch Linux ships headers in the main packages; dbus is listed for the same
+      # binding.
       - name: Install system packages (Arch Linux)
         if: matrix.family == 'arch'
-        run: pacman -Syu --noconfirm --needed webkit2gtk-4.1 base-devel git rustup
+        run: pacman -Syu --noconfirm --needed webkit2gtk-4.1 dbus base-devel git rustup
 
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
