@@ -10,10 +10,12 @@
 
 [graph]
 # Release targets only. Tauri pulls an HTTP client on mobile targets, which are not
-# shipped, so the gate is evaluated on these four triples. Keep the list in sync
-# with `tools/golden/cargo-tree-golden.sh`.
+# shipped, so the gate is evaluated on these triples: the four release targets plus
+# Linux on ARM64, which Flathub and AUR build as well. Keep the list in sync with
+# `tools/golden/cargo-tree-golden.sh`.
 targets = [
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
