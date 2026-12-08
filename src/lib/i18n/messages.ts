@@ -64,6 +64,9 @@ export const smokeEn = {
   'smoke.check.markdown-first-highlight': 'The first TypeScript block comes back plain, its grammar prepares and the block renders highlighted, each within its budget',
   'smoke.check.markdown-language-budgets': 'Every startup language prepares within the language budget and renders again within the block budget',
   'smoke.check.markdown-2000-lines': 'A 2,000-line code block renders highlighted within the block budget',
+  'smoke.check.markdown-highlight-limit':
+    'Code up to the highlight limit renders highlighted within half the block budget in TypeScript, C++, Rust, Python and JSON',
+  'smoke.check.markdown-large-block': 'A 2,000-line code block is shown at once, plain for its size, with no worker restart',
   'smoke.check.markdown-cancel': 'A cancelled render delivers nothing after the content changes',
   'smoke.check.markdown-reports': 'Markdown checks left no error reports',
   'smoke.check.markdown-long-block-fallback':

@@ -46,6 +46,10 @@ export const LONG_BLOCK_LINES = 2_000
 const HIGHLIGHT_LANGUAGE = 'rust'
 /** Language of the timed blocks. */
 const LONG_BLOCK_LANGUAGE = 'typescript'
+/** Share of the block budget that highlighting code up to the default limit may take. */
+const LIMIT_BUDGET_SHARE = 0.5
+/** Renders of each block at the limit; the median counts. */
+const LIMIT_RUNS = 3
 /** Languages of the two cancel scenarios; neither is prepared in a fresh worker. */
 const IN_FLIGHT_CANCEL_LANGUAGE = 'python'
 const QUEUED_CANCEL_LANGUAGE = 'go'
@@ -187,7 +191,12 @@ export async function clientChecks(container: HTMLElement): Promise<CheckResult[
   const client = markdownClient()
   // A grammar that compiles quickly, so this row shows colours and the policy, not timing.
   const sample = await renderWithUpdate(client, codeBlock(HIGHLIGHT_LANGUAGE, samples.startupBlocks[HIGHLIGHT_LANGUAGE]))
-  return [highlightCheck(sample, container), await startupLanguagesCheck(), await lazyLanguageCheck(client)]
+  return [
+    highlightCheck(sample, container),
+    await startupLanguagesCheck(),
+    await lazyLanguageCheck(client),
+    await largeBlockCheck(),
+  ]
 }
 
 /**
@@ -205,6 +214,7 @@ export async function directWorkerChecks(): Promise<CheckResult[]> {
   const times = new Map<string, CatchUpTimes>()
   for (const language of STARTUP_LANGUAGES) times.set(language, await catchUp(worker, language, blocks[language] ?? ''))
   const longRow = await longBlockCheck(worker, times.get(LONG_BLOCK_LANGUAGE)?.prepared ?? false)
+  const limitRow = await highlightLimitCheck(worker)
   const readiesBeforeGrammarLoad = worker.readies
   const lazy = await catchUp(worker, samples.lazyBlock.language, samples.lazyBlock.code)
   await sleep(SECOND_READY_WAIT_MS)
@@ -213,6 +223,7 @@ export async function directWorkerChecks(): Promise<CheckResult[]> {
     firstHighlightCheck(times.get(LONG_BLOCK_LANGUAGE)),
     languageBudgetsCheck(times),
     longRow,
+    limitRow,
     readyOnceCheck(worker, { readiesBeforeGrammarLoad, startMs, grammarLoaded: lazy.prepared && lazy.againHighlighted }),
   ]
 }
@@ -427,6 +438,73 @@ async function longBlockCheck(worker: DirectWorker, prepared: boolean): Promise<
   }
 }
 
+/**
+ * In each measured language, as much code as one block highlights by default: it renders
+ * highlighted well within the block budget, and one line more leaves it plain for its size.
+ */
+async function highlightLimitCheck(worker: DirectWorker): Promise<CheckResult> {
+  const lines: Readonly<Record<string, readonly string[]>> = { [LONG_BLOCK_LANGUAGE]: samples.longBlock.lines, ...samples.limitLines }
+  const times: string[] = []
+  const failed: string[] = []
+  let slowestMs = 0
+  for (const [language, source] of Object.entries(lines)) {
+    const [prepared] = await worker.prepare(language)
+    const { atLimit, next } = codeUpToLimit(source)
+    const runs: number[] = []
+    let highlightedRuns = 0
+    for (let run = 0; run < LIMIT_RUNS; run += 1) {
+      const [result, ms] = await worker.render(codeBlock(language, atLimit.join(NEWLINE)))
+      if (result !== null && result.html.includes(SHIKI_TOKEN) && result.oversizedCode === 0) highlightedRuns += 1
+      runs.push(ms)
+    }
+    const [past] = await worker.render(codeBlock(language, [...atLimit, next].join(NEWLINE)))
+    const ms = rounded(median(runs))
+    slowestMs = Math.max(slowestMs, ms)
+    times.push(language + PAIR_SEPARATOR + ms)
+    if (prepared?.ready !== true || highlightedRuns < LIMIT_RUNS || past?.oversizedCode !== 1) failed.push(language)
+  }
+  const shareMs = BLOCK_BUDGET_MS * LIMIT_BUDGET_SHARE
+  return {
+    id: 'markdown-highlight-limit',
+    status: passIf(failed.length === 0 && slowestMs <= shareMs),
+    facts: {
+      lines: DEFAULT_HIGHLIGHT_LIMIT.lines,
+      length: DEFAULT_HIGHLIGHT_LIMIT.length,
+      medianMs: times.join(LIST_SEPARATOR),
+      slowestMs,
+      allowedMs: shareMs,
+      failed: failed.join(LIST_SEPARATOR),
+    },
+  }
+}
+
+/**
+ * The 2 000-line block through a client with its language prepared: it is past the default
+ * limit, so it comes back at once, plain for its size, with no update and no worker restart.
+ */
+async function largeBlockCheck(): Promise<CheckResult> {
+  const counted = countingClient()
+  const short = await renderWithUpdate(counted.client, codeBlock(LONG_BLOCK_LANGUAGE, samples.startupBlocks[LONG_BLOCK_LANGUAGE]))
+  const large = await renderWithUpdate(counted.client, codeBlock(LONG_BLOCK_LANGUAGE, longCode()))
+  await sleep(SETTLE_MS)
+  const workerStarts = counted.starts()
+  counted.client.dispose()
+  const plainForSize = !highlighted(large.first) && oversized(large.first)
+  return {
+    id: 'markdown-large-block',
+    status: passIf(plainForSize && large.update === null && large.firstMs < BLOCK_BUDGET_MS && workerStarts === 1),
+    facts: {
+      lines: LONG_BLOCK_LINES,
+      languagePrepared: shownAs(short) === SHOWN_HIGHLIGHTED,
+      shown: shownAs(large),
+      firstMs: large.firstMs,
+      update: large.update !== null,
+      budgetMs: BLOCK_BUDGET_MS,
+      workerStarts,
+    },
+  }
+}
+
 function readyOnceCheck(
   worker: DirectWorker,
   seen: { readiesBeforeGrammarLoad: number; startMs: number; grammarLoaded: boolean },
@@ -533,6 +611,31 @@ function shownAs(delivered: Delivered): string {
 
 function codeBlock(language: string, code: string): string {
   return [FENCE + language, code, FENCE].join(NEWLINE)
+}
+
+/**
+ * Lines of `source`, repeated, up to as much code as one block highlights by default, and the
+ * line after them, which would take the block past the limit.
+ */
+function codeUpToLimit(source: readonly string[]): { atLimit: string[]; next: string } {
+  const atLimit: string[] = []
+  let length = 0
+  const lineAt = (index: number): string => source[index % source.length]
+  // Never more lines than the long block, whatever the limit.
+  // Each line ends with a line break in the code a block highlights.
+  while (
+    atLimit.length < Math.min(DEFAULT_HIGHLIGHT_LIMIT.lines, LONG_BLOCK_LINES) &&
+    length + lineAt(atLimit.length).length + NEWLINE.length <= DEFAULT_HIGHLIGHT_LIMIT.length
+  ) {
+    length += lineAt(atLimit.length).length + NEWLINE.length
+    atLimit.push(lineAt(atLimit.length))
+  }
+  return { atLimit, next: lineAt(atLimit.length) }
+}
+
+function median(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[Math.floor(sorted.length / 2)]
 }
 
 function longCode(): string {

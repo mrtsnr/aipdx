@@ -39,6 +39,65 @@
       ""
     ]
   },
+  "limitLines": {
+    "cpp": [
+      "#include <algorithm>",
+      "#include <string>",
+      "#include <vector>",
+      "",
+      "struct Entry { std::string id; int tokens; };",
+      "",
+      "// Sum of the tokens of every entry, skipping empty ids.",
+      "int totalTokens(const std::vector<Entry>& entries) {",
+      "  int sum = 0;",
+      "  for (const auto& entry : entries) {",
+      "    if (!entry.id.empty()) sum += entry.tokens;",
+      "  }",
+      "  return sum;",
+      "}",
+      "template <typename T> T clampValue(T value, T low, T high) { return std::max(low, std::min(value, high)); }"
+    ],
+    "rust": [
+      "use std::collections::HashMap;",
+      "",
+      "#[derive(Debug, Clone)]",
+      "pub struct Entry { pub id: String, pub tokens: u64 }",
+      "",
+      "/// Sum of the tokens of every entry, grouped by id.",
+      "pub fn totals(entries: &[Entry]) -> HashMap<&str, u64> {",
+      "    let mut map = HashMap::new();",
+      "    for entry in entries.iter().filter(|e| !e.id.is_empty()) {",
+      "        *map.entry(entry.id.as_str()).or_insert(0) += entry.tokens;",
+      "    }",
+      "    map",
+      "}"
+    ],
+    "python": [
+      "from dataclasses import dataclass",
+      "from typing import Iterable",
+      "",
+      "",
+      "@dataclass(frozen=True)",
+      "class Entry:",
+      "    id: str",
+      "    tokens: int",
+      "",
+      "",
+      "def total_tokens(entries: Iterable[Entry]) -> int:",
+      "    \"\"\"Sum of the tokens of every entry with an id.\"\"\"",
+      "    return sum(entry.tokens for entry in entries if entry.id)"
+    ],
+    "json": [
+      "  {",
+      "    \"id\": \"entry-0001\",",
+      "    \"tokens\": 1284,",
+      "    \"model\": \"example-model\",",
+      "    \"cached\": false,",
+      "    \"tags\": [\"alpha\", \"beta\"],",
+      "    \"usage\": { \"input\": 1024, \"output\": 260 }",
+      "  },"
+    ]
+  },
   "mxss": [
     "<math><maction actiontype=\"statusline\" xlink:href=\"javascript:alert(1)\">x</maction></math>",
     "<svg><foreignObject><iframe srcdoc=\"&lt;script&gt;alert(1)&lt;/script&gt;\"></iframe></foreignObject></svg>",
