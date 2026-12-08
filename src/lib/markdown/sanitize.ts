@@ -23,7 +23,8 @@ export type SanitizedHtml = string & { readonly [sanitized]: true }
 
 // Base for resolving link targets; relative ones resolve to the app scheme and are dropped.
 const APP_BASE_URL = 'tauri://localhost'
-const LINK_PROTOCOL = 'https:'
+// Schemes a link may keep. The hook decides; DOMPurify's own URL filter behind it is only a backstop.
+const LINK_PROTOCOLS: readonly string[] = ['https:']
 const FRAGMENT_PREFIX = '#'
 
 const ALLOWED_TAGS = [
@@ -72,6 +73,11 @@ export function sanitizerConfig(): Config {
   return structuredClone(CONFIG)
 }
 
+/** The class patterns and link schemes the hook keeps, as text, so tests can pin them too. */
+export function sanitizerRules(): { classPatterns: string[]; linkProtocols: string[] } {
+  return { classPatterns: ALLOWED_CLASSES.map(String), linkProtocols: [...LINK_PROTOCOLS] }
+}
+
 function keepValue(event: UponSanitizeAttributeHookEvent, value: string | null): void {
   if (value === null) {
     event.keepAttr = false
@@ -90,7 +96,7 @@ function safeHref(raw: string): string | null {
   } catch {
     return null
   }
-  return url.protocol === LINK_PROTOCOL ? url.href : null
+  return LINK_PROTOCOLS.includes(url.protocol) ? url.href : null
 }
 
 function allowedClasses(raw: string): string | null {
