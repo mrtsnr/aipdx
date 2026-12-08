@@ -134,8 +134,13 @@ jobs:
           # Cargo looks up subcommands in its own bin directory first.
           install -m 0755 "$RUNNER_TEMP/cargo-deny-bin/cargo-deny" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-deny"
 
-      - name: Check dependencies with cargo-deny
-        run: cargo deny --locked check
+      - name: Check dependency bans, licenses and sources
+        run: cargo deny --locked check bans licenses sources
+
+      # Reads the advisory database at run time, so a newly published advisory can
+      # fail a pull request that did not change dependencies.
+      - name: Check dependencies for security advisories
+        run: cargo deny --locked check advisories
 
       # No bundling: bundlers download extra tools at build time.
       - name: Build release binary
