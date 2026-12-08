@@ -99,18 +99,27 @@ fn main_window_config(app: &AppHandle, label: &str) -> Result<WindowConfig, Wind
         .ok_or(WindowError::MissingConfig)
 }
 
-/// Origin the application is served from: the development server in development
-/// builds, the bundled frontend otherwise.
+/// Origin the running binary is served from.
 fn app_origin(app: &AppHandle) -> Result<Url, WindowError> {
-    if tauri::is_dev() {
-        return app
-            .config()
-            .build
-            .dev_url
-            .clone()
-            .ok_or(WindowError::MissingDevUrl);
+    allowed_origin(
+        tauri::is_dev(),
+        app.config().build.dev_url.as_ref(),
+        cfg!(windows),
+    )
+}
+
+/// Origin the window may navigate to: the development server when the frontend
+/// is loaded from it, the bundled frontend of the platform otherwise. A
+/// configured `dev_url` never widens a bundled build.
+fn allowed_origin(
+    loads_dev_server: bool,
+    dev_url: Option<&Url>,
+    windows: bool,
+) -> Result<Url, WindowError> {
+    if loads_dev_server {
+        return dev_url.cloned().ok_or(WindowError::MissingDevUrl);
     }
-    let origin = if cfg!(windows) {
+    let origin = if windows {
         BUNDLED_ORIGIN_WINDOWS
     } else {
         BUNDLED_ORIGIN_CUSTOM_SCHEME
@@ -129,6 +138,34 @@ mod tests {
 
     fn origin(raw: &str) -> Url {
         Url::parse(raw).expect("test origin parses")
+    }
+
+    #[test]
+    fn dev_server_builds_allow_the_dev_url_on_every_platform() {
+        let dev_url = origin(DEV_ORIGIN);
+        for windows in [false, true] {
+            let allowed = allowed_origin(true, Some(&dev_url), windows).expect("dev origin");
+            assert_eq!(allowed, origin("http://localhost:1420"));
+        }
+    }
+
+    #[test]
+    fn dev_server_builds_need_a_dev_url() {
+        assert!(matches!(
+            allowed_origin(true, None, false),
+            Err(WindowError::MissingDevUrl)
+        ));
+    }
+
+    #[test]
+    fn bundled_builds_allow_the_platform_origin_and_never_the_dev_url() {
+        let dev_url = origin(DEV_ORIGIN);
+        for dev_url in [Some(&dev_url), None] {
+            let unix = allowed_origin(false, dev_url, false).expect("bundled origin");
+            assert_eq!(unix, origin("tauri://localhost"));
+            let windows = allowed_origin(false, dev_url, true).expect("bundled origin");
+            assert_eq!(windows, origin("http://tauri.localhost"));
+        }
     }
 
     #[test]
