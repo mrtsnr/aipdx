@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/aipdx-core", "crates/aipdx-cli", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+aipdx-core = { path = "crates/aipdx-core" }
+# Bundled SQLite (FTS5 included); the system library is never linked.
+rusqlite = { version = "0.41", features = ["bundled"] }
+ts-rs = "12"
+tauri = "2.13.0"
+tauri-build = "2.8.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-opener = "2.7.3"
+# The default tokio feature would switch zbus to tokio and clash with the blocking
+# zbus calls made by other dependencies.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri"] }
+
+# Profiles only take effect in the workspace root.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+# No `panic = "abort"`: a parser panic in the indexer must stay catchable as a
+# join error instead of taking the whole application down.
+
+[profile.dev.package."*"]
+# Bundled SQLite and JSON parsing stay fast in development builds.
+opt-level = 2

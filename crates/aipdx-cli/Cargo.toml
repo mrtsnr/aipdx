@@ -1,0 +1,16 @@
+[package]
+name = "aipdx-cli"
+description = "AIPDX command-line tools for headless scans and index statistics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Named apart from the desktop binary `aipdx` so both build into the same target directory.
+[[bin]]
+name = "aipdx-cli"
+path = "src/main.rs"
+
+[dependencies]
+aipdx-core.workspace = true
