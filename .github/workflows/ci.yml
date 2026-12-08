@@ -1,0 +1,262 @@
+name: CI
+
+# Pull requests run without a base branch filter, so stacked pull requests are
+# checked too. The macOS and Windows tests run only after a merge to main and on a
+# manual run while the repository is private (runner minutes).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request or branch cancels the older run; runs on
+# main all finish, so every merge gets a complete result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  RUST_TOOLCHAIN: 1.100.1
+  NODE_VERSION: 24.14.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-test:
+    name: Lint and test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_DENY_VERSION: 0.20.2
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component clippy,rustfmt --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      # Only main writes the cache; pull requests read it and cannot replace it.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install front-end dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check CSP settings
+        run: tools/ci/check-csp.sh
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Check lint scope
+        run: tools/lints/check-lint-scope.sh
+
+      # The feature trees cover all gate targets, so their crates must be present.
+      - name: Fetch crates
+        run: cargo fetch --locked
+
+      - name: Compare tokio and mio feature trees with the golden files
+        run: tools/golden/cargo-tree-golden.sh
+
+      - name: Type-check front end
+        run: pnpm check
+
+      - name: Test front end
+        run: pnpm test
+
+      # The network rules are clippy lints at forbid level: this step is part of the
+      # network gate. A clippy configuration directory from the environment would
+      # replace the repository one.
+      - name: Clippy
+        run: env -u CLIPPY_CONF_DIR cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test Rust
+        run: cargo test --workspace --locked
+
+      - name: Check generated TypeScript bindings
+        run: tools/bindings/check-ts-bindings.sh
+
+      - name: Install cargo-deny
+        run: cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
+
+      - name: Check dependencies with cargo-deny
+        run: cargo deny --locked check
+
+      # No bundling: bundlers download extra tools at build time.
+      - name: Build release binary
+        run: pnpm tauri build --no-bundle
+
+      - name: Check release build for debug-only code
+        run: tools/ci/check-release-artifacts.sh target/release/aipdx dist
+
+  distro-build:
+    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+            family: fedora
+          - name: Arch Linux
+            image: archlinux:latest
+            family: arch
+    steps:
+      # git before checkout (otherwise it downloads an archive without history),
+      # tar and xz for the Node and cache archives.
+      - name: Install system packages (Fedora)
+        if: matrix.family == 'fedora'
+        run: |
+          dnf install -y --setopt=install_weak_deps=False webkit2gtk4.1-devel gcc gcc-c++ \
+            make pkgconf-pkg-config git tar gzip xz rustup
+
+      - name: Install system packages (Arch Linux)
+        if: matrix.family == 'arch'
+        run: pacman -Syu --noconfirm --needed webkit2gtk-4.1 base-devel git rustup
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Fedora packages only the rustup installer; Arch packages rustup itself.
+      - name: Install Rust toolchain (Fedora)
+        if: matrix.family == 'fedora'
+        run: |
+          rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain (Arch Linux)
+        if: matrix.family == 'arch'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Show Rust version
+        run: rustc --version
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.family }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install front-end dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Rust workspace
+        run: cargo check --workspace --locked
+
+      - name: Build front end
+        run: pnpm build
+
+  core-tests:
+    name: Core tests (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # The built-in bash shell resolves to Git Bash on Windows; it stops on errors and
+    # on failed pipes.
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Test core crate
+        run: cargo test -p aipdx-core --locked
+
+  gitleaks:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz from the release checksums file.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download gitleaks
+        run: |
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+
+      - name: Verify and install gitleaks
+        run: |
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          installed=$("$RUNNER_TEMP/gitleaks-bin/gitleaks" version)
+          if [[ $installed != "$GITLEAKS_VERSION" ]]; then
+            echo "error: gitleaks reports version $installed" >&2
+            exit 1
+          fi
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      # Fails when the scanner does not report the synthetic token, scanned outside
+      # the repository configuration.
+      - name: Check that gitleaks reports the fixture token
+        run: tools/ci/gitleaks-self-check.sh "$RUNNER_TEMP"
+
+      - name: Scan the full history
+        run: gitleaks git --no-banner --redact --config .gitleaks.toml .
