@@ -1,8 +1,24 @@
-//! Separate identity for debug builds, so they never share the data directory of
-//! an installed release build.
+//! Separate identity for development and debug builds, so they never share the
+//! data directory of an installed release build.
 
-/// Suffix of the debug build identifier.
+/// Suffix of the development build identifier.
 pub const DEV_SUFFIX: &str = ".dev";
+
+/// Reports whether a binary built this way must use the development identity:
+/// every debug build, and every build that loads the frontend from the
+/// development server, whatever its Cargo profile.
+#[must_use]
+pub const fn requires_dev_identity(debug_assertions: bool, loads_dev_server: bool) -> bool {
+    debug_assertions || loads_dev_server
+}
+
+/// [`requires_dev_identity`] for the running binary. Tauri loads the development
+/// server whenever the CLI did not enable its `custom-protocol` feature, which
+/// `cargo build --release` and `tauri dev --release` leave off.
+#[must_use]
+pub const fn binary_requires_dev_identity() -> bool {
+    requires_dev_identity(cfg!(debug_assertions), tauri::is_dev())
+}
 
 /// Raised when the identifier still lacks [`DEV_SUFFIX`] after it was applied.
 #[derive(Debug, PartialEq, Eq)]
@@ -14,7 +30,7 @@ impl std::fmt::Display for MissingDevSuffix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "refusing to start: debug build identifier {:?} does not end with {DEV_SUFFIX:?}",
+            "refusing to start: development build identifier {:?} does not end with {DEV_SUFFIX:?}",
             self.identifier
         )
     }
@@ -33,7 +49,7 @@ pub fn with_dev_suffix(identifier: &str) -> String {
     }
 }
 
-/// Rewrites `identifier` to its debug form and checks the result.
+/// Rewrites `identifier` to its development form and checks the result.
 ///
 /// # Errors
 ///
@@ -79,6 +95,14 @@ mod tests {
             .as_str()
             .expect("config has an identifier")
             .to_owned()
+    }
+
+    #[test]
+    fn every_build_except_a_bundled_release_requires_the_dev_identity() {
+        assert!(requires_dev_identity(true, true));
+        assert!(requires_dev_identity(true, false));
+        assert!(requires_dev_identity(false, true));
+        assert!(!requires_dev_identity(false, false));
     }
 
     #[test]

@@ -7,14 +7,14 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     apply_render_overrides();
 
-    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut context = tauri::generate_context!();
 
-    // Debug builds always use the separate development identity and data directory,
-    // with or without the development configuration file.
-    #[cfg(debug_assertions)]
-    if let Err(error) =
-        aipdx_lib::identity::enforce_dev_identifier(&mut context.config_mut().identifier)
+    // Debug builds and builds that load the development server always use the
+    // separate development identity and data directory, with or without the
+    // development configuration file and whatever the Cargo profile.
+    if aipdx_lib::identity::binary_requires_dev_identity()
+        && let Err(error) =
+            aipdx_lib::identity::enforce_dev_identifier(&mut context.config_mut().identifier)
     {
         eprintln!("{error}");
         return ExitCode::FAILURE;
