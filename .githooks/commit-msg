@@ -1,0 +1,49 @@
+#!/bin/sh
+# Rejects commit messages that do not follow Conventional Commits,
+# whose subject is longer than 100 characters, or that mention internal
+# planning identifiers (task ids, screen codes, slice codes, review
+# finding references). Plain language only.
+
+MAX_SUBJECT_CHARS=100
+TYPES='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+HEADER_RE="^(${TYPES})(\([a-z0-9._/-]+\))?!?: [^[:space:]]"
+# Word boundaries are spelled out so the pattern works with any POSIX grep.
+ID_RE='(^|[^[:alnum:]_])(F0-[0-9]|M-[0-9]+[a-d]?|V1-[0-9]+[ab]?|V11-[0-9]+|K[0-9]{1,2}|S[0-9]{1,2}|H[1-6]|E(1[0-5]|[0-9])|D[1-4]|[0-9]{2} [YOD][0-9]{1,2})($|[^[:alnum:]_])'
+
+msg_file="$1"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "commit-msg: message file missing" >&2
+  exit 1
+fi
+
+# Drop the verbose diff below the scissors line and comment lines,
+# mirroring what git keeps after its default cleanup.
+body=$(sed -e '/^# -\{24\} >8 -\{24\}$/,$d' -e '/^#/d' "$msg_file")
+subject=$(printf '%s\n' "$body" | sed -e '/^[[:space:]]*$/d' | head -n 1)
+
+if [ -z "$subject" ]; then
+  echo "commit-msg: empty commit message" >&2
+  exit 1
+fi
+
+if ! printf '%s\n' "$subject" | grep -Eq "$HEADER_RE"; then
+  echo "commit-msg: subject must follow Conventional Commits: <type>(scope): <summary>" >&2
+  echo "commit-msg: allowed types: $(printf '%s' "$TYPES" | tr '|' ' ')" >&2
+  exit 1
+fi
+
+# Count characters, not bytes: drop UTF-8 continuation bytes before counting.
+subject_chars=$(printf '%s' "$subject" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d '[:space:]')
+if [ "$subject_chars" -gt "$MAX_SUBJECT_CHARS" ]; then
+  echo "commit-msg: subject is $subject_chars characters, limit is $MAX_SUBJECT_CHARS" >&2
+  exit 1
+fi
+
+hits=$(printf '%s\n' "$body" | grep -nE "$ID_RE")
+if [ -n "$hits" ]; then
+  echo "commit-msg: internal planning identifiers are not allowed in commit messages:" >&2
+  printf '%s\n' "$hits" >&2
+  exit 1
+fi
+
+exit 0
