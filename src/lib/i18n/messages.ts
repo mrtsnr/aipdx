@@ -66,7 +66,8 @@ export const smokeEn = {
   'smoke.check.markdown-2000-lines': 'A 2,000-line code block renders highlighted within the block budget',
   'smoke.check.markdown-cancel': 'A cancelled render delivers nothing after the content changes',
   'smoke.check.markdown-reports': 'Markdown checks left no error reports',
-  'smoke.check.markdown-long-block-fallback': 'A block past the budget stays readable and restarts the worker a bounded number of times',
+  'smoke.check.markdown-long-block-fallback':
+    'A long block highlighted on request stays readable past the budget, restarts the worker at most once, and short blocks of its language stay highlighted',
   'smoke.check.page-fetch': 'Page: fetch is refused by the policy',
   'smoke.check.page-xhr': 'Page: XMLHttpRequest is refused by the policy',
   'smoke.check.page-websocket': 'Page: WebSocket is refused by the policy',

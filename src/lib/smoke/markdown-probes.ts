@@ -11,7 +11,6 @@ import {
   DEFAULT_HIGHLIGHT_LIMIT,
   LANGUAGE_BUDGET_MS,
   MARKDOWN_ERRORS,
-  MAX_HIGHLIGHT_OVERRUNS,
   MarkdownClient,
   markdownClient,
   NO_HIGHLIGHT_LIMIT,
@@ -56,6 +55,10 @@ const DIRECT_REQUEST_TIMEOUT_MS = 30_000
 const SECOND_READY_WAIT_MS = 300
 /** Longest wait for the update of a plain block: the request ahead, one preparation, the render again. */
 const CATCH_UP_TIMEOUT_MS = LANGUAGE_BUDGET_MS + 2 * BLOCK_BUDGET_MS
+/** Rounds of the long and the short block in turn. */
+const FALLBACK_ROUNDS = 3
+/** The long block runs past the budget once; later blocks as long are not highlighted again. */
+const FALLBACK_RESTARTS = 1
 /** Time after the last expected delivery in which a late one would show up. */
 const SETTLE_MS = BLOCK_BUDGET_MS
 const BUDGETS: MarkdownBudgets = { blockMs: BLOCK_BUDGET_MS, languageMs: LANGUAGE_BUDGET_MS }
@@ -65,6 +68,7 @@ const FIRST_SUFFIX = '-first'
 const UPDATE_SUFFIX = '-update'
 const SHOWN_HIGHLIGHTED = 'highlighted'
 const SHOWN_PLAIN = 'plain'
+const SHOWN_OVERSIZED = 'plain-large'
 const FENCE = '```'
 const NEWLINE = '\n'
 const SHIKI_TOKEN = '__shiki_'
@@ -80,6 +84,13 @@ interface Delivered {
   readonly firstMs: number
   readonly update: RenderedMarkdown | null
   readonly updateMs: number
+}
+
+/** How `renderWithUpdate` renders and how long it waits for an update. */
+interface UpdateOptions {
+  readonly highlightLimit?: HighlightLimit
+  /** Stops waiting for the update once true. */
+  readonly giveUp?: () => boolean
 }
 
 /** A client of its own whose worker starts are counted. */
@@ -236,19 +247,23 @@ export async function cancelCheck(): Promise<CheckResult> {
 }
 
 /**
- * The 2 000-line block through a client, several times in a row. Past the block budget it has to
- * stay readable as plain text, and its language may restart the worker only a bounded number of
- * times; within the budget it simply ends highlighted.
+ * The 2 000-line block, asked to be highlighted whatever its size, and a short block of the same
+ * language, in turn through one client. The long block runs past the budget once and stays plain
+ * text; later blocks as long are sent without highlighting, the short block still ends
+ * highlighted every time, and the worker restarts at most once.
  */
 export async function longBlockFallbackCheck(): Promise<CheckResult> {
   const reportsBefore = reportedErrors().length
   const counted = countingClient()
-  const block = codeBlock(LONG_BLOCK_LANGUAGE, longCode())
+  const long = codeBlock(LONG_BLOCK_LANGUAGE, longCode())
+  const short = codeBlock(LONG_BLOCK_LANGUAGE, samples.startupBlocks[LONG_BLOCK_LANGUAGE])
   const shown: string[] = []
-  for (let round = 0; round <= MAX_HIGHLIGHT_OVERRUNS; round += 1) {
+  let shortHighlighted = 0
+  for (let round = 0; round < FALLBACK_ROUNDS; round += 1) {
     const startsBefore = counted.starts()
-    const delivered = await renderWithUpdate(counted.client, block, () => counted.starts() > startsBefore)
-    shown.push(highlighted(delivered.update ?? delivered.first) ? SHOWN_HIGHLIGHTED : SHOWN_PLAIN)
+    const giveUp = (): boolean => counted.starts() > startsBefore
+    shown.push(shownAs(await renderWithUpdate(counted.client, long, { highlightLimit: NO_HIGHLIGHT_LIMIT, giveUp })))
+    if (shownAs(await renderWithUpdate(counted.client, short)) === SHOWN_HIGHLIGHTED) shortHighlighted += 1
   }
   const startsAfterBlocks = counted.starts()
   await sleep(SETTLE_MS)
@@ -256,13 +271,14 @@ export async function longBlockFallbackCheck(): Promise<CheckResult> {
   counted.client.dispose()
   const codes = reportedErrors().slice(reportsBefore).map((report) => report.code)
   const budgetReports = codes.filter((code) => code === MARKDOWN_ERRORS.budgetExceeded).length
-  const bounded = restartsBounded(startsAfterSettle, MAX_HIGHLIGHT_OVERRUNS) && startsAfterSettle === startsAfterBlocks
+  const bounded = restartsBounded(startsAfterSettle, FALLBACK_RESTARTS) && startsAfterSettle === startsAfterBlocks
   return {
     id: 'markdown-long-block-fallback',
-    status: passIf(bounded && budgetReports === codes.length),
+    status: passIf(bounded && shortHighlighted === FALLBACK_ROUNDS && budgetReports === codes.length),
     facts: {
-      blocks: shown.length,
-      shown: shown.join(LIST_SEPARATOR),
+      rounds: FALLBACK_ROUNDS,
+      longShown: shown.join(LIST_SEPARATOR),
+      shortHighlighted,
       workerStarts: startsAfterSettle,
       budgetReports,
       otherReports: codes.length - budgetReports,
@@ -472,23 +488,20 @@ async function cancelScenario(
 }
 
 /**
- * Renders a block and, when it comes back plain, waits for its update until `giveUp` holds or the
- * catch-up time is over.
+ * Renders a block and, when it comes back plain for a grammar not prepared yet, waits for its
+ * update until `giveUp` holds or the catch-up time is over. A block plain for its size gets no update.
  */
-async function renderWithUpdate(
-  client: MarkdownClient,
-  markdown: string,
-  giveUp: () => boolean = () => false,
-): Promise<Delivered> {
+async function renderWithUpdate(client: MarkdownClient, markdown: string, options: UpdateOptions = {}): Promise<Delivered> {
+  const { highlightLimit, giveUp = () => false } = options
   const started = performance.now()
   const later: { update: RenderedMarkdown | null; updateMs: number } = { update: null, updateMs: 0 }
   const onUpdate = (result: RenderedMarkdown): void => {
     later.update = result
     later.updateMs = rounded(performance.now() - started)
   }
-  const first = await client.render(markdown, { onUpdate })
+  const first = await client.render(markdown, { onUpdate, highlightLimit })
   const firstMs = rounded(performance.now() - started)
-  if (!highlighted(first)) await waitFor(() => later.update !== null || giveUp(), CATCH_UP_TIMEOUT_MS)
+  if (!highlighted(first) && !oversized(first)) await waitFor(() => later.update !== null || giveUp(), CATCH_UP_TIMEOUT_MS)
   return { first, firstMs, ...later }
 }
 
@@ -505,6 +518,17 @@ function countingClient(): CountedClient {
 
 function highlighted(result: RenderedMarkdown): boolean {
   return result.kind === 'html' && result.html.includes(SHIKI_TOKEN)
+}
+
+/** Left plain, at least in part, because it was past the highlight limit. */
+function oversized(result: RenderedMarkdown): boolean {
+  return result.kind === 'html' && (result.oversizedCode ?? 0) > 0
+}
+
+function shownAs(delivered: Delivered): string {
+  const shown = delivered.update ?? delivered.first
+  if (highlighted(shown)) return SHOWN_HIGHLIGHTED
+  return oversized(shown) ? SHOWN_OVERSIZED : SHOWN_PLAIN
 }
 
 function codeBlock(language: string, code: string): string {

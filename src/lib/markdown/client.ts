@@ -9,8 +9,13 @@
  * per worker and under its own budget, and the block is rendered again, under the block budget,
  * for the caller's update. New blocks go before this catching up, so a new block waits at most
  * for the one request already running. A language whose preparation fails or runs past its
- * budget stays plain for the session, and so does one whose highlighted renders run past the
- * block budget too often in a row: no language can restart the worker over and over.
+ * budget stays plain for the session.
+ *
+ * A block that runs past the budget says nothing about its languages, only that this much
+ * Markdown was too slow: it stays plain, and so does the code of every later block at least as
+ * long, in any language. Every overrun, of a block or of a preparation, counts for the session;
+ * at `MAX_SESSION_OVERRUNS` the worker is stopped and blocks are shown as text, so overruns
+ * restart the worker at most `MAX_SESSION_OVERRUNS - 1` times.
  *
  * Highlighting time grows with the amount of code, many times faster for some grammars than for
  * others, so a block highlights at most a fixed amount of code by default; code past it is shown
@@ -39,8 +44,8 @@ export const LANGUAGE_BUDGET_MS = 5_000
 export const WORKER_START_BUDGET_MS = 5_000
 /** Worker starts that may fail in a row before every block is shown as plain text. */
 export const MAX_FAILED_STARTS = 3
-/** Highlighted renders of a language that may get no result in a row before it stays plain. */
-export const MAX_HIGHLIGHT_OVERRUNS = 2
+/** Budget overruns in a session, of any request, before every block is shown as plain text. */
+export const MAX_SESSION_OVERRUNS = 4
 /**
  * Longest worker HTML cleaned on this thread, in UTF-16 code units (string length, not bytes); a
  * longer block is shown as text. Highlighting makes code many times longer, about ten times for
@@ -60,6 +65,8 @@ export const DEFAULT_HIGHLIGHT_LIMIT: Readonly<HighlightLimit> = {
   lines: MAX_HIGHLIGHT_LINES,
   length: MAX_HIGHLIGHT_LENGTH,
 }
+/** The limit of a block too long to try: none of its code is highlighted. */
+const PLAIN_CODE_LIMIT: Readonly<HighlightLimit> = { lines: 0, length: 0 }
 /** Longest class CSS taken from one result, in UTF-16 code units; Shiki writes a few hundred per block. */
 export const MAX_WORKER_CSS_LENGTH = 65_536
 
@@ -100,7 +107,8 @@ export interface RenderOptions {
   signal?: AbortSignal
   /**
    * Code this block may highlight instead of the default limit, for example `NO_HIGHLIGHT_LIMIT`
-   * once the user asks for a long block to be highlighted. The block budget still applies.
+   * once the user asks for a long block to be highlighted. The block budget still applies, and
+   * a block at least as long as one that ran past it is not highlighted whatever the limit.
    */
   highlightLimit?: HighlightLimit
 }
@@ -153,8 +161,10 @@ export class MarkdownClient {
   readonly #prepared = new Set<string>()
   /** Languages with a preparation queued or running. */
   readonly #preparing = new Set<string>()
-  /** Highlighted renders in a row that got no result, by language. */
-  readonly #overruns = new Map<string, number>()
+  /** Budget overruns so far, of blocks and preparations. */
+  #overruns = 0
+  /** Length of the shortest block that ran past the budget; blocks this long are not highlighted. */
+  #plainFromLength = Number.POSITIVE_INFINITY
   #worker: MarkdownWorker | null = null
   #ready = false
   #current: { id: number; job: Job } | null = null
@@ -208,7 +218,7 @@ export class MarkdownClient {
     if (job === undefined) return
     const id = this.#nextId++
     this.#current = { id, job }
-    this.#worker.postMessage(requestFor(id, job))
+    this.#worker.postMessage(this.#request(id, job))
     this.#timer = setTimeout(() => this.#onBudgetExceeded(), budgetOf(job))
   }
 
@@ -231,7 +241,17 @@ export class MarkdownClient {
       return undefined
     }
     const languages = job.languages.filter((name) => this.#prepared.has(name))
-    return languages.length > 0 ? { ...job, languages } : undefined
+    return languages.length > 0 && this.#mayHighlight(job) ? { ...job, languages } : undefined
+  }
+
+  #request(id: number, job: Job): WorkerRequest {
+    if (job.kind === 'prepare') return { type: 'prepare', id, language: job.language }
+    const highlightLimit = this.#mayHighlight(job) ? job.highlightLimit : PLAIN_CODE_LIMIT
+    return { type: 'render', id, markdown: job.markdown, highlightLimit }
+  }
+
+  #mayHighlight(job: BlockJob): boolean {
+    return job.markdown.length < this.#plainFromLength
   }
 
   #ensureWorker(): void {
@@ -313,7 +333,6 @@ export class MarkdownClient {
       if (result !== null) this.#catchUpOn(job, message.missingLanguages)
       return
     }
-    for (const name of job.languages) this.#overruns.delete(name)
     if (result !== null) this.#deliver(job, result)
   }
 
@@ -372,9 +391,19 @@ export class MarkdownClient {
   }
 
   #onBudgetExceeded(): void {
-    const preparing = this.#current?.job.kind === 'prepare'
-    report(preparing ? MARKDOWN_ERRORS.languageBudgetExceeded : MARKDOWN_ERRORS.budgetExceeded)
-    this.#restart()
+    const job = this.#current?.job
+    if (job?.kind === 'block') {
+      report(MARKDOWN_ERRORS.budgetExceeded)
+      this.#plainFromLength = Math.min(this.#plainFromLength, job.markdown.length)
+    } else {
+      report(MARKDOWN_ERRORS.languageBudgetExceeded)
+    }
+    this.#overruns += 1
+    if (this.#overruns >= MAX_SESSION_OVERRUNS) {
+      this.#disable()
+    } else {
+      this.#restart()
+    }
   }
 
   #onWorkerFailed(): void {
@@ -401,23 +430,13 @@ export class MarkdownClient {
     for (const job of pending) if (job !== undefined) this.#drop(job)
   }
 
-  /** Ends a job that got no result: a first render shows as text; a language may stay plain. */
+  /** Ends a job that got no result: a first render shows as text, a render again keeps it as it was. */
   #drop(job: Job): void {
     if (job.kind === 'prepare') {
       this.#preparing.delete(job.language)
       this.#plainLanguages.add(job.language)
     } else if (job.languages.length === 0) {
       this.#deliver(job, asText(job.markdown))
-    } else {
-      this.#countOverrun(job.languages)
-    }
-  }
-
-  #countOverrun(languages: readonly string[]): void {
-    for (const name of languages) {
-      const overruns = (this.#overruns.get(name) ?? 0) + 1
-      this.#overruns.set(name, overruns)
-      if (overruns >= MAX_HIGHLIGHT_OVERRUNS) this.#plainLanguages.add(name)
     }
   }
 
@@ -447,12 +466,6 @@ export function markdownClient(): MarkdownClient {
 /** Starts the Markdown worker module; every Markdown worker of the app comes from here. */
 export function startModuleWorker(): MarkdownWorker {
   return new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
-}
-
-function requestFor(id: number, job: Job): WorkerRequest {
-  return job.kind === 'prepare'
-    ? { type: 'prepare', id, language: job.language }
-    : { type: 'render', id, markdown: job.markdown, highlightLimit: job.highlightLimit }
 }
 
 function budgetOf(job: Job): number {
