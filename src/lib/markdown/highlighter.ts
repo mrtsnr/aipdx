@@ -2,7 +2,7 @@
  * Shiki code highlighting for the Markdown worker. Colours become classes (the
  * sanitizer drops `style`), so both themes are always requested together.
  */
-import { createHighlighterCore, type HighlighterCore } from 'shiki/core'
+import { createHighlighterCore, type HighlighterCore, type RegexEngine } from 'shiki/core'
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript'
 import githubDark from 'shiki/themes/github-dark.mjs'
 import githubLight from 'shiki/themes/github-light.mjs'
@@ -11,8 +11,8 @@ import { bundledLanguageLoader, startupLanguageLoaders } from './languages'
 
 const THEMES = { light: 'github-light', dark: 'github-dark' } as const
 
-// Longer lines are left untokenized so one minified line cannot stall the worker.
-const MAX_TOKENIZED_LINE_LENGTH = 2000
+/** Lines this long or longer are left untokenized so one minified line cannot stall the worker. */
+export const MAX_TOKENIZED_LINE_LENGTH = 2000
 
 export interface HighlightedCode {
   html: string
@@ -27,13 +27,20 @@ export interface CodeHighlighter {
   highlight(code: string, name: string): HighlightedCode | null
 }
 
+/**
+ * The regex engine for every grammar. Forgiving: a pattern the JavaScript engine cannot
+ * convert never matches instead of throwing, so one odd grammar cannot fail a whole block.
+ */
+export function createRegexEngine(): RegexEngine {
+  return createJavaScriptRegexEngine({ forgiving: true })
+}
+
 /** Creates the highlighter with the startup languages already loaded. */
 export async function createShikiHighlighter(): Promise<CodeHighlighter> {
   const core = await createHighlighterCore({
     themes: [githubLight, githubDark],
     langs: startupLanguageLoaders(),
-    // Grammars that the JavaScript engine cannot convert are skipped instead of throwing.
-    engine: createJavaScriptRegexEngine({ forgiving: true }),
+    engine: createRegexEngine(),
   })
   return {
     async ensureLanguage(name) {
