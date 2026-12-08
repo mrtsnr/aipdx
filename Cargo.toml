@@ -22,7 +22,8 @@ tauri-plugin-opener = "2.7.3"
 # The default tokio feature would switch zbus to tokio and clash with the blocking
 # zbus calls made by other dependencies.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri"] }
-# Test-only dependencies.
+# Today only the Tauri crate's [dev-dependencies] use these two; a workspace entry
+# does not limit them to tests.
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 
