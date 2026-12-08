@@ -265,6 +265,7 @@ deny = [
     { crate = "tauri-plugin-websocket", reason = "WebSocket client for the webview; the application makes no network requests" },
     # Network-capable crates that are allowed only through the listed parents, as
     # measured with `cargo tree -i <crate>` on the targets above.
+    { crate = "ashpd", wrappers = ["aipdx"], reason = "desktop portal client over D-Bus; allowed only in the desktop app crate, so that the core and command-line crates cannot reach D-Bus through it" },
     { crate = "async-io", wrappers = ["async-process", "async-signal", "zbus"], reason = "async reactor with TCP and UDP types; allowed only for D-Bus and its process and signal helpers" },
     { crate = "dbus", wrappers = ["tao"], reason = "libdbus binding; allowed only as the window toolkit's own dependency" },
     { crate = "libdbus-sys", wrappers = ["dbus"], reason = "libdbus binding; allowed only as the window toolkit's own dependency" },
