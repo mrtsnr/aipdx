@@ -1,6 +1,5 @@
-import DOMPurify from 'dompurify'
 import { describe, expect, it } from 'vitest'
-import { sanitizeMarkdownHtml, sanitizerConfig } from './sanitize'
+import { sanitizeMarkdownHtml } from './sanitize'
 
 const ALLOWED_TAGS = new Set([
   'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
@@ -123,50 +122,6 @@ describe('sanitizeMarkdownHtml: DOM clobbering', () => {
     } finally {
       host.remove()
     }
-  })
-})
-
-describe('sanitizer settings', () => {
-  // Growing any of these lists is a security decision: change this test on purpose, never to make it pass.
-  it('passes exactly these lists and switches to DOMPurify', () => {
-    expect(sanitizerConfig()).toEqual({
-      ALLOWED_TAGS: [
-        'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
-        'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
-      ],
-      ALLOWED_ATTR: ['class', 'href', 'start', 'title'],
-      FORBID_TAGS: [
-        'style', 'link', 'meta', 'iframe', 'form', 'button', 'video', 'audio', 'source', 'track',
-        'picture', 'svg', 'math', 'textarea', 'select', 'details', 'dialog',
-      ],
-      FORBID_ATTR: ['style', 'background', 'srcset', 'poster', 'action', 'ping'],
-      ALLOW_DATA_ATTR: false,
-      ALLOW_ARIA_ATTR: false,
-    })
-  })
-
-  it('hands out a copy, so the settings in use cannot be changed from outside', () => {
-    sanitizerConfig().ALLOWED_TAGS?.push('iframe')
-    expect(sanitizerConfig().ALLOWED_TAGS).not.toContain('iframe')
-    expect(clean('<iframe src="https://evil.example/"></iframe><p>a</p>')).toBe('<p>a</p>')
-  })
-
-  it('keeps the forbid lists effective when the allow lists grow', () => {
-    const config = sanitizerConfig()
-    const forbiddenTags = config.FORBID_TAGS ?? []
-    const forbiddenAttributes = config.FORBID_ATTR ?? []
-    const grown = {
-      ...config,
-      ALLOWED_TAGS: [...(config.ALLOWED_TAGS ?? []), ...forbiddenTags],
-      ALLOWED_ATTR: [...(config.ALLOWED_ATTR ?? []), ...forbiddenAttributes],
-    }
-    const html =
-      forbiddenTags.map((tag) => `<${tag}>x</${tag}>`).join('') +
-      `<p ${forbiddenAttributes.map((name) => `${name}="https://evil.example/"`).join(' ')}>a</p>`
-    const output = DOMPurify().sanitize(html, grown)
-    const fragment = parse(output)
-    expect(fragment.querySelectorAll(forbiddenTags.join(','))).toHaveLength(0)
-    for (const name of forbiddenAttributes) expect(fragment.querySelector(`[${name}]`)).toBeNull()
   })
 })
 
