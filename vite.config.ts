@@ -24,8 +24,8 @@ const WATCH_IGNORED = [
 // Unit and component tests live next to the code they cover.
 const TEST_FILES = ['src/**/*.test.ts']
 
-// Vitest blanks CSS imports, raw ones included; theme tests read the token values.
-const TEST_CSS = [/\/src\/lib\/theme\/[^/?]+\.css(\?|$)/]
+// Vitest blanks CSS imports, raw ones included; the token and literal text tests read stylesheets.
+const TEST_CSS = [/\/src\/.+\.css(\?|$)/]
 
 export default defineConfig({
   // svelteTesting only acts under Vitest: browser build of Svelte and DOM cleanup after each test.
