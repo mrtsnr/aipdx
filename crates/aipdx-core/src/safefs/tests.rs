@@ -364,6 +364,34 @@ fn refuses_cycles_of_links() {
 }
 
 #[test]
+fn follows_at_most_forty_links() {
+    // `MAXSYMLINKS` of Linux.
+    const MAX_LINKS: usize = 40;
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let mut target = tree.in_project(SESSION);
+    for index in 0..=MAX_LINKS {
+        target = tree.link(&format!("hop-{index}.jsonl"), &target);
+        let result = gate.open(&target);
+        if index < MAX_LINKS {
+            assert!(result.is_ok(), "{} links", index + 1);
+        } else {
+            tree.assert_refused(result, SafeFsError::SymlinkLoop);
+        }
+    }
+}
+
+#[test]
+fn applies_file_name_rules_to_files_only() {
+    let tree = Tree::new();
+    // Directories may carry names that the deny list reserves for files.
+    let dir = tree.project.join("id_work").join("history.jsonl");
+    fs::create_dir_all(&dir).expect("directory");
+    tree.write(&dir.join(SESSION), CONTENT);
+    assert!(tree.gate().open(&dir.join(SESSION)).is_ok());
+}
+
+#[test]
 fn refuses_files_that_are_not_regular() {
     let tree = Tree::new();
     let gate = tree.gate();
