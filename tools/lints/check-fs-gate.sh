@@ -201,8 +201,10 @@ my $PROGRAM_ROOT = qr{\A(?:main\.rs|bin/[^/]+\.rs|bin/[^/]+/main\.rs)\z};
 # Directories next to the source directory whose files Cargo builds as programs of
 # their own and which this check does not read.
 my @PROGRAM_DIRS = ("examples", "benches");
-# What separates SQL words: white space and comments, `/* ... */` and `-- ...`.
-my $SQL_SPACE = qr{(?:\s|(?s:/\*.*?\*/)|--[^\n]*(?:\n|\z))};
+# What separates SQL words: white space and comments, `/* ... */` and `-- ...`. A
+# block comment ends at the first `*/`, as in SQLite, and is never taken further: that
+# keeps a text of many comments from taking time that grows with its square.
+my $SQL_SPACE = qr{(?:\s|(?>(?s:/\*.*?\*/))|--[^\n]*(?:\n|\z))};
 # A name in SQL: bare, where `$` is part of a name too, or quoted in one of the four
 # ways, a doubled quote standing for itself.
 my $SQL_NAME = qr{[\w\$]+|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|`(?:[^`]|``)*`};
@@ -586,10 +588,14 @@ sub file_sql_at {
 sub without_lint_bans {
     my ($code) = @_;
     my $lints = $code;
+    # The spans come in order and do not overlap, and the attributes come in order:
+    # one pass over both finds the span each attribute may be in.
     my @macros = macro_spans($code);
+    my $next = 0;
     while ($code =~ /\#\s*!?\s*$BRACKETS/g) {
         my ($start, $attribute) = ($-[0], $&);
-        next if grep { $start >= $_->[0] && $start < $_->[1] } @macros;
+        $next++ while $next < @macros && $macros[$next][1] <= $start;
+        next if $next < @macros && $macros[$next][0] <= $start;
         substr($lints, $start, length $attribute) = without_bans_in_attribute($attribute);
     }
     return $lints;

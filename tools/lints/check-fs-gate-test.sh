@@ -1159,6 +1159,21 @@ pub const NOTES: &str = include_str!("notes.txt");
 RS
 perl -e 'print "attach x " x 50000, "\n"' >"$dir/notes.txt"
 expect many-attach-words-in-an-included-file "$PASS" "$dir"
+# Many SQL block comments: each one must end at its own `*/`.
+dir=$(new_case many-vacuum-words-between-comments-in-one-string)
+perl -e 'print "pub const NOTE: &str = \"", "vacuum /*x*/ " x 30000, "\";\n"' >"$dir/lib.rs"
+expect many-vacuum-words-between-comments-in-one-string "$PASS" "$dir"
+dir=$(new_case many-attach-words-between-comments-in-an-included-file)
+put "$dir/lib.rs" <<'RS'
+pub const NOTES: &str = include_str!("notes.txt");
+RS
+perl -e 'print "attach /*x*/ " x 30000, "\n"' >"$dir/notes.txt"
+because "/notes.txt:1: $FILE_SQL"
+expect many-attach-words-between-comments-in-an-included-file "$FAIL" "$dir"
+# Many attributes and many macro calls in one file.
+dir=$(new_case many-attributes-and-macro-calls)
+perl -e 'print "#[a] m!(); " x 30000, "\n"' >"$dir/lib.rs"
+expect many-attributes-and-macro-calls "$PASS" "$dir"
 lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
 pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
 RS
