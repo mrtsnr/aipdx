@@ -996,6 +996,35 @@ fn recognises_credential_files_reported_by_a_watcher() {
 }
 
 #[test]
+fn recognises_a_credential_file_kept_elsewhere_through_its_link() {
+    let tree = Tree::new();
+    let credentials = tree.root.join(".credentials.json");
+    fs::remove_file(&credentials).expect("remove the plain file");
+    let stored = tree.home.join("dotfiles").join("claude-credentials");
+    fs::create_dir_all(stored.parent().expect("parent")).expect("directory");
+    tree.write(&stored, SECRET);
+    symlink(&stored, &credentials).expect("symbolic link");
+    let gate = tree.gate();
+    let alias = tree.in_project("copy.jsonl");
+    fs::hard_link(&stored, &alias).expect("hard link");
+    fs::remove_file(&stored).expect("remove the stored name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn compares_the_real_path_without_regard_to_letter_case() {
+    // A case-insensitive file system may report the real path in another spelling
+    // than the one the resolution looked up.
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let path = tree.in_project(SESSION);
+    let mut walked = walk_with(&gate, &path);
+    let handle = gate.open_handle(&walked).expect("regular transcript");
+    walked.path = tree.project.join(SESSION.to_uppercase());
+    assert!(read_handle(&path, &walked, &handle).is_ok());
+}
+
+#[test]
 fn recognises_the_credential_file_of_every_root() {
     let tree = Tree::new();
     let second = tree.home.join(".config").join("claude");

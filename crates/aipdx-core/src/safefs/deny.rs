@@ -599,6 +599,7 @@ mod tests {
             root.join("projects").join("-home-user-app").join("a.jsonl"),
             home.join("work").join("state").join("run.json"),
             home.join("work").join("index.db"),
+            data.join("cache").join("index.db"),
             home.join(".sshx").join("notes"),
             home.join("monkey"),
         ];
