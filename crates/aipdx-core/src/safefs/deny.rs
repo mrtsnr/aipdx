@@ -129,6 +129,11 @@ const SSH_KEY_PREFIX: &str = "id_";
 /// The application's own database, its journals and backups, inside its data directories.
 const INDEX_FILE_PREFIX: &str = "index.db";
 
+/// Lower-case sigma at the end of a word, and in any other place; case folding makes
+/// them one letter.
+const FINAL_SIGMA: char = '\u{3c2}';
+const MEDIAL_SIGMA: &str = "\u{3c3}";
+
 /// The credential file of Claude Code; its identity is recorded as well.
 const CREDENTIALS_FILE: &str = ".credentials.json";
 /// Most credential file identities kept: one per replacement of the file, which
@@ -399,15 +404,22 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
     paths.iter().map(|path| checked(path)).collect()
 }
 
-/// Brings a UTF-8 path to the one form used for matching: decomposed, lower-cased,
+/// Brings a UTF-8 path to the one form used for matching: decomposed, case folded,
 /// then composed again (NFC), with one kind of separator; `None` for any other path.
 /// ASCII text is the same in every normalization form, so it is only lower-cased.
+///
+/// Case folding goes through upper case and back, so letters with several lower-case
+/// forms meet: the long s and `s`, `ß` and `ss`, the final and the medial sigma. This
+/// matches the full Unicode case folding that case-insensitive file systems use, but
+/// for a few letters it folds more: the dotless `ı` meets `i`, which only makes the
+/// list stricter.
 pub(super) fn fold(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let folded = if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
-        let lower = text.nfd().collect::<String>().to_lowercase();
+        let upper = text.nfd().collect::<String>().to_uppercase();
+        let lower = upper.to_lowercase().replace(FINAL_SIGMA, MEDIAL_SIGMA);
         lower.nfc().collect()
     };
     // Windows accepts `/` as well; other systems have one separator only.
@@ -713,11 +725,35 @@ mod tests {
             home.join("certs").join("SERVER.KEY"),
             // The Kelvin sign lower-cases to a plain `k`.
             home.join("certs").join("server.\u{212a}ey"),
+            // The long s folds to `s`, `ß` to `ss`.
+            home.join(".\u{17f}sh").join("config"),
+            home.join(".\u{17f}\u{17f}h").join("config"),
+            home.join(".pa\u{df}word-store").join("mail.gpg"),
             home.join(".SSH").join("id_rsa"),
             fixture.root().join("State").join("run.json"),
             fixture.data().join("INDEX.DB"),
         ];
         assert_all(&deny, &spellings, true);
+    }
+
+    #[test]
+    fn folds_the_final_and_the_medial_sigma_alike() {
+        let fixture = Home::new();
+        let base = fixture.home.parent().expect("parent");
+        // A home in capitals; lower-casing turns its last sigma into a final one.
+        let capitals = base.join("\u{39f}\u{394}\u{3a5}\u{3a3}\u{3a3}\u{395}\u{391}\u{3a3}");
+        let context = DenyContext {
+            home: capitals.clone(),
+            claude_config_dirs: vec![capitals.join(".claude")],
+            ..fixture.context()
+        };
+        let deny = build(&context);
+        for last in ['\u{3c2}', '\u{3c3}'] {
+            let home = base.join(format!(
+                "\u{3bf}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3b1}{last}"
+            ));
+            assert!(deny.denies(&home.join(".ssh").join("config")), "{last}");
+        }
     }
 
     #[test]
