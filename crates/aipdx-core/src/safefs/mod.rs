@@ -30,12 +30,12 @@ mod walk;
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io;
-use std::path::{Component, Path, PathBuf, is_separator};
+use std::path::{Component, Path, PathBuf};
 
 use deny::Patterns;
 pub use deny::{DenyContext, DenyList};
 pub use source::SourceKind;
-use walk::{Walked, walk};
+use walk::{Walked, ends_as_directory, walk};
 
 /// Default upper bound of a readable file: far above the largest transcript seen.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 1 << 30;
@@ -47,7 +47,8 @@ const MAX_NAME_BYTES: usize = 255;
 /// Why the gate refused a file. Holds no path, so it is safe to log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SafeFsError {
-    /// The path is relative or contains `..`.
+    /// The path is relative, contains `..`, or ends in a separator or a `.`
+    /// component, which asks for a directory.
     InvalidPath,
     /// The path is not valid UTF-8.
     NonUtf8Path,
@@ -84,7 +85,7 @@ pub enum SafeFsError {
 impl fmt::Display for SafeFsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
-            Self::InvalidPath => "the path is not absolute or contains `..`",
+            Self::InvalidPath => "the path is not absolute, contains `..` or asks for a directory",
             Self::NonUtf8Path => "the path is not valid UTF-8",
             Self::PathTooLong => "the path is too long",
             Self::NotAllowed => "the path is not a source file of the requested kind",
@@ -254,11 +255,9 @@ impl SafeFs {
         patterns: &Patterns,
     ) -> Result<PathBuf, SafeFsError> {
         let logical = normalize(path)?;
-        // `normalize` drops a trailing separator, which asks for a directory.
-        if path
-            .to_str()
-            .is_some_and(|text| text.ends_with(is_separator))
-        {
+        // `normalize` drops a trailing separator or `.` component, either of which
+        // asks for a directory.
+        if ends_as_directory(path) {
             return Err(SafeFsError::InvalidPath);
         }
         let inside = |root: &PathBuf| {

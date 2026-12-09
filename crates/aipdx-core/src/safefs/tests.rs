@@ -238,6 +238,32 @@ fn refuses_a_trailing_separator() {
 }
 
 #[test]
+fn refuses_paths_that_ask_for_a_directory() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let session = tree.in_project(SESSION);
+    let session = session.to_str().expect("UTF-8 path");
+    // For a file the kernel answers each of these with "not a directory".
+    for suffix in ["/.", "/./", "//", "/./.", "/..", "/../"] {
+        let path = format!("{session}{suffix}");
+        tree.assert_refused(gate.open(Path::new(&path)), SafeFsError::InvalidPath);
+    }
+    // The file system root, however it is spelled.
+    for root in ["/", "/.", "//", "/.."] {
+        tree.assert_refused(gate.open(Path::new(root)), SafeFsError::InvalidPath);
+    }
+    // A `.` component inside the path asks for no directory, nor does a name that
+    // ends in a dot.
+    let inner = format!("{}/./{SESSION}", tree.project.to_str().expect("UTF-8 path"));
+    assert!(gate.open(Path::new(&inner)).is_ok());
+    assert!(gate.open(Path::new(session)).is_ok());
+    tree.assert_refused(
+        gate.open(&tree.in_project("a.jsonl.")),
+        SafeFsError::NotAllowed,
+    );
+}
+
+#[test]
 fn refuses_absolute_paths_outside_the_transcript_directory() {
     let tree = Tree::new();
     let gate = tree.gate();
