@@ -1091,6 +1091,81 @@ const dataFiles = import.meta.glob<string>(['/src/**/*.json', '/src/**/*.txt'], 
   eager: true,
 })
 const TEST_FILE = /\.test\.ts$|\.d\.ts$/u
+const EXEMPTION_FILE = '/src/lib/i18n/text-exemptions.ts'
+const COMPONENT_FILE = /\.svelte$/u
+const RELATIVE_SPECIFIER = /^\.{1,2}\//u
+const MODULE_EXTENSION = /\.[cm]?[jt]s$/u
+const SPECIFIER_QUERY = /[?#].*$/u
+const NEGATED_GLOB = '!'
+const GLOB_METHOD = 'glob'
+const GLOB_TOKEN = /\*\*\/|\*\*|[*?{},]|[.+^$()|[\]\\]/gu
+
+/** Specifiers a file reads: imports, `export … from`, literal `import()` and `import.meta.glob` patterns. */
+function readSpecifiers(root: Node): string[] {
+  const found: string[] = []
+  const add = (value: unknown): void => {
+    if (isStringLiteral(value)) found.push(String(value.value))
+    else if (isType(value, 'ArrayExpression')) (value.elements as unknown[]).forEach(add)
+  }
+  walk(root, (node) => {
+    const withSource =
+      node.type === 'ImportDeclaration' || node.type === 'ExportAllDeclaration' || node.type === 'ExportNamedDeclaration'
+    if (withSource || node.type === 'ImportExpression') add(node.source)
+    if (node.type === 'CallExpression' && isImportMetaGlob(node.callee)) add((node.arguments as unknown[])[0])
+  })
+  return found.filter((specifier) => !specifier.startsWith(NEGATED_GLOB))
+}
+
+function isImportMetaGlob(callee: unknown): boolean {
+  return isType(callee, 'MemberExpression') && isType(callee.object, 'MetaProperty') && propertyName(callee) === GLOB_METHOD
+}
+
+/** A specifier or glob pattern resolved from the file that holds it; package names stay as they are. */
+function resolveSpecifier(file: string, specifier: string): string {
+  const path = specifier.replace(SPECIFIER_QUERY, '')
+  if (!RELATIVE_SPECIFIER.test(path)) return path
+  const parts = file.split('/').slice(0, -1)
+  for (const segment of path.split('/')) {
+    if (segment === '..') parts.pop()
+    else if (segment !== '.') parts.push(segment)
+  }
+  return parts.join('/')
+}
+
+/** A Vite glob pattern (`**`, `*`, `?`, `{a,b}`) as a regular expression; a plain path matches itself. */
+function globPattern(glob: string): RegExp {
+  let braces = 0
+  const source = glob.replace(GLOB_TOKEN, (token) => {
+    if (token === '**/') return '(?:.*/)?'
+    if (token === '**') return '.*'
+    if (token === '*') return '[^/]*'
+    if (token === '?') return '[^/]'
+    if (token === '{') {
+      braces += 1
+      return '(?:'
+    }
+    if (token === '}') {
+      braces -= 1
+      return ')'
+    }
+    if (token === ',') return braces > 0 ? '|' : ','
+    return `\\${token}`
+  })
+  return new RegExp(`^${source}$`, 'u')
+}
+
+/** True when a component or module imports, or globs, the exemption list. */
+function readsExemptions(path: string, source: string): boolean {
+  const root = COMPONENT_FILE.test(path)
+    ? (parse(source, { modern: true }) as unknown as Node)
+    : (parse(`<script lang="ts" module>${source}</script>`, { modern: true }) as unknown as Node)
+  const targets = [EXEMPTION_FILE, EXEMPTION_FILE.replace(MODULE_EXTENSION, '')]
+  return readSpecifiers(root).some((specifier) => {
+    const resolved = resolveSpecifier(path, specifier)
+    const patterns = [globPattern(resolved), globPattern(resolved.replace(MODULE_EXTENSION, ''))]
+    return patterns.some((pattern) => targets.some((target) => pattern.test(target)))
+  })
+}
 
 const scanned = <T>(files: Record<string, T>): Array<[string, T]> =>
   Object.entries(files).filter(([path]) => !EXEMPT_FILES.has(path))
@@ -1536,8 +1611,30 @@ describe('exemptions', () => {
   })
 
   it('is read by no source file', () => {
-    const readers = scanned({ ...components, ...modules }).filter(([, source]) => source.includes('text-exemptions'))
+    const readers = scanned({ ...components, ...modules }).filter(([path, source]) => readsExemptions(path, source))
     expect(readers.map(([path]) => path)).toEqual([])
+  })
+
+  it.each([
+    ['imports it', `<script>import { VALUE_CLASSES } from './i18n/text-exemptions'</script>`],
+    ['imports it with an extension and a query', `<script>import raw from './i18n/text-exemptions.js?raw'</script>`],
+    ['imports it from another folder', `<script>import { VALUE_CLASSES } from '../lib/i18n/text-exemptions.ts'</script>`],
+    ['imports it by an escaped name', `<script>import { VALUE_CLASSES } from './i18n/text-exemption\\u0073'</script>`],
+    ['loads it with import()', `<script>const m = import('./i18n/text-exemptions')</script>`],
+    ['re-exports it', `<script module>export { VALUE_CLASSES } from './i18n/text-exemptions'</script>`],
+    ['globs it', `<script>const m = import.meta.glob('./i18n/text-*.ts', { eager: true })</script>`],
+    ['globs it from a list', `<script>const m = import.meta.glob(['!./x.ts', '/src/**/*.{ts,js}'])</script>`],
+  ])('finds a file that %s', (_case, source) => {
+    expect(readsExemptions('/src/lib/Probe.svelte', source)).toBe(true)
+  })
+
+  it.each([
+    ['the dictionary', `<script>import { t } from './i18n/messages'</script>`],
+    ['a string that names the file', `<script>const note = 'see text-exemptions'</script>`],
+    ['a glob of other files', `<script>const m = import.meta.glob('./i18n/messages.*')</script>`],
+    ['a negated glob of it', `<script>const m = import.meta.glob(['./theme/*.ts', '!./i18n/text-exemptions.ts'])</script>`],
+  ])('does not take %s for a reader', (_case, source) => {
+    expect(readsExemptions('/src/lib/Probe.svelte', source)).toBe(false)
   })
 })
 
