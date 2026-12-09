@@ -31,3 +31,6 @@ updates:
     groups:
       npm:
         patterns: ["*"]
+        # Major updates arrive as separate pull requests, so one breaking upgrade
+        # does not hold back the minor and patch updates of the group.
+        update-types: ["minor", "patch"]
