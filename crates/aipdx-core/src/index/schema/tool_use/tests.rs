@@ -652,6 +652,18 @@ fn a_cut_before_a_value_leaves_its_line_out() {
 }
 
 #[test]
+fn a_left_out_container_that_fits_ends_the_cut_text() {
+    // The line of a container below the nesting limit ends 4 bytes before the
+    // limit; no line feed and marker line fit after it, so its marker ends the text.
+    let filler = "f".repeat(4077);
+    let input = json!({"a": filler, "b": nested_leaf(8), "c": LONG_VALUE});
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
+    assert!(truncated);
+    assert_eq!(text, format!("a: {filler}\ninner: {MARKER}"));
+    assert_eq!(text.len(), 4092);
+}
+
+#[test]
 fn the_text_limit_counts_every_line() {
     // Two fields that fill the limit exactly are kept whole, without a marker.
     let command = "c".repeat(4096 - "command: ".len() - "\ndescription: d".len());
