@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# Tests tools/lints/check-fs-gate.sh on small synthetic crates: every way around the
+# file gate must fail the check, and ordinary code, comments, strings and test code
+# must pass it. Each case is a source directory of its own, written to a temporary
+# directory and removed at the end.
+#
+# Usage: tools/lints/check-fs-gate-test.sh
+# Exit status: 0 when every case behaves as expected, 1 when one does not, 2 on a
+# usage error.
+set -euo pipefail
+
+readonly USAGE="usage: $0"
+readonly FAIL=1
+readonly PASS=0
+readonly USAGE_ERROR=2
+
+if (($# > 0)); then
+    echo "$USAGE" >&2
+    exit 2
+fi
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+readonly CHECK=$script_dir/check-fs-gate.sh
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+failures=0
+
+# Creates the source directory of a case and prints its path.
+new_case() {
+    local dir=$work/$1/src
+    mkdir -p "$dir"
+    printf '%s\n' "$dir"
+}
+
+# Writes standard input to a file of a case.
+put() {
+    mkdir -p "$(dirname -- "$1")"
+    cat >"$1"
+}
+
+# Runs the check on a case and compares its exit status with the expected one.
+expect() {
+    local name=$1 wanted=$2 status=0
+    shift 2
+    "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
+    if ((status != wanted)); then
+        echo "FAIL $name: exit $status, expected $wanted" >&2
+        sed 's/^/    /' "$work/$name.err" >&2
+        failures=$((failures + 1))
+    else
+        echo "ok   $name"
+    fi
+}
+
+# A case with a single `lib.rs` read from standard input.
+lib_case() {
+    local name=$1 wanted=$2 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs"
+    expect "$name" "$wanted" "$dir"
+}
+
+# Ways around the gate: each one must fail.
+lib_case open-a-file "$FAIL" <<'RS'
+use std::fs::File;
+pub fn f() { let _ = File::open("x"); }
+RS
+lib_case read-a-file "$FAIL" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+lib_case stat-through-the-fs-module "$FAIL" <<'RS'
+pub fn f() { let _ = std::fs::metadata("x"); }
+RS
+lib_case module-renamed-in-a-group "$FAIL" <<'RS'
+use std::fs::{self as f};
+pub fn g(a: &str, b: &str) { let _ = f::copy(a, b); }
+RS
+lib_case module-in-a-multi-line-group "$FAIL" <<'RS'
+use std::{
+    fs,
+    io,
+};
+RS
+lib_case standard-library-renamed "$FAIL" <<'RS'
+use std as s;
+pub fn f() { let _ = s::fs::read_to_string("x"); }
+RS
+lib_case raw-identifier "$FAIL" <<'RS'
+use std::r#fs::read;
+RS
+lib_case unix-extension-module "$FAIL" <<'RS'
+use std::os::unix::fs::FileExt;
+RS
+lib_case path-from-a-macro-variable "$FAIL" <<'RS'
+macro_rules! m { ($a:ident, $f:ident) => { std::$a::$f } }
+pub fn f() { let _ = m!(process, Command); }
+RS
+lib_case run-a-program "$FAIL" <<'RS'
+pub fn f() { let _ = std::process::Command::new("cat"); }
+RS
+lib_case program-module-renamed-in-a-group "$FAIL" <<'RS'
+use std::{process as pr};
+pub fn f() { let _ = <pr::Command>::new("cat"); }
+RS
+lib_case include-text-in-brackets "$FAIL" <<'RS'
+pub const X: &str = include_str!["/etc/hostname"];
+RS
+lib_case include-text-in-braces "$FAIL" <<'RS'
+pub const X: &str = include_str!{"../../../../etc/hostname"};
+RS
+lib_case include-bytes-from-a-parent "$FAIL" <<'RS'
+pub const X: &[u8] = include_bytes!("../secret");
+RS
+lib_case include-text-by-absolute-path "$FAIL" <<'RS'
+pub const X: &str = include_str!("/etc/hostname");
+RS
+lib_case include-code "$FAIL" <<'RS'
+include!("evil.inc");
+RS
+lib_case include-through-a-macro "$FAIL" <<'RS'
+macro_rules! inc { ($e:expr) => { include_str!($e) } }
+pub const X: &str = inc!("/etc/hostname");
+RS
+lib_case module-path-attribute "$FAIL" <<'RS'
+#[path = "/etc/evil.rs"]
+mod evil;
+RS
+lib_case module-path-in-cfg-attr "$FAIL" <<'RS'
+#[cfg_attr(all(), path = "evil.rs")]
+mod evil;
+RS
+lib_case system-call-crate "$FAIL" <<'RS'
+pub const FLAGS: i32 = libc::O_RDONLY;
+RS
+lib_case renamed-crate "$FAIL" <<'RS'
+extern crate std as s;
+RS
+lib_case list-a-directory-through-path "$FAIL" <<'RS'
+pub fn f(p: &std::path::Path) { let _ = p.read_dir(); }
+RS
+lib_case resolve-a-link-through-path "$FAIL" <<'RS'
+pub fn f(p: &std::path::Path) { let _ = p.canonicalize(); }
+RS
+lib_case open-a-database "$FAIL" <<'RS'
+pub fn f() { let _ = rusqlite::Connection::open("x.db"); }
+RS
+lib_case database-connection-renamed "$FAIL" <<'RS'
+use rusqlite::Connection as C;
+RS
+lib_case database-connection-alias "$FAIL" <<'RS'
+type C = rusqlite::Connection;
+RS
+lib_case attach-a-database "$FAIL" <<'RS'
+pub const SQL: &str = "attach database 'other.db' as other";
+RS
+lib_case code-after-a-quote-character "$FAIL" <<'RS'
+pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
+RS
+lib_case test-module-also-built-with-a-feature "$FAIL" <<'RS'
+#[cfg(any(test, feature = "extra"))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+
+dir=$(new_case tests-file-without-cfg-test)
+put "$dir/lib.rs" <<'RS'
+mod tests;
+RS
+put "$dir/tests.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect tests-file-without-cfg-test "$FAIL" "$dir"
+
+dir=$(new_case build-script)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/../build.rs" <<'RS'
+fn main() {}
+RS
+expect build-script "$FAIL" "$dir"
+
+dir=$(new_case linked-directory)
+mkdir -p "$work/elsewhere"
+put "$work/elsewhere/hidden.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+ln -s "$work/elsewhere" "$dir/linked"
+expect linked-directory "$FAIL" "$dir"
+
+dir=$(new_case database-entry-allows-only-the-database)
+put "$dir/db.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+put "$work/database-entry-allows-only-the-database/allow.txt" <<'TXT'
+db.rs database
+TXT
+expect database-entry-allows-only-the-database "$FAIL" "$dir" \
+    "$work/database-entry-allows-only-the-database/allow.txt"
+
+# Ordinary code: each one must pass.
+lib_case plain-code "$PASS" <<'RS'
+use std::io::Read;
+use std::path::Path;
+pub fn size(p: &Path) -> bool { p.metadata().is_ok() && p.exists() }
+pub fn read(mut r: impl Read) -> String { let mut s = String::new(); let _ = r.read_to_string(&mut s); s }
+pub fn process(line: &str) -> usize { let safefs = line.len(); safefs }
+pub struct SafeFs { pub fs_count: usize }
+pub const NOTE: &str = "an attachment";
+RS
+lib_case rule-words-in-comments-and-strings "$PASS" <<'RS'
+//! std::fs::read and include!("x") in a module comment.
+/// fs::read in a doc comment.
+pub fn f() -> (&'static str, &'static str, &'static str) {
+    // std::fs::File::open("x") in a line comment.
+    /* include_str!["/etc/hostname"] in a /* nested */ block comment */
+    let a = "std::fs::read(\"x\") and process::Command";
+    let b = r#"fs "quoted" #[path = "x"]"#;
+    let c = b"libc::open";
+    (a, b, std::str::from_utf8(c).unwrap_or_default())
+}
+pub fn g<'a>(x: &'a str) -> &'a str { let _ = ('\'', '"', '\u{1F600}'); x }
+RS
+lib_case include-a-file-next-to-the-source "$PASS" <<'RS'
+pub const SCHEMA: &str = include_str!("v1.sql");
+RS
+lib_case anonymous-database-import "$PASS" <<'RS'
+use rusqlite as _;
+pub fn f() { let _ = rusqlite::Connection::open_in_memory(); }
+RS
+lib_case inline-test-modules "$PASS" <<'RS'
+pub fn f() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads() { let _ = std::fs::read("x"); }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    fn helper() { if true { let _ = std::fs::read_dir("."); } }
+}
+RS
+
+dir=$(new_case tests-file-under-cfg-test)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+RS
+put "$dir/tests.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect tests-file-under-cfg-test "$PASS" "$dir"
+
+dir=$(new_case the-gate-itself)
+put "$dir/safefs/mod.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect the-gate-itself "$PASS" "$dir"
+
+dir=$(new_case database-entry)
+put "$dir/db.rs" <<'RS'
+pub fn f(p: &std::path::Path) { let _ = rusqlite::Connection::open(p); }
+RS
+put "$work/database-entry/allow.txt" <<'TXT'
+# The one file that opens the database.
+db.rs database
+TXT
+expect database-entry "$PASS" "$dir" "$work/database-entry/allow.txt"
+
+# Usage errors.
+dir=$(new_case usage)
+expect too-many-arguments "$USAGE_ERROR" "$dir" "$script_dir/fs-gate-allow.txt" extra
+expect missing-source-directory "$USAGE_ERROR" "$work/missing"
+expect missing-allow-list "$USAGE_ERROR" "$dir" "$work/missing.txt"
+put "$work/bad-kind.txt" <<'TXT'
+db.rs everything
+TXT
+expect unknown-allow-kind "$USAGE_ERROR" "$dir" "$work/bad-kind.txt"
+
+if ((failures > 0)); then
+    echo "$failures case(s) failed" >&2
+    exit 1
+fi
+echo "all cases behave as expected"
