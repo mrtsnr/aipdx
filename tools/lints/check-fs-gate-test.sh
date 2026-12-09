@@ -13,6 +13,9 @@ readonly USAGE="usage: $0"
 readonly FAIL=1
 readonly PASS=0
 readonly USAGE_ERROR=2
+# Seconds a case may take: every rule must take time in proportion to its input, and
+# the large cases below take far longer than this with a rule that does not.
+readonly TIME_LIMIT=10
 
 if (($# > 0)); then
     echo "$USAGE" >&2
@@ -45,7 +48,7 @@ put() {
 expect() {
     local name=$1 wanted=$2 status=0
     shift 2
-    "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
+    timeout "$TIME_LIMIT" "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
     if ((status != wanted)); then
         echo "FAIL $name: exit $status, expected $wanted" >&2
         sed 's/^/    /' "$work/$name.err" >&2
@@ -289,6 +292,14 @@ sql_case attach-a-database-from-a-negation "$FAIL" "ATTACH NOT 0 AS x"
 sql_case attach-a-database-across-lines "$FAIL" "ATTACH
     'a.db'
 AS x"
+# A numbered parameter ends at its last digit, so `AS` may follow it right away.
+sql_case attach-a-database-from-a-numbered-parameter-right-before-as "$FAIL" "ATTACH ?1AS x"
+sql_case attach-a-database-from-an-expression-that-ends-in-a-numbered-parameter "$FAIL" \
+    "ATTACH NOT ?123aS x"
+# The first of two strings that run time puts together.
+lib_case attach-a-database-split-across-two-strings "$FAIL" <<'RS'
+pub const SQL: [&str; 2] = ["ATTACH DATABASE ?1 ", "AS x"];
+RS
 
 # SQL in a file that a source file takes in, next to that source file.
 dir=$(new_case attach-a-database-in-an-included-file)
@@ -894,6 +905,16 @@ sql_case text-that-says-attach-before-punctuation "$PASS" "Attach: the log, then
 sql_case words-that-only-contain-attach "$PASS" "reattach the attachment as text; attached as a file"
 sql_case name-that-starts-with-attach "$PASS" "SELECT attach\$id AS id FROM t"
 sql_case vacuum-without-into "$PASS" "VACUUM main; -- moves the free pages into the end"
+# Many words "attach" and no "as": the check must still finish within the time limit.
+dir=$(new_case many-attach-words-in-one-string)
+perl -e 'print "pub const NOTE: &str = \"", "attach x " x 20000, "\";\n"' >"$dir/lib.rs"
+expect many-attach-words-in-one-string "$PASS" "$dir"
+dir=$(new_case many-attach-words-in-an-included-file)
+put "$dir/lib.rs" <<'RS'
+pub const NOTES: &str = include_str!("notes.txt");
+RS
+perl -e 'print "attach x " x 50000, "\n"' >"$dir/notes.txt"
+expect many-attach-words-in-an-included-file "$PASS" "$dir"
 lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
 pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
 RS

@@ -39,13 +39,15 @@
 #   `rusqlite` item (`as _` names nothing and stays allowed) and a type alias of
 #   `Connection`;
 # - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
-#   it, whatever expression stands between) or copies one into a file (`VACUUM
-#   [schema] INTO`, the schema bare or quoted in any of the four SQL ways), which
-#   opens a file from SQL; comments count as white space, `ATTACH` needs none before
-#   any character that cannot go on a name, and the escapes of the string are
-#   resolved first. Plain text that says "attach" and later "as" fails too. The
-#   rule also reads the file that `include_str!` or `include_bytes!` takes in, as it
-#   is, and a file it cannot read fails it;
+#   it, whatever expression stands between, also right after a number as in `?1AS`;
+#   or `ATTACH` followed by what can only begin its expression, such as `DATABASE`, a
+#   quote or a parameter, even with no `AS` in the same string) or copies one into a
+#   file (`VACUUM [schema] INTO`, the schema bare or quoted in any of the four SQL
+#   ways), which opens a file from SQL; comments count as white space, `ATTACH` needs
+#   none before any character that cannot go on a name, and the escapes of the
+#   string are resolved first. Plain text that says "attach" and later "as" fails
+#   too. The rule also reads the file that `include_str!` or `include_bytes!` takes
+#   in, as it is, and a file it cannot read fails it;
 # - a build script, a `build.rs` next to the manifest or a `build` key of the package,
 #   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
@@ -140,6 +142,7 @@ use strict;
 use warnings;
 use Cwd qw(abs_path);
 use File::Find;
+use List::Util qw(min);
 
 binmode(STDERR, ":encoding(UTF-8)");
 my ($dir, $allow_file) = @ARGV;
@@ -170,15 +173,20 @@ my $SQL_SPACE = qr{(?:\s|(?s:/\*.*?\*/)|--[^\n]*(?:\n|\z))};
 # A name in SQL: bare, where `$` is part of a name too, or quoted in one of the four
 # ways, a doubled quote standing for itself.
 my $SQL_NAME = qr{[\w\$]+|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|`(?:[^`]|``)*`};
-# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, with
-# `AS` anywhere after `ATTACH` whatever stands between, and `VACUUM [<schema>] INTO`.
-# `ATTACH` ends where a name cannot go on, so it needs no space before a quote, a
-# bracket, a parameter or an operator. Text that says "attach" and later "as" counts
-# too; text that says "attach" alone does not.
-my $ATTACH_SQL = qr{
-    \battach(?![\w\$]).*?\bas\b
-    |\bvacuum(?![\w\$])$SQL_SPACE*(?:(?:$SQL_NAME)$SQL_SPACE*)?(?<![\w\$])into\b
-}xis;
+# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>` and
+# `VACUUM [<schema>] INTO`. `ATTACH` ends where a name cannot go on, so it needs no
+# space before a quote, a bracket, a parameter or an operator. `AS` may follow a
+# number right away, as in `?1AS`, but not a letter or `_`, which would go on a name.
+my $ATTACH = qr/\battach(?![\w\$])/i;
+my $AS = qr/(?<![^\W\d])as\b/i;
+# `ATTACH` followed by what can only begin its expression: `DATABASE`, a quote, a
+# parenthesis, a parameter, an operator, or a name followed by `(`, `||` or `AS`.
+my $ATTACH_START = qr{
+    \battach(?:$SQL_SPACE+(?:database\b|[^\s\w]|x'|\w+$SQL_SPACE*(?:\(|\|\||as\b))|['"(?])
+}xi;
+my $VACUUM_INTO = qr{
+    \bvacuum(?![\w\$])$SQL_SPACE*(?:(?:$SQL_NAME)$SQL_SPACE*)?(?<![\w\$])into\b
+}xi;
 # A function of a dependency that writes or reads a file at a path: the binding export
 # of ts-rs and the backup, restore and extension loading of rusqlite. After `::` it
 # counts unless a path goes on (`crate::export::Item` is a module), so a function
@@ -514,8 +522,25 @@ sub check_file {
         $at->($offset, "including anything but a plain file name next to the source");
     }
     while ($code =~ /"S(\d+)"/g) {
-        $at->($-[0], "attaching a database opens a file") if string_text($strings[$1]) =~ $ATTACH_SQL;
+        $at->($-[0], "attaching a database opens a file") if defined file_sql_at(string_text($strings[$1]));
     }
+}
+
+# Where the first SQL that opens a database file starts in a text, or undef: `ATTACH`
+# with `AS` anywhere after it, whatever expression stands between, `ATTACH` with what
+# can only begin its expression, and `VACUUM [<schema>] INTO`. Only the first `ATTACH`
+# is followed to an `AS`: an `AS` after a later one is after the first one too, and
+# following each one would take time that grows with the square of the text.
+sub file_sql_at {
+    my ($text) = @_;
+    my @starts;
+    push @starts, $-[0] if $text =~ $ATTACH_START;
+    push @starts, $-[0] if $text =~ $VACUUM_INTO;
+    if ($text =~ /$ATTACH/g) {
+        my $first = $-[0];
+        push @starts, $first if $text =~ /\G.*?$AS/s;
+    }
+    return min(@starts);
 }
 
 # Checks the text that a source file takes in with `include_str!` or `include_bytes!`
@@ -530,8 +555,8 @@ sub check_included {
     }
     my $text = do { local $/; <$in> };
     close($in);
-    return if $text !~ $ATTACH_SQL;
-    my $start = $-[0];
+    my $start = file_sql_at($text);
+    return if !defined $start;
     my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
     report($file, $line, "attaching a database opens a file", (split /\n/, substr($text, $start))[0] // "");
 }
