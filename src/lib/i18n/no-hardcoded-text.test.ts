@@ -22,6 +22,7 @@ import { describe, expect, it } from 'vitest'
  *  a. The whole value of a CODE_ATTRIBUTES attribute (class lists, ids, links, relations).
  *  b. Code positions: module specifiers, property keys, TypeScript types, operands of `===`, `!==`,
  *     `==`, `!=`, `in` and `instanceof`, `case` labels, the key passed to `t()` or `plural()`,
+ *     the modifier name passed to `getModifierState()`,
  *     the message of `new …Error()`, the name an error class gives itself (`this.name = …`), and
  *     directives such as 'use strict'.
  *  c. Under rule 4, a string without whitespace whose first letter is lower case: identifiers,
@@ -97,8 +98,8 @@ const TEXT_PROPERTIES: ReadonlySet<string> = new Set([
   'title',
 ])
 
-/** Dictionary lookups; their first argument is a message key. */
-const DICTIONARY_LOOKUPS: ReadonlySet<string> = new Set(['t', 'plural'])
+/** Calls whose first argument is a name, never text: message keys and keyboard modifier names. */
+const NAME_ARGUMENT_CALLS: ReadonlySet<string> = new Set(['t', 'plural', 'getModifierState'])
 
 const COMPARISON_OPERATORS: ReadonlySet<string> = new Set(['===', '!==', '==', '!=', 'in', 'instanceof'])
 
@@ -276,7 +277,7 @@ function visitCall(node: Node, f: Finder): void {
   const callee = calleeName(node.callee)
   const [first, second, ...rest] = node.arguments as unknown[]
   f.code(node.callee)
-  if (DICTIONARY_LOOKUPS.has(callee)) codeUnlessLiteral(first, f)
+  if (NAME_ARGUMENT_CALLS.has(callee)) codeUnlessLiteral(first, f)
   else f.code(first)
   if (callee === SET_ATTRIBUTE && isTextAttributeName(first)) f.shown(second)
   else f.code(second)
@@ -431,6 +432,7 @@ describe('literal text detection in modules', () => {
     ['type unions and interfaces', `type Theme = 'Light' | 'Dark'\ninterface X { readonly kind: 'Some kind' }`],
     ['identifiers and keys', `const PAGES = ['days', 'projects'] as const\nconst map = { 'Route Days': 'route.days' }`],
     ['comparisons and case labels', `if (e.key === 'Escape') {}\nswitch (n.type) { case 'TemplateLiteral': break }`],
+    ['a keyboard modifier name', `const altGraph = e.getModifierState('AltGraph')`],
     [
       'error class names and messages',
       `class E extends Error { constructor() { super(); this.name = 'IpcError' } }\nthrow new TypeError('Not here')`,
