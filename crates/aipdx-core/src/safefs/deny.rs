@@ -164,7 +164,11 @@ const STORE_SCANS_KEPT: usize = 16;
 /// it double once more instead of being cleaned in place. In a table of 2^19 slots the
 /// set fills less than half, so it grows no further. A slot takes 56 bytes and a
 /// control byte on 64-bit Linux: about 15 MB after the first doubling and about 30 MB
-/// at most for this set, kept until the application stops.
+/// after the second for this set, kept until the application stops. While a table
+/// doubles, the old one stays beside the new one for a moment: about 45 MB at the
+/// second doubling. These figures follow from how the hash map of the standard
+/// library grows today, which it does not promise; the tests of the bounds fail when
+/// that changes.
 const LIMITS: Limits = Limits {
     credentials: MAX_CREDENTIAL_IDENTITIES,
     per_store: MAX_SCAN_ENTRIES * STORE_SCANS_KEPT,
