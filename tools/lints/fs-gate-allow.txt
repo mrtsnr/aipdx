@@ -1,0 +1,11 @@
+# Files of the core crate's source directory that may use what
+# tools/lints/check-fs-gate.sh forbids. One entry per line: a path relative to the
+# source directory (ending in `/` for a directory) and the kind of use it may make:
+# - gate: everything; only the file-opening gate itself;
+# - database: opening the database file with rusqlite, nothing else.
+# Add an entry only with a comment that gives its reason, as narrow as the code
+# allows: the one file of the database layer that opens the database, not its
+# directory.
+
+# The file-opening gate itself.
+safefs/ gate

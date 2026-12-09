@@ -729,6 +729,9 @@ fn refuses_files_not_named_like_transcripts() {
         tree.write(&path, CONTENT);
         tree.assert_refused(gate.open(&path), SafeFsError::NotAllowed);
     }
+    // The requested name counts even when it is a link to a transcript.
+    let link = tree.link("session.bin", &tree.in_project(SESSION));
+    tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
 }
 
 #[test]
@@ -789,6 +792,18 @@ fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
         assert!(opened.via_symlink());
         assert_eq!(read_all(opened.file()), CONTENT);
     }
+}
+
+#[test]
+fn links_from_denied_directories_to_the_home_or_the_transcripts_deny_nothing() {
+    let tree = Tree::new();
+    symlink(&tree.home, tree.home.join(".ssh").join("home")).expect("symbolic link");
+    symlink(&tree.project, tree.home.join(".ssh").join("project")).expect("symbolic link");
+    let aws = tree.home.join(".aws");
+    fs::create_dir_all(&aws).expect("directory");
+    symlink(tree.in_project(SESSION), aws.join("session")).expect("symbolic link");
+    let opened = tree.gate().open(&tree.in_project(SESSION));
+    assert_eq!(read_all(opened.expect("a transcript").file()), CONTENT);
 }
 
 #[test]

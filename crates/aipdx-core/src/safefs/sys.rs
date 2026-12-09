@@ -133,6 +133,17 @@ mod imp {
             use std::io;
 
             use super::without_proc;
+            use crate::safefs::sys::facts;
+
+            #[test]
+            fn records_the_birth_time_of_a_file() {
+                let file = tempfile::NamedTempFile::new().expect("temporary file");
+                let meta = file.as_file().metadata().expect("metadata");
+                let born = facts(&meta).expect("facts").id.born();
+                assert_eq!(born, meta.created().ok());
+                // ext4, XFS, btrfs and tmpfs keep one; tests run on one of them.
+                assert!(born.is_some());
+            }
 
             #[test]
             fn reports_a_missing_proc_as_unsupported() {

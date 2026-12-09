@@ -27,6 +27,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::identity::Identities;
 use super::scan;
+use super::source::SourceKind;
 use super::sys::{self, FileId};
 use super::walk::Hop;
 use super::{SafeFsError, normalize};
@@ -128,11 +129,6 @@ const SECRET_NAME_SUFFIXES: &[&str] = &[".key", ".pem", ".p12", ".pfx"];
 const SSH_KEY_PREFIX: &str = "id_";
 /// The application's own database, its journals and backups, inside its data directories.
 const INDEX_FILE_PREFIX: &str = "index.db";
-
-/// Lower-case sigma at the end of a word, and in any other place; case folding makes
-/// them one letter.
-const FINAL_SIGMA: char = '\u{3c2}';
-const MEDIAL_SIGMA: &str = "\u{3c3}";
 
 /// The credential file of Claude Code; its identity is recorded as well.
 const CREDENTIALS_FILE: &str = ".credentials.json";
@@ -250,8 +246,8 @@ impl DenyList {
     }
 
     /// Scans the denied directories, links followed, and records the credential files.
-    /// Links that lead to a configuration root or to a directory above one are
-    /// skipped: denying them would deny every transcript.
+    /// Links that lead to a configuration root, to a directory above one or into the
+    /// source directories of one are skipped: denying them would deny the sources.
     pub(super) fn observe_denied_files(&self) {
         let roots: Vec<PathBuf> = self
             .config_dirs
@@ -259,15 +255,19 @@ impl DenyList {
             .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
             .flatten()
             .collect();
+        let keep_out = |path: &Path| {
+            roots.iter().any(|root| {
+                let mut sources = SourceKind::ALL.iter().map(|kind| root.join(kind.dir()));
+                root.starts_with(path) || sources.any(|dir| path.starts_with(dir))
+            })
+        };
         let locations: Vec<&Path> = self
             .locations
             .iter()
             .map(PathBuf::as_path)
             .filter(|location| !SYSTEM_DIRS.iter().any(|dir| Path::new(dir) == *location))
             .collect();
-        let found = scan::scan(&locations, |dir| {
-            roots.iter().any(|root| root.starts_with(dir))
-        });
+        let found = scan::scan(&locations, keep_out);
         let mut paths: Vec<String> = found.targets.iter().filter_map(|path| fold(path)).collect();
         paths.sort_unstable();
         paths.dedup();
@@ -408,18 +408,19 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
 /// then composed again (NFC), with one kind of separator; `None` for any other path.
 /// ASCII text is the same in every normalization form, so it is only lower-cased.
 ///
-/// Case folding goes through upper case and back, so letters with several lower-case
-/// forms meet: the long s and `s`, `ß` and `ss`, the final and the medial sigma. This
-/// matches the full Unicode case folding that case-insensitive file systems use, but
-/// for a few letters it folds more: the dotless `ı` meets `i`, which only makes the
-/// list stricter.
+/// Case folding goes to lower case, upper case and lower case again, so letters with
+/// several lower-case forms meet: the long s and `s`, `ß`, `ẞ` and `ss`; a sigma
+/// takes the final or the medial form by its place in the word, whichever form it
+/// had. This comes close to the full Unicode case folding of case-insensitive file
+/// systems without its tables; the dotless `ı` folds further, to `i`, which only
+/// makes the list stricter.
 pub(super) fn fold(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let folded = if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
-        let upper = text.nfd().collect::<String>().to_uppercase();
-        let lower = upper.to_lowercase().replace(FINAL_SIGMA, MEDIAL_SIGMA);
+        let upper = text.nfd().collect::<String>().to_lowercase().to_uppercase();
+        let lower = upper.to_lowercase();
         lower.nfc().collect()
     };
     // Windows accepts `/` as well; other systems have one separator only.
@@ -730,6 +731,7 @@ mod tests {
             home.join(".\u{17f}sh").join("config"),
             home.join(".\u{17f}\u{17f}h").join("config"),
             home.join(".pa\u{df}word-store").join("mail.gpg"),
+            home.join(".pa\u{1e9e}word-store").join("mail.gpg"),
             home.join(".SSH").join("id_rsa"),
             fixture.root().join("State").join("run.json"),
             fixture.data().join("INDEX.DB"),

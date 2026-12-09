@@ -32,9 +32,9 @@ pub(super) struct Scanned {
     pub(super) ids: Vec<FileId>,
 }
 
-/// Scans the given locations. `keep_out` names directories that a link target must
-/// not be: covering or entering, say, the home directory or a configuration root
-/// would deny every transcript.
+/// Scans the given locations. `keep_out` names the real paths a link target must not
+/// have: covering or entering, say, the home directory, a configuration root or the
+/// transcripts would deny them.
 pub(super) fn scan(locations: &[&Path], keep_out: impl Fn(&Path) -> bool) -> Scanned {
     let mut found = Scanned::default();
     for location in locations {
@@ -74,7 +74,7 @@ fn scan_location(location: &Path, keep_out: &impl Fn(&Path) -> bool, found: &mut
 
 /// The real path and metadata of a scanned path, links followed; the real path of a
 /// link target is recorded on the way. `None` for a broken link, a path that is gone
-/// and a link to a directory that must be kept out.
+/// and a link to a place that must be kept out.
 fn follow(
     path: &Path,
     keep_out: &impl Fn(&Path) -> bool,
@@ -86,7 +86,7 @@ fn follow(
     }
     let real = fs::canonicalize(path).ok()?;
     let meta = fs::metadata(&real).ok()?;
-    if meta.is_dir() && keep_out(&real) {
+    if keep_out(&real) {
         return None;
     }
     found.targets.push(real.clone());
@@ -170,12 +170,15 @@ mod tests {
     }
 
     #[test]
-    fn neither_covers_nor_enters_directories_kept_out() {
+    fn neither_covers_nor_enters_places_kept_out() {
         let fixture = Fixture::new();
         let home = fixture.base.join("home");
+        let projects = home.join(".claude").join("projects");
         let transcript = fixture.file("home/.claude/projects/p/a.jsonl");
         fixture.link(&home, "home/.ssh/up");
-        let found = scan(&[&home.join(".ssh")], |dir| home.starts_with(dir));
+        fixture.link(&transcript, "home/.ssh/session");
+        let keep_out = |path: &Path| home.starts_with(path) || path.starts_with(&projects);
+        let found = scan(&[&home.join(".ssh")], keep_out);
         assert!(found.targets.is_empty());
         assert!(!found.ids.contains(&id_of(&transcript)));
     }
