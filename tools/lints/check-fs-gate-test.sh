@@ -193,6 +193,19 @@ lib_case unsafe-code-allowed-through-a-macro "$FAIL" <<'RS'
 macro_rules! lint { ($level:meta) => { #[$level] pub fn f() {} } }
 lint!(allow(unsafe_code));
 RS
+# A macro can turn a ban it takes as an argument into an allowance.
+lib_case unsafe-code-allowed-through-a-macro-from-a-ban "$FAIL" <<'RS'
+macro_rules! lint { (deny($l:ident)) => { #[allow($l)] pub fn f() {} } }
+lint!(deny(unsafe_code));
+RS
+lib_case unsafe-code-allowed-through-a-macro-from-a-ban-attribute "$FAIL" <<'RS'
+macro_rules! lint { (#[forbid($l:ident)]) => { #[allow($l)] pub fn f() {} } }
+lint!(#[forbid(unsafe_code)]);
+RS
+lib_case unsafe-code-under-an-attribute-of-another-crate-named-deny "$FAIL" <<'RS'
+#[lint_tools::deny(unsafe_code)]
+pub fn f() {}
+RS
 # Functions of dependencies that write or read a file at a path.
 lib_case export-type-bindings "$FAIL" <<'RS'
 pub fn f(cfg: &ts_rs::Config) { let _ = crate::Info::export_all(cfg); }
@@ -851,6 +864,12 @@ pub fn external(asm: u8, linked: bool) -> &'static str {
     let _ = (asm, linked);
     "extern \"C\" { } and allow(unsafe_code) in a string"
 }
+RS
+lib_case unsafe-code-banned-after-a-macro-call "$PASS" <<'RS'
+macro_rules! two { () => { 2 } }
+pub const N: [u8; 2] = [two!(), 1];
+#[deny(unsafe_code)]
+pub fn f() {}
 RS
 lib_case module-and-attribute-named-like-a-file-function "$PASS" <<'RS'
 pub mod export;

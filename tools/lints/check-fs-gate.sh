@@ -24,8 +24,11 @@
 #   `#[link_name]` act on an `extern` block only), `asm!`, `global_asm!` and
 #   `naked_asm!`, the symbol attributes `no_mangle`, `export_name` and
 #   `link_section`, which can replace a system function the gate calls, and the lint
-#   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)`, so that no
-#   `allow`, `expect` or `warn` lifts the ban on unsafe code of the crate root;
+#   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)` of an
+#   attribute (also inside `cfg_attr`), so that no `allow`, `expect` or `warn` lifts
+#   the ban on unsafe code of the crate root; an attribute inside a macro call or
+#   definition, and every macro argument, counts as anywhere: a macro can turn
+#   `deny(unsafe_code)` into `allow(unsafe_code)`;
 # - the functions of dependencies that write or read a file at a path, named after
 #   `::`, also as a value, or called as a method, also with type arguments, and also
 #   as a raw identifier (`r#export`): `export`, `export_all`, `export_all_into` and
@@ -158,6 +161,9 @@ my %KINDS = (
 my $PLAIN_NAME = qr/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/;
 # A bracketed attribute body, brackets nested; it holds one capture group.
 my $BRACKETS = qr/(\[(?:[^\[\]]++|(?-1))*\])/;
+# A bracketed group of tokens of any of the three kinds, brackets nested; it holds one
+# capture group.
+my $TOKEN_TREE = qr/([(\[{](?:[^(){}\[\]]++|(?-1))*[)\]}])/;
 # Attributes, written without white space, that may stand next to a test attribute:
 # none of them can turn code on.
 my $NEUTRAL_ATTRIBUTE = qr/\A(?:(?:allow|expect|warn|deny|forbid)\(|doc[=(])/;
@@ -497,9 +503,7 @@ sub check_file {
         }
     }
     if ($kind ne "gate") {
-        # The lint name outside `forbid(...)` and `deny(...)`, in an attribute or as a
-        # macro argument that a macro may put into one.
-        (my $lints = $code) =~ s/\b(?:forbid|deny)\s*(\((?:[^()]++|(?-1))*\))/blank($&)/ge;
+        my $lints = without_lint_bans($code);
         while ($lints =~ /\bunsafe_code\b/gi) {
             $at->($-[0], "lifting the ban on unsafe code lets code call the system directly");
         }
@@ -543,6 +547,41 @@ sub file_sql_at {
         push @starts, $first if $text =~ /\G.*?$AS/s;
     }
     return min(@starts);
+}
+
+# The code with `forbid(...)` and `deny(...)` blanked where they ban lints: inside an
+# attribute, also inside `cfg_attr`, and not as a path segment (`tool::deny`), which
+# names some other attribute. An attribute inside a macro call or definition keeps its
+# text, and so does every macro argument: the macro may take a lint name out of it and
+# put it into any other attribute.
+sub without_lint_bans {
+    my ($code) = @_;
+    my $lints = $code;
+    my @macros = macro_spans($code);
+    while ($code =~ /\#\s*!?\s*$BRACKETS/g) {
+        my ($start, $attribute) = ($-[0], $&);
+        next if grep { $start >= $_->[0] && $start < $_->[1] } @macros;
+        $attribute =~ s/(?<=[^\w:\s])\s*\K(?:forbid|deny)\s*(\((?:[^()]++|(?-1))*\))/blank($&)/ge;
+        substr($lints, $start, length $attribute) = $attribute;
+    }
+    return $lints;
+}
+
+# The spans of the macro calls and definitions in the code, from the name of the
+# macro to the bracket that closes its tokens; one whose tokens do not close runs to
+# the end of the code. A macro inside another one is part of the outer span.
+sub macro_spans {
+    my ($code) = @_;
+    my @spans;
+    while ($code =~ /(?:\bmacro_rules\s*!\s*(?:r\#)?\w+|\b\w+\s*!)\s*(?=[(\[{])/g) {
+        my $start = $-[0];
+        if ($code !~ /\G$TOKEN_TREE/gc) {
+            push @spans, [$start, length $code];
+            last;
+        }
+        push @spans, [$start, pos($code)];
+    }
+    return @spans;
 }
 
 # Checks the text that a source file takes in with `include_str!` or `include_bytes!`
