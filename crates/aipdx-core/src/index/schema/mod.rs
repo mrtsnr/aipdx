@@ -51,6 +51,36 @@ pub const TABLES: [&str; 9] = [
     "content_blocks",
 ];
 
+/// Writes the condition of the live rows of `files`, so that the constants below
+/// can be put together at compile time.
+macro_rules! live_file_condition {
+    () => {
+        "status <> 'superseded'"
+    };
+}
+
+/// Condition that keeps the live row of each path in `files`: every row except the
+/// superseded generations, `gone` rows included. It is the condition of the partial
+/// unique index `files_live`, and SQLite matches a partial index only with a query
+/// that repeats its condition word for word; a lookup by path without it (or with
+/// `status = 'ok'`) may return superseded generations and cannot rely on the
+/// uniqueness. Queries take the condition from here or use [`LIVE_FILE_BY_PATH`].
+pub const LIVE_FILE_CONDITION: &str = live_file_condition!();
+
+/// `WHERE` clause that finds the live row of a path: `?1` is the source id, `?2`
+/// the path relative to the source root.
+pub const LIVE_FILE_BY_PATH: &str = concat!(
+    "source_id = ?1 AND rel_path = ?2 AND ",
+    live_file_condition!()
+);
+
+/// Conflict target of an upsert into `files`:
+/// `INSERT INTO files (…) VALUES (…) ON CONFLICT <target> DO UPDATE SET …`. SQLite
+/// refuses the statement when the target leaves out the condition, because no
+/// unique constraint covers `(source_id, rel_path)` alone.
+pub const LIVE_FILE_CONFLICT_TARGET: &str =
+    concat!("(source_id, rel_path) WHERE ", live_file_condition!());
+
 /// Value of `PRAGMA auto_vacuum` set before the first table is created: free pages
 /// are kept until an explicit `incremental_vacuum` returns them to the file system.
 pub const AUTO_VACUUM_INCREMENTAL: i64 = 2;

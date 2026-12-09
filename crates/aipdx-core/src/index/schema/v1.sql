@@ -45,7 +45,8 @@ CREATE TABLE files (
   last_indexed_at INTEGER
 );
 -- One row per path that is not superseded; a file that comes back after being gone
--- revives its old row instead of opening a new one.
+-- revives its old row instead of opening a new one. Lookups and upserts repeat the
+-- condition word for word (the schema module holds it).
 CREATE UNIQUE INDEX files_live ON files(source_id, rel_path) WHERE status <> 'superseded';
 CREATE INDEX files_not_ok ON files(status) WHERE status <> 'ok';
 -- Every generation of a path, and the rows of a source when the source is deleted.

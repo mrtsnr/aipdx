@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, ErrorCode, params};
 
 use super::{
-    AUTO_VACUUM_INCREMENTAL, MIGRATIONS, MIN_SQLITE_VERSION, SCHEMA_VERSION, SqliteVersion, TABLES,
+    AUTO_VACUUM_INCREMENTAL, LIVE_FILE_BY_PATH, LIVE_FILE_CONDITION, LIVE_FILE_CONFLICT_TARGET,
+    MIGRATIONS, MIN_SQLITE_VERSION, SCHEMA_VERSION, SqliteVersion, TABLES,
 };
 use crate::index::migrate::migrate;
 use crate::issue::{IssueCategory, IssueCode};
@@ -612,6 +613,78 @@ fn deletes_find_the_child_rows_through_an_index() {
         let expected = !UNINDEXED_FOREIGN_KEYS.contains(&(table, column));
         assert_eq!(searched, expected, "{table}.{column}: {plan:?}");
     }
+}
+
+#[test]
+fn the_live_file_condition_is_the_one_of_the_unique_index() {
+    let conn = migrated();
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'files_live'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("index");
+    assert!(
+        sql.ends_with(&format!(" WHERE {LIVE_FILE_CONDITION}")),
+        "{sql}"
+    );
+    assert_eq!(LIVE_FILE_CONDITION, "status <> 'superseded'");
+}
+
+#[test]
+fn a_lookup_by_path_finds_the_live_row_through_the_unique_index() {
+    let conn = migrated();
+    let source = insert_source(&conn);
+    for status in ["superseded", "superseded", "gone"] {
+        insert_file(&conn, source, "a.jsonl", "main", status).expect("generation");
+    }
+    let lookup = format!("SELECT id, status FROM files WHERE {LIVE_FILE_BY_PATH}");
+    assert_eq!(
+        query_plan(&conn, &lookup),
+        ["SEARCH files USING INDEX files_live (source_id=? AND rel_path=?)"]
+    );
+    let live: (i64, String) = conn
+        .query_row(&lookup, params![source, "a.jsonl"], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("one live row");
+    assert_eq!(live, (3, "gone".to_owned()));
+}
+
+#[test]
+fn an_upsert_names_the_live_file_condition_in_its_target() {
+    let conn = migrated();
+    let source = insert_source(&conn);
+    insert_file(&conn, source, "a.jsonl", "main", "superseded").expect("old generation");
+    insert_file(&conn, source, "a.jsonl", "main", "gone").expect("live row");
+    let upsert = format!(
+        "INSERT INTO files (source_id, rel_path, kind) VALUES (?1, ?2, 'main') \
+         ON CONFLICT {LIVE_FILE_CONFLICT_TARGET} DO UPDATE SET status = 'pending'"
+    );
+    for path in ["a.jsonl", "b.jsonl"] {
+        conn.execute(&upsert, params![source, path])
+            .expect("upsert");
+    }
+    let mut stmt = conn
+        .prepare("SELECT id, rel_path, status FROM files ORDER BY id")
+        .expect("prepare");
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let expected = [
+        (1, "a.jsonl", "superseded"),
+        (2, "a.jsonl", "pending"),
+        (3, "b.jsonl", "pending"),
+    ]
+    .map(|(id, path, status)| (id, path.to_owned(), status.to_owned()));
+    assert_eq!(rows, expected);
+    // Without the condition the statement does not even prepare.
+    let bare = "INSERT INTO files (source_id, rel_path, kind) VALUES (1, 'c', 'main') \
+                ON CONFLICT (source_id, rel_path) DO NOTHING";
+    assert!(conn.prepare(bare).is_err());
 }
 
 #[test]
