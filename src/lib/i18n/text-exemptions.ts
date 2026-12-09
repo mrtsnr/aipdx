@@ -129,11 +129,24 @@ export const VALUE_CLASSES: readonly ValueClass[] = [
   },
 ]
 
-/** Attributes whose value is a name, a token list, an address or a style, never shown text. */
+/** Attributes whose value is a name, a token list, a style or SVG geometry, never shown text. */
 export const CODE_ATTRIBUTES: NameList = {
   id: 'code-attributes',
-  reason: 'The value is read by the engine or by code, never shown or read out.',
-  names: ['aria-controls', 'aria-describedby', 'aria-labelledby', 'class', 'data-testid', 'id', 'rel', 'style'],
+  reason:
+    'The value is read by the engine or by code, never shown or read out. `d` and `transform` hold ' +
+    'SVG path commands and transform functions, which inline icons need.',
+  names: [
+    'aria-controls',
+    'aria-describedby',
+    'aria-labelledby',
+    'class',
+    'd',
+    'data-testid',
+    'id',
+    'rel',
+    'style',
+    'transform',
+  ],
 }
 
 /** Input types whose `value` is not shown as text; `value` elsewhere than input or textarea is never shown. */
@@ -154,9 +167,10 @@ export const NAME_ARGUMENT_CALLS: NameList = {
 export const ERROR_CONSTRUCTORS: NameList = {
   id: 'error-constructors',
   reason:
-    'The message of a built-in error is for developers. Showing the text of any error (its ' +
-    '`.message`, or a caught error turned into text) is flagged wherever the error was thrown.',
-  names: ['Error', 'RangeError', 'TypeError'],
+    'The message of a built-in error, and the name a `DOMException` takes, are for developers. ' +
+    'Showing the text of any error (its `.message`, or a caught error turned into text) is ' +
+    'flagged wherever the error was thrown.',
+  names: ['DOMException', 'Error', 'RangeError', 'TypeError'],
 }
 
 /** Namespace whose constructors take a locale and options, never text. */

@@ -1808,10 +1808,12 @@ const EXEMPTION_USES: readonly Probe[] = [
   ['code-attributes:aria-describedby', '<input aria-describedby="hint error" />'],
   ['code-attributes:aria-labelledby', '<section aria-labelledby="title intro"></section>'],
   ['code-attributes:class', `<div class="pane main"></div><p class={ok ? 'is open' : 'Closed'}></p>`],
+  ['code-attributes:d', '<svg viewBox="0 0 24 24"><path d="M3 12h18M3 6h18"></path></svg>'],
   ['code-attributes:data-testid', '<div data-testid="Session row"></div>'],
   ['code-attributes:id', '<div id="Main"></div>'],
   ['code-attributes:rel', '<a rel="noopener noreferrer" href="#/x"></a>'],
   ['code-attributes:style', '<p style="color: red"></p>'],
+  ['code-attributes:transform', '<svg><g transform="translate(4 4) rotate(45)"></g></svg>'],
   ['value-hidden-input-types:checkbox', '<input type="checkbox" value="Yes" />'],
   ['value-hidden-input-types:radio', '<input type="radio" value="System" />'],
   ['name-argument-calls:closest', `el.closest('table tr')`, 'm'],
@@ -1821,6 +1823,7 @@ const EXEMPTION_USES: readonly Probe[] = [
   ['name-argument-calls:querySelector', `document.querySelector('pre code')`, 'm'],
   ['name-argument-calls:querySelectorAll', `document.querySelectorAll('pre code')`, 'm'],
   ['name-argument-calls:startsWith', 'if (s.startsWith(`${name} not allowed. `)) {}', 'm'],
+  ['error-constructors:DOMException', `throw new DOMException('The operation timed out', 'TimeoutError')`, 'm'],
   ['error-constructors:Error', `throw new Error('Not here')`, 'm'],
   ['error-constructors:RangeError', `throw new RangeError('Too far')`, 'm'],
   ['error-constructors:TypeError', `throw new TypeError('Not here')`, 'm'],
@@ -2053,13 +2056,14 @@ describe('exemptions', () => {
       valueClasses: ['code-token', 'compound-identifier', 'key-name', 'key-chord', 'media-query', 'css-selector'],
       lists: {
         'code-attributes': [
-          'aria-controls', 'aria-describedby', 'aria-labelledby', 'class', 'data-testid', 'id', 'rel', 'style',
+          'aria-controls', 'aria-describedby', 'aria-labelledby', 'class', 'd', 'data-testid', 'id', 'rel', 'style',
+          'transform',
         ],
         'value-hidden-input-types': ['checkbox', 'radio'],
         'name-argument-calls': [
           'closest', 'endsWith', 'includes', 'matches', 'querySelector', 'querySelectorAll', 'startsWith',
         ],
-        'error-constructors': ['Error', 'RangeError', 'TypeError'],
+        'error-constructors': ['DOMException', 'Error', 'RangeError', 'TypeError'],
         'locale-namespace': ['Intl'],
       },
       files: [
