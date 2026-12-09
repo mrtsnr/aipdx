@@ -5,10 +5,14 @@
 #   too, PackageOverrides among them, which drops whole packages from the scan
 #   and needs no expiry date; a file that sets any of them fails the check, even
 #   with an empty value, so nothing narrows the scan past the rules below.
-# - Every entry has a `reason` and an `effectiveUntil` date, so each exception
-#   expires (`ignoreUntil`, its deprecated name, does not count). The date is a
-#   plain TOML date after today, in UTC, and at most MAX_DAYS_AHEAD days later:
-#   an expired exception fails the check, and no exception is set far ahead.
+# - Every entry sets an `id`, a `reason` and an `effectiveUntil` date and no other
+#   key (ENTRY_KEYS), so each exception expires. `ignoreUntil`, the deprecated
+#   name of the date, does not count and fails the check. The scanner matches
+#   entry keys regardless of case, so a second `EffectiveUntil` or `ID` in an
+#   entry could replace the value this check reads; any such key fails it too.
+# - The date is a plain TOML date after today, in UTC, and at most MAX_DAYS_AHEAD
+#   days later: an expired exception fails the check, and no exception is set
+#   far ahead.
 # - Every advisory is either ignored in deny.toml as well, under the same ID (the
 #   reasons may differ), or listed in LOCK_ONLY below with its crate.
 # - No crate in LOCK_ONLY is built: `cargo tree -i` prints nothing for it on any
@@ -26,6 +30,8 @@ set -euo pipefail
 readonly USAGE="usage: $0"
 # The one key of osv-scanner.toml that the check reads and allows.
 readonly ALLOWED_KEY=IgnoredVulns
+# The keys an IgnoredVulns entry may set, spelled exactly so.
+readonly -a ENTRY_KEYS=(id effectiveUntil reason)
 # How many days after today an exception may expire at the latest.
 readonly MAX_DAYS_AHEAD=180
 # A plain TOML date as the TOML reader below prints it; it prints a date with a
@@ -89,6 +95,10 @@ deny=$(python3 -I -c "$TOML_TO_JSON" "$ROOT/deny.toml")
 deny_ids=$(jq -r '.advisories.ignore // [] | .[] | .id? // .' <<< "$deny")
 other_keys=$(jq -r --arg allowed "$ALLOWED_KEY" \
     'keys_unsorted[] | select(. != $allowed)' <<< "$osv")
+# Keys of IgnoredVulns entries outside ENTRY_KEYS, printed as JSON strings so
+# that an empty key still prints a line.
+entry_keys=$(jq -r '.IgnoredVulns // [] | .[] | keys_unsorted[]
+    | select(IN($ARGS.positional[]) | not) | tojson' --args "${ENTRY_KEYS[@]}" <<< "$osv")
 # One line per entry; the unit separator keeps empty fields, which a tab would merge.
 entries=$(jq -r '.IgnoredVulns // [] | .[]
     | [.id // "(entry without id)", .effectiveUntil // "", .reason // ""] | join("\u001f")' <<< "$osv")
@@ -96,6 +106,10 @@ entries=$(jq -r '.IgnoredVulns // [] | .[]
 while IFS= read -r key; do
     fail "osv-scanner.toml sets $key; only $ALLOWED_KEY may be set, so this check sees it all"
 done < <([[ -z $other_keys ]] || printf '%s\n' "$other_keys")
+
+while IFS= read -r key; do
+    fail "an IgnoredVulns entry sets the key $key; an entry may set only ${ENTRY_KEYS[*]}"
+done < <([[ -z $entry_keys ]] || printf '%s\n' "$entry_keys")
 
 while IFS=$'\x1f' read -r id until reason; do
     check_until "$id" "$until"

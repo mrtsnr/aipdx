@@ -57,25 +57,41 @@ report() {
     failures=$((failures + 1))
 }
 
-# Runs the check of a case and compares its exit status with the expected one. A
-# case expected to fail must print exactly one error, and that error must contain
-# the expected text, so each case shows the rule it was written for.
+# Runs the check of a case and compares its exit status with the expected one.
+# The expected text has one line per error the case must print: the check must
+# print exactly that many errors, and each line must appear in them, so each case
+# shows the rules it was written for. An empty text expects no error.
 expect() {
-    local name=$1 wanted=$2 text=$3 today=$4 status=0 errors
+    local name=$1 wanted=$2 text=$3 today=$4 status=0 errors wanted_errors=0 missing=''
     shift 4
     ADVISORY_CHECK_TODAY=$today PATH="$work/bin:$PATH" \
         "$work/$name/tools/ci/check-advisory-exceptions.sh" "$@" >/dev/null 2>"$work/$name.err" ||
         status=$?
     errors=$(grep -c '^error: ' "$work/$name.err" || true)
+    if [[ -n $text ]]; then
+        wanted_errors=$(wc -l <<< "$text")
+        missing=$(missing_text "$name" "$text")
+    fi
     if ((status != wanted)); then
         report "$name" "exit $status, expected $wanted"
-    elif ((wanted == FAIL)) && ((errors != 1)); then
-        report "$name" "$errors errors, expected 1"
-    elif ((wanted == FAIL)) && ! grep -qF -- "$text" "$work/$name.err"; then
-        report "$name" "the error does not contain '$text'"
+    elif ((errors != wanted_errors)); then
+        report "$name" "$errors errors, expected $wanted_errors"
+    elif [[ -n $missing ]]; then
+        report "$name" "the errors do not contain '$missing'"
     else
         echo "ok   $name"
     fi
+}
+
+# Prints the first line of an expected text that the errors of a case lack.
+missing_text() {
+    local name=$1 text=$2 line
+    while IFS= read -r line; do
+        if ! grep -qF -- "$line" "$work/$name.err"; then
+            printf '%s\n' "$line"
+            return
+        fi
+    done <<< "$text"
 }
 
 # A case whose osv-scanner.toml is read from standard input, run on TODAY.
@@ -90,7 +106,8 @@ put_osv() {
     cat >"$1/osv-scanner.toml"
 }
 
-# Valid pairs: each one must pass.
+# Valid pairs, whose entries set only id, effectiveUntil and reason: each one
+# must pass.
 osv_case accepted-in-both-files "$PASS" <<TOML
 [[IgnoredVulns]]
 id = "$ADVISORY"
@@ -132,6 +149,61 @@ id = "$ADVISORY"
 effectiveUntil = $TOMORROW
 reason = "test"
 TOML
+osv_case second-list-key-in-lower-case "$FAIL" "sets ignoredVulns" <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+
+[[ignoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = 2099-12-31
+reason = "test"
+TOML
+
+# Entry keys other than id, effectiveUntil and reason: each one must fail. The
+# scanner matches entry keys regardless of case, so a second key that differs
+# only in case could replace the value the check reads.
+osv_case second-date-key-in-upper-case "$FAIL" 'sets the key "EffectiveUntil"' <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+EffectiveUntil = 2099-12-31
+reason = "test"
+TOML
+osv_case second-date-key-in-lower-case "$FAIL" 'sets the key "effectiveuntil"' <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+effectiveuntil = 0001-01-01
+reason = "test"
+TOML
+osv_case second-id-key "$FAIL" 'sets the key "ID"' <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+ID = "$OTHER_ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+TOML
+osv_case deprecated-date-name-beside-a-valid-date "$FAIL" 'sets the key "ignoreUntil"' <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+ignoreUntil = $TOMORROW
+reason = "test"
+TOML
+osv_case unknown-key-in-a-second-entry "$FAIL" 'sets the key "note"' <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+note = "test"
+TOML
 
 # Expiry dates out of bounds or not dates: each one must fail.
 osv_case expires-today "$FAIL" "$ADVISORY expired" <<TOML
@@ -157,7 +229,8 @@ osv_case no-date "$FAIL" "$ADVISORY has no effectiveUntil" <<TOML
 id = "$ADVISORY"
 reason = "test"
 TOML
-osv_case deprecated-date-name-only "$FAIL" "$ADVISORY has no effectiveUntil" <<TOML
+osv_case deprecated-date-name-only "$FAIL" \
+    "$ADVISORY has no effectiveUntil"$'\n''sets the key "ignoreUntil"' <<TOML
 [[IgnoredVulns]]
 id = "$ADVISORY"
 ignoreUntil = $TOMORROW
@@ -209,7 +282,7 @@ expect too-many-arguments "$USAGE_ERROR" "" "$TODAY" extra
 put_osv "$(new_case today-not-a-date)" <<'TOML'
 # Nothing accepted.
 TOML
-expect today-not-a-date "$USAGE_ERROR" "" 2026-13-01
+expect today-not-a-date "$USAGE_ERROR" "ADVISORY_CHECK_TODAY is not a date" 2026-13-01
 
 if ((failures > 0)); then
     echo "$failures case(s) failed" >&2
