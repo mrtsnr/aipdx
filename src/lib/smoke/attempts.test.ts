@@ -7,7 +7,6 @@ import {
   sameHost,
   TIMED_OUT,
   untilEvent,
-  WORKER_TARGETS,
   type ViolationSource,
 } from './attempts'
 
@@ -36,36 +35,27 @@ describe('targets', () => {
     expect(loopbackTarget('fetch')).toBe('http://127.0.0.1:39999/smoke/fetch')
     expect(loopbackTarget('websocket')).toBe('ws://127.0.0.1:39999/smoke/websocket')
   })
-
-  it('use the planned addresses in the worker and loopback for the rest', () => {
-    expect(WORKER_TARGETS.fetch).toBe('https://example.com/')
-    expect(WORKER_TARGETS.websocket).toBe('wss://example.com/')
-    expect(WORKER_TARGETS.import).toBe('https://example.com/x.js')
-    for (const url of [WORKER_TARGETS.xhr, WORKER_TARGETS.eventsource]) {
-      expect(new URL(url).hostname).toBe('127.0.0.1')
-    }
-  })
 })
 
 describe('sameHost', () => {
   it('compares hosts with their ports', () => {
     expect(sameHost('http://127.0.0.1:39999/a', 'ws://127.0.0.1:39999/b')).toBe(true)
     expect(sameHost('http://127.0.0.1:39998/a', 'http://127.0.0.1:39999/a')).toBe(false)
-    expect(sameHost('https://example.com', 'https://example.com/x.js')).toBe(true)
+    expect(sameHost('http://127.0.0.1:39999', 'http://127.0.0.1:39999/x.js')).toBe(true)
   })
 
   it('is false for values that are not addresses', () => {
-    expect(sameHost('inline', 'https://example.com/')).toBe(false)
-    expect(sameHost('eval', 'https://example.com/')).toBe(false)
+    expect(sameHost('inline', 'http://127.0.0.1:39999/')).toBe(false)
+    expect(sameHost('eval', 'http://127.0.0.1:39999/')).toBe(false)
   })
 })
 
 describe('runAttempt', () => {
   it('counts the violations for the target host only', async () => {
     const source = fakeSource()
-    const outcome = await runAttempt(source, 'https://example.com/', async () => {
-      source.fire('https://other.example/', 'img-src')
-      source.fire('https://example.com/', 'connect-src')
+    const outcome = await runAttempt(source, 'http://127.0.0.1:39999/a', async () => {
+      source.fire('http://127.0.0.1:39998/a', 'img-src')
+      source.fire('http://127.0.0.1:39999/a', 'connect-src')
       return [true, 'TypeError']
     })
     expect(outcome).toEqual({ failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' })
@@ -74,15 +64,15 @@ describe('runAttempt', () => {
 
   it('waits for a violation reported after the failure', async () => {
     const source = fakeSource()
-    const outcome = await runAttempt(source, 'https://example.com/', async () => {
-      setTimeout(() => source.fire('https://example.com/', 'connect-src'), 10)
+    const outcome = await runAttempt(source, 'http://127.0.0.1:39999/a', async () => {
+      setTimeout(() => source.fire('http://127.0.0.1:39999/a', 'connect-src'), 10)
       return [true, 'error']
     })
     expect(outcome.violations).toBe(1)
   })
 
   it('reports a failure without a violation as such', async () => {
-    const outcome = await runAttempt(fakeSource(), 'https://example.com/', async () => [true, 'TypeError'])
+    const outcome = await runAttempt(fakeSource(), 'http://127.0.0.1:39999/a', async () => [true, 'TypeError'])
     expect(outcome).toEqual({ failed: true, ending: 'TypeError', violations: 0, directive: '' })
   })
 })

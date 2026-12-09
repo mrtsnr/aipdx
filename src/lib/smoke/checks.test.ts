@@ -1,53 +1,67 @@
 import { describe, expect, it } from 'vitest'
 import {
+  allPassed,
   attemptResult,
+  budgetRestartPassed,
   cancelHeld,
   caughtUpWithinBudgets,
   framesPerSecond,
+  highlightPassed,
   isDebugIdentity,
   isSafeLinkTarget,
   refusedByPolicy,
   restartsBounded,
   rounded,
+  scriptResult,
+  scrollResult,
   summarize,
   unexpectedMarkup,
-  workerAttemptResult,
   type CheckResult,
+  type CheckStatus,
 } from './checks'
+import { CHECK_IDS } from './check-ids'
 
 const refused = { failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' }
 
+const CONNECT = ['connect-src']
+
 describe('refusedByPolicy', () => {
-  it('needs both a failure and a violation', () => {
-    expect(refusedByPolicy(refused)).toBe(true)
-    expect(refusedByPolicy({ ...refused, violations: 0 })).toBe(false)
-    expect(refusedByPolicy({ ...refused, failed: false })).toBe(false)
+  it('needs a failure and a violation of a directive that governs the request', () => {
+    expect(refusedByPolicy(refused, CONNECT)).toBe(true)
+    expect(refusedByPolicy({ ...refused, violations: 0 }, CONNECT)).toBe(false)
+    expect(refusedByPolicy({ ...refused, failed: false }, CONNECT)).toBe(false)
+    expect(refusedByPolicy({ ...refused, directive: 'img-src' }, CONNECT)).toBe(false)
   })
 
   it('turns an attempt into a row with its facts', () => {
-    expect(attemptResult('page-fetch', refused)).toEqual({
+    expect(attemptResult('page-fetch', refused, CONNECT)).toEqual({
       id: 'page-fetch',
       status: 'pass',
       facts: { failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' },
     })
-    expect(attemptResult('page-fetch', { ...refused, violations: 0 }).status).toBe('fail')
+    expect(attemptResult('page-fetch', { ...refused, violations: 0 }, CONNECT).status).toBe('fail')
   })
 })
 
-describe('workerAttemptResult', () => {
-  const noEvent = { ...refused, violations: 0, directive: '' }
+describe('scriptResult', () => {
+  const ELEMENT = ['script-src-elem', 'script-src']
+  const blocked = { executed: false, thrown: '', directives: ['script-src-elem'] }
 
-  it('accepts a failure without an event when the worker policy is in force', () => {
-    expect(workerAttemptResult('worker-fetch', noEvent, true).status).toBe('pass')
-    expect(workerAttemptResult('worker-fetch', noEvent, true).facts.policyInForce).toBe(true)
+  it('passes a script that did not run while the policy reported a matching violation', () => {
+    expect(scriptResult('inline-script', blocked, ELEMENT)).toEqual({
+      id: 'inline-script',
+      status: 'pass',
+      facts: { executed: false, thrown: '', violations: 1, directive: 'script-src-elem' },
+    })
   })
 
-  it('fails a failure that only a network error explains', () => {
-    expect(workerAttemptResult('worker-fetch', noEvent, false).status).toBe('fail')
+  it('fails a script that did not run without a violation, or with another directive only', () => {
+    expect(scriptResult('inline-script', { ...blocked, directives: [] }, ELEMENT).status).toBe('fail')
+    expect(scriptResult('inline-script', { ...blocked, directives: ['img-src'] }, ELEMENT).status).toBe('fail')
   })
 
-  it('fails an attempt that loaded, whatever the policy', () => {
-    expect(workerAttemptResult('worker-fetch', { ...noEvent, failed: false }, true).status).toBe('fail')
+  it('fails a script that ran, whatever the policy reported', () => {
+    expect(scriptResult('inline-script', { ...blocked, executed: true }, ELEMENT).status).toBe('fail')
   })
 })
 
@@ -89,15 +103,42 @@ describe('rounded and summarize', () => {
     expect(rounded(2)).toBe(2)
   })
 
-  it('counts rows by status', () => {
+  it('counts rows by status and a row the page expects but lacks as not run', () => {
     const rows: CheckResult[] = [
-      { id: 'a', status: 'pass', facts: {} },
-      { id: 'b', status: 'pass', facts: {} },
-      { id: 'c', status: 'fail', facts: {} },
-      { id: 'd', status: 'unavailable', facts: {} },
-      { id: 'e', status: 'info', facts: {} },
+      { id: 'identity', status: 'pass', facts: {} },
+      { id: 'css-supports', status: 'pass', facts: {} },
+      { id: 'eval', status: 'fail', facts: {} },
+      { id: 'webkit-version', status: 'unavailable', facts: {} },
+      { id: 'markdown-reports', status: 'info', facts: {} },
+      { id: 'page-fetch', status: 'notRun', facts: {} },
     ]
-    expect(summarize(rows)).toEqual({ pass: 2, fail: 1, unavailable: 1, info: 1 })
+    const absent = CHECK_IDS.length - rows.length
+    expect(summarize(rows)).toEqual({
+      pass: 2,
+      fail: 1,
+      unavailable: 1,
+      info: 1,
+      notRun: 1 + absent,
+      expected: CHECK_IDS.length,
+    })
+  })
+})
+
+describe('allPassed', () => {
+  const every = (status: CheckStatus): CheckResult[] => CHECK_IDS.map((id) => ({ id, status, facts: {} }))
+
+  it('holds when every expected row passed or is for information', () => {
+    const rows = every('pass').map((row, index) => (index === 0 ? { ...row, status: 'info' as const } : row))
+    expect(allPassed(summarize(rows))).toBe(true)
+  })
+
+  it('does not hold for a failed, unmeasured or missing row', () => {
+    for (const status of ['fail', 'notRun', 'unavailable'] as const) {
+      const rows = every('pass').map((row, index) => (index === 1 ? { ...row, status } : row))
+      expect(allPassed(summarize(rows)), status).toBe(false)
+    }
+    expect(allPassed(summarize(every('pass').slice(1)))).toBe(false)
+    expect(allPassed(summarize([]))).toBe(false)
   })
 })
 
@@ -121,8 +162,8 @@ describe('unexpectedMarkup', () => {
 describe('isSafeLinkTarget', () => {
   it('accepts fragments and https addresses only', () => {
     expect(isSafeLinkTarget('#frag')).toBe(true)
-    expect(isSafeLinkTarget('https://example.com/a')).toBe(true)
-    expect(isSafeLinkTarget('http://example.com/')).toBe(false)
+    expect(isSafeLinkTarget('https://127.0.0.1:39999/a')).toBe(true)
+    expect(isSafeLinkTarget('http://127.0.0.1:39999/')).toBe(false)
     expect(isSafeLinkTarget('javascript:alert(1)')).toBe(false)
     expect(isSafeLinkTarget('tauri://localhost/')).toBe(false)
     expect(isSafeLinkTarget('relative/path')).toBe(false)
@@ -179,5 +220,45 @@ describe('restartsBounded', () => {
   it('fails a restart loop and a worker that never started', () => {
     expect(restartsBounded(4, 2)).toBe(false)
     expect(restartsBounded(0, 2)).toBe(false)
+  })
+})
+
+describe('scrollResult', () => {
+  const frames = (fps: number): number[] => Array.from({ length: 121 }, (_, index) => (index * 1_000) / fps)
+
+  it('passes 55 frames per second and more (60 and 56 here)', () => {
+    expect(scrollResult(frames(60), 10_000)).toEqual({
+      id: 'virtual-list-fps',
+      status: 'pass',
+      facts: { fps: 60, frames: 121, minFps: 55, rows: 10_000 },
+    })
+    expect(scrollResult(frames(56), 10_000).status).toBe('pass')
+  })
+
+  it('fails a frame rate below 55', () => {
+    expect(scrollResult(frames(54), 10_000).status).toBe('fail')
+    expect(scrollResult(frames(30), 10_000).status).toBe('fail')
+    expect(scrollResult([], 10_000).status).toBe('fail')
+  })
+})
+
+describe('budgetRestartPassed', () => {
+  it('needs the block shown as text after exactly one restart and a wait of the budget', () => {
+    expect(budgetRestartPassed('text', 2, 507, 500)).toBe(true)
+  })
+
+  it('fails without a restart, with a restart loop, before the budget or with a rendered block', () => {
+    expect(budgetRestartPassed('text', 1, 507, 500)).toBe(false)
+    expect(budgetRestartPassed('text', 3, 507, 500)).toBe(false)
+    expect(budgetRestartPassed('text', 2, 499, 500)).toBe(false)
+    expect(budgetRestartPassed('html', 2, 507, 500)).toBe(false)
+  })
+})
+
+describe('highlightPassed', () => {
+  it('needs more than one colour and an adopted style sheet', () => {
+    expect(highlightPassed(5, 1)).toBe(true)
+    expect(highlightPassed(1, 1)).toBe(false)
+    expect(highlightPassed(5, 0)).toBe(false)
   })
 })

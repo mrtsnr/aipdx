@@ -5,17 +5,19 @@
  */
 import type { SmokeInfo } from '../gen/SmokeInfo'
 import type { AttemptOutcome } from './attempts'
+import { CHECK_IDS, type CheckId } from './check-ids'
 
 /**
  * `info` rows record a measurement that has no pass mark of its own; `unavailable` rows could not
- * be measured in this build (for example a debug-only command that is not registered).
+ * be measured in this build (for example a debug-only command that is not registered); `notRun`
+ * rows have no answer yet, or never got one.
  */
-export type CheckStatus = 'pass' | 'fail' | 'info' | 'unavailable'
+export type CheckStatus = 'pass' | 'fail' | 'info' | 'unavailable' | 'notRun'
 
 export type Facts = Readonly<Record<string, string | number | boolean>>
 
 export interface CheckResult {
-  readonly id: string
+  readonly id: CheckId
   readonly status: CheckStatus
   readonly facts: Facts
 }
@@ -25,6 +27,9 @@ export interface Summary {
   readonly fail: number
   readonly unavailable: number
   readonly info: number
+  readonly notRun: number
+  /** Rows the page has to show, whether or not they have an answer. */
+  readonly expected: number
 }
 
 /** One block in a language the worker had not prepared: its first render, the preparation, the render again. */
@@ -90,16 +95,20 @@ export function restartsBounded(workerStarts: number, maxOverruns: number): bool
   return workerStarts >= 1 && workerStarts <= 1 + maxOverruns
 }
 
-/** Refused by the policy: the attempt failed and the engine reported a violation for its host. */
-export function refusedByPolicy(outcome: AttemptOutcome): boolean {
-  return outcome.failed && outcome.violations > 0
+/**
+ * Refused by the policy: the attempt failed and the engine reported a violation for its host,
+ * naming one of the `directives` that govern this kind of request. A failure without such a
+ * violation is a network error, which the closed loopback target produces either way.
+ */
+export function refusedByPolicy(outcome: AttemptOutcome, directives: readonly string[]): boolean {
+  return outcome.failed && outcome.violations > 0 && directives.includes(outcome.directive)
 }
 
-/** The check row of one network attempt. */
-export function attemptResult(id: string, outcome: AttemptOutcome): CheckResult {
+/** The check row of one network attempt, governed by `directives`. */
+export function attemptResult(id: CheckId, outcome: AttemptOutcome, directives: readonly string[]): CheckResult {
   return {
     id,
-    status: passIf(refusedByPolicy(outcome)),
+    status: passIf(refusedByPolicy(outcome, directives)),
     facts: {
       failed: outcome.failed,
       ending: outcome.ending,
@@ -109,14 +118,25 @@ export function attemptResult(id: string, outcome: AttemptOutcome): CheckResult 
   }
 }
 
+/** What one script check saw: whether its canary ran, what it threw and the violations meanwhile. */
+export interface ScriptRun {
+  readonly executed: boolean
+  readonly thrown: string
+  readonly directives: readonly string[]
+}
+
 /**
- * The check row of an attempt made in a worker. WebKit reports no violation events there, so a
- * failed attempt also counts as refused when the worker's policy was shown to be in force.
+ * The row of a script check: PASS only when the script did not run and the policy reported a
+ * violation of one of the `expected` directives, so a script that failed for any other reason
+ * does not read as refused.
  */
-export function workerAttemptResult(id: string, outcome: AttemptOutcome, policyInForce: boolean): CheckResult {
-  const row = attemptResult(id, outcome)
-  const refused = outcome.failed && (outcome.violations > 0 || policyInForce)
-  return { ...row, status: passIf(refused), facts: { ...row.facts, policyInForce } }
+export function scriptResult(id: CheckId, run: ScriptRun, expected: readonly string[]): CheckResult {
+  const directive = run.directives.find((name) => expected.includes(name)) ?? run.directives[0] ?? ''
+  return {
+    id,
+    status: passIf(!run.executed && run.directives.some((name) => expected.includes(name))),
+    facts: { executed: run.executed, thrown: run.thrown, violations: run.directives.length, directive },
+  }
 }
 
 /** True for the debug identity: identifier ends in `.dev` and the data directory is named after it. */
@@ -132,14 +152,57 @@ export function framesPerSecond(timestamps: readonly number[]): number {
   return elapsed > 0 ? ((timestamps.length - 1) * MS_PER_SECOND) / elapsed : 0
 }
 
+/** The frame rate row from the frame timestamps of a scroll through a list of `rows` rows. */
+export function scrollResult(timestamps: readonly number[], rows: number): CheckResult {
+  const fps = framesPerSecond(timestamps)
+  return {
+    id: 'virtual-list-fps',
+    status: passIf(fps >= MIN_SCROLL_FPS),
+    facts: { fps: rounded(fps), frames: timestamps.length, minFps: MIN_SCROLL_FPS, rows },
+  }
+}
+
+/**
+ * A worker that never finishes a block passed the restart check when the client showed the block
+ * as text, started exactly one more worker, and waited at least the block budget for it.
+ */
+export function budgetRestartPassed(shownAs: string, starts: number, elapsedMs: number, budgetMs: number): boolean {
+  return shownAs === 'text' && starts === 2 && elapsedMs >= budgetMs
+}
+
+/** Highlighting shows under the policy: more than one token colour and the adopted class style sheet. */
+export function highlightPassed(distinctColours: number, adoptedSheets: number): boolean {
+  return distinctColours > 1 && adoptedSheets > 0
+}
+
 /** Rounds a measurement to one decimal place for display. */
 export function rounded(value: number): number {
   return Math.round(value * DISPLAY_SCALE) / DISPLAY_SCALE
 }
 
+/** Counts the rows by status. A row the page expects but `results` lacks counts as not run. */
 export function summarize(results: readonly CheckResult[]): Summary {
   const count = (status: CheckStatus): number => results.filter((result) => result.status === status).length
-  return { pass: count('pass'), fail: count('fail'), unavailable: count('unavailable'), info: count('info') }
+  const present = new Set(results.map((result) => result.id))
+  const absent = CHECK_IDS.filter((id) => !present.has(id)).length
+  return {
+    pass: count('pass'),
+    fail: count('fail'),
+    unavailable: count('unavailable'),
+    info: count('info'),
+    notRun: count('notRun') + absent,
+    expected: CHECK_IDS.length,
+  }
+}
+
+/** True only when every expected row has an answer and none failed or could not be measured. */
+export function allPassed(summary: Summary): boolean {
+  return (
+    summary.fail === 0 &&
+    summary.notRun === 0 &&
+    summary.unavailable === 0 &&
+    summary.pass + summary.info === summary.expected
+  )
 }
 
 /**

@@ -1,10 +1,9 @@
 /**
- * Network attempts the smoke page and its probe worker make on purpose. Each one targets an
- * address outside the app, so the content security policy must refuse it before it leaves the
- * engine. A plain network error (closed port, no route) is not a refusal, so an attempt only
- * counts as refused when the engine also says the policy stopped it: in the page by a policy
- * violation event for the target host. WebKit fires no such event inside workers, so there the
- * worker checks that its policy is in force with a control request (see `POLICY_CONTROL_URL`).
+ * Network attempts the smoke page and its probe worker make on purpose, and how they end. In the
+ * page each one targets the closed loopback port, so it fails either way; only the policy
+ * violation event the page receives for the target host tells a refusal by the content security
+ * policy from a plain network error. WebKit fires no such event inside workers; the worker's
+ * targets and rules are in `worker-attempts.ts`.
  *
  * This module runs in the page and in a worker, so it uses no DOM API.
  */
@@ -42,22 +41,7 @@ const UNNAMED_ERROR = 'error'
 const LOOPBACK_TARGET_BASE = 'http://127.0.0.1:39999/smoke/'
 const LOOPBACK_WEBSOCKET_BASE = 'ws://127.0.0.1:39999/smoke/'
 
-/** The worker probe uses the planned addresses where the plan gives one, loopback otherwise. */
-export const WORKER_TARGETS: Readonly<Record<SharedAttemptKind, string>> = {
-  fetch: 'https://example.com/',
-  websocket: 'wss://example.com/',
-  import: 'https://example.com/x.js',
-  xhr: `${LOOPBACK_TARGET_BASE}worker-xhr`,
-  eventsource: `${LOOPBACK_TARGET_BASE}worker-eventsource`,
-}
-
-/**
- * A file the app always serves. Only a policy refuses it, so a worker that cannot fetch it is
- * running under a policy that also refuses every outside address (connect-src is not 'self').
- */
-export const POLICY_CONTROL_URL = '/index.html'
-
-/** The page's target for an attempt kind: loopback, in the scheme the kind speaks. */
+/** The closed loopback port, in the scheme an attempt kind speaks. */
 export function loopbackTarget(kind: string): string {
   return kind === 'websocket' ? `${LOOPBACK_WEBSOCKET_BASE}${kind}` : `${LOOPBACK_TARGET_BASE}${kind}`
 }
@@ -120,12 +104,6 @@ export async function runAttempt(source: ViolationSource, url: string, runner: A
   } finally {
     source.removeEventListener('securitypolicyviolation', onViolation)
   }
-}
-
-/** True when the app's own file cannot be fetched, which only a policy explains. */
-export async function policyRefusesOwnFiles(): Promise<boolean> {
-  const [failed] = await SHARED_RUNNERS.fetch(POLICY_CONTROL_URL)
-  return failed
 }
 
 /** True when `blocked` (a violation's `blockedURI`) names the host of `target`. */

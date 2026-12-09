@@ -29,8 +29,10 @@ import {
 } from '../markdown/protocol'
 import { waitFor } from './attempts'
 import {
+  budgetRestartPassed,
   cancelHeld,
   caughtUpWithinBudgets,
+  highlightPassed,
   passIf,
   restartsBounded,
   rounded,
@@ -312,7 +314,7 @@ export async function budgetRestartCheck(createProbeWorker: () => MarkdownWorker
   client.dispose()
   return {
     id: 'worker-budget-restart',
-    status: passIf(result.kind === 'text' && starts === 2 && elapsedMs >= BLOCK_BUDGET_MS),
+    status: passIf(budgetRestartPassed(result.kind, starts, elapsedMs, BLOCK_BUDGET_MS)),
     facts: { starts, elapsedMs, budgetMs: BLOCK_BUDGET_MS, shownAs: result.kind },
   }
 }
@@ -330,7 +332,7 @@ function highlightCheck(sample: Delivered, container: HTMLElement): CheckResult 
   const adoptedSheets = document.adoptedStyleSheets.length
   return {
     id: 'markdown-highlight',
-    status: passIf(colours.size > 1 && adoptedSheets > 0),
+    status: passIf(highlightPassed(colours.size, adoptedSheets)),
     facts: {
       language: HIGHLIGHT_LANGUAGE,
       plainFirst,
