@@ -28,6 +28,9 @@ tauri-plugin-opener = "2.7.3"
 # The default tokio feature would switch zbus to tokio and clash with the blocking
 # zbus calls made by other dependencies.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri"] }
+# Only the constants of `libc` are used (open flags, error numbers); its system calls
+# need unsafe code, which the core crate does not allow on Linux.
+libc = "0.2.191"
 serde_json = "1.0.157"
 # A workspace entry does not limit it to tests; today only [dev-dependencies] use it.
 tempfile = "3.27.0"
