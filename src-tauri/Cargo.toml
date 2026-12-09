@@ -27,3 +27,10 @@ tauri-plugin-opener.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop portal (OpenURI) client.
 ashpd.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Fake sysfs trees for the GPU detection tests.
+tempfile.workspace = true
