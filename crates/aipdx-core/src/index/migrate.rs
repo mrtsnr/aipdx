@@ -5,8 +5,8 @@
 //! [`MIGRATIONS`] in one `BEGIN IMMEDIATE` transaction and writes the version after
 //! each step, so a failure leaves the database exactly as it was; a database that is
 //! already current is only read. A database with a
-//! newer version, with tables but no version, or with an unreadable version is
-//! refused without any change.
+//! newer version, with tables but no version, with an unreadable version, or at the
+//! current version but without all of its tables is refused without any change.
 //!
 //! The steps run with foreign key enforcement off, as the SQLite procedure for
 //! rebuilding a table requires: with enforcement on, dropping the old table deletes
@@ -26,7 +26,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use super::schema::{
     AUTO_VACUUM_INCREMENTAL, META_SCHEMA_VERSION_KEY, META_TABLE, MIGRATIONS, MIN_SQLITE_VERSION,
-    Migration, SqliteVersion, parse_number,
+    Migration, SqliteVersion, TABLES, parse_number,
 };
 
 const AUTO_VACUUM_PRAGMA: &str = "auto_vacuum";
@@ -38,6 +38,10 @@ const SQLITE_VERSION_SQL: &str = "SELECT sqlite_version()";
 const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM sqlite_master";
 const COUNT_TABLE_SQL: &str =
     "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+const COUNT_META_COLUMNS_SQL: &str =
+    "SELECT count(*) FROM pragma_table_info(?1) WHERE name IN ('key', 'value')";
+/// Both columns of the `meta` table.
+const META_COLUMNS: i64 = 2;
 const READ_VERSION_SQL: &str = "SELECT value FROM meta WHERE key = ?1";
 const WRITE_VERSION_SQL: &str = "INSERT INTO meta (key, value) VALUES (?1, ?2) \
      ON CONFLICT (key) DO UPDATE SET value = excluded.value";
@@ -59,7 +63,8 @@ pub enum SchemaError {
         /// Newest version this build knows.
         supported: u32,
     },
-    /// The database has tables but no schema version, so it is not an index database.
+    /// The database is not an index database: it has tables but no readable `meta`
+    /// table or no schema version, or it lacks a table of its schema version.
     UnknownDatabase,
     /// The recorded schema version is not a positive whole number.
     InvalidVersion,
@@ -99,9 +104,24 @@ impl MigrationOutcome {
     }
 }
 
+/// The schema history that [`run`] brings a database through.
+#[derive(Clone, Copy)]
+pub(crate) struct Target<'a> {
+    /// Every step in order, versions consecutive from 1.
+    pub(crate) steps: &'a [Migration],
+    /// Tables that a database at the last version has.
+    pub(crate) tables: &'a [&'a str],
+}
+
+/// The schema of this build.
+pub(crate) const CURRENT: Target<'static> = Target {
+    steps: MIGRATIONS,
+    tables: &TABLES,
+};
+
 /// Checks the SQLite library and brings the database to the current schema version.
 pub fn migrate(conn: &mut Connection) -> Result<MigrationOutcome, SchemaError> {
-    run(conn, MIGRATIONS)
+    run(conn, CURRENT)
 }
 
 /// Checks that the linked SQLite library can run the schema and returns its version.
@@ -116,14 +136,17 @@ pub fn check_sqlite_version(conn: &Connection) -> Result<SqliteVersion, SchemaEr
 /// Reads the schema version of the database without changing it; 0 means a new,
 /// empty database. Fails for a database that is not an index database.
 pub fn schema_version(conn: &Connection) -> Result<u32, SchemaError> {
-    let has_meta: i64 = conn.query_row(COUNT_TABLE_SQL, [META_TABLE], |row| row.get(0))?;
-    if has_meta == 0 {
+    if !has_table(conn, META_TABLE)? {
         let objects: i64 = conn.query_row(COUNT_OBJECTS_SQL, [], |row| row.get(0))?;
         return if objects == 0 {
             Ok(0)
         } else {
             Err(SchemaError::UnknownDatabase)
         };
+    }
+    let columns: i64 = conn.query_row(COUNT_META_COLUMNS_SQL, [META_TABLE], |row| row.get(0))?;
+    if columns != META_COLUMNS {
+        return Err(SchemaError::UnknownDatabase);
     }
     let value: Option<Value> = conn
         .query_row(READ_VERSION_SQL, [META_SCHEMA_VERSION_KEY], |row| {
@@ -137,15 +160,16 @@ pub fn schema_version(conn: &Connection) -> Result<u32, SchemaError> {
     }
 }
 
-/// Applies `steps` (consecutive versions from 1) to the database.
+/// Brings the database to the last version of `target`.
 pub(crate) fn run(
     conn: &mut Connection,
-    steps: &[Migration],
+    target: Target<'_>,
 ) -> Result<MigrationOutcome, SchemaError> {
     check_sqlite_version(conn)?;
-    let latest = steps.last().map_or(0, |step| step.version);
+    let latest = target.steps.last().map_or(0, |step| step.version);
     let current = known_version(schema_version(conn)?, latest)?;
     if current == latest {
+        require_tables(conn, target.tables)?;
         return Ok(MigrationOutcome {
             from: current,
             to: latest,
@@ -157,7 +181,7 @@ pub(crate) fn run(
     // Outside any transaction: inside one, SQLite ignores the pragma.
     let enforced: bool = conn.query_row(READ_FOREIGN_KEYS_SQL, [], |row| row.get(0))?;
     conn.pragma_update(None, FOREIGN_KEYS_PRAGMA, false)?;
-    let outcome = apply_steps(conn, steps, latest);
+    let outcome = apply_steps(conn, target);
     let restored = conn.pragma_update(None, FOREIGN_KEYS_PRAGMA, enforced);
     let outcome = outcome?;
     restored?;
@@ -166,18 +190,16 @@ pub(crate) fn run(
 
 /// Runs the missing steps in one `BEGIN IMMEDIATE` transaction; any error rolls the
 /// transaction back.
-fn apply_steps(
-    conn: &mut Connection,
-    steps: &[Migration],
-    latest: u32,
-) -> Result<MigrationOutcome, SchemaError> {
+fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOutcome, SchemaError> {
+    let latest = target.steps.last().map_or(0, |step| step.version);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Read again under the write lock: another process may have migrated meanwhile.
     let from = known_version(schema_version(&tx)?, latest)?;
     if from == latest {
+        require_tables(&tx, target.tables)?;
         return Ok(MigrationOutcome { from, to: latest });
     }
-    for step in steps.iter().filter(|step| step.version > from) {
+    for step in target.steps.iter().filter(|step| step.version > from) {
         tx.execute_batch(step.sql)?;
         tx.execute(
             WRITE_VERSION_SQL,
@@ -207,6 +229,21 @@ fn set_auto_vacuum(conn: &Connection) -> Result<(), SchemaError> {
     Ok(())
 }
 
+/// Refuses a database that lacks one of `tables`.
+fn require_tables(conn: &Connection, tables: &[&str]) -> Result<(), SchemaError> {
+    for &table in tables {
+        if !has_table(conn, table)? {
+            return Err(SchemaError::UnknownDatabase);
+        }
+    }
+    Ok(())
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool, SchemaError> {
+    let found: i64 = conn.query_row(COUNT_TABLE_SQL, [table], |row| row.get(0))?;
+    Ok(found != 0)
+}
+
 /// Refuses a version newer than the newest step.
 fn known_version(version: u32, latest: u32) -> Result<u32, SchemaError> {
     if version > latest {
@@ -218,9 +255,10 @@ fn known_version(version: u32, latest: u32) -> Result<u32, SchemaError> {
     Ok(version)
 }
 
-/// Reads a positive version number written in ASCII digits only.
+/// Reads a positive version number written in ASCII digits only, without leading
+/// zeros: the way the framework writes it.
 fn parse_version(text: &str) -> Option<u32> {
-    parse_number(text).filter(|&version| version > 0)
+    parse_number(text).filter(|&version| version > 0 && !text.starts_with('0'))
 }
 
 impl From<rusqlite::Error> for SchemaError {

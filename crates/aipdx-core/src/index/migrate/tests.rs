@@ -6,7 +6,9 @@ use std::path::Path;
 use rusqlite::{Connection, ErrorCode};
 use tempfile::TempDir;
 
-use super::{DatabaseFailure, MigrationOutcome, SchemaError, migrate, run, schema_version};
+use super::{
+    CURRENT, DatabaseFailure, MigrationOutcome, SchemaError, Target, migrate, schema_version,
+};
 use crate::index::schema::{MIGRATIONS, Migration, SCHEMA_VERSION};
 
 const CANARY: &str = "canary-3d8b-transcript";
@@ -196,6 +198,17 @@ fn with_step(sql: &'static str) -> Vec<Migration> {
     steps
 }
 
+/// Runs `steps`; a database at their last version has the tables of this build.
+fn run(conn: &mut Connection, steps: &[Migration]) -> Result<MigrationOutcome, SchemaError> {
+    super::run(
+        conn,
+        Target {
+            steps,
+            tables: CURRENT.tables,
+        },
+    )
+}
+
 #[test]
 fn a_new_database_gets_the_current_schema() {
     let mut conn = memory();
@@ -330,7 +343,19 @@ fn a_meta_table_without_a_version_is_refused() {
 
 #[test]
 fn an_unreadable_version_is_refused_untouched() {
-    let values = ["", "0", "-1", "+1", " 1", "1 ", "1.0", "abc", "99999999999"];
+    let values = [
+        "",
+        "0",
+        "-1",
+        "+1",
+        " 1",
+        "1 ",
+        "1.0",
+        "abc",
+        "99999999999",
+        "01",
+        "001",
+    ];
     for value in values {
         let mut conn = memory();
         migrate(&mut conn).expect("migration");
@@ -355,6 +380,64 @@ fn an_unreadable_version_is_refused_untouched() {
     )
     .expect("blob version");
     assert_eq!(migrate(&mut conn), Err(SchemaError::InvalidVersion));
+}
+
+#[test]
+fn a_current_database_without_all_its_tables_is_refused_untouched() {
+    let cases = [
+        // Only the version row: nothing else of the schema.
+        "DROP TABLE content_blocks; DROP TABLE messages; DROP TABLE sessions; \
+         DROP TABLE models; DROP TABLE projects; DROP TABLE parse_errors; \
+         DROP TABLE files; DROP TABLE sources;",
+        "DROP TABLE content_blocks; DROP TABLE messages; DROP TABLE sessions;",
+        "DROP TABLE parse_errors;",
+    ];
+    for sql in cases {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(sql).expect("drop tables");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+}
+
+#[test]
+fn a_meta_table_with_other_columns_is_refused_untouched() {
+    for sql in [
+        "CREATE TABLE meta (k TEXT, v TEXT);",
+        "CREATE TABLE meta (key TEXT, val TEXT); INSERT INTO meta VALUES ('schema_version', '1');",
+    ] {
+        let mut conn = memory();
+        conn.execute_batch(sql).expect("foreign meta table");
+        let before = snapshot_without_meta(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot_without_meta(&conn), before, "{sql}");
+    }
+}
+
+/// The schema and its counter, for a `meta` table that the snapshot cannot read.
+fn snapshot_without_meta(conn: &Connection) -> (Vec<(String, String)>, i64) {
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+        .expect("prepare");
+    let objects = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let cookie = conn
+        .query_row("PRAGMA schema_version", [], |row| row.get(0))
+        .expect("schema cookie");
+    (objects, cookie)
 }
 
 #[test]
