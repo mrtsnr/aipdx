@@ -10,13 +10,26 @@
     usage: 'route.usage',
     settings: 'route.settings',
     notFound: 'route.notFound',
-  } as const satisfies Record<RouteName, MessageKey>
+  } as const satisfies Record<Exclude<RouteName, 'smoke'>, MessageKey>
+
+  // Same condition as the route, written out here: it has to be a constant in this module for
+  // release builds to drop the page chunk together with the import.
+  const loadSmokePage =
+    import.meta.env.TAURI_ENV_DEBUG === 'true' || import.meta.env.DEV ? () => import('./routes/Smoke.svelte') : null
 
   $effect(() => router.start())
 
-  const title = $derived(t(ROUTE_TITLES[router.current.name]))
+  const route = $derived(router.current)
 </script>
 
 <main>
-  <h1>{title}</h1>
+  {#if route.name === 'smoke'}
+    {#if loadSmokePage !== null}
+      {#await loadSmokePage() then smoke}
+        <smoke.default />
+      {/await}
+    {/if}
+  {:else}
+    <h1>{t(ROUTE_TITLES[route.name])}</h1>
+  {/if}
 </main>

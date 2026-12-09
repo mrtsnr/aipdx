@@ -38,6 +38,71 @@ export const en = {
 
 export type MessageKey = TextKey<typeof en>
 
+/**
+ * Text of the debug smoke page. Only that page imports it, and the page exists only in debug
+ * builds, so none of this text ships in a release build.
+ */
+export const smokeEn = {
+  'smoke.title': 'Smoke checks',
+  'smoke.running': 'Running checks…',
+  'smoke.summary': '{pass} passed, {fail} failed, {unavailable} unavailable, {info} for information',
+  'smoke.column.check': 'Check',
+  'smoke.column.status': 'Result',
+  'smoke.column.facts': 'Measured',
+  'smoke.status.pass': 'PASS',
+  'smoke.status.fail': 'FAIL',
+  'smoke.status.info': 'INFO',
+  'smoke.status.unavailable': 'UNAVAILABLE',
+  'smoke.check.identity': 'Debug identity and data directory (smoke_info)',
+  'smoke.check.webkit-version': 'Web engine version',
+  'smoke.check.ipc-custom-protocol': 'Commands use the IPC protocol, no postMessage fallback',
+  'smoke.check.css-supports': 'CSS feature support (@supports)',
+  'smoke.check.markdown-highlight': 'Code is highlighted under the policy, class style sheet applied',
+  'smoke.check.markdown-lazy-language': 'A grammar outside the startup set loads later and the block is updated highlighted',
+  'smoke.check.markdown-startup-languages': 'Every startup language ends highlighted, with no worker restart',
+  'smoke.check.markdown-ready-once': 'Markdown worker says ready and answers each request once, also after a grammar chunk loads',
+  'smoke.check.markdown-first-highlight': 'The first TypeScript block comes back plain, its grammar prepares and the block renders highlighted, each within its budget',
+  'smoke.check.markdown-language-budgets': 'Every startup language prepares within the language budget and renders again within the block budget',
+  'smoke.check.markdown-2000-lines': 'A 2,000-line code block renders highlighted within the block budget',
+  'smoke.check.markdown-cancel': 'A cancelled render delivers nothing after the content changes',
+  'smoke.check.markdown-reports': 'Markdown checks left no error reports',
+  'smoke.check.markdown-long-block-fallback': 'A block past the budget stays readable and restarts the worker a bounded number of times',
+  'smoke.check.page-fetch': 'Page: fetch is refused by the policy',
+  'smoke.check.page-xhr': 'Page: XMLHttpRequest is refused by the policy',
+  'smoke.check.page-websocket': 'Page: WebSocket is refused by the policy',
+  'smoke.check.page-eventsource': 'Page: EventSource is refused by the policy',
+  'smoke.check.page-import': 'Page: remote import() is refused by the policy',
+  'smoke.check.page-beacon': 'Page: sendBeacon is refused by the policy',
+  'smoke.check.page-image': 'Page: remote image is refused by the policy',
+  'smoke.check.page-stylesheet': 'Page: remote style sheet is refused by the policy',
+  'smoke.check.page-font': 'Page: remote font is refused by the policy',
+  'smoke.check.worker-fetch': 'Worker: fetch is refused by the policy',
+  'smoke.check.worker-xhr': 'Worker: XMLHttpRequest is refused by the policy',
+  'smoke.check.worker-websocket': 'Worker: WebSocket is refused by the policy',
+  'smoke.check.worker-eventsource': 'Worker: EventSource is refused by the policy',
+  'smoke.check.worker-import': 'Worker: remote import() is refused by the policy',
+  'smoke.check.inline-script': 'Inline script does not run',
+  'smoke.check.inline-handler': 'Inline event handler does not run',
+  'smoke.check.eval': 'eval is refused',
+  'smoke.check.function-constructor': 'new Function is refused',
+  'smoke.check.sanitizer-mxss': 'Mutation XSS candidates stay inert in the live document',
+  'smoke.check.sanitizer-links': 'Link targets end up as in-page fragments or https addresses',
+  'smoke.check.virtual-list-fps': 'A 10,000-row virtual list scrolls at 55 frames per second or more',
+  'smoke.check.worker-budget-restart': 'A worker past the block budget is terminated and started again',
+  'smoke.check.window-open': 'window.open is refused',
+  'smoke.check.cross-origin-navigation': 'Navigation to another origin is refused',
+  'smoke.shortcuts.title': 'Keyboard shortcut conflicts (this engine)',
+  'smoke.shortcuts.hint': 'Press each shortcut while this page has focus.',
+  'smoke.column.shortcut': 'Shortcut',
+  'smoke.column.observed': 'Observed',
+  'smoke.shortcut.waiting': 'Not pressed yet',
+  'smoke.shortcut.received': 'Reaches the page',
+  'smoke.shortcut.conflict': 'Engine acted on it',
+  'smoke.list.title': 'Virtual list used by the frame rate check',
+} as const satisfies Dictionary
+
+export type SmokeMessageKey = TextKey<typeof smokeEn>
+
 const PLACEHOLDER = /\{(\w+)\}/g
 
 export interface Translator<D extends Dictionary> {
