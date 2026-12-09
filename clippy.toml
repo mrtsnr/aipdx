@@ -2,6 +2,13 @@
 # sockets, local sockets and name lookups are off limits in our crates; the lint
 # levels in the workspace `Cargo.toml` make each use a hard error that `#[allow]`
 # cannot lift. Paths of crates that a crate does not depend on are skipped.
+#
+# Files are opened for reading only through `aipdx_core::safefs::SafeFs::open`, which
+# applies the deny list to the real path of the opened file. The shortcuts below open
+# without those checks and are off limits too. `std::fs::read_to_string` stays allowed
+# because the desktop crate reads graphics card details from `/sys`, which the gate
+# denies; `std::fs::OpenOptions` stays allowed because the gate and the database
+# pre-creation are built on it, so every use of it gets a review.
 disallowed-types = [
     { path = "mio::net::TcpListener", reason = "the application opens no network sockets" },
     { path = "mio::net::TcpStream", reason = "the application makes no network connections" },
@@ -25,6 +32,9 @@ disallowed-types = [
     { path = "tokio::net::UnixStream", reason = "the application opens no local sockets" },
 ]
 disallowed-methods = [
+    { path = "std::fs::File::open", reason = "open files through the file-opening gate" },
+    { path = "std::fs::File::open_buffered", reason = "open files through the file-opening gate" },
+    { path = "std::fs::read", reason = "open files through the file-opening gate" },
     { path = "libc::connect", reason = "the application makes no network connections" },
     { path = "libc::getaddrinfo", reason = "the application resolves no host names" },
     { path = "libc::socket", reason = "the application opens no sockets" },
@@ -36,4 +46,8 @@ disallowed-methods = [
     { path = "rustix::net::socket_with", reason = "the application opens no sockets" },
     { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the application resolves no host names" },
     { path = "tokio::net::lookup_host", reason = "the application resolves no host names" },
+]
+# Debug output of a value can carry transcript text; it never goes to stderr.
+disallowed-macros = [
+    { path = "std::dbg", reason = "debug output can carry transcript text" },
 ]
