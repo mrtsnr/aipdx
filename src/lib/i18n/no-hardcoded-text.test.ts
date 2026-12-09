@@ -22,17 +22,21 @@ import {
  * Every string literal, template literal and text node with a letter is a suspect. It is flagged
  *  1. always, when it is shown: markup text; an output tag (`{…}`, `{@html …}`, `{@render …}`
  *     arguments); a text attribute (TEXT_ATTRIBUTES, a `data-` attribute named like text, an
- *     attribute a stylesheet shows with `attr()`, `value` of a text input); a value assigned to a
- *     shown DOM property, a `dataset` entry named like text, or `Object.assign`ed under such a
- *     key; an argument of a call that draws text (TEXT_CALLS, `setAttribute` of a text attribute,
- *     `console`); a thrown string; a literal interpolated into a template or added to another
+ *     attribute a stylesheet shows with `attr()`, `value` of a text input), also when bound
+ *     (BOUND_TEXT); a literal action argument (`use:x={'…'}`); a value assigned to a shown DOM
+ *     property (TEXT_PROPERTIES), a `dataset` entry named like text, set under such a key with
+ *     `Object.assign`, `Reflect.set` or `Object.defineProperty`; an argument of a call that
+ *     draws text (TEXT_CALLS, `setAttribute` of a text attribute, `console`, the text of
+ *     `new Option`); a thrown string; a literal interpolated into a template or added to another
  *     literal. A shown value is followed through `?:`, `??`, `||`, `+`, templates, arrays,
  *     objects, member access, `String()`, runes, string methods and formatters (TEXT_METHODS),
  *     the keys and values a shown call reads from a collection (COLLECTION_READERS,
  *     STATIC_READERS: an object literal, `new Map` and `Object.fromEntries` pairs),
- *     local functions (arguments and return values) and every binding of a name in the same
- *     file (declarations, assignments, `{#each}` items, `{@const}`, destructuring defaults,
- *     enums), and from a caught error to every value thrown in the file;
+ *     tagged templates, local functions (arguments and return values), instances of local
+ *     classes (field values and getters) and every binding of a name in the same file
+ *     (declarations, assignments, `{#each}` items, `{@const}`, destructuring and parameter
+ *     defaults of functions and snippets, enums), and from a caught error to every value thrown
+ *     in the file;
  *  1b. always, as the text of an error, when a shown value reads `.message` of anything or turns a
  *     caught error (`catch`, `{:catch}`, the callback of `.catch()` or the rejection callback of
  *     `.then()`) into text, wherever the error was thrown: an error reaches the screen only
@@ -47,9 +51,13 @@ import {
  * (imported from `i18n/messages` or taken from `createTranslator()`).
  *
  * Known gaps: text assembled at run time from values that are not literals; a single lower-case
- * word that reaches the screen only through another file (an import, a component prop) or
- * through a function parameter; a value class that happens to fit a word (`Enter`, `Tab`).
+ * word (a value of the `code-token` class) in any position this test does not model as shown,
+ * such as a value imported from another file, a component prop, an argument a function shows
+ * through its parameter, an action or attachment argument that is not a literal, or a property
+ * set in a way not listed above; a value class that happens to fit a word (`Enter`, `Tab`).
  */
+
+const VALUE_ATTRIBUTE_NAME = 'value'
 
 /** Attributes whose value is shown to or read out to the user. */
 const TEXT_ATTRIBUTES: ReadonlySet<string> = new Set([
@@ -77,14 +85,30 @@ const TEXT_PROPERTIES: ReadonlySet<string> = new Set([
   'ariaPlaceholder',
   'ariaRoleDescription',
   'ariaValueText',
+  'data',
   'innerHTML',
   'innerText',
   'label',
+  'nodeValue',
   'outerHTML',
+  'outerText',
   'placeholder',
   'textContent',
   'title',
+  'value',
 ])
+
+/** Bindings whose value is shown: `bind:value` counts only on a text input or a text area. */
+const BOUND_TEXT: ReadonlySet<string> = new Set(['innerHTML', 'innerText', 'textContent', VALUE_ATTRIBUTE_NAME])
+
+/** Calls that set a property: the property name, then the value or a property descriptor. */
+const PROPERTY_SETTERS: ReadonlyMap<string, 'value' | 'descriptor'> = new Map([
+  ['Object.defineProperty', 'descriptor'],
+  ['Reflect.set', 'value'],
+])
+
+/** Keys of a property descriptor that give the value. */
+const DESCRIPTOR_VALUE_KEYS: ReadonlySet<string> = new Set(['get', 'value'])
 
 /** Last words of `data-` attributes and `dataset` entries that hold text for a tooltip or label. */
 const TEXT_DATA_WORDS: ReadonlySet<string> = new Set([
@@ -208,15 +232,15 @@ const EXEMPT_FILES: ReadonlySet<string> = new Set(FILE_EXEMPTIONS.map(({ path })
 const TYPE_NODE_PREFIX = 'TS'
 const REGULAR_ELEMENT = 'RegularElement'
 const TEXT_VALUE_ELEMENTS: ReadonlySet<string> = new Set(['input', 'textarea'])
-const VALUE_ATTRIBUTE = 'value'
 const TYPE_ATTRIBUTE = 'type'
 const DATA_ATTRIBUTE_PREFIX = 'data-'
 const DATASET_PROPERTY = 'dataset'
 const CONSOLE_OBJECT = 'console'
 const OBJECT_GLOBAL = 'Object'
 const ASSIGN_METHOD = 'assign'
-const STRING_GLOBAL = 'String'
-const RAW_METHOD = 'raw'
+const OPTION_CONSTRUCTOR = 'Option'
+const CLASS_NODES: ReadonlySet<string> = new Set(['ClassDeclaration', 'ClassExpression'])
+const GETTER_KIND = 'get'
 const RUNE_PREFIX = '$'
 const CSS_CONTENT = 'content'
 const ERROR_MESSAGE_PROPERTY = 'message'
@@ -366,6 +390,7 @@ const CODE_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   ['Attribute', (node, f) => visitAttribute(node, undefined, f)],
   ['SpreadAttribute', (node, f) => assignedObject(node.expression, TEXT_ATTRIBUTES, f)],
   ['StyleDirective', () => {}],
+  ['UseDirective', (node, f) => (isFixedString(node.expression) ? f.shown(node.expression) : f.code(node.expression))],
   ['Declaration', visitDeclaration],
   ['Literal', (node, f) => f.flag(node, node.value, isTextInCode)],
   ['TemplateLiteral', visitTemplate],
@@ -401,7 +426,13 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
       f.shown(node.expressions)
     },
   ],
-  ['TaggedTemplateExpression', (node, f) => (isStringRaw(node.tag) ? f.shown(node.quasi) : f.code(node))],
+  [
+    'TaggedTemplateExpression',
+    (node, f) => {
+      f.code(node.tag)
+      f.shown(node.quasi)
+    },
+  ],
   [
     'ConditionalExpression',
     (node, f) => {
@@ -431,7 +462,14 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   ['SpreadElement', (node, f) => f.shown(node.argument)],
   ['ObjectExpression', (node, f) => (node.properties as unknown[]).forEach((property) => shownProperty(property, f))],
   ['CallExpression', visitShownCall],
-  ['NewExpression', (node, f) => (isLocaleConstructor(node.callee) ? visitNew(node, f) : f.shown(node.arguments))],
+  [
+    'NewExpression',
+    (node, f) => {
+      if (isLocaleConstructor(node.callee)) return visitNew(node, f)
+      shownInstance(node.callee, f)
+      f.shown(node.arguments)
+    },
+  ],
   ['AwaitExpression', (node, f) => f.shown(node.argument)],
   ['SequenceExpression', (node, f) => f.shown((node.expressions as unknown[]).at(-1))],
   ['AssignmentExpression', (node, f) => f.shown(node.right)],
@@ -441,6 +479,7 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
 function visitElement(node: Node, f: Finder): void {
   for (const attribute of node.attributes as unknown[]) {
     if (isType(attribute, 'Attribute')) visitAttribute(attribute, node, f)
+    else if (isType(attribute, 'BindDirective')) visitBind(attribute, node, f)
     else f.code(attribute)
   }
   Object.entries(node).forEach(([key, child]) => key !== 'attributes' && key !== 'metadata' && f.code(child))
@@ -448,7 +487,7 @@ function visitElement(node: Node, f: Finder): void {
 
 function visitAttribute(node: Node, element: Node | undefined, f: Finder): void {
   const name = String(node.name).toLowerCase()
-  const isValue = name === VALUE_ATTRIBUTE && element?.type === REGULAR_ELEMENT
+  const isValue = name === VALUE_ATTRIBUTE_NAME && element?.type === REGULAR_ELEMENT
   const isShownValue = isValue && isTextValue(element)
   if (CODE_ATTRIBUTE_NAMES.has(name) || (isValue && !isShownValue)) return
   const isText =
@@ -463,6 +502,14 @@ function visitAttribute(node: Node, element: Node | undefined, f: Finder): void 
     else if (isText) f.shown(part.expression)
     else f.code(part.expression)
   }
+}
+
+function visitBind(node: Node, element: Node, f: Finder): void {
+  const name = String(node.name)
+  const isValue = name === VALUE_ATTRIBUTE_NAME
+  const shown = BOUND_TEXT.has(name) && (!isValue || (element.type === REGULAR_ELEMENT && isTextValue(element)))
+  if (shown) f.shown(node.expression)
+  else f.code(node.expression)
 }
 
 // `value` is drawn only by text inputs and text areas; elsewhere it is a form value.
@@ -541,6 +588,8 @@ function visitCall(node: Node, f: Finder): void {
   }
   const attributeAt = SET_ATTRIBUTE_CALLS.get(name)
   if (attributeAt !== undefined) return visitSetAttribute(args, attributeAt, f)
+  const setter = PROPERTY_SETTERS.get(qualifiedName(callee))
+  if (setter !== undefined) return visitPropertySetter(args, setter, f)
   if (isMethodOf(callee, OBJECT_GLOBAL) && name === ASSIGN_METHOD) {
     f.code(args[0])
     return args.slice(1).forEach((source) => assignedObject(source, TEXT_PROPERTIES, f))
@@ -560,11 +609,24 @@ function visitSetAttribute(args: readonly unknown[], attributeAt: number, f: Fin
   f.code(args.slice(attributeAt + 2))
 }
 
+// `Reflect.set(el, 'textContent', v)` and `Object.defineProperty(el, 'textContent', { value: v })`.
+function visitPropertySetter(args: readonly unknown[], setter: 'value' | 'descriptor', f: Finder): void {
+  const [target, key, value, ...rest] = args
+  f.code(target)
+  f.exempt(key)
+  f.code(rest)
+  if (!isStringLiteral(key) || !TEXT_PROPERTIES.has(String(key.value))) return f.code(value)
+  if (setter === 'value') return f.shown(value)
+  assignedObject(value, DESCRIPTOR_VALUE_KEYS, f)
+}
+
 function visitNew(node: Node, f: Finder): void {
   f.code(node.callee)
   const args = node.arguments as unknown[]
-  if (isExemptConstructor(node.callee)) args.forEach((arg) => f.exempt(arg))
-  else f.code(args)
+  if (isExemptConstructor(node.callee)) return args.forEach((arg) => f.exempt(arg))
+  if (!isType(node.callee, 'Identifier') || node.callee.name !== OPTION_CONSTRUCTOR) return f.code(args)
+  f.shown(args[0])
+  f.code(args.slice(1))
 }
 
 function visitAssignment(node: Node, f: Finder): void {
@@ -667,6 +729,20 @@ function shownObjectEntries(object: Node, part: CollectionPart, f: Finder): void
   }
 }
 
+/** An instance of a local class is shown: so are its field values and what its getters return. */
+function shownInstance(callee: unknown, f: Finder): void {
+  if (!isType(callee, 'Identifier')) return
+  for (const binding of f.facts.bindings.get(String(callee.name)) ?? []) {
+    const node = binding.kind === 'value' ? binding.node : undefined
+    if (!isNode(node) || !CLASS_NODES.has(String(node.type))) continue
+    for (const member of (node.body as Node).body as Node[]) {
+      if (member.static === true) continue
+      if (member.type === 'PropertyDefinition') f.shown(member.value)
+      else if (member.type === 'MethodDefinition' && member.kind === GETTER_KIND) f.shown(member.value)
+    }
+  }
+}
+
 // A function whose call is shown: each value it returns is shown.
 function shownFunction(node: Node, f: Finder): void {
   if (!isType(node.body, 'BlockStatement')) f.shown(node.body)
@@ -747,10 +823,6 @@ function isPassThrough(callee: unknown): boolean {
     isType(callee.object, 'Identifier') &&
     String(callee.object.name).startsWith(RUNE_PREFIX)
   )
-}
-
-function isStringRaw(tag: unknown): boolean {
-  return isMethodOf(tag, STRING_GLOBAL) && calleeName(tag) === RAW_METHOD
 }
 
 function isMethodOf(callee: unknown, object: string): boolean {
@@ -846,7 +918,12 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
     case 'ClassDeclaration':
     case 'TSEnumDeclaration':
       if (isType(node.id, 'Identifier')) bind(String(node.id.name), { kind: 'value', node })
-      return
+      return bindDefaults(node.params, bind)
+    case 'ArrowFunctionExpression':
+    case 'FunctionExpression':
+      return bindDefaults(node.params, bind)
+    case 'SnippetBlock':
+      return bindDefaults(node.parameters, bind)
     case 'CatchClause':
       return patternNames(node.param).forEach(([name]) => bind(name, { kind: 'thrown' }))
     case 'AwaitBlock':
@@ -876,6 +953,14 @@ function collectDeclarator(node: Node, facts: FileFacts, bind: (name: string, bi
       continue
     }
     bind(name, { kind: 'value', node: init })
+    if (fallback !== undefined) bind(name, { kind: 'value', node: fallback })
+  }
+}
+
+/** A parameter with a default may hold that default: binds it as a value of the name. */
+function bindDefaults(params: unknown, bind: (name: string, binding: Binding) => void): void {
+  if (!Array.isArray(params)) return
+  for (const [name, fallback] of params.flatMap((param) => patternNames(param))) {
     if (fallback !== undefined) bind(name, { kind: 'value', node: fallback })
   }
 }
@@ -1087,6 +1172,26 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['keys of pairs made into an object', `<p>{Object.keys(Object.fromEntries([['loading', 1]])).join()}</p>`],
   ['keys of an object spread into another', `<script>const A = { close: 1 }</script><p>{Object.keys({ ...A }).join()}</p>`],
   ['an object written out as JSON', `<p>{JSON.stringify({ state: 1 })}</p>`],
+  // More positions that show a value.
+  ['a bound input value', `<script lang="ts">let q = $state('search')</script><input bind:value={q} />`],
+  ['a bound text area value', `<script lang="ts">let q = $state('draft')</script><textarea bind:value={q}></textarea>`],
+  ['bound text content', `<script lang="ts">let q = $state('note')</script><p contenteditable bind:textContent={q}></p>`],
+  ['a class field shown through an instance', `<script lang="ts">class Status { label = 'loading' }\nconst s = new Status()</script><p>{s.label}</p>`],
+  ['a class getter shown through an instance', `<script lang="ts">class S { get label() { return 'loading' } }</script><p>{new S().label}</p>`],
+  ['a custom tagged template', `<script lang="ts">const tag = (s: TemplateStringsArray): string => s.join('')</script><p>{tag\`loading\`}</p>`],
+  ['a node value', `<script lang="ts">let n: Text; n.nodeValue = 'loading'</script>`],
+  ['the data of a text node', `<script lang="ts">let n: Text; n.data = 'loading'</script>`],
+  ['an input value set in a script', `<script lang="ts">let input: HTMLInputElement; input.value = 'untitled'</script>`],
+  ['outer text', `<script lang="ts">let el: HTMLElement; el.outerText = 'loading'</script>`],
+  ['Reflect.set of a shown property', `<script lang="ts">let el: HTMLElement; Reflect.set(el, 'textContent', 'loading')</script>`],
+  [
+    'a shown property defined with a descriptor',
+    `<script lang="ts">let el: HTMLElement; Object.defineProperty(el, 'textContent', { value: 'loading' })</script>`,
+  ],
+  ['a parameter default returned and shown', `<script lang="ts">function label(text = 'loading') { return text }</script><p>{label()}</p>`],
+  ['a snippet parameter default', `{#snippet row(label = 'empty')}<p>{label}</p>{/snippet}{@render row()}`],
+  ['a literal action argument', `<script lang="ts">function tip(node: HTMLElement, text: string) { node.title = text }</script><button use:tip={'copy'}></button>`],
+  ['the text of a new option', `<script lang="ts">let sel: HTMLSelectElement; sel.add(new Option('dark'))</script>`],
 ]
 
 /** Forms of an earlier review that only some of the forms above restate in other words. */
@@ -1139,6 +1244,11 @@ describe('literal text detection', () => {
       'an error shown through a dictionary key',
       `<script>import { t } from './i18n/messages'</script>{#await p}{:catch e}<p>{t(errorKey(e))}</p>{/await}`,
     ],
+    ['a bound select value', `<script>let theme = $state('dark')</script><select bind:value={theme}><option value="dark">{t(KEY)}</option></select>`],
+    ['a bound checkbox', `<script>let on = $state(false)</script><input type="checkbox" bind:checked={on} />`],
+    ['the value of a new option', `<script>sel.add(new Option(t(KEY), 'dark'))</script>`],
+    ['a non-text property set with Reflect.set', `<script>Reflect.set(el, 'id', 'main')</script>`],
+    ['a static class field', `<script>class S { static kind = 'idle' }</script><p>{new S()}</p>`],
     ['a key of a map that only its value is read by', `<script>const M = new Map([['idle', 1]])</script><p>{M.get(k)}</p>`],
     ['a count of object keys', `<script>const n = Object.keys({ idle: 1 }).length</script><p>{n}</p>`],
     ['an error read but not shown', `<script>let failed = $state(false); p.catch((e) => { failed = e.message.length > 0 })</script><p>{failed}</p>`],
