@@ -1,0 +1,6 @@
+# The application makes no network connections; raw sockets are off limits in our crates.
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "the application makes no network connections" },
+    { path = "std::net::TcpListener", reason = "the application opens no network sockets" },
+    { path = "std::net::UdpSocket", reason = "the application opens no network sockets" },
+]

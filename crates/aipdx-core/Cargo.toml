@@ -1,0 +1,16 @@
+[package]
+name = "aipdx-core"
+description = "AIPDX core: transcript parsing, indexing, settings resolution and pricing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[features]
+# Generates TypeScript bindings for the types shared with the frontend.
+ts = ["dep:ts-rs"]
