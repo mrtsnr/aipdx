@@ -35,12 +35,14 @@ import {
  *     the member read, when the object is an object literal or a local class instance),
  *     `String()`, runes, string methods and formatters (TEXT_METHODS), the keys and values a
  *     shown call reads from a collection (COLLECTION_READERS, STATIC_READERS: an object literal,
- *     `new Map` and `Object.fromEntries` pairs), tagged templates, local functions (arguments and
- *     return values), instances of local classes (field values and getters) and every binding of
- *     a name in the same file (declarations, assignments, `{#each}` items, where the `[key, value]`
- *     items of an entries call hold only their part, `{@const}`, destructuring and parameter
- *     defaults of functions and snippets, enums), and from a caught error to every value thrown
- *     in the file;
+ *     `new Map` and `Object.fromEntries` pairs), the items array methods pass on (ITEM_METHODS,
+ *     MAPPING_METHODS, `Array.from`), tagged templates, local functions (arguments and return
+ *     values), instances of local classes (field values and getters) and every binding of a name
+ *     in the same file (declarations, assignments, `{#each}`, `for…of` and `for…in` items and the
+ *     item parameter of an array method's callback, where the `[key, value]` items of an entries
+ *     call hold only their part, `{@const}`, destructuring and parameter defaults of functions and
+ *     snippets, enums, whose string-named members show by name), and from a caught error to every
+ *     value thrown in the file;
  *  1b. always, as the text of an error, when a shown value is an error or reads a field of one,
  *     wherever the error was thrown. An error is what the file shows to be one: a caught error
  *     (`catch`, `{:catch}`, the callback of `.catch()` or the rejection callback of `.then()`,
@@ -187,8 +189,10 @@ type CollectionPart = 'keys' | 'values' | 'entries'
 const STATIC_READERS: ReadonlyMap<string, CollectionPart> = new Map([
   ['JSON.stringify', 'entries'],
   ['Object.entries', 'entries'],
+  ['Object.getOwnPropertyNames', 'keys'],
   ['Object.keys', 'keys'],
   ['Object.values', 'values'],
+  ['Reflect.ownKeys', 'keys'],
 ])
 
 /** Methods that read from a map, set or array they are called on. */
@@ -198,6 +202,38 @@ const COLLECTION_READERS: ReadonlyMap<string, CollectionPart> = new Map([
   ['keys', 'keys'],
   ['values', 'values'],
 ])
+
+/** Array methods whose result holds items of the array they are called on. */
+const ITEM_METHODS: ReadonlySet<string> = new Set([
+  'filter',
+  'find',
+  'findLast',
+  'flat',
+  'reverse',
+  'sort',
+  'toReversed',
+  'toSorted',
+])
+
+/** Array methods whose result is what their callback returns. */
+const MAPPING_METHODS: ReadonlySet<string> = new Set(['flatMap', 'map'])
+
+/** Array methods whose callback gets each item as its first parameter. */
+const ITEM_CALLBACK_METHODS: ReadonlySet<string> = new Set([
+  'every',
+  'filter',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'flatMap',
+  'forEach',
+  'map',
+  'some',
+])
+
+/** Makes an array of the items of its first argument, or of what its callback returns for each. */
+const ARRAY_FROM = 'Array.from'
 
 /** Constructors and calls that build a collection from `[key, value]` pairs. */
 const PAIR_SOURCES: ReadonlySet<string> = new Set(['Map', 'Object.fromEntries'])
@@ -573,7 +609,15 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   ['AwaitExpression', (node, f) => f.shown(node.argument)],
   ['SequenceExpression', (node, f) => f.shown((node.expressions as unknown[]).at(-1))],
   ['AssignmentExpression', (node, f) => f.shown(node.right)],
-  ['TSEnumDeclaration', (node, f) => (node.members as Node[]).forEach((member) => f.shown(member.initializer))],
+  [
+    'TSEnumDeclaration',
+    // A numeric member is shown by its name through the reverse mapping (`Range[7]`).
+    (node, f) =>
+      (node.members as Node[]).forEach((member) => {
+        if (isStringLiteral(member.id)) f.flag(member.id, member.id.value, hasLetter)
+        f.shown(member.initializer)
+      }),
+  ],
 ])
 
 function visitElement(node: Node, f: Finder): void {
@@ -798,6 +842,7 @@ function visitShownCall(node: Node, f: Finder): void {
     f.shown(callee.object)
     return f.shown(args)
   }
+  if (qualifiedName(callee) === ARRAY_FROM) return shownArrayFrom(args, f)
   if (readsCollection(node, f)) return
   if (isType(callee, 'Identifier') && f.facts.bindings.has(String(callee.name))) {
     const name = String(callee.name)
@@ -805,11 +850,28 @@ function visitShownCall(node: Node, f: Finder): void {
     const passed = returnedParameters(f.facts.bindings.get(name) ?? [])
     return args.forEach((arg, index) => (passed.has(index) ? f.shown(arg) : f.code(arg)))
   }
+  if (isType(callee, 'MemberExpression') && ITEM_METHODS.has(propertyName(callee))) {
+    f.shown(callee.object)
+    return f.code(args)
+  }
+  if (isType(callee, 'MemberExpression') && MAPPING_METHODS.has(propertyName(callee))) {
+    f.code(callee.object)
+    f.shown(args[0])
+    return f.code(args.slice(1))
+  }
   if (isType(callee, 'MemberExpression') && TEXT_METHODS.has(propertyName(callee))) {
     f.shown(callee.object)
     return f.shown(args)
   }
   visitCall(node, f)
+}
+
+function shownArrayFrom(args: readonly unknown[], f: Finder): void {
+  const [items, mapper, ...rest] = args
+  f.code(rest)
+  if (mapper === undefined) return f.shown(items)
+  f.code(items)
+  f.shown(mapper)
 }
 
 /** A shown call that reads from a collection shows the keys, the values or both of it. */
@@ -1273,6 +1335,14 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
       return patternNames(node.value).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
     case 'EachBlock':
       return bindItems(node.context, node.expression, bind)
+    case 'ForOfStatement':
+      return bindItems(loopTarget(node.left), node.right, bind)
+    case 'ForInStatement':
+      return patternNames(loopTarget(node.left)).forEach(([name]) =>
+        bind(name, { kind: 'entry', node: node.right, part: 'keys' }),
+      )
+    case 'CallExpression':
+      return bindCallbackItems(node, bind)
     case 'RegularElement':
       return collectElementBinding(node, facts)
     case 'ThrowStatement':
@@ -1313,6 +1383,21 @@ function bindItems(pattern: unknown, collection: unknown, bind: (name: string, b
   patternNames(key).forEach(([name]) => bind(name, { kind: 'entry', node: read, part: 'keys' }))
   patternNames(value).forEach(([name]) => bind(name, { kind: 'entry', node: read, part: 'values' }))
   rest.flatMap((item) => patternNames(item)).forEach(([name]) => bind(name, { kind: 'value', node: collection }))
+}
+
+/** The first parameter of a callback given to an array method, or to `Array.from`, holds the items it goes through. */
+function bindCallbackItems(call: Node, bind: (name: string, binding: Binding) => void): void {
+  const { callee } = call
+  const args = call.arguments as unknown[]
+  const isItemCallback = isType(callee, 'MemberExpression') && ITEM_CALLBACK_METHODS.has(propertyName(callee))
+  const [items, callback] = qualifiedName(callee) === ARRAY_FROM ? args : isItemCallback ? [callee.object, args[0]] : []
+  if (!isNode(callback) || !FUNCTION_NODES.has(String(callback.type))) return
+  bindItems((callback.params as unknown[])[0], items, bind)
+}
+
+/** The pattern a `for…of` or `for…in` loop binds. */
+function loopTarget(left: unknown): unknown {
+  return isType(left, 'VariableDeclaration') ? ((left.declarations as Node[])[0]?.id ?? left) : left
 }
 
 /** What an entries call reads: `x` of `Object.entries(x)` or `x.entries()`. */
@@ -1616,6 +1701,21 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['keys of pairs made into an object', `<p>{Object.keys(Object.fromEntries([['loading', 1]])).join()}</p>`],
   ['keys of an object spread into another', `<script>const A = { close: 1 }</script><p>{Object.keys({ ...A }).join()}</p>`],
   ['an object written out as JSON', `<p>{JSON.stringify({ state: 1 })}</p>`],
+  [
+    'object keys sorted before they are shown',
+    `<script lang="ts">const RANGES = { 'Last 7 days': 7, 'Last 30 days': 30 }</script>
+      <select>{#each Object.entries(RANGES).toSorted((a, b) => a[1] - b[1]) as [label]}<option>{label}</option>{/each}</select>`,
+  ],
+  ['object keys mapped as they are', `<ul>{#each Object.keys({ close: 1 }).map((k) => k) as label}<li>{label}</li>{/each}</ul>`],
+  ['the keys of entries mapped to them', `<p>{Object.entries({ close: 1 }).map(([label]) => label).join()}</p>`],
+  ['object keys filtered', `<p>{Object.keys({ close: 1 }).filter((k) => k !== 'x').join()}</p>`],
+  ['own keys of an object', `<p>{Reflect.ownKeys({ close: 1 }).join(', ')}</p>`],
+  ['own property names of an object', `<p>{Object.getOwnPropertyNames({ close: 1 }).join(', ')}</p>`],
+  ['keys of a for…in loop', `<script>const L = { close: 1 }; let el; for (const k in L) el.append(k)</script>`],
+  ['keys of entries in a for…of loop', `<script>const L = { close: 1 }; let el; for (const [k] of Object.entries(L)) el.append(k)</script>`],
+  ['a map made into an array', `<p>{Array.from(new Map([['loading', 1]])).join()}</p>`],
+  ['an array made with a callback', `<p>{Array.from([1], () => 'loading').join()}</p>`],
+  ['a string-named enum member shown by its value', `<script lang="ts">enum Range { 'Last 7 days' = 7 }</script><p>{Range[7]}</p>`],
   // More positions that show a value.
   ['a bound input value', `<script lang="ts">let q = $state('search')</script><input bind:value={q} />`],
   ['a bound text area value', `<script lang="ts">let q = $state('draft')</script><textarea bind:value={q}></textarea>`],
@@ -1795,6 +1895,13 @@ describe('literal text detection', () => {
       'the key of an entries pair whose value alone is shown',
       `<script>import { t } from './i18n/messages'; const LIMITS = { sessions: 100, projects: 20 }</script>{#each Object.entries(LIMITS) as [id, max]}<label for={id}>{t(\`limits.\${id}\`)}</label><span>{max}</span>{/each}`,
     ],
+    [
+      'object keys mapped to dictionary keys',
+      `<script>import { t } from './i18n/messages'; const THEMES = { light: 1, dark: 2 }</script>{#each Object.keys(THEMES).map((id) => t(\`theme.\${id}\`)) as label}<p>{label}</p>{/each}`,
+    ],
+    ['the values of entries mapped to them', `<script>const LIMITS = { sessions: 100 }</script><p>{Object.entries(LIMITS).map(([, max]) => max).join()}</p>`],
+    ['a list of empty rows', `{#each Array.from({ length: 3 }) as row}<p>{row}</p>{/each}`],
+    ['keys of a for…in loop that are not shown', `<script>const L = { close: 1 }; for (const k in L) register(k)</script>`],
     [
       'a message field that holds dictionary text',
       `<script>import { t } from './i18n/messages'; let toast = $state({ message: t('route.days') })</script><p>{toast.message}</p>`,
