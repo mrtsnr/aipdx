@@ -49,7 +49,7 @@ use super::{SafeFsError, normalize};
 // written in the matching form: lower case, composed.
 
 /// Kernel and device pseudo file systems.
-const SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev"];
+pub(super) const SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev"];
 /// Keys, keyrings and password stores, relative to the home directory.
 const HOME_KEY_STORES: &[&str] = &[
     ".ssh",
@@ -634,6 +634,7 @@ mod tests {
         SECRET_NAMES, SSH_KEY_PREFIX, SYSTEM_DIRS, SafeFsError, fold,
     };
     use crate::safefs::MAX_PATH_BYTES;
+    use crate::safefs::tests::temp_dir;
 
     /// A home directory with a Claude configuration root and a data directory.
     struct Home {
@@ -643,7 +644,7 @@ mod tests {
 
     impl Home {
         fn new() -> Self {
-            let dir = tempfile::tempdir().expect("temporary directory");
+            let dir = temp_dir();
             let home = dir.path().canonicalize().expect("canonical").join("home");
             fs::create_dir_all(&home).expect("home directory");
             Self { _dir: dir, home }
