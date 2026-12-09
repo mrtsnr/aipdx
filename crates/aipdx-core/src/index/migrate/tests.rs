@@ -535,17 +535,23 @@ fn a_temporary_object_named_like_the_schema_is_refused_untouched() {
 
 #[test]
 fn the_schema_version_is_read_from_the_main_database() {
-    let mut conn = memory();
-    assert_eq!(schema_version(&conn), Ok(0));
-    migrate(&mut conn).expect("migration");
-    for sql in [
-        "CREATE TEMP TABLE meta (key TEXT, value TEXT); \
-         INSERT INTO temp.meta VALUES ('schema_version', '7');",
-        "CREATE TEMP TABLE meta (k TEXT, v TEXT);",
-    ] {
-        conn.execute_batch(sql).expect("temporary meta table");
-        assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION), "{sql}");
-        conn.execute_batch("DROP TABLE temp.meta;").expect("drop");
+    for existing in [false, true] {
+        let mut conn = memory();
+        let expected = if existing {
+            migrate(&mut conn).expect("migration");
+            SCHEMA_VERSION
+        } else {
+            0
+        };
+        for sql in [
+            "CREATE TEMP TABLE meta (key TEXT, value TEXT); \
+             INSERT INTO temp.meta VALUES ('schema_version', '7');",
+            "CREATE TEMP TABLE meta (k TEXT, v TEXT);",
+        ] {
+            conn.execute_batch(sql).expect("temporary meta table");
+            assert_eq!(schema_version(&conn), Ok(expected), "{sql}");
+            conn.execute_batch("DROP TABLE temp.meta;").expect("drop");
+        }
     }
 }
 
