@@ -31,10 +31,12 @@
 # - opening a database file: `Connection::open*` but `open_in_memory`, a renamed
 #   `rusqlite` item (`as _` names nothing and stays allowed) and a type alias of
 #   `Connection`;
-# - a string with SQL that attaches a database (`ATTACH ... AS`) or copies one into
-#   a file (`VACUUM [schema] INTO`), which opens a file from SQL; comments count as
-#   white space, `ATTACH` needs none before a quote or a parenthesis, and the escapes
-#   of the string are resolved first;
+# - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
+#   it, whatever expression stands between) or copies one into a file (`VACUUM
+#   [schema] INTO`, the schema bare or quoted in any of the four SQL ways), which
+#   opens a file from SQL; comments count as white space, `ATTACH` needs none before
+#   any character that cannot go on a name, and the escapes of the string are
+#   resolved first. Plain text that says "attach" and later "as" fails too;
 # - a build script, a `build.rs` next to the manifest or a `build` key of the package,
 #   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
@@ -150,14 +152,18 @@ my $PROGRAM_ROOT = qr{\A(?:main\.rs|bin/[^/]+\.rs|bin/[^/]+/main\.rs)\z};
 my @PROGRAM_DIRS = ("examples", "benches");
 # What separates SQL words: white space and comments, `/* ... */` and `-- ...`.
 my $SQL_SPACE = qr{(?:\s|(?s:/\*.*?\*/)|--[^\n]*(?:\n|\z))};
-# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, whose
-# expression is a literal, a parameter, a call, a concatenation or a bare name, also
-# right after `ATTACH` without a space, and `VACUUM [<schema>] INTO`. Plain text that
-# merely says "attach" does not match.
+# A name in SQL: bare, where `$` is part of a name too, or quoted in one of the four
+# ways, a doubled quote standing for itself.
+my $SQL_NAME = qr{[\w\$]+|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|`(?:[^`]|``)*`};
+# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, with
+# `AS` anywhere after `ATTACH` whatever stands between, and `VACUUM [<schema>] INTO`.
+# `ATTACH` ends where a name cannot go on, so it needs no space before a quote, a
+# bracket, a parameter or an operator. Text that says "attach" and later "as" counts
+# too; text that says "attach" alone does not.
 my $ATTACH_SQL = qr{
-    \battach(?:$SQL_SPACE+(?:database\b|[^\s\w]|x'|\w+$SQL_SPACE*(?:\(|\|\||as\b))|['"(?])
-    |\bvacuum\b$SQL_SPACE*(?:(?:\w+|"[^"]*"|\[[^\]]*\]|`[^`]*`)$SQL_SPACE*)?(?<!\w)into\b
-}xi;
+    \battach(?![\w\$]).*?\bas\b
+    |\bvacuum(?![\w\$])$SQL_SPACE*(?:(?:$SQL_NAME)$SQL_SPACE*)?(?<![\w\$])into\b
+}xis;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
 # Compiler arguments that turn code on: a `cfg` flag, an argument file, a crate

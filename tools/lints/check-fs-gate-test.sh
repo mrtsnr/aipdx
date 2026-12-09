@@ -243,6 +243,33 @@ RS
 lib_case copy-a-database-of-a-quoted-schema-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM\"main\"INTO'copy.db'";
 RS
+
+# A case whose `lib.rs` holds the given SQL in a raw string.
+sql_case() {
+    local name=$1 wanted=$2 sql=$3 dir
+    dir=$(new_case "$name")
+    printf 'pub const SQL: &str = r#"%s"#;\n' "$sql" >"$dir/lib.rs"
+    expect "$name" "$wanted" "$dir"
+}
+# Every name quoting of SQLite names the schema, and any expression can stand
+# between `ATTACH` and `AS`, also right after `ATTACH`.
+sql_case copy-a-database-of-a-single-quoted-schema-into-a-file "$FAIL" "VACUUM 'main' INTO 'copy.db'"
+sql_case copy-a-database-of-a-schema-with-a-doubled-quote-into-a-file "$FAIL" \
+    "VACUUM 'ma''in' INTO 'copy.db'"
+sql_case copy-a-database-of-a-schema-with-a-doubled-double-quote-into-a-file "$FAIL" \
+    "VACUUM \"ma\"\"in\" INTO 'copy.db'"
+sql_case copy-a-database-of-a-schema-whose-name-holds-a-dollar-into-a-file "$FAIL" \
+    "VACUUM ma\$in INTO 'copy.db'"
+sql_case attach-a-database-in-brackets "$FAIL" "ATTACH[a.db]AS x"
+sql_case attach-a-database-in-backticks "$FAIL" 'ATTACH`a.db`AS x'
+sql_case attach-a-database-from-a-named-parameter "$FAIL" "ATTACH:p AS x"
+sql_case attach-a-database-from-an-at-parameter "$FAIL" "ATTACH@p AS x"
+sql_case attach-a-database-after-a-sign "$FAIL" "ATTACH+'a.db'AS x"
+sql_case attach-a-database-from-a-case-expression "$FAIL" "ATTACH CASE WHEN 1 THEN 'a.db' END AS x"
+sql_case attach-a-database-from-a-negation "$FAIL" "ATTACH NOT 0 AS x"
+sql_case attach-a-database-across-lines "$FAIL" "ATTACH
+    'a.db'
+AS x"
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
 RS
@@ -787,6 +814,10 @@ pub const NOTE: &str = "attachments are kept; attach them again later";
 pub const ASK: &str = "Please attach, then send";
 pub const ITEM: &str = "a vacuum cleaner";
 RS
+sql_case text-that-says-attach-before-punctuation "$PASS" "Attach: the log, then [send] it (now)"
+sql_case words-that-only-contain-attach "$PASS" "reattach the attachment as text; attached as a file"
+sql_case name-that-starts-with-attach "$PASS" "SELECT attach\$id AS id FROM t"
+sql_case vacuum-without-into "$PASS" "VACUUM main; -- moves the free pages into the end"
 lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
 pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
 RS
