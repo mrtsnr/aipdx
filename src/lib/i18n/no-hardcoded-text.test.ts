@@ -28,6 +28,8 @@ import {
  *     `console`); a thrown string; a literal interpolated into a template or added to another
  *     literal. A shown value is followed through `?:`, `??`, `||`, `+`, templates, arrays,
  *     objects, member access, `String()`, runes, string methods and formatters (TEXT_METHODS),
+ *     the keys and values a shown call reads from a collection (COLLECTION_READERS,
+ *     STATIC_READERS: an object literal, `new Map` and `Object.fromEntries` pairs),
  *     local functions (arguments and return values) and every binding of a name in the same
  *     file (declarations, assignments, `{#each}` items, `{@const}`, destructuring defaults,
  *     enums), and from a caught error to every value thrown in the file;
@@ -144,6 +146,28 @@ const TEXT_METHODS: ReadonlySet<string> = new Set([
   'trimEnd',
   'trimStart',
 ])
+
+/** What a call reads from a collection: its keys, its values or both. */
+type CollectionPart = 'keys' | 'values' | 'entries'
+
+/** Static calls whose result shows what they read from their first argument. */
+const STATIC_READERS: ReadonlyMap<string, CollectionPart> = new Map([
+  ['JSON.stringify', 'entries'],
+  ['Object.entries', 'entries'],
+  ['Object.keys', 'keys'],
+  ['Object.values', 'values'],
+])
+
+/** Methods that read from a map, set or array they are called on. */
+const COLLECTION_READERS: ReadonlyMap<string, CollectionPart> = new Map([
+  ['entries', 'entries'],
+  ['get', 'values'],
+  ['keys', 'keys'],
+  ['values', 'values'],
+])
+
+/** Constructors and calls that build a collection from `[key, value]` pairs. */
+const PAIR_SOURCES: ReadonlySet<string> = new Set(['Map', 'Object.fromEntries'])
 
 /** Properties that read a count, never the text of their object. */
 const COUNT_PROPERTIES: ReadonlySet<string> = new Set(['length', 'size'])
@@ -564,6 +588,7 @@ function visitShownCall(node: Node, f: Finder): void {
     return f.shown(args.slice(1))
   }
   if (isPassThrough(callee)) return f.shown(args)
+  if (readsCollection(node, f)) return
   if (isType(callee, 'Identifier') && f.facts.bindings.has(String(callee.name))) {
     const name = String(callee.name)
     f.resolve(name)
@@ -575,6 +600,71 @@ function visitShownCall(node: Node, f: Finder): void {
     return f.shown(args)
   }
   visitCall(node, f)
+}
+
+/** A shown call that reads from a collection shows the keys, the values or both of it. */
+function readsCollection(node: Node, f: Finder): boolean {
+  const { callee } = node
+  const args = node.arguments as unknown[]
+  if (!isType(callee, 'MemberExpression')) return false
+  const staticPart = STATIC_READERS.get(qualifiedName(callee))
+  if (staticPart !== undefined) {
+    shownEntries(args[0], staticPart, f)
+    f.code(args.slice(1))
+    return true
+  }
+  const part = COLLECTION_READERS.get(propertyName(callee))
+  if (part === undefined) return false
+  shownEntries(callee.object, part, f)
+  f.code(args)
+  return true
+}
+
+/** Shows the part of a collection that is read, following names, object literals and pairs. */
+function shownEntries(value: unknown, part: CollectionPart, f: Finder): void {
+  if (isNode(value) && EXPRESSION_WRAPPERS.has(String(value.type))) return shownEntries(value.expression, part, f)
+  if (isType(value, 'Identifier')) {
+    const bindings = f.facts.bindings.get(String(value.name)) ?? []
+    return bindings.forEach((binding) => binding.kind === 'value' && shownEntries(binding.node, part, f))
+  }
+  if (isType(value, 'ObjectExpression')) return shownObjectEntries(value, part, f)
+  if (isType(value, 'CallExpression') && isPassThrough(value.callee)) {
+    return (value.arguments as unknown[]).forEach((arg) => shownEntries(arg, part, f))
+  }
+  const isPairs = (isType(value, 'NewExpression') || isType(value, 'CallExpression')) && PAIR_SOURCES.has(qualifiedName(value.callee))
+  if (!isPairs) return f.shown(value)
+  f.code(value.callee)
+  const [pairs, ...rest] = value.arguments as unknown[]
+  f.code(rest)
+  if (!isType(pairs, 'ArrayExpression')) return f.shown(pairs)
+  for (const pair of pairs.elements as unknown[]) {
+    if (!isType(pair, 'ArrayExpression')) {
+      f.shown(pair)
+      continue
+    }
+    const [key, item] = pair.elements as unknown[]
+    if (part === 'values') f.code(key)
+    else f.shown(key)
+    if (part === 'keys') f.code(item)
+    else f.shown(item)
+  }
+}
+
+function shownObjectEntries(object: Node, part: CollectionPart, f: Finder): void {
+  for (const property of object.properties as unknown[]) {
+    if (isType(property, 'SpreadElement')) {
+      shownEntries(property.argument, part, f)
+      continue
+    }
+    if (!isType(property, 'Property')) {
+      f.code(property)
+      continue
+    }
+    if (property.computed === true) f.code(property.key)
+    else if (part !== 'values') f.flag(property.key as Node, keyName(property), hasLetter)
+    if (part === 'keys') f.code(property.value)
+    else f.shown(property.value)
+  }
 }
 
 // A function whose call is shown: each value it returns is shown.
@@ -673,6 +763,13 @@ function calleeName(callee: unknown): string {
   if (callee.type === 'Identifier') return String(callee.name)
   if (callee.type === 'MemberExpression') return propertyName(callee)
   return ''
+}
+
+/** `a.b` for a member of a name, the name for a name, otherwise empty. */
+function qualifiedName(value: unknown): string {
+  if (isType(value, 'Identifier')) return String(value.name)
+  if (!isType(value, 'MemberExpression') || !isType(value.object, 'Identifier')) return ''
+  return `${String(value.object.name)}.${propertyName(value)}`
 }
 
 /** The property a member expression reads: `b` for `a.b` and `a['b']`, empty when computed. */
@@ -818,12 +915,14 @@ function findInStylesheet(source: string): string[] {
   return findInComponent(`<style>${source}</style>`)
 }
 
-/** Strings in a data file that would count as text in code: every string of a JSON file, or the whole text. */
+/** Strings in a data file that would count as text in code: every key and string of a JSON file, or the whole text. */
 function findInData(path: string, source: string): string[] {
   const strings: string[] = []
   const visit = (value: unknown): void => {
-    if (typeof value === 'string') strings.push(value)
-    else if (typeof value === 'object' && value !== null) Object.values(value).forEach(visit)
+    if (typeof value === 'string') return void strings.push(value)
+    if (typeof value !== 'object' || value === null) return
+    if (!Array.isArray(value)) strings.push(...Object.keys(value))
+    Object.values(value).forEach(visit)
   }
   visit(path.endsWith('.json') ? JSON.parse(source) : source)
   return strings.filter(isTextInCode)
@@ -975,6 +1074,19 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['a caught error turned into text by a method', `{#await p}{:catch e}<p>{e.toString()}</p>{/await}`],
   ['a rejection callback of then', `<script>let m = ''; p.then(() => {}, (e) => { m = String(e) })</script><p>{m}</p>`],
   ['the message of an error event', `<script>let m = ''; addEventListener('error', (event) => { m = event.message })</script><p>{m}</p>`],
+  // Keys and values read from a collection.
+  [
+    'object keys listed by Object.entries',
+    `<script lang="ts">const RANGES = { 'Last 7 days': 7, 'Last 30 days': 30 }</script>
+      <select>{#each Object.entries(RANGES) as [label, days]}<option value={days}>{label}</option>{/each}</select>`,
+  ],
+  ['object keys listed by Object.keys', `{#each Object.keys({ close: 1 }) as k}<p>{k}</p>{/each}`],
+  ['object values listed by Object.values', `<p>{Object.values({ a: 'loading' }).join()}</p>`],
+  ['a map value read with get', `<script>const LABELS = new Map([['idle', 'waiting']])</script><p>{LABELS.get('idle')}</p>`],
+  ['map keys spread into a list', `<script>const M = new Map([['loading', 1]])</script>{#each [...M.keys()] as k}<p>{k}</p>{/each}`],
+  ['keys of pairs made into an object', `<p>{Object.keys(Object.fromEntries([['loading', 1]])).join()}</p>`],
+  ['keys of an object spread into another', `<script>const A = { close: 1 }</script><p>{Object.keys({ ...A }).join()}</p>`],
+  ['an object written out as JSON', `<p>{JSON.stringify({ state: 1 })}</p>`],
 ]
 
 /** Forms of an earlier review that only some of the forms above restate in other words. */
@@ -1027,6 +1139,8 @@ describe('literal text detection', () => {
       'an error shown through a dictionary key',
       `<script>import { t } from './i18n/messages'</script>{#await p}{:catch e}<p>{t(errorKey(e))}</p>{/await}`,
     ],
+    ['a key of a map that only its value is read by', `<script>const M = new Map([['idle', 1]])</script><p>{M.get(k)}</p>`],
+    ['a count of object keys', `<script>const n = Object.keys({ idle: 1 }).length</script><p>{n}</p>`],
     ['an error read but not shown', `<script>let failed = $state(false); p.catch((e) => { failed = e.message.length > 0 })</script><p>{failed}</p>`],
   ])('ignores %s', (_case, source) => {
     expect(findInComponent(source)).toEqual([])
@@ -1104,6 +1218,18 @@ describe('code constants a later change will plausibly write', () => {
     ['an HTTP header name', `export const HEADER = 'Content-Type'`, 'Content-Type'],
   ])('flags %s that no rule recognises', (_case, source, text) => {
     expect(findInModule(source)).toEqual([text])
+  })
+})
+
+describe('literal text detection in data files', () => {
+  it('flags the keys and strings of a JSON file and the text of a text file', () => {
+    expect(findInData('/src/x.json', '{"Loading sessions": ["No sessions yet", 1], "ok": {"Retry now": true}}')).toEqual([
+      'Loading sessions',
+      'No sessions yet',
+      'Retry now',
+    ])
+    expect(findInData('/src/x.txt', 'Session list')).toEqual(['Session list'])
+    expect(findInData('/src/x.json', '{"kind": "route.days", "list": ["a-b"]}')).toEqual([])
   })
 })
 
