@@ -6,7 +6,7 @@
 import { reportedErrors } from '../ipc'
 import { errorName } from './attempts'
 import { CHECK_IDS, type CheckId } from './check-ids'
-import { framesPerSecond, MIN_SCROLL_FPS, passIf, rounded, type CheckResult, type Facts } from './checks'
+import { scrollResult, type CheckResult, type Facts } from './checks'
 import {
   budgetRestartCheck,
   cancelCheck,
@@ -169,10 +169,5 @@ async function scrollCheck(scroll: (offset: number) => void): Promise<CheckResul
     }
     requestAnimationFrame(frame)
   })
-  const fps = framesPerSecond(stamps)
-  return {
-    id: 'virtual-list-fps',
-    status: passIf(fps >= MIN_SCROLL_FPS),
-    facts: { fps: rounded(fps), frames: stamps.length, minFps: MIN_SCROLL_FPS, rows: LIST_ROW_COUNT },
-  }
+  return scrollResult(stamps, LIST_ROW_COUNT)
 }

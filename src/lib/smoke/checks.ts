@@ -152,6 +152,29 @@ export function framesPerSecond(timestamps: readonly number[]): number {
   return elapsed > 0 ? ((timestamps.length - 1) * MS_PER_SECOND) / elapsed : 0
 }
 
+/** The frame rate row from the frame timestamps of a scroll through a list of `rows` rows. */
+export function scrollResult(timestamps: readonly number[], rows: number): CheckResult {
+  const fps = framesPerSecond(timestamps)
+  return {
+    id: 'virtual-list-fps',
+    status: passIf(fps >= MIN_SCROLL_FPS),
+    facts: { fps: rounded(fps), frames: timestamps.length, minFps: MIN_SCROLL_FPS, rows },
+  }
+}
+
+/**
+ * A worker that never finishes a block passed the restart check when the client showed the block
+ * as text, started exactly one more worker, and waited at least the block budget for it.
+ */
+export function budgetRestartPassed(shownAs: string, starts: number, elapsedMs: number, budgetMs: number): boolean {
+  return shownAs === 'text' && starts === 2 && elapsedMs >= budgetMs
+}
+
+/** Highlighting shows under the policy: more than one token colour and the adopted class style sheet. */
+export function highlightPassed(distinctColours: number, adoptedSheets: number): boolean {
+  return distinctColours > 1 && adoptedSheets > 0
+}
+
 /** Rounds a measurement to one decimal place for display. */
 export function rounded(value: number): number {
   return Math.round(value * DISPLAY_SCALE) / DISPLAY_SCALE

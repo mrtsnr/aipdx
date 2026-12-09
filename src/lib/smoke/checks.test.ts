@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest'
 import {
   allPassed,
   attemptResult,
+  budgetRestartPassed,
   cancelHeld,
   caughtUpWithinBudgets,
   framesPerSecond,
+  highlightPassed,
   isDebugIdentity,
   isSafeLinkTarget,
   refusedByPolicy,
   restartsBounded,
   rounded,
   scriptResult,
+  scrollResult,
   summarize,
   unexpectedMarkup,
   type CheckResult,
@@ -217,5 +220,45 @@ describe('restartsBounded', () => {
   it('fails a restart loop and a worker that never started', () => {
     expect(restartsBounded(4, 2)).toBe(false)
     expect(restartsBounded(0, 2)).toBe(false)
+  })
+})
+
+describe('scrollResult', () => {
+  const frames = (fps: number): number[] => Array.from({ length: 121 }, (_, index) => (index * 1_000) / fps)
+
+  it('passes 55 frames per second and more (60 and 56 here)', () => {
+    expect(scrollResult(frames(60), 10_000)).toEqual({
+      id: 'virtual-list-fps',
+      status: 'pass',
+      facts: { fps: 60, frames: 121, minFps: 55, rows: 10_000 },
+    })
+    expect(scrollResult(frames(56), 10_000).status).toBe('pass')
+  })
+
+  it('fails a frame rate below 55', () => {
+    expect(scrollResult(frames(54), 10_000).status).toBe('fail')
+    expect(scrollResult(frames(30), 10_000).status).toBe('fail')
+    expect(scrollResult([], 10_000).status).toBe('fail')
+  })
+})
+
+describe('budgetRestartPassed', () => {
+  it('needs the block shown as text after exactly one restart and a wait of the budget', () => {
+    expect(budgetRestartPassed('text', 2, 507, 500)).toBe(true)
+  })
+
+  it('fails without a restart, with a restart loop, before the budget or with a rendered block', () => {
+    expect(budgetRestartPassed('text', 1, 507, 500)).toBe(false)
+    expect(budgetRestartPassed('text', 3, 507, 500)).toBe(false)
+    expect(budgetRestartPassed('text', 2, 499, 500)).toBe(false)
+    expect(budgetRestartPassed('html', 2, 507, 500)).toBe(false)
+  })
+})
+
+describe('highlightPassed', () => {
+  it('needs more than one colour and an adopted style sheet', () => {
+    expect(highlightPassed(5, 1)).toBe(true)
+    expect(highlightPassed(1, 1)).toBe(false)
+    expect(highlightPassed(5, 0)).toBe(false)
   })
 })
