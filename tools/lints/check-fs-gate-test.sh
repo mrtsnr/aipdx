@@ -219,6 +219,42 @@ fn main() {}
 RS
 expect build-script "$FAIL" "$dir"
 
+# A manifest that moves a target's source elsewhere.
+manifest_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+    mkdir -p "$dir/../other"
+    put "$dir/../other/lib.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+    put "$dir/../Cargo.toml"
+    expect "$name" "$FAIL" "$dir"
+}
+manifest_case library-path-in-the-manifest <<'TOML'
+[package]
+name = "p"
+
+[lib]
+path = "other/lib.rs"
+TOML
+manifest_case binary-path-in-the-manifest <<'TOML'
+[package]
+name = "p"
+
+[[bin]]
+name = "b"
+path = "other/lib.rs"
+TOML
+manifest_case library-path-as-a-dotted-key <<'TOML'
+lib.path = "other/lib.rs"
+
+[package]
+name = "p"
+TOML
+
 dir=$(new_case linked-directory)
 mkdir -p "$work/elsewhere"
 put "$work/elsewhere/hidden.rs" <<'RS'
@@ -294,6 +330,25 @@ pub mod platform {
     }
 }
 RS
+
+dir=$(new_case dependency-paths-in-the-manifest)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/../Cargo.toml" <<'TOML'
+[package]
+name = "p"
+
+[dependencies]
+near = { path = "../near" }
+
+[target.'cfg(unix)'.dependencies.far]
+path = "../far"
+
+[dev-dependencies]
+helper = { path = "../helper" } # a [lib] path = "x" in a comment
+TOML
+expect dependency-paths-in-the-manifest "$PASS" "$dir"
 
 dir=$(new_case tests-file-under-cfg-test)
 put "$dir/lib.rs" <<'RS'

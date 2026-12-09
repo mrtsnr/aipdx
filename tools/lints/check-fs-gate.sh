@@ -24,6 +24,9 @@
 # - a string that attaches a database (`ATTACH`, `VACUUM INTO`), which opens a file
 #   from SQL;
 # - a build script, which runs at build time and can read any file into the crate;
+# - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
+#   `[[example]]`, `[[test]]` and `[[bench]]` have: it moves a target's source out of
+#   the directory this check reads;
 # - a symbolic link below the source directory, which would hide files from it.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
@@ -82,7 +85,7 @@ my $CFG_TEST = qr/\#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\s*(?:,(?:[^()]|\(
 my %allow = read_allow($allow_file);
 my $status = 0;
 
-check_build_script();
+check_manifest();
 my @files;
 find({ no_chdir => 1, wanted => sub {
     if (-l $_) {
@@ -141,13 +144,22 @@ sub kind_of {
     return undef;
 }
 
-sub check_build_script {
+# Checks the manifest of the crate for a build script and for target paths.
+sub check_manifest {
     my $crate = "$dir/..";
     report("$crate/build.rs", 0, "a build script can read any file into the crate", "") if -e "$crate/build.rs";
     open(my $manifest, "<", "$crate/Cargo.toml") or return;
+    my $table = "";
     while (my $line = <$manifest>) {
+        (my $bare = $line) =~ s/#.*//s;
+        if ($bare =~ /\A\s*\[\[?\s*(.*?)\s*\]\]?\s*\z/) {
+            $table = $1;
+            next;
+        }
         report("$crate/Cargo.toml", $., "a build script can read any file into the crate", $line)
-            if $line =~ /\A\s*build\s*=/;
+            if $bare =~ /\A\s*build\s*=/;
+        report("$crate/Cargo.toml", $., "a target path moves source files out of reach of this check", $line)
+            if $bare =~ /\bpath\s*=/ && $table !~ /(?:\A|\.)(?:dev-|build-)?dependencies(?:\.|\z)/;
     }
     close($manifest);
 }
