@@ -141,6 +141,8 @@ interface Hit {
 const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null
 const isType = (value: unknown, type: string): value is Node => isNode(value) && value.type === type
 const isString = (value: unknown): value is Node => isType(value, 'Literal') && typeof value.value === 'string'
+/** A package outside the Tauri scope whose name says it may wrap the Tauri runtime. */
+const isTauriLikePackage = (name: string): boolean => !name.startsWith(TAURI_PACKAGE_PREFIX) && TAURI_LIKE.test(name)
 
 /** Visits every node with the key it hangs from and its parent; comments are skipped. */
 function walk(value: unknown, visit: (node: Node, key: string, parent: Node | undefined) => void): void {
@@ -393,8 +395,16 @@ describe('Tauri boundary', () => {
   })
 
   it('depends on no Tauri package outside the Tauri scope', () => {
-    const names = Object.keys(manifest.dependencies)
-    expect(names.filter((name) => !name.startsWith(TAURI_PACKAGE_PREFIX) && TAURI_LIKE.test(name))).toEqual([])
+    expect(Object.keys(manifest.dependencies).filter(isTauriLikePackage)).toEqual([])
+  })
+
+  it.each([
+    ['a community plugin', 'tauri-plugin-store-api', true],
+    ['a scoped wrapper', '@someone/Tauri-bridge', true],
+    ['a Tauri package', '@tauri-apps/api', false],
+    ['an app package', 'dompurify', false],
+  ])('tells whether %s (%s) is a Tauri package outside the scope', (_case, name, expected) => {
+    expect(isTauriLikePackage(name)).toBe(expected)
   })
 
   it('declares no path alias that could rename a package', () => {
