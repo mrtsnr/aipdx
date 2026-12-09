@@ -23,7 +23,8 @@ import {
  * Every string literal, template literal and text node with a letter is a suspect. It is flagged
  *  1. always, when it is shown: markup text; an output tag (`{…}`, `{@html …}`, `{@render …}`
  *     arguments); a text attribute (TEXT_ATTRIBUTES, a `data-` attribute named like text, an
- *     attribute a stylesheet shows with `attr()`, `value` of a text input), also when bound
+ *     attribute a stylesheet shows with `attr()`, even a code attribute or a hidden value, `value`
+ *     of a text input), also when bound
  *     (BOUND_TEXT); a literal action argument (`use:x={'…'}`); a value assigned to a shown DOM
  *     property (TEXT_PROPERTIES; `value` unless the object is known not to draw it: an element of
  *     another type, an object literal, a local class instance, `this`), a `dataset` entry named
@@ -589,7 +590,8 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
     'MemberExpression',
     (node, f) => {
       if (COUNT_PROPERTIES.has(propertyName(node))) return f.code(node)
-      if (f.isError(node) || f.isError(node.object)) f.flagErrorText()
+      // A field of an error is reported when its object is shown below: an error is never a literal.
+      if (f.isError(node)) f.flagErrorText()
       if (node.computed === true) f.code(node.property)
       if (!shownMember(node.object, propertyName(node), f)) f.shown(node.object)
     },
@@ -633,11 +635,13 @@ function visitAttribute(node: Node, element: Node | undefined, f: Finder): void 
   const name = String(node.name).toLowerCase()
   const isValue = name === VALUE_ATTRIBUTE_NAME && element?.type === REGULAR_ELEMENT
   const isShownValue = isValue && isTextValue(element)
-  if (CODE_ATTRIBUTE_NAMES.has(name)) return useAttribute(node, ruleId(CODE_ATTRIBUTES, name), f)
-  if (isValue && !isShownValue) return useAttribute(node, hiddenValueRule(element), f)
+  // A stylesheet that shows the attribute with `attr()` overrides the exemptions below.
+  const isShownByStyle = f.facts.shownAttributes.has(name)
+  if (CODE_ATTRIBUTE_NAMES.has(name) && !isShownByStyle) return useAttribute(node, ruleId(CODE_ATTRIBUTES, name), f)
+  if (isValue && !isShownValue && !isShownByStyle) return useAttribute(node, hiddenValueRule(element), f)
   const isText =
     TEXT_ATTRIBUTES.has(name) ||
-    f.facts.shownAttributes.has(name) ||
+    isShownByStyle ||
     (name.startsWith(DATA_ATTRIBUTE_PREFIX) && TEXT_DATA_WORDS.has(lastWord(name))) ||
     isShownValue
   const parts: unknown[] = Array.isArray(node.value) ? node.value : [node.value]
@@ -1647,6 +1651,8 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['escaped CSS content', 'p::after { content: "\\43\\6c\\6f\\73\\65"; }', 's'],
   ['an attribute shown by CSS', '<p data-label="close"></p><style>p::after { content: attr(data-label); }</style>'],
   ['any attribute shown by CSS', '<p data-name="close"></p><style>p::after { content: attr(data-name); }</style>'],
+  ['a code attribute shown by CSS', '<p class="expired"></p><style>p::after { content: attr(class); }</style>'],
+  ['a radio value shown by CSS', '<input type="radio" value="dark" /><style>input::after { content: attr(value); }</style>'],
   ['each items', `{#each ['open', 'closed'] as s}<p>{s}</p>{/each}`],
   ['an html constant', `<script>const H = '<b>bold</b>'</script>{@html H}`],
   ['a template constant', '<script>const L = `loading`</script><p>{L}</p>'],
@@ -1746,6 +1752,9 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['the value of an entries pair', `{#each Object.entries({ a: 'loading' }) as [, label]}<p>{label}</p>{/each}`],
   ['an input value set through bind:this', `<script lang="ts">let box; box.value = 'untitled'</script><input bind:this={box} />`],
   ['a value set on an element of unknown type', `export function fill(el) { el.value = 'untitled' }`, 'm'],
+  ['a whole instance of a local class', `<script lang="ts">class Status { label = 'loading' }</script><p>{String(new Status())}</p>`],
+  ['a constructor argument read through a member', `<script lang="ts">class Toast { constructor(public text: string) {} }\nconst n = new Toast('saved')</script><p>{n.text}</p>`],
+  ['a member of a value that may be another object', `<script>const L = ok ? { a: 'loading' } : other</script><p>{L.a}</p>`],
 ]
 
 /** Ways the text of an error reaches a shown position inside one file: each must report it. */
@@ -1777,6 +1786,10 @@ const ERROR_TEXT_FORMS: readonly Probe[] = [
   [
     'the reason of a parameter typed as a rejected result',
     `<script lang="ts">function why(r: PromiseRejectedResult) { return String(r.reason) }</script><p>{why(result)}</p>`,
+  ],
+  [
+    'an error handed on by a named handler',
+    `<script lang="ts">let m = $state(''); function report(x: unknown) { m = String(x) }; function showError(err: unknown) { report(err) }; load().catch(showError)</script><p>{m}</p>`,
   ],
   ['a message read with Reflect.get', `{#await p}{:catch e}<p>{Reflect.get(e, 'message')}</p>{/await}`],
   ['an error written out as JSON', `{#await p}{:catch e}<p>{JSON.stringify(e, ['message'])}</p>{/await}`],
