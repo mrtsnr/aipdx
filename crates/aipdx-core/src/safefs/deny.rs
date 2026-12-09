@@ -390,7 +390,7 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
 /// Brings a UTF-8 path to the one form used for matching: decomposed, lower-cased,
 /// then composed again (NFC), with one kind of separator; `None` for any other path.
 /// ASCII text is the same in every normalization form, so it is only lower-cased.
-fn fold(path: &Path) -> Option<String> {
+pub(super) fn fold(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let folded = if text.is_ascii() {
         text.to_ascii_lowercase()

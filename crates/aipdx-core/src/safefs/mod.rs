@@ -3,8 +3,10 @@
 //! Every file the core reads is opened through [`SafeFs::open`]. Two questions are
 //! answered separately:
 //! - "Is this a transcript?" is decided on the requested (logical) path: it must be
-//!   absolute, free of `..` and inside the `projects` directory of a known root.
-//!   A symbolic link there is followed, so dotfile managers keep working.
+//!   absolute, free of `..`, inside the `projects` directory of a known root and
+//!   named like a transcript file. A symbolic link there is followed, so dotfile
+//!   managers keep working; the file it leads to must carry a transcript name too, so
+//!   a link cannot pass another file off as a transcript.
 //! - "Is it safe to read?" is decided on the file actually opened. The path is
 //!   resolved one component at a time and the deny list is applied to every location
 //!   on the way, links included; the end of that resolution is opened without
@@ -18,6 +20,7 @@
 mod deny;
 mod identity;
 mod scan;
+mod source;
 mod sys;
 #[cfg(all(test, unix))]
 mod tests;
@@ -30,6 +33,7 @@ use std::path::{Component, Path, PathBuf, is_separator};
 
 use deny::Patterns;
 pub use deny::{DenyContext, DenyList};
+pub use source::SourceKind;
 use walk::{Walked, walk};
 
 /// Default upper bound of a readable file: far above the largest transcript seen.
@@ -38,8 +42,6 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 1 << 30;
 const MAX_PATH_BYTES: usize = 4096;
 /// Longest accepted path component in bytes (`NAME_MAX`).
 const MAX_NAME_BYTES: usize = 255;
-/// Directory of a configuration root that holds the transcripts.
-const TRANSCRIPT_DIR: &str = "projects";
 
 /// Why the gate refused a file. Holds no path, so it is safe to log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +52,8 @@ pub enum SafeFsError {
     NonUtf8Path,
     /// The path or one of its components is too long.
     PathTooLong,
-    /// The path is outside every transcript root.
+    /// The path is not a source of the requested kind: it is outside the roots, it is
+    /// not named like a file of the kind, or a link leads it to a file that is not.
     NotAllowed,
     /// The path or the opened file is on the deny list.
     Denied,
@@ -83,7 +86,7 @@ impl fmt::Display for SafeFsError {
             Self::InvalidPath => "the path is not absolute or contains `..`",
             Self::NonUtf8Path => "the path is not valid UTF-8",
             Self::PathTooLong => "the path is too long",
-            Self::NotAllowed => "the path is outside the transcript roots",
+            Self::NotAllowed => "the path is not a source file of the requested kind",
             Self::Denied => "the file is on the deny list",
             Self::NotFound => "the file does not exist",
             Self::PermissionDenied => "the file is not readable",
@@ -153,14 +156,14 @@ impl fmt::Debug for OpenedFile {
 
 /// The gate. See the module documentation.
 pub struct SafeFs {
-    transcript_dirs: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
     deny: DenyList,
     max_file_bytes: u64,
 }
 
 impl SafeFs {
-    /// Creates the gate for the given configuration roots; transcripts are read from
-    /// their `projects` directories. Each root must be an absolute path without `..`.
+    /// Creates the gate for the given configuration roots; each kind of source is read
+    /// from its directory of them ([`SourceKind::dir`]). Each root must be an absolute path without `..`.
     /// The roots are added to the configuration roots of the deny list, so their
     /// secret directories are denied even when the deny list context missed them.
     ///
@@ -173,9 +176,8 @@ impl SafeFs {
             .map(|root| normalize(root))
             .collect::<Result<_, _>>()?;
         deny.add_config_dirs(&roots);
-        let transcript_dirs = roots.iter().map(|root| root.join(TRANSCRIPT_DIR)).collect();
         Ok(Self {
-            transcript_dirs,
+            roots,
             deny,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         })
@@ -198,25 +200,43 @@ impl SafeFs {
         self.deny.observe_denied_files();
     }
 
-    /// Opens a transcript file for reading after all checks. The deny list locations
-    /// are resolved and the credential files observed again for each call.
+    /// Opens a transcript file for reading after all checks: [`Self::open_source`]
+    /// with [`SourceKind::Transcript`].
     ///
     /// # Errors
     /// The [`SafeFsError`] that names the first check the file failed.
     pub fn open(&self, path: &Path) -> Result<OpenedFile, SafeFsError> {
+        self.open_source(SourceKind::Transcript, path)
+    }
+
+    /// Opens a source file of the given kind for reading after all checks. The deny
+    /// list locations are resolved and the credential files observed again for each
+    /// call.
+    ///
+    /// # Errors
+    /// The [`SafeFsError`] that names the first check the file failed.
+    pub fn open_source(&self, kind: SourceKind, path: &Path) -> Result<OpenedFile, SafeFsError> {
         self.deny.observe_credentials();
         let patterns = self.deny.resolve();
-        let logical = self.check_logical(path, &patterns)?;
+        let logical = self.check_logical(kind, path, &patterns)?;
         let walked = walk(&logical, |location, hop| patterns.denies_hop(location, hop))?;
         if !walked.meta.is_file() {
             return Err(SafeFsError::NotRegularFile);
+        }
+        if kind.checks_real_name() && !kind.accepts(&walked.path) {
+            return Err(SafeFsError::NotAllowed);
         }
         let handle = self.open_handle(&walked)?;
         read_handle(&logical, &walked, &handle)
     }
 
     /// Source decision on the requested path, before touching the file system.
-    fn check_logical(&self, path: &Path, patterns: &Patterns) -> Result<PathBuf, SafeFsError> {
+    fn check_logical(
+        &self,
+        kind: SourceKind,
+        path: &Path,
+        patterns: &Patterns,
+    ) -> Result<PathBuf, SafeFsError> {
         let logical = normalize(path)?;
         // `normalize` drops a trailing separator, which asks for a directory.
         if path
@@ -225,12 +245,18 @@ impl SafeFs {
         {
             return Err(SafeFsError::InvalidPath);
         }
-        let inside = |dir: &PathBuf| logical.starts_with(dir) && logical != *dir;
-        if !self.transcript_dirs.iter().any(inside) {
+        let inside = |root: &PathBuf| {
+            let dir = root.join(kind.dir());
+            logical.starts_with(&dir) && logical != dir
+        };
+        if !self.roots.iter().any(inside) {
             return Err(SafeFsError::NotAllowed);
         }
         if patterns.denies(&logical) {
             return Err(SafeFsError::Denied);
+        }
+        if !kind.accepts(&logical) {
+            return Err(SafeFsError::NotAllowed);
         }
         Ok(logical)
     }

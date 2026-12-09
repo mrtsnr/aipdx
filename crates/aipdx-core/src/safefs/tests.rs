@@ -625,6 +625,77 @@ fn refuses_the_stored_copy_linked_after_the_gate_was_built_once_observed() {
 }
 
 #[test]
+fn refuses_files_not_named_like_transcripts() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    for name in ["notes.bin", ".hidden.jsonl", "a.jsonl.bak"] {
+        let path = tree.in_project(name);
+        tree.write(&path, CONTENT);
+        tree.assert_refused(gate.open(&path), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn refuses_links_that_give_another_file_a_transcript_name() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let targets = [
+        tree.home.join("dotfiles").join("aws").join("credentials"),
+        tree.home.join("dotfiles").join("ssh").join("config"),
+        tree.home.join(".claude.json"),
+        tree.root
+            .join("backups")
+            .join(".claude.json.backup.1700000000"),
+        tree.home.join("outside").join("notes.md"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        tree.write(target, SECRET);
+        let link = tree.link(&format!("renamed-{index}.jsonl"), target);
+        tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let session = "2f0c8a8e-1b7d-4c55-9b39-0d6f2c9b8a11.jsonl";
+    let store = tree.home.join("dotfiles").join("claude").join("projects");
+    let nix = tree
+        .home
+        .parent()
+        .expect("parent")
+        .join("nix")
+        .join("store");
+    // A single file, a whole project directory, and a home-manager file tree.
+    let file = store.join("-home-user-app").join(session);
+    let project = store.join("-home-user-lib");
+    let managed = nix
+        .join("abcd-home-manager-files")
+        .join(".claude")
+        .join("projects")
+        .join("-home-user-web");
+    for path in [&file, &project.join(session), &managed.join(session)] {
+        fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        tree.write(path, CONTENT);
+    }
+    let projects = tree.root.join("projects");
+    symlink(&project, projects.join("-home-user-lib")).expect("symbolic link");
+    symlink(&managed, projects.join("-home-user-web")).expect("symbolic link");
+    let requested = [
+        tree.link(session, &file),
+        projects.join("-home-user-lib").join(session),
+        projects.join("-home-user-web").join(session),
+    ];
+    for path in &requested {
+        let opened = gate.open(path).expect("a linked transcript is read");
+        assert!(opened.via_symlink());
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
+}
+
+#[test]
 fn refuses_a_hard_link_to_a_key_whose_original_name_is_gone() {
     let tree = Tree::new();
     let gate = tree.gate();
