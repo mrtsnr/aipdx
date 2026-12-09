@@ -16,6 +16,11 @@
 //! the transaction starts and the previous value comes back after it ends, on
 //! success and on failure alike. Before the commit every foreign key is checked.
 //!
+//! Every statement of the framework names the `main` database, and a connection with
+//! a temporary object named like an object of the schema is refused before anything
+//! is read or written: the scripts name their tables without a database, and SQLite
+//! looks a bare name up in the temporary database first.
+//!
 //! Errors keep no SQLite message: a message can quote SQL text, a value or a path.
 //! Only the error codes stay.
 
@@ -30,22 +35,28 @@ use super::schema::{
     Migration, ObjectGroup, ObjectKind, SCHEMA_OBJECTS, SqliteVersion, parse_number,
 };
 
+// Every statement names the `main` database: an unqualified name finds a temporary
+// object of the same name first.
+const MAIN_DATABASE: &str = "main";
 const AUTO_VACUUM_PRAGMA: &str = "auto_vacuum";
 const FOREIGN_KEYS_PRAGMA: &str = "foreign_keys";
 const READ_FOREIGN_KEYS_SQL: &str = "PRAGMA foreign_keys";
-const READ_AUTO_VACUUM_SQL: &str = "PRAGMA auto_vacuum";
-const VACUUM_SQL: &str = "VACUUM";
+const READ_AUTO_VACUUM_SQL: &str = "PRAGMA main.auto_vacuum";
+const VACUUM_SQL: &str = "VACUUM main";
 const SQLITE_VERSION_SQL: &str = "SELECT sqlite_version()";
-const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM sqlite_master";
-const COUNT_OBJECT_SQL: &str = "SELECT count(*) FROM sqlite_master WHERE type = ?1 AND name = ?2";
+const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM main.sqlite_master";
+const COUNT_OBJECT_SQL: &str =
+    "SELECT count(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2";
+const COUNT_TEMPORARY_OBJECT_SQL: &str = "SELECT count(*) FROM temp.sqlite_master WHERE name = ?1";
 const COUNT_META_COLUMNS_SQL: &str =
-    "SELECT count(*) FROM pragma_table_info(?1) WHERE name IN ('key', 'value')";
+    "SELECT count(*) FROM pragma_table_info(?1, 'main') WHERE name IN ('key', 'value')";
 /// Both columns of the `meta` table.
 const META_COLUMNS: i64 = 2;
-const READ_VERSION_SQL: &str = "SELECT value FROM meta WHERE key = ?1";
-const WRITE_VERSION_SQL: &str = "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+const READ_VERSION_SQL: &str = "SELECT value FROM main.meta WHERE key = ?1";
+const WRITE_VERSION_SQL: &str = "INSERT INTO main.meta (key, value) VALUES (?1, ?2) \
      ON CONFLICT (key) DO UPDATE SET value = excluded.value";
-const COUNT_FOREIGN_KEY_ERRORS_SQL: &str = "SELECT count(*) FROM pragma_foreign_key_check";
+const COUNT_FOREIGN_KEY_ERRORS_SQL: &str =
+    "SELECT count(*) FROM pragma_foreign_key_check(NULL, 'main')";
 
 /// Why a database cannot be used with this schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +82,10 @@ pub enum SchemaError {
     InvalidVersion,
     /// A migration step left rows that point to missing rows.
     ForeignKeyViolation,
+    /// The connection has a temporary table, index, view or trigger with the name of
+    /// an object of the schema. The migration scripts name their tables without a
+    /// database, so they would reach the temporary object instead; nothing is changed.
+    TemporaryObjectClash,
     /// SQLite reported an error.
     Database(DatabaseFailure),
 }
@@ -178,6 +193,7 @@ pub(crate) fn run(
     target: Target<'_>,
 ) -> Result<MigrationOutcome, SchemaError> {
     require_sqlite(conn, target.min_sqlite)?;
+    refuse_temporary_clashes(conn, target.objects)?;
     let latest = target.steps.last().map_or(0, |step| step.version);
     let current = current_version(conn, target, latest)?;
     if current == latest {
@@ -232,7 +248,11 @@ fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOut
 /// mode ignores it until it is rebuilt, which is instant while it is empty. It runs
 /// before the migration transaction so that the rebuild can happen.
 fn set_auto_vacuum(conn: &Connection) -> Result<(), SchemaError> {
-    conn.pragma_update(None, AUTO_VACUUM_PRAGMA, AUTO_VACUUM_INCREMENTAL)?;
+    conn.pragma_update(
+        Some(MAIN_DATABASE),
+        AUTO_VACUUM_PRAGMA,
+        AUTO_VACUUM_INCREMENTAL,
+    )?;
     let mode: i64 = conn.query_row(READ_AUTO_VACUUM_SQL, [], |row| row.get(0))?;
     if mode != AUTO_VACUUM_INCREMENTAL {
         conn.execute_batch(VACUUM_SQL)?;
@@ -262,6 +282,20 @@ fn require_sqlite(conn: &Connection, min: SqliteVersion) -> Result<SqliteVersion
         Some(version) if version >= min => Ok(version),
         found => Err(SchemaError::SqliteTooOld { found }),
     }
+}
+
+/// Refuses a connection with a temporary object named like one of `objects`.
+fn refuse_temporary_clashes(conn: &Connection, objects: &[ObjectGroup]) -> Result<(), SchemaError> {
+    for &(_, names) in objects {
+        for &name in names {
+            let found: i64 =
+                conn.query_row(COUNT_TEMPORARY_OBJECT_SQL, [name], |row| row.get(0))?;
+            if found != 0 {
+                return Err(SchemaError::TemporaryObjectClash);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a database that lacks one of `objects` in its kind: an object of another
@@ -332,6 +366,9 @@ impl fmt::Display for SchemaError {
             Self::ForeignKeyViolation => {
                 f.write_str("a schema migration left rows that point to missing rows")
             }
+            Self::TemporaryObjectClash => f.write_str(
+                "a temporary object of the connection has the name of an index schema object",
+            ),
             Self::Database(failure) => failure.fmt(f),
         }
     }

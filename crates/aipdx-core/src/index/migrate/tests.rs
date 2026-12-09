@@ -496,6 +496,59 @@ fn an_object_of_another_kind_cannot_stand_in_for_one_of_the_schema() {
     }
 }
 
+/// Temporary objects named like objects of the schema: tables, a view and an index.
+const TEMPORARY_CLASHES: [&str; 5] = [
+    "CREATE TEMP TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    "CREATE TEMP TABLE sessions (x);",
+    "CREATE TEMP VIEW files AS SELECT 1 AS id;",
+    "CREATE TEMP TABLE scratch (x); CREATE INDEX temp.files_live ON scratch (x);",
+    "CREATE TEMP TABLE content_blocks_doc (x);",
+];
+
+#[test]
+fn a_temporary_object_named_like_the_schema_is_refused_untouched() {
+    for existing in [false, true] {
+        for sql in TEMPORARY_CLASHES {
+            let dir = TempDir::new().expect("temporary directory");
+            let path = dir.path().join("index.db");
+            let mut conn = Connection::open(&path).expect("open");
+            if existing {
+                migrate(&mut conn).expect("current database");
+            }
+            let before = snapshot_without_meta(&conn);
+            conn.execute_batch(sql).expect("temporary object");
+            assert_eq!(
+                migrate(&mut conn),
+                Err(SchemaError::TemporaryObjectClash),
+                "{sql}"
+            );
+            assert_eq!(snapshot_without_meta(&conn), before, "{sql}");
+            drop(conn);
+            let mut fresh = Connection::open(&path).expect("reopen");
+            let expected = if existing { SCHEMA_VERSION } else { 0 };
+            assert_eq!(schema_version(&fresh), Ok(expected), "{sql}");
+            assert_eq!(snapshot_without_meta(&fresh), before, "{sql}");
+            assert!(migrate(&mut fresh).is_ok(), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn the_schema_version_is_read_from_the_main_database() {
+    let mut conn = memory();
+    assert_eq!(schema_version(&conn), Ok(0));
+    migrate(&mut conn).expect("migration");
+    for sql in [
+        "CREATE TEMP TABLE meta (key TEXT, value TEXT); \
+         INSERT INTO temp.meta VALUES ('schema_version', '7');",
+        "CREATE TEMP TABLE meta (k TEXT, v TEXT);",
+    ] {
+        conn.execute_batch(sql).expect("temporary meta table");
+        assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION), "{sql}");
+        conn.execute_batch("DROP TABLE temp.meta;").expect("drop");
+    }
+}
+
 #[test]
 fn a_meta_table_with_other_columns_is_refused_untouched() {
     for sql in [
@@ -976,6 +1029,7 @@ fn every_error_text_is_fixed() {
         SchemaError::UnknownDatabase,
         SchemaError::InvalidVersion,
         SchemaError::ForeignKeyViolation,
+        SchemaError::TemporaryObjectClash,
         SchemaError::Database(DatabaseFailure {
             code: None,
             extended_code: None,
@@ -991,6 +1045,7 @@ fn every_error_text_is_fixed() {
             "the database is not an index database",
             "the schema version of the index is unreadable",
             "a schema migration left rows that point to missing rows",
+            "a temporary object of the connection has the name of an index schema object",
             "database error",
         ]
     );
