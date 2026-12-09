@@ -486,6 +486,25 @@ fn refuses_hard_links_and_files_seen_as_credentials_at_startup() {
 }
 
 #[test]
+fn matches_the_deny_list_in_any_unicode_normalization_form() {
+    let tree = Tree::new();
+    let base = tree.home.parent().expect("parent");
+    // The home directory is spelled composed, the directory on disk decomposed.
+    let composed = base.join("m\u{00fc}ller");
+    let decomposed = base.join("mu\u{0308}ller");
+    fs::create_dir_all(decomposed.join(".ssh")).expect("directory");
+    tree.write(&decomposed.join(".ssh").join("known_hosts"), SECRET);
+    let context = DenyContext {
+        home: composed,
+        ..tree.context()
+    };
+    let deny = DenyList::new(&context).expect("valid context");
+    let gate = SafeFs::new(std::slice::from_ref(&tree.root), deny).expect("valid root");
+    let link = tree.link("nfd.jsonl", &decomposed.join(".ssh").join("known_hosts"));
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+}
+
+#[test]
 fn normalized_paths_never_leave_the_given_prefix() {
     const PARTS: [&str; 4] = ["a", "..", ".", "b"];
     const MAX_DEPTH: u32 = 5;

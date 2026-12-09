@@ -1,7 +1,7 @@
 //! Paths that are never read, whatever root they sit under.
 //!
-//! Matching ignores letter case, so a differently cased spelling of a denied path is
-//! denied as well. Every location is kept as given and with the symbolic links of its
+//! Matching ignores letter case and the Unicode normalization form, so a differently
+//! cased or differently composed spelling of a denied path is denied as well. Every location is kept as given and with the symbolic links of its
 //! longest existing part resolved, because the gate compares against real paths. The
 //! gate resolves the locations again on every open, so a location that is created or
 //! linked elsewhere after startup is covered too.
@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use unicode_normalization::UnicodeNormalization;
 
 use super::sys::{self, FileId};
 use super::walk::Hop;
@@ -193,9 +195,13 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
     paths.iter().map(|path| checked(path)).collect()
 }
 
-/// Lower-cases a UTF-8 path; `None` for any other path.
+/// Brings a UTF-8 path to the one form used for matching: decomposed, lower-cased,
+/// then composed again (NFC); `None` for any other path.
 fn fold(path: &Path) -> Option<PathBuf> {
-    path.to_str().map(|text| PathBuf::from(text.to_lowercase()))
+    path.to_str().map(|text| {
+        let lower = text.nfd().collect::<String>().to_lowercase();
+        PathBuf::from(lower.nfc().collect::<String>())
+    })
 }
 
 /// Folds each location as given and with the links of its longest existing part
@@ -336,6 +342,25 @@ mod tests {
             fixture.data().join("INDEX.DB"),
         ];
         assert_all(&deny, &spellings, true);
+    }
+
+    #[test]
+    fn ignores_the_unicode_normalization_form() {
+        let fixture = Home::new();
+        let composed = fixture.home.join("m\u{00fc}ller");
+        let decomposed = fixture.home.join("mu\u{0308}ller");
+        for (given, asked) in [(&composed, &decomposed), (&decomposed, &composed)] {
+            let context = DenyContext {
+                home: given.clone(),
+                claude_config_dirs: vec![given.join(".claude")],
+                ..fixture.context()
+            };
+            let deny = build(&context);
+            assert!(deny.denies(&asked.join(".ssh").join("config")));
+            assert!(deny.denies(&asked.join(".claude").join("state").join("run.json")));
+            // Upper case and decomposition together.
+            assert!(deny.denies(&fixture.home.join("MU\u{0308}LLER").join(".ssh").join("x")));
+        }
     }
 
     #[test]
