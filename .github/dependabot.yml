@@ -21,6 +21,9 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+        # ashpd 0.14 pulls in zbus 6, whose socket2 use deny.toml bans; it arrives as its
+        # own pull request so the rest of the group is not held back.
+        exclude-patterns: ["ashpd"]
 
   - package-ecosystem: npm
     directory: /
