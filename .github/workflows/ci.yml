@@ -138,6 +138,11 @@ jobs:
       - name: Fetch crates
         run: cargo fetch --locked
 
+      # The advisories that the dependency scan accepts must be accepted in deny.toml
+      # too, or belong to a crate that no target builds.
+      - name: Check the accepted advisories of the dependency scan
+        run: tools/ci/check-advisory-exceptions.sh
+
       - name: Compare tokio and mio feature trees with the golden files
         run: tools/golden/cargo-tree-golden.sh
 
