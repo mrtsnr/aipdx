@@ -391,6 +391,20 @@ RS
     expect "programs-in-$programs" "$FAIL" "$dir"
 done
 
+# The exemption is for `tests.rs` and the `testutil` module only, not for names that
+# merely contain them.
+for name in tests2 mytests testutil_extra helpers; do
+    dir=$(new_case "test-file-named-$name")
+    put "$dir/lib.rs" <<RS
+#[cfg(test)]
+mod $name;
+RS
+    put "$dir/$name.rs" <<'RS'
+fn f() { let _ = std::fs::read("x"); }
+RS
+    expect "test-file-named-$name" "$FAIL" "$dir"
+done
+
 # The test declaration sits in an inner module and names `a/tests.rs`; the plain one
 # at the top names `tests.rs`.
 dir=$(new_case tests-file-declared-for-tests-only-in-another-module)
