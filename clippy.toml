@@ -1,6 +1,39 @@
-# The application makes no network connections; raw sockets are off limits in our crates.
+# The application makes no network connections and resolves no host names. Network
+# sockets, local sockets and name lookups are off limits in our crates; the lint
+# levels in the workspace `Cargo.toml` make each use a hard error that `#[allow]`
+# cannot lift. Paths of crates that a crate does not depend on are skipped.
 disallowed-types = [
-    { path = "std::net::TcpStream", reason = "the application makes no network connections" },
+    { path = "mio::net::TcpListener", reason = "the application opens no network sockets" },
+    { path = "mio::net::TcpStream", reason = "the application makes no network connections" },
+    { path = "mio::net::UdpSocket", reason = "the application opens no network sockets" },
+    { path = "mio::net::UnixDatagram", reason = "the application opens no local sockets" },
+    { path = "mio::net::UnixListener", reason = "the application opens no local sockets" },
+    { path = "mio::net::UnixStream", reason = "the application opens no local sockets" },
     { path = "std::net::TcpListener", reason = "the application opens no network sockets" },
+    { path = "std::net::TcpStream", reason = "the application makes no network connections" },
+    { path = "std::net::ToSocketAddrs", reason = "the application resolves no host names" },
     { path = "std::net::UdpSocket", reason = "the application opens no network sockets" },
+    { path = "std::os::unix::net::UnixDatagram", reason = "the application opens no local sockets" },
+    { path = "std::os::unix::net::UnixListener", reason = "the application opens no local sockets" },
+    { path = "std::os::unix::net::UnixStream", reason = "the application opens no local sockets" },
+    { path = "tokio::net::TcpListener", reason = "the application opens no network sockets" },
+    { path = "tokio::net::TcpSocket", reason = "the application opens no network sockets" },
+    { path = "tokio::net::TcpStream", reason = "the application makes no network connections" },
+    { path = "tokio::net::UdpSocket", reason = "the application opens no network sockets" },
+    { path = "tokio::net::UnixDatagram", reason = "the application opens no local sockets" },
+    { path = "tokio::net::UnixListener", reason = "the application opens no local sockets" },
+    { path = "tokio::net::UnixStream", reason = "the application opens no local sockets" },
+]
+disallowed-methods = [
+    { path = "libc::connect", reason = "the application makes no network connections" },
+    { path = "libc::getaddrinfo", reason = "the application resolves no host names" },
+    { path = "libc::socket", reason = "the application opens no sockets" },
+    { path = "libc::syscall", reason = "a raw system call bypasses the socket rules; use a typed binding" },
+    { path = "nix::sys::socket::connect", reason = "the application makes no network connections" },
+    { path = "nix::sys::socket::socket", reason = "the application opens no sockets" },
+    { path = "rustix::net::connect", reason = "the application makes no network connections" },
+    { path = "rustix::net::socket", reason = "the application opens no sockets" },
+    { path = "rustix::net::socket_with", reason = "the application opens no sockets" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the application resolves no host names" },
+    { path = "tokio::net::lookup_host", reason = "the application resolves no host names" },
 ]

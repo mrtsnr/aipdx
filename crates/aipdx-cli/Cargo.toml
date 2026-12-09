@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 # Named apart from the desktop binary `aipdx` so both build into the same target directory.
 [[bin]]
 name = "aipdx-cli"

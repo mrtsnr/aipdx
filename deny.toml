@@ -1,17 +1,21 @@
 # cargo-deny configuration: advisories, licenses, banned crates and allowed sources.
 #
-# The ban list is a gate against known HTTP, TLS and WebSocket crates. It catches a
-# dependency that would bring a network client or server into the application; it
-# does not prove that the application makes no network calls (zbus transports,
-# libsoup and `std::net` do not show up in crate names). That proof is a syscall
-# trace of the built binary.
+# The ban list is a gate against known network crates: HTTP, QUIC, WebSocket and
+# TLS stacks, DNS resolvers, socket-level and packet crates, clients of remote
+# databases, message queues and other network services, and telemetry. It catches
+# such a crate and any dependency that pulls one in. It does not catch a crate that
+# opens sockets under a name that is not listed, and it does not prove that the
+# application makes no network calls (zbus transports, libsoup and `std::net` do not
+# show up in crate names). That proof is a syscall trace of the built binary.
 
 [graph]
 # Release targets only. Tauri pulls an HTTP client on mobile targets, which are not
-# shipped, so the gate is evaluated on these four triples. Keep the list in sync
-# with `tools/golden/cargo-tree-golden.sh`.
+# shipped, so the gate is evaluated on these triples: the four release targets plus
+# Linux on ARM64, which Flathub and AUR build as well. Keep the list in sync with
+# `tools/golden/cargo-tree-golden.sh`.
 targets = [
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
@@ -55,52 +59,227 @@ confidence-threshold = 0.8
 # library must stay single: Cargo itself refuses a second `libsqlite3-sys`
 # because both would link `sqlite3`.
 multiple-versions = "warn"
-wildcards = "allow"
+# Every registry dependency names a version; only unpublished path dependencies
+# inside the workspace may leave it out.
+wildcards = "deny"
+allow-wildcard-paths = true
+# Sorted by name within each group.
 deny = [
-    # HTTP clients and servers.
-    { crate = "reqwest", reason = "HTTP client; the application makes no network requests" },
-    { crate = "hyper", reason = "HTTP implementation; the application makes no network requests" },
-    { crate = "hyper-util", reason = "HTTP implementation; the application makes no network requests" },
-    { crate = "h2", reason = "HTTP/2 implementation; the application makes no network requests" },
-    { crate = "h3", reason = "HTTP/3 implementation; the application makes no network requests" },
-    { crate = "quinn", reason = "QUIC transport; the application makes no network requests" },
-    { crate = "ureq", reason = "HTTP client; the application makes no network requests" },
+    # HTTP clients, servers and RPC frameworks.
+    { crate = "actix-http", reason = "HTTP implementation; the application makes no network requests" },
+    { crate = "actix-server", reason = "network server; the application opens no network sockets" },
+    { crate = "actix-web", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "async-h1", reason = "HTTP implementation; the application makes no network requests" },
+    { crate = "attohttpc", reason = "HTTP client; the application makes no network requests" },
+    { crate = "awc", reason = "HTTP client; the application makes no network requests" },
+    { crate = "axum", reason = "HTTP server; the application opens no network sockets" },
     { crate = "curl", reason = "HTTP client; the application makes no network requests" },
     { crate = "curl-sys", reason = "HTTP client; the application makes no network requests" },
+    { crate = "ehttp", reason = "HTTP client; the application makes no network requests" },
+    { crate = "gotham", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "grpcio", reason = "gRPC client and server; the application makes no network requests" },
+    { crate = "grpcio-sys", reason = "gRPC client and server; the application makes no network requests" },
+    { crate = "h2", reason = "HTTP/2 implementation; the application makes no network requests" },
+    { crate = "h3", reason = "HTTP/3 implementation; the application makes no network requests" },
+    { crate = "http_req", reason = "HTTP client; the application makes no network requests" },
+    { crate = "hyper", reason = "HTTP implementation; the application makes no network requests" },
+    { crate = "hyper-rustls", reason = "HTTPS connector; the application makes no network requests" },
+    { crate = "hyper-tls", reason = "HTTPS connector; the application makes no network requests" },
+    { crate = "hyper-util", reason = "HTTP implementation; the application makes no network requests" },
     { crate = "isahc", reason = "HTTP client; the application makes no network requests" },
-    { crate = "attohttpc", reason = "HTTP client; the application makes no network requests" },
+    { crate = "jsonrpsee", reason = "JSON-RPC client and server; the application makes no network requests" },
     { crate = "minreq", reason = "HTTP client; the application makes no network requests" },
-    { crate = "surf", reason = "HTTP client; the application makes no network requests" },
-    { crate = "tower-http", reason = "HTTP middleware; the application makes no network requests" },
-    { crate = "axum", reason = "HTTP server; the application opens no network sockets" },
-    { crate = "actix-web", reason = "HTTP server; the application opens no network sockets" },
-    { crate = "warp", reason = "HTTP server; the application opens no network sockets" },
-    { crate = "tiny_http", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "ntex", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "oxhttp", reason = "HTTP client and server; the application makes no network requests" },
+    { crate = "poem", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "reqwest", reason = "HTTP client; the application makes no network requests" },
+    { crate = "rocket", reason = "HTTP server; the application opens no network sockets" },
     { crate = "rouille", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "salvo", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "surf", reason = "HTTP client; the application makes no network requests" },
+    { crate = "tarpc", reason = "RPC framework over network transports; the application makes no network requests" },
+    { crate = "tide", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "tiny_http", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "tinyget", reason = "HTTP client; the application makes no network requests" },
+    { crate = "tonic", reason = "gRPC client and server; the application makes no network requests" },
+    { crate = "tower-http", reason = "HTTP middleware; the application makes no network requests" },
+    { crate = "ureq", reason = "HTTP client; the application makes no network requests" },
+    { crate = "viz", reason = "HTTP server; the application opens no network sockets" },
+    { crate = "warp", reason = "HTTP server; the application opens no network sockets" },
+    # QUIC.
+    { crate = "h3-quinn", reason = "QUIC transport; the application makes no network requests" },
+    { crate = "quiche", reason = "QUIC transport; the application makes no network requests" },
+    { crate = "quinn", reason = "QUIC transport; the application makes no network requests" },
+    { crate = "quinn-proto", reason = "QUIC transport; the application makes no network requests" },
+    { crate = "quinn-udp", reason = "QUIC transport; the application opens no network sockets" },
+    { crate = "s2n-quic", reason = "QUIC transport; the application makes no network requests" },
     # WebSocket.
-    { crate = "tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
-    { crate = "tokio-tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
     { crate = "async-tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "ewebsock", reason = "WebSocket client; the application makes no network requests" },
+    { crate = "fastwebsockets", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "soketto", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "tokio-tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "tokio-websockets", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "tungstenite", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "websocket", reason = "WebSocket implementation; the application makes no network requests" },
+    { crate = "websocket-lite", reason = "WebSocket client; the application makes no network requests" },
+    { crate = "ws", reason = "WebSocket implementation; the application makes no network requests" },
     # TLS.
-    { crate = "rustls", reason = "TLS stack; the application makes no network requests" },
-    { crate = "tokio-rustls", reason = "TLS stack; the application makes no network requests" },
-    { crate = "native-tls", reason = "TLS stack; the application makes no network requests" },
-    { crate = "tokio-native-tls", reason = "TLS stack; the application makes no network requests" },
     { crate = "async-native-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "async-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "boring", reason = "TLS stack; the application makes no network requests" },
+    { crate = "boring-sys", reason = "TLS stack; the application makes no network requests" },
+    { crate = "mbedtls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "native-tls", reason = "TLS stack; the application makes no network requests" },
     { crate = "openssl", reason = "TLS stack; the application makes no network requests" },
     { crate = "openssl-sys", reason = "TLS stack; the application makes no network requests" },
-    { crate = "boring", reason = "TLS stack; the application makes no network requests" },
-    # DNS resolvers.
+    { crate = "rustls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "s2n-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "tokio-boring", reason = "TLS stack; the application makes no network requests" },
+    { crate = "tokio-native-tls", reason = "TLS stack; the application makes no network requests" },
+    { crate = "tokio-openssl", reason = "TLS stack; the application makes no network requests" },
+    { crate = "tokio-rustls", reason = "TLS stack; the application makes no network requests" },
+    # DNS resolvers and service discovery.
+    { crate = "async-std-resolver", reason = "DNS resolver; the application resolves no host names" },
+    { crate = "c-ares", reason = "DNS resolver; the application resolves no host names" },
+    { crate = "c-ares-resolver", reason = "DNS resolver; the application resolves no host names" },
+    { crate = "c-ares-sys", reason = "DNS resolver; the application resolves no host names" },
+    { crate = "dns-lookup", reason = "host name lookup through the system resolver; the application resolves no host names" },
+    { crate = "domain", reason = "DNS client and server; the application resolves no host names" },
+    { crate = "hickory-client", reason = "DNS client; the application resolves no host names" },
+    { crate = "hickory-proto", reason = "DNS protocol and transports; the application resolves no host names" },
     { crate = "hickory-resolver", reason = "DNS resolver; the application resolves no host names" },
+    { crate = "hickory-server", reason = "DNS server; the application opens no network sockets" },
+    { crate = "libmdns", reason = "multicast DNS responder; the application opens no network sockets" },
+    { crate = "mdns", reason = "multicast DNS client; the application opens no network sockets" },
+    { crate = "mdns-sd", reason = "multicast DNS service discovery; the application opens no network sockets" },
+    { crate = "trust-dns-client", reason = "DNS client; the application resolves no host names" },
+    { crate = "trust-dns-proto", reason = "DNS protocol and transports; the application resolves no host names" },
     { crate = "trust-dns-resolver", reason = "DNS resolver; the application resolves no host names" },
-    # Network-capable crates that are allowed only through the listed parents.
+    { crate = "trust-dns-server", reason = "DNS server; the application opens no network sockets" },
+    { crate = "zeroconf", reason = "multicast DNS service discovery; the application opens no network sockets" },
+    # Sockets, packet capture, proxies, peer-to-peer and runtimes with a network layer.
+    { crate = "arti-client", reason = "Tor client; the application makes no network requests" },
+    { crate = "async-net", reason = "async TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "async-socks5", reason = "SOCKS proxy client; the application makes no network requests" },
+    { crate = "async-std", reason = "async runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "compio", reason = "async runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "fast-socks5", reason = "SOCKS proxy client and server; the application makes no network requests" },
+    { crate = "glommio", reason = "async runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "igd", reason = "UPnP gateway client; the application makes no network requests" },
+    { crate = "igd-next", reason = "UPnP gateway client; the application makes no network requests" },
+    { crate = "libp2p", reason = "peer-to-peer networking; the application opens no network sockets" },
+    { crate = "may", reason = "coroutine runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "monoio", reason = "async runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "natpmp", reason = "NAT port mapping client; the application makes no network requests" },
+    { crate = "net2", reason = "socket builder; the application opens no network sockets" },
+    { crate = "pcap", reason = "packet capture; the application opens no network sockets" },
+    { crate = "ping", reason = "ICMP sockets; the application opens no network sockets" },
+    { crate = "pnet", reason = "raw packet sockets; the application opens no network sockets" },
+    { crate = "pnet_datalink", reason = "raw packet sockets; the application opens no network sockets" },
+    { crate = "pnet_transport", reason = "raw packet sockets; the application opens no network sockets" },
+    { crate = "smol", reason = "async runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "socks", reason = "SOCKS proxy client; the application makes no network requests" },
+    { crate = "surge-ping", reason = "ICMP sockets; the application opens no network sockets" },
+    { crate = "tokio-socks", reason = "SOCKS proxy client; the application makes no network requests" },
+    { crate = "tokio-uring", reason = "async runtime with TCP and UDP sockets; the application opens no network sockets" },
+    { crate = "tun", reason = "virtual network interface; the application opens no network sockets" },
+    { crate = "tun-tap", reason = "virtual network interface; the application opens no network sockets" },
+    { crate = "webrtc", reason = "WebRTC stack; the application opens no network sockets" },
+    # Clients of remote databases and message queues.
+    { crate = "amiquip", reason = "AMQP client; the application makes no network requests" },
+    { crate = "async-nats", reason = "NATS client; the application makes no network requests" },
+    { crate = "cdrs-tokio", reason = "Cassandra client; the application makes no network requests" },
+    { crate = "clickhouse", reason = "ClickHouse client; the application makes no network requests" },
+    { crate = "elasticsearch", reason = "Elasticsearch client; the application makes no network requests" },
+    { crate = "etcd-client", reason = "etcd client; the application makes no network requests" },
+    { crate = "fred", reason = "Redis client; the application makes no network requests" },
+    { crate = "influxdb", reason = "InfluxDB client; the application makes no network requests" },
+    { crate = "influxdb2", reason = "InfluxDB client; the application makes no network requests" },
+    { crate = "kafka", reason = "Kafka client; the application makes no network requests" },
+    { crate = "lapin", reason = "AMQP client; the application makes no network requests" },
+    { crate = "ldap3", reason = "LDAP client; the application makes no network requests" },
+    { crate = "memcache", reason = "Memcached client; the application makes no network requests" },
+    { crate = "mongodb", reason = "MongoDB client; the application makes no network requests" },
+    { crate = "mysql", reason = "MySQL client; the application makes no network requests" },
+    { crate = "mysql_async", reason = "MySQL client; the application makes no network requests" },
+    { crate = "mysqlclient-sys", reason = "MySQL client library; the application makes no network requests" },
+    { crate = "nanomsg", reason = "messaging over network sockets; the application opens no network sockets" },
+    { crate = "nats", reason = "NATS client; the application makes no network requests" },
+    { crate = "neo4rs", reason = "Neo4j client; the application makes no network requests" },
+    { crate = "nng", reason = "messaging over network sockets; the application opens no network sockets" },
+    { crate = "paho-mqtt", reason = "MQTT client; the application makes no network requests" },
+    { crate = "paho-mqtt-sys", reason = "MQTT client library; the application makes no network requests" },
+    { crate = "postgres", reason = "PostgreSQL client; the application makes no network requests" },
+    { crate = "pq-sys", reason = "PostgreSQL client library; the application makes no network requests" },
+    { crate = "pulsar", reason = "Pulsar client; the application makes no network requests" },
+    { crate = "rdkafka", reason = "Kafka client; the application makes no network requests" },
+    { crate = "rdkafka-sys", reason = "Kafka client library; the application makes no network requests" },
+    { crate = "redis", reason = "Redis client; the application makes no network requests" },
+    { crate = "rskafka", reason = "Kafka client; the application makes no network requests" },
+    { crate = "rumqttc", reason = "MQTT client; the application makes no network requests" },
+    { crate = "scylla", reason = "ScyllaDB and Cassandra client; the application makes no network requests" },
+    { crate = "sqlx-mysql", reason = "MySQL driver; the application makes no network requests" },
+    { crate = "sqlx-postgres", reason = "PostgreSQL driver; the application makes no network requests" },
+    { crate = "tiberius", reason = "SQL Server client; the application makes no network requests" },
+    { crate = "tokio-postgres", reason = "PostgreSQL client; the application makes no network requests" },
+    { crate = "zeromq", reason = "messaging over network sockets; the application opens no network sockets" },
+    { crate = "zmq", reason = "messaging over network sockets; the application opens no network sockets" },
+    # Remote shells, file transfer, mail and version control transports.
+    { crate = "async-imap", reason = "IMAP client; the application makes no network requests" },
+    { crate = "async-smtp", reason = "SMTP client; the application makes no network requests" },
+    { crate = "ftp", reason = "FTP client; the application makes no network requests" },
+    { crate = "git2", reason = "libgit2 binding with network transports; the application runs no git operations" },
+    { crate = "gix-transport", reason = "git network transports; the application runs no git operations" },
+    { crate = "imap", reason = "IMAP client; the application makes no network requests" },
+    { crate = "lettre", reason = "SMTP client; the application makes no network requests" },
+    { crate = "libgit2-sys", reason = "libgit2 with network transports; the application runs no git operations" },
+    { crate = "libssh2-sys", reason = "SSH client library; the application makes no network requests" },
+    { crate = "mail-send", reason = "SMTP client; the application makes no network requests" },
+    { crate = "russh", reason = "SSH client and server; the application makes no network requests" },
+    { crate = "ssh2", reason = "SSH client; the application makes no network requests" },
+    { crate = "suppaftp", reason = "FTP client; the application makes no network requests" },
+    { crate = "thrussh", reason = "SSH client and server; the application makes no network requests" },
+    # Telemetry and crash reporting.
+    { crate = "bugsnag", reason = "crash reporting service client; the application sends no telemetry" },
+    { crate = "cadence", reason = "StatsD metrics client; the application sends no telemetry" },
+    { crate = "dogstatsd", reason = "StatsD metrics client; the application sends no telemetry" },
+    { crate = "metrics-exporter-prometheus", reason = "metrics exporter with an HTTP listener; the application sends no telemetry" },
+    { crate = "opentelemetry-datadog", reason = "telemetry exporter; the application sends no telemetry" },
+    { crate = "opentelemetry-http", reason = "telemetry exporter transport; the application sends no telemetry" },
+    { crate = "opentelemetry-jaeger", reason = "telemetry exporter; the application sends no telemetry" },
+    { crate = "opentelemetry-otlp", reason = "telemetry exporter; the application sends no telemetry" },
+    { crate = "opentelemetry-zipkin", reason = "telemetry exporter; the application sends no telemetry" },
+    { crate = "posthog-rs", reason = "product analytics client; the application sends no telemetry" },
+    { crate = "rollbar", reason = "crash reporting service client; the application sends no telemetry" },
+    { crate = "sentry", reason = "crash reporting service client; the application sends no telemetry" },
+    { crate = "sentry-core", reason = "crash reporting service client; the application sends no telemetry" },
+    { crate = "statsd", reason = "StatsD metrics client; the application sends no telemetry" },
+    { crate = "tracing-gelf", reason = "log shipping over the network; the application sends no telemetry" },
+    { crate = "tracing-loki", reason = "log shipping over the network; the application sends no telemetry" },
+    # Tauri plugins that reach the network.
+    { crate = "tauri-plugin-http", reason = "HTTP client for the webview; the application makes no network requests" },
+    { crate = "tauri-plugin-localhost", reason = "local HTTP server for the webview; the application opens no network sockets" },
+    { crate = "tauri-plugin-updater", reason = "update downloads; the application makes no network requests" },
+    { crate = "tauri-plugin-upload", reason = "file uploads and downloads; the application makes no network requests" },
+    { crate = "tauri-plugin-websocket", reason = "WebSocket client for the webview; the application makes no network requests" },
+    # Network-capable crates that are allowed only through the listed parents, as
+    # measured with `cargo tree -i <crate>` on the targets above.
+    { crate = "ashpd", wrappers = ["aipdx"], reason = "desktop portal client over D-Bus; allowed only in the desktop app crate, so that the core and command-line crates cannot reach D-Bus through it" },
+    { crate = "async-io", wrappers = ["async-process", "async-signal", "zbus"], reason = "async reactor with TCP and UDP types; allowed only for D-Bus and its process and signal helpers" },
+    { crate = "dbus", wrappers = ["tao"], reason = "libdbus binding; allowed only as the window toolkit's own dependency" },
+    { crate = "libdbus-sys", wrappers = ["dbus"], reason = "libdbus binding; allowed only as the window toolkit's own dependency" },
+    { crate = "socket2", wrappers = ["tokio"], reason = "socket builder; allowed only as tokio's own dependency, whose `net` feature is tracked by the golden feature trees" },
     { crate = "soup3", wrappers = ["webkit2gtk", "wry"], reason = "libsoup binding; allowed only as the WebKitGTK webview's own dependency" },
     { crate = "zbus", wrappers = ["ashpd", "tauri-plugin-opener", "tauri-plugin-single-instance"], reason = "D-Bus client; allowed only for the desktop portal, link opening and the single-instance lock" },
 ]
-# Not banned on purpose: `http`, `url` and `cookie` are used for their types only
-# (URLs, requests and responses of the custom `tauri://` protocol). The `net`
-# features of `tokio` and `mio` come from the single-instance plugin today; their
-# dependency paths are compared against `tools/golden/` instead of being banned.
+# Not banned on purpose:
+# - `http`, `url` and `cookie` are used for their types only (URLs, requests and
+#   responses of the custom `tauri://` protocol).
+# - The `net` features of `tokio` and `mio` come from the single-instance plugin
+#   today; their dependency paths are compared against `tools/golden/` instead.
+# - `libc`, `rustix` and `polling` are needed for files, locks, signals and event
+#   loops; `clippy.toml` disallows their socket and name lookup calls in our crates.
 
 [sources]
 unknown-registry = "deny"

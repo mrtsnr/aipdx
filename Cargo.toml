@@ -9,6 +9,11 @@ rust-version = "1.99"
 license = "MIT"
 publish = false
 
+# The network rules of `clippy.toml` are errors that `#[allow]` cannot lift.
+[workspace.lints.clippy]
+disallowed_methods = "forbid"
+disallowed_types = "forbid"
+
 [workspace.dependencies]
 aipdx-core = { path = "crates/aipdx-core" }
 # Bundled SQLite (FTS5 included); the system library is never linked.

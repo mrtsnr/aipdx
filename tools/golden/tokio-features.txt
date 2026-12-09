@@ -178,6 +178,67 @@ tokio v1.54.1
 ├── tokio feature "rt-multi-thread" (*)
 ├── tokio feature "socket2"
 │   └── tokio feature "net" (*)
+└── tokio feature "sync"
+    └── tauri v2.13.0 (*)
+
+tokio v1.54.1
+├── tokio feature "bytes"
+│   └── tokio feature "io-util"
+│       └── tauri v2.13.0
+│           ├── tauri-plugin-dialog v2.9.0
+│           │   ├── tauri-plugin-dialog feature "default"
+│           │   │   └── aipdx v0.1.0 (<workspace>/src-tauri)
+│           │   │       └── aipdx feature "default" (command-line)
+│           │   └── tauri-plugin-dialog feature "gtk3"
+│           │       └── tauri-plugin-dialog feature "default" (*)
+│           ├── tauri-plugin-fs v2.8.0
+│           │   └── tauri-plugin-fs feature "default"
+│           │       └── tauri-plugin-dialog v2.9.0 (*)
+│           ├── tauri-plugin-opener v2.7.3
+│           │   └── tauri-plugin-opener feature "default"
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           └── tauri-plugin-single-instance v2.5.5
+│               └── tauri-plugin-single-instance feature "default"
+│                   └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           ├── tauri feature "common-controls-v6"
+│           │   └── tauri feature "default"
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           ├── tauri feature "compression"
+│           │   └── tauri feature "default" (*)
+│           ├── tauri feature "dbus"
+│           │   └── tauri feature "default" (*)
+│           ├── tauri feature "default" (*)
+│           ├── tauri feature "dynamic-acl"
+│           │   └── tauri feature "default" (*)
+│           ├── tauri feature "tauri-runtime-wry"
+│           │   └── tauri feature "wry"
+│           │       └── tauri feature "default" (*)
+│           ├── tauri feature "webkit2gtk"
+│           │   └── tauri feature "wry" (*)
+│           ├── tauri feature "webview2-com"
+│           │   └── tauri feature "wry" (*)
+│           ├── tauri feature "wry" (*)
+│           └── tauri feature "x11"
+│               └── tauri feature "default" (*)
+├── tokio feature "default"
+│   ├── tauri v2.13.0 (*)
+│   └── tauri-plugin-single-instance v2.5.5 (*)
+├── tokio feature "fs"
+│   └── tauri v2.13.0 (*)
+├── tokio feature "io-util" (*)
+├── tokio feature "libc"
+│   └── tokio feature "net"
+│       └── tauri-plugin-single-instance v2.5.5 (*)
+├── tokio feature "mio"
+│   └── tokio feature "net" (*)
+├── tokio feature "net" (*)
+├── tokio feature "rt"
+│   └── tauri v2.13.0 (*)
+│   └── tokio feature "rt-multi-thread"
+│       └── tauri v2.13.0 (*)
+├── tokio feature "rt-multi-thread" (*)
+├── tokio feature "socket2"
+│   └── tokio feature "net" (*)
 ├── tokio feature "sync"
 │   └── tauri v2.13.0 (*)
 └── tokio feature "windows-sys"

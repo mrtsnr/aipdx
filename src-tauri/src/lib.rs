@@ -1,7 +1,8 @@
 //! Tauri adapter: plugin registration, the main window and the application entry point.
 
-// Linked ahead of their first callers (commands, opening links and revealing files)
-// so the dependency graph and its supply-chain checks already cover them.
+// Declared in Cargo.toml ahead of their first callers (commands, opening links and
+// revealing files). These lines only keep cargo's unused-dependency warning quiet
+// until then; remove each one when its crate gets a real use.
 use aipdx_core as _;
 #[cfg(target_os = "linux")]
 use ashpd as _;
