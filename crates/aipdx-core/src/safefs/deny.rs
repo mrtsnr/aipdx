@@ -27,6 +27,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::identity::Identities;
 use super::scan;
+use super::source::SourceKind;
 use super::sys::{self, FileId};
 use super::walk::Hop;
 use super::{SafeFsError, normalize};
@@ -250,8 +251,8 @@ impl DenyList {
     }
 
     /// Scans the denied directories, links followed, and records the credential files.
-    /// Links that lead to a configuration root or to a directory above one are
-    /// skipped: denying them would deny every transcript.
+    /// Links that lead to a configuration root, to a directory above one or into the
+    /// source directories of one are skipped: denying them would deny the sources.
     pub(super) fn observe_denied_files(&self) {
         let roots: Vec<PathBuf> = self
             .config_dirs
@@ -259,15 +260,19 @@ impl DenyList {
             .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
             .flatten()
             .collect();
+        let keep_out = |path: &Path| {
+            roots.iter().any(|root| {
+                let mut sources = SourceKind::ALL.iter().map(|kind| root.join(kind.dir()));
+                root.starts_with(path) || sources.any(|dir| path.starts_with(dir))
+            })
+        };
         let locations: Vec<&Path> = self
             .locations
             .iter()
             .map(PathBuf::as_path)
             .filter(|location| !SYSTEM_DIRS.iter().any(|dir| Path::new(dir) == *location))
             .collect();
-        let found = scan::scan(&locations, |dir| {
-            roots.iter().any(|root| root.starts_with(dir))
-        });
+        let found = scan::scan(&locations, keep_out);
         let mut paths: Vec<String> = found.targets.iter().filter_map(|path| fold(path)).collect();
         paths.sort_unstable();
         paths.dedup();

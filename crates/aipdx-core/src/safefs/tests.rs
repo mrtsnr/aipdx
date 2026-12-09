@@ -792,6 +792,18 @@ fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
 }
 
 #[test]
+fn links_from_denied_directories_to_the_home_or_the_transcripts_deny_nothing() {
+    let tree = Tree::new();
+    symlink(&tree.home, tree.home.join(".ssh").join("home")).expect("symbolic link");
+    symlink(&tree.project, tree.home.join(".ssh").join("project")).expect("symbolic link");
+    let aws = tree.home.join(".aws");
+    fs::create_dir_all(&aws).expect("directory");
+    symlink(tree.in_project(SESSION), aws.join("session")).expect("symbolic link");
+    let opened = tree.gate().open(&tree.in_project(SESSION));
+    assert_eq!(read_all(opened.expect("a transcript").file()), CONTENT);
+}
+
+#[test]
 fn refuses_a_hard_link_to_a_key_whose_original_name_is_gone() {
     let tree = Tree::new();
     let gate = tree.gate();
