@@ -153,6 +153,9 @@ RS
 lib_case attach-a-database "$FAIL" <<'RS'
 pub const SQL: &str = "attach database 'other.db' as other";
 RS
+lib_case copy-a-database-into-a-file "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM INTO 'copy.db'";
+RS
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
 RS
