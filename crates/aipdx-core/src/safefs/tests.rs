@@ -756,6 +756,53 @@ fn refuses_links_that_give_another_file_a_transcript_name() {
 }
 
 #[test]
+fn refuses_links_named_like_transcripts_to_files_whose_real_name_ends_in_json() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let outside = tree.home.join("outside");
+    let targets = [
+        tree.root.join("settings.json"),
+        tree.root.join("plugins").join("config.json"),
+        tree.project.join("subagents").join("agent-a1.meta.json"),
+        outside.join("SETTINGS.JSON"),
+        outside.join("notes.jsonl.json"),
+        outside.join("notes.jsonl."),
+        outside.join("notes.jsonl "),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        tree.write(target, SECRET);
+        let link = tree.link(&format!("linked-{index}.jsonl"), target);
+        tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
+    }
+    // A name ending in `.json` is not a transcript at its real path, link or not.
+    let side = tree.in_project("custom-title.json");
+    tree.write(&side, CONTENT);
+    tree.assert_refused(gate.open(&side), SafeFsError::NotAllowed);
+}
+
+#[test]
+fn opens_links_named_like_transcripts_to_files_whose_real_name_ends_in_jsonl() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let outside = tree.home.join("outside");
+    let targets = [
+        tree.in_project(SESSION),
+        outside.join("notes.jsonl"),
+        outside.join("NOTES2.JSONL"),
+        outside.join("notes.json.jsonl"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        tree.write(target, CONTENT);
+        let link = tree.link(&format!("linked-{index}.jsonl"), target);
+        let opened = gate.open(&link).expect("a linked transcript is read");
+        assert!(opened.via_symlink());
+        assert_eq!(opened.real_path(), target);
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
+}
+
+#[test]
 fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
     let tree = Tree::new();
     let gate = tree.gate();

@@ -99,7 +99,10 @@ impl SourceKind {
 mod tests {
     use std::path::Path;
 
-    use super::{SourceKind, TRANSCRIPT_INFIXES, TRANSCRIPT_NAMES, TRANSCRIPT_SUFFIXES};
+    use super::{
+        SourceKind, TRANSCRIPT_INFIXES, TRANSCRIPT_NAMES, TRANSCRIPT_REAL_SUFFIXES,
+        TRANSCRIPT_SUFFIXES,
+    };
     use crate::safefs::deny::fold;
 
     const SESSION: &str = "2f0c8a8e-1b7d-4c55-9b39-0d6f2c9b8a11";
@@ -149,9 +152,52 @@ mod tests {
     }
 
     #[test]
+    fn accepts_real_names_of_transcripts_that_end_in_jsonl() {
+        let names = [
+            format!("{SESSION}.jsonl"),
+            "KEY.JSONL".to_owned(),
+            "agent-x.json.jsonl".to_owned(),
+            "\u{17f}ession.JSONL".to_owned(),
+            format!("{SESSION}.jsonl.superseded-1700000000"),
+            "MEMORY.md".to_owned(),
+            "auto-mode-classifier-error.txt".to_owned(),
+        ];
+        for name in &names {
+            assert!(
+                SourceKind::Transcript.accepts_real_name(Path::new(name)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_real_names_that_end_in_json_even_where_the_requested_name_may() {
+        let names = [
+            "settings.json",
+            "SETTINGS.JSON",
+            "\u{17f}ettings.JSON",
+            "agent-a1b2c3.meta.json",
+            "custom-title.json",
+            "x.jsonl.json",
+        ];
+        for name in names {
+            let path = Path::new(name);
+            assert!(SourceKind::Transcript.accepts(path), "{name}");
+            assert!(!SourceKind::Transcript.accepts_real_name(path), "{name}");
+        }
+        for name in ["a.jsonl.", "a.jsonl ", ".hidden.jsonl", "a.jsonl.bak", ""] {
+            assert!(
+                !SourceKind::Transcript.accepts_real_name(Path::new(name)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn name_forms_are_written_in_the_matching_form() {
         let forms = TRANSCRIPT_SUFFIXES
             .iter()
+            .chain(TRANSCRIPT_REAL_SUFFIXES)
             .chain(TRANSCRIPT_INFIXES)
             .chain(TRANSCRIPT_NAMES);
         for form in forms {
