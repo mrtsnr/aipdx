@@ -556,9 +556,83 @@ fn refuses_chains_that_pass_through_a_denied_location() {
     let relative = Path::new("../../../.aws/profiles/work");
     let link = tree.link("relative.jsonl", relative);
     tree.assert_refused(gate.open(&link), SafeFsError::Denied);
-    // The stored files themselves are not on the deny list.
-    let direct = tree.link("direct.jsonl", &store.join("file-0"));
-    assert!(gate.open(&direct).is_ok());
+}
+
+/// Links a stored copy into place the way a dotfile manager does.
+fn stow(tree: &Tree, stored: &Path, linked: &Path) {
+    for dir in [stored, linked] {
+        fs::create_dir_all(dir.parent().expect("parent")).expect("directory");
+    }
+    tree.write(stored, SECRET);
+    symlink(stored, linked).expect("symbolic link");
+}
+
+#[test]
+fn refuses_the_stored_copy_of_a_secret_linked_into_a_denied_directory() {
+    let tree = Tree::new();
+    let store = tree.home.join("dotfiles");
+    let nix = tree
+        .home
+        .parent()
+        .expect("parent")
+        .join("nix")
+        .join("store");
+    let stored = [
+        (
+            store.join("aws").join("credentials"),
+            tree.home.join(".aws").join("credentials"),
+        ),
+        (
+            store.join("ssh").join("config"),
+            tree.home.join(".ssh").join("config"),
+        ),
+        (
+            store.join("gh").join("hosts.yml"),
+            tree.home.join(".config").join("gh").join("hosts.yml"),
+        ),
+        (
+            store.join("claude-state").join("run3.json"),
+            tree.root.join("state").join("run3.json"),
+        ),
+        (
+            nix.join("abcd-ssh-known-hosts"),
+            tree.home.join(".ssh").join("known_hosts"),
+        ),
+    ];
+    for (stored, linked) in &stored {
+        stow(&tree, stored, linked);
+    }
+    let gate = tree.gate();
+    for (index, (stored, _)) in stored.iter().enumerate() {
+        let link = tree.link(&format!("stored-{index}.jsonl"), stored);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn refuses_the_stored_copy_linked_after_the_gate_was_built_once_observed() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let stored = tree
+        .home
+        .join("dotfiles")
+        .join("claude-state")
+        .join("run4.json");
+    stow(&tree, &stored, &tree.root.join("state").join("run4.json"));
+    gate.observe_denied_files();
+    let link = tree.link("stored.jsonl", &stored);
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+}
+
+#[test]
+fn refuses_a_hard_link_to_a_key_whose_original_name_is_gone() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let key = tree.home.join(".ssh").join("id_ed25519");
+    let alias = tree.in_project("key.jsonl");
+    fs::hard_link(&key, &alias).expect("hard link");
+    fs::remove_file(&key).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
 }
 
 #[test]
@@ -747,7 +821,7 @@ fn recognises_credential_files_reported_by_a_watcher() {
     fs::remove_file(&credentials).expect("no credentials at startup");
     let gate = tree.gate();
     tree.write(&credentials, SECRET);
-    gate.observe_credentials();
+    gate.observe_denied_files();
     let alias = tree.in_project("copy.jsonl");
     fs::hard_link(&credentials, &alias).expect("hard link");
     fs::remove_file(&credentials).expect("remove the original name");

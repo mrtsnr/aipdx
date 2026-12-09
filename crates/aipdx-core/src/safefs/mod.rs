@@ -17,6 +17,7 @@
 
 mod deny;
 mod identity;
+mod scan;
 mod sys;
 #[cfg(all(test, unix))]
 mod tests;
@@ -187,12 +188,14 @@ impl SafeFs {
         self
     }
 
-    /// Records the identity of every credential file as it is now. Each open does
-    /// this as well; call it also whenever a watcher reports a change in a
-    /// configuration root, so that a credential file replaced between two opens is
-    /// still recognised through a hard link that outlives its name.
-    pub fn observe_credentials(&self) {
-        self.deny.observe_credentials();
+    /// Scans the denied directories again, links followed, and records the identity
+    /// of every credential file as it is now. Each open records the credential files
+    /// but does not scan. Call it whenever a watcher reports a change in a
+    /// configuration root or a denied directory, and now and then while the
+    /// application is idle: a secret linked or hard linked into place since the last
+    /// scan is recognised only by its path or name until then.
+    pub fn observe_denied_files(&self) {
+        self.deny.observe_denied_files();
     }
 
     /// Opens a transcript file for reading after all checks. The deny list locations

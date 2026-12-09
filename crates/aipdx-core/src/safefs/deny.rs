@@ -10,6 +10,12 @@
 //! The list goes beyond the files Claude Code keeps: it also covers common credential,
 //! token, history and browser locations, because a link in a transcript directory
 //! could otherwise lead the gate to any of them.
+//!
+//! The denied directories are scanned, links followed, when the list is built and
+//! whenever the gate is asked to observe them again: the real paths that links there
+//! lead to are denied as well, and the identities of the files found are recorded, so
+//! the stored copy of a secret that a dotfile manager links into a denied directory is
+//! refused by path and under any hard link.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,6 +26,7 @@ use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
 
 use super::identity::Identities;
+use super::scan;
 use super::sys::{self, FileId};
 use super::walk::Hop;
 use super::{SafeFsError, normalize};
@@ -127,6 +134,9 @@ const CREDENTIALS_FILE: &str = ".credentials.json";
 /// Most credential file identities kept: one per replacement of the file, which
 /// happens when a token is refreshed.
 const MAX_CREDENTIAL_IDENTITIES: usize = 4096;
+/// Most identities of files in denied directories kept: room for one full scan of
+/// every location.
+const MAX_TARGET_IDENTITIES: usize = 1 << 15;
 
 /// Locations the deny list is built from. The caller resolves them from the
 /// environment, so the list itself stays free of global state. Every path must be
@@ -150,6 +160,16 @@ pub struct DenyList {
     config_dirs: Vec<PathBuf>,
     patterns: Patterns,
     credentials: Mutex<Identities>,
+    targets: Mutex<Targets>,
+}
+
+/// What the scans of the denied directories found.
+struct Targets {
+    /// Real paths that links in denied directories lead to, as of the last scan, in
+    /// the matching form.
+    paths: Vec<String>,
+    /// Identities of the files found by every scan so far.
+    ids: Identities,
 }
 
 /// The deny list with its locations resolved at one moment, in the matching form.
@@ -159,9 +179,10 @@ pub(super) struct Patterns {
 }
 
 impl DenyList {
-    /// Builds the list and records the identity of each credential file that exists
-    /// now, so a hard link to it is caught even after the original name is removed.
-    /// The gate records them again on every open.
+    /// Builds the list, scans the denied directories and records the identity of each
+    /// credential file that exists now, so a hard link to it is caught even after the
+    /// original name is removed. The gate records the credential files again on every
+    /// open.
     ///
     /// # Errors
     /// [`SafeFsError::InvalidContext`] when a path of the context is relative,
@@ -185,6 +206,10 @@ impl DenyList {
             config_dirs: Vec::new(),
             patterns: Patterns::empty(),
             credentials: Mutex::new(Identities::new(MAX_CREDENTIAL_IDENTITIES)),
+            targets: Mutex::new(Targets {
+                paths: Vec::new(),
+                ids: Identities::new(MAX_TARGET_IDENTITIES),
+            }),
         };
         list.add_config_dirs(&config_dirs);
         Ok(list)
@@ -197,18 +222,54 @@ impl DenyList {
         self.patterns.denies(path)
     }
 
-    /// Adds configuration roots, such as the roots the gate reads transcripts from.
-    /// Each path must already be checked by the caller.
+    /// Adds configuration roots, such as the roots the gate reads transcripts from,
+    /// and scans the denied directories again when a root is new. Each path must
+    /// already be checked by the caller.
     pub(super) fn add_config_dirs(&mut self, roots: &[PathBuf]) {
+        let mut added = false;
         for root in roots {
             if !self.config_dirs.contains(root) {
                 self.config_dirs.push(root.clone());
                 let dirs = CONFIG_SECRET_DIRS.iter().map(|dir| root.join(dir));
                 self.locations.extend(dirs);
+                added = true;
             }
         }
-        self.observe_credentials();
+        if added {
+            self.observe_denied_files();
+        } else {
+            self.observe_credentials();
+        }
         self.patterns = self.resolve();
+    }
+
+    /// Scans the denied directories, links followed, and records the credential files.
+    /// Links that lead to a configuration root or to a directory above one are
+    /// skipped: denying them would deny every transcript.
+    pub(super) fn observe_denied_files(&self) {
+        let roots: Vec<PathBuf> = self
+            .config_dirs
+            .iter()
+            .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
+            .flatten()
+            .collect();
+        let locations: Vec<&Path> = self
+            .locations
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|location| !SYSTEM_DIRS.iter().any(|dir| Path::new(dir) == *location))
+            .collect();
+        let found = scan::scan(&locations, |dir| {
+            roots.iter().any(|root| root.starts_with(dir))
+        });
+        let mut paths: Vec<String> = found.targets.iter().filter_map(|path| fold(path)).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let mut targets = self.targets();
+        targets.paths = paths;
+        targets.ids.record(found.ids, Instant::now());
+        drop(targets);
+        self.observe_credentials();
     }
 
     /// Records the identity of the credential file of every configuration root as it
@@ -227,18 +288,23 @@ impl DenyList {
         self.credentials().record(seen, Instant::now());
     }
 
-    /// Resolves every location now.
+    /// Resolves every location now; the link targets of the last scan join them.
     pub(super) fn resolve(&self) -> Patterns {
         let mut known = HashMap::new();
+        let mut dirs = with_resolved(&self.locations, &mut known);
+        dirs.extend(self.targets().paths.iter().cloned());
+        dirs.sort_unstable();
+        dirs.dedup();
         Patterns {
-            dirs: with_resolved(&self.locations, &mut known),
+            dirs,
             data_dirs: with_resolved(&self.data_dirs, &mut known),
         }
     }
 
-    /// Tells whether the file is one of the credential files recorded so far.
+    /// Tells whether the file is a credential file or a file of a denied directory
+    /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        self.credentials().contains(id)
+        self.credentials().contains(id) || self.targets().ids.contains(id)
     }
 
     /// The recorded credential identities. A panic elsewhere cannot leave the set half
@@ -247,6 +313,11 @@ impl DenyList {
         self.credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the scans found; usable after a panic elsewhere like the credentials.
+    fn targets(&self) -> MutexGuard<'_, Targets> {
+        self.targets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
