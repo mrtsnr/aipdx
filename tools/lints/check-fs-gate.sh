@@ -112,7 +112,12 @@
 #   generates, such as the test that the ts-rs derive adds for `#[ts(export)]`, which
 #   writes the bindings in test builds with the `ts` feature;
 # - a file function of a dependency under any other name, or behind a function of
-#   another crate: a new dependency, or a new feature of one, must be read for them.
+#   another crate: a new dependency, or a new feature of one, must be read for them;
+# - a file function of a dependency called through a macro of the crate that puts the
+#   call together from its arguments, such as one that takes the method name as a
+#   macro variable (`$receiver.$method()`) or adds the parentheses to what it is
+#   given: the argument is then a bare name, which this check cannot tell from any
+#   other word.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
