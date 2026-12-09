@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::deny::Limits;
+use super::deny::{Limits, same_location};
 use super::sys::{self, FileId};
 use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
@@ -1387,9 +1387,30 @@ fn recognises_a_credential_file_kept_elsewhere_through_its_link() {
 }
 
 #[test]
-fn compares_the_real_path_without_regard_to_letter_case() {
+fn compares_real_paths_without_regard_to_letter_case_or_normal_form() {
     // A case-insensitive file system may report the real path in another spelling
-    // than the one the resolution looked up.
+    // than the one the resolution looked up. The comparison folds both, whatever the
+    // file system of the test does.
+    let dir = Path::new("/home/user/.claude/projects/-home-user-app");
+    let same = [
+        ("a.jsonl", "A.JSONL"),
+        ("stra\u{df}e.jsonl", "STRASSE.jsonl"),
+        ("\u{17f}ession.jsonl", "Session.jsonl"),
+        ("caf\u{e9}.jsonl", "CAFE\u{301}.jsonl"),
+    ];
+    for (left, right) in same {
+        assert!(same_location(&dir.join(left), &dir.join(right)), "{right}");
+    }
+    for (left, right) in [("a.jsonl", "b.jsonl"), ("a.jsonl", "a.jsonl.json")] {
+        assert!(!same_location(&dir.join(left), &dir.join(right)), "{right}");
+    }
+}
+
+// The real path comes from the open handle here, so the test holds on any file
+// system; elsewhere the gate looks the reported spelling up by name.
+#[cfg(target_os = "linux")]
+#[test]
+fn compares_the_real_path_without_regard_to_letter_case() {
     let tree = Tree::new();
     let gate = tree.gate();
     let path = tree.in_project(SESSION);
