@@ -243,6 +243,9 @@ impl SafeFs {
     /// scan is recognised only by its path or name until then. The identities found
     /// are kept until the application stops, as many as their bounded sets hold; a
     /// full set forgets the identity that went unseen longest (see [`DenyList`]).
+    /// That holds for a source file that a denied directory links to as well: once the
+    /// link is removed, a file created next to it is read, but the file itself stays
+    /// refused while its identity is kept.
     pub fn observe_denied_files(&self) {
         self.deny.observe_denied_files();
     }

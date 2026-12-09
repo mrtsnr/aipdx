@@ -311,7 +311,10 @@ impl DenyList {
     /// source. A source directory counts at its real path too, as when it is a link to
     /// a store. A link to a file or a directory inside a source directory is followed
     /// like any other: what a denied directory links to is taken for a secret, even
-    /// where sources live.
+    /// where sources live. The identities of the files it leads to are recorded and
+    /// outlive the link: once the link is removed its target is no longer denied by
+    /// path, but those files stay refused, as long as they keep their identity, until
+    /// their set forgets them or the application starts again.
     pub(super) fn observe_denied_files(&self) {
         let sources: Vec<PathBuf> = self
             .config_dirs
