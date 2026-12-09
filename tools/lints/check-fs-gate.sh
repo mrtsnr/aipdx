@@ -72,7 +72,8 @@
 # - build flags and compilers given outside the files above: the environment variables
 #   named above, `--config` on the command line and the configuration in the cargo
 #   home directory. `--cfg test` there builds every exempt test module into the
-#   library, so CI must build with none of them set.
+#   library, so CI must build with none of them set. The same holds for `rustflags`
+#   in a profile of the workspace manifest, which only a nightly cargo reads.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
