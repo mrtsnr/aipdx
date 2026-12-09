@@ -170,6 +170,28 @@ keep! {
 mod evil { pub fn f() { let _ = std::fs::read("x"); } }
 }
 RS
+lib_case test-module-in-a-nested-macro-definition "$FAIL" <<'RS'
+macro_rules! outer { () => { macro_rules! inner { () => {
+    #[cfg(test)] mod t { pub fn f() { let _ = std::fs::read("x"); } }
+} } } }
+RS
+lib_case test-module-under-cfg-attr "$FAIL" <<'RS'
+#[cfg_attr(feature = "extra", cfg(test))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case test-module-under-not-not-test "$FAIL" <<'RS'
+#[cfg(not(not(test)))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case test-module-whose-all-holds-test-only-inside "$FAIL" <<'RS'
+#[cfg(all(any(test, feature = "extra")))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case code-after-a-raw-string-that-holds-a-quote "$FAIL" <<'RS'
+#[cfg(test)]
+mod t { const S: &str = r##"a"#}b"##; }
+pub fn f() { let _ = std::fs::read("x"); }
+RS
 
 # A `tests.rs` file whose declaration only looks like a test module.
 tests_file_case() {
@@ -202,6 +224,125 @@ keep! {
 mod tests;
 }
 RS
+
+tests_file_case tests-file-also-declared-for-builds-without-tests <<'RS'
+#[cfg(test)]
+mod tests;
+#[cfg(not(test))]
+pub mod tests;
+RS
+tests_file_case tests-file-also-declared-for-a-feature <<'RS'
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "extra")]
+pub mod tests;
+RS
+tests_file_case tests-file-also-declared-under-a-raw-name <<'RS'
+#[cfg(test)]
+mod tests;
+#[cfg(not(test))]
+pub mod r#tests;
+RS
+tests_file_case tests-file-declared-under-cfg-attr <<'RS'
+#[cfg_attr(all(), cfg(test))]
+mod tests;
+RS
+tests_file_case tests-file-declared-under-any-test <<'RS'
+#[cfg(any(test, feature = "extra"))]
+mod tests;
+RS
+tests_file_case tests-file-declared-under-not-not-test <<'RS'
+#[cfg(not(not(test)))]
+mod tests;
+RS
+tests_file_case tests-file-declared-under-another-attribute <<'RS'
+#[cfg(test)]
+#[some_crate::keep]
+mod tests;
+RS
+tests_file_case tests-file-whose-name-a-macro-also-declares <<'RS'
+#[cfg(test)]
+mod tests;
+macro_rules! declare { () => { pub mod tests; } }
+declare!();
+RS
+tests_file_case tests-file-next-to-a-module-named-by-a-macro <<'RS'
+#[cfg(test)]
+mod tests;
+macro_rules! declare { ($name:ident) => { pub mod $name; } }
+declare!(tests);
+RS
+tests_file_case tests-file-whose-attribute-a-macro-definition-drops <<'RS'
+macro_rules! keep { () => {
+#[cfg(test)]
+mod tests;
+} }
+RS
+
+dir=$(new_case tests-file-with-an-inner-test-attribute)
+put "$dir/lib.rs" <<'RS'
+pub mod tests;
+RS
+put "$dir/tests.rs" <<'RS'
+#![cfg(test)]
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect tests-file-with-an-inner-test-attribute "$FAIL" "$dir"
+
+dir=$(new_case module-with-an-inner-test-attribute)
+put "$dir/lib.rs" <<'RS'
+mod helper;
+RS
+put "$dir/helper.rs" <<'RS'
+#![cfg(test)]
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect module-with-an-inner-test-attribute "$FAIL" "$dir"
+
+dir=$(new_case testutil-also-declared-for-builds-without-tests)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod testutil;
+#[cfg(not(test))]
+pub mod testutil;
+RS
+put "$dir/testutil.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect testutil-also-declared-for-builds-without-tests "$FAIL" "$dir"
+
+# The test declaration sits in an inner module and names `a/tests.rs`; the plain one
+# at the top names `tests.rs`.
+dir=$(new_case tests-file-declared-for-tests-only-in-another-module)
+put "$dir/lib.rs" <<'RS'
+pub mod tests;
+mod a {
+    #[cfg(test)]
+    mod tests;
+}
+RS
+put "$dir/a/tests.rs" <<'RS'
+RS
+put "$dir/tests.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect tests-file-declared-for-tests-only-in-another-module "$FAIL" "$dir"
+
+dir=$(new_case testutil-file-below-a-production-module)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod testutil;
+pub mod helpers;
+RS
+put "$dir/testutil/mod.rs" <<'RS'
+RS
+put "$dir/helpers.rs" <<'RS'
+pub mod testutil;
+RS
+put "$dir/helpers/testutil.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect testutil-file-below-a-production-module "$FAIL" "$dir"
 
 dir=$(new_case tests-file-without-cfg-test)
 put "$dir/lib.rs" <<'RS'
@@ -350,6 +491,25 @@ mod unix_tests {
     fn helper() { if true { let _ = std::fs::read_dir("."); } }
 }
 RS
+lib_case test-modules-under-nested-and-stacked-conditions "$PASS" <<'RS'
+pub fn f() {}
+
+#[cfg(all(test, any(unix, all(windows, target_env = "msvc"))))]
+mod nested {
+    fn reads() { let _ = std::fs::read("x"); }
+}
+
+/// Tests that need a Unix file system.
+#[cfg(unix)]
+#[cfg(all(target_os = "linux", test))]
+#[allow(clippy::unwrap_used, reason = "tests")]
+pub(crate) mod stacked {
+    fn reads() { let _ = std::fs::read("x"); }
+}
+RS
+lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
+pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
+RS
 lib_case test-module-inside-an-inline-module "$PASS" <<'RS'
 pub mod platform {
     pub fn f() {}
@@ -389,6 +549,29 @@ put "$dir/tests.rs" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
 expect tests-file-under-cfg-test "$PASS" "$dir"
+
+dir=$(new_case test-files-declared-in-several-ways)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod testutil;
+pub mod gate;
+#[cfg(test)]
+mod inline {
+    mod tests;
+}
+RS
+put "$dir/gate/mod.rs" <<'RS'
+#[cfg(unix)]
+#[cfg(all(unix, test))]
+pub(crate) mod tests;
+RS
+for file in testutil/mod.rs testutil/fixtures.rs gate/tests.rs inline/tests.rs; do
+    put "$dir/$file" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+done
+printf 'pub mod fixtures;\n' >>"$dir/testutil/mod.rs"
+expect test-files-declared-in-several-ways "$PASS" "$dir"
 
 dir=$(new_case the-gate-itself)
 put "$dir/safefs/mod.rs" <<'RS'
