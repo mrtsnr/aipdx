@@ -2,6 +2,9 @@
 //! failure and error texts without content.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use rusqlite::{Connection, ErrorCode};
 use tempfile::TempDir;
@@ -591,6 +594,130 @@ fn a_locked_database_is_reported_without_changes() {
     );
     drop(lock);
     assert!(!migrate(&mut other).expect("after the lock").changed());
+}
+
+/// Opens a new database file; in WAL mode when asked, with incremental auto-vacuum
+/// already set so that a migration needs no `VACUUM`.
+fn new_file(path: &Path, wal: bool) -> Connection {
+    let conn = Connection::open(path).expect("open");
+    if wal {
+        conn.pragma_update(None, "auto_vacuum", "incremental")
+            .expect("auto-vacuum");
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .expect("wal");
+        assert_eq!(journal, "wal");
+    }
+    conn
+}
+
+/// A step that another process applies in the race tests.
+const LATER_STEP_SQL: &str = "CREATE TABLE extra (x INTEGER);";
+
+/// Another process has started a migration and holds the write lock when this one
+/// migrates. The busy handler of the migrating connection lets the other process
+/// commit first, so the order of events is fixed. On a new database the wait comes
+/// at the first write (setting auto-vacuum), on an existing one at `BEGIN`.
+fn migrate_while_another_process_migrates(
+    wal: bool,
+    existing: bool,
+) -> Result<MigrationOutcome, SchemaError> {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("index.db");
+    let mut holder = new_file(&path, wal);
+    let (steps, work) = if existing {
+        migrate(&mut holder).expect("current database");
+        (with_step(LATER_STEP_SQL), LATER_STEP_SQL)
+    } else {
+        (MIGRATIONS.to_vec(), MIGRATIONS[0].sql)
+    };
+    let version = steps.last().expect("steps").version.to_string();
+    holder
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("write lock");
+    holder.execute_batch(work).expect("schema change");
+    let mut holder = Some(holder);
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut conn = Connection::open(&path).expect("open again");
+    let flag = Arc::clone(&finished);
+    conn.busy_handler(Some(move |_attempt| {
+        // Only the first wait lets the other process finish; any later one fails.
+        holder.take().is_some_and(|other| {
+            other
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    [&version],
+                )
+                .expect("version");
+            other
+                .execute_batch("COMMIT;")
+                .expect("other process commits");
+            flag.store(true, Ordering::SeqCst);
+            true
+        })
+    }))
+    .expect("busy handler");
+    let result = run(&mut conn, &steps);
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "the migration waited for the lock"
+    );
+    result
+}
+
+#[test]
+fn a_migration_that_waited_for_the_lock_finds_the_work_done() {
+    for wal in [false, true] {
+        for existing in [false, true] {
+            let latest = if existing {
+                SCHEMA_VERSION + 1
+            } else {
+                SCHEMA_VERSION
+            };
+            assert_eq!(
+                migrate_while_another_process_migrates(wal, existing),
+                Ok(MigrationOutcome {
+                    from: latest,
+                    to: latest
+                }),
+                "WAL {wal}, existing {existing}"
+            );
+        }
+    }
+}
+
+/// Bounded so that the test stays quick; each round is a fresh file.
+const CONCURRENT_ROUNDS: usize = 4;
+
+#[test]
+fn two_connections_migrating_at_once_create_the_schema_once() {
+    for wal in [false, true] {
+        for _ in 0..CONCURRENT_ROUNDS {
+            let dir = TempDir::new().expect("temporary directory");
+            let path = dir.path().join("index.db");
+            drop(new_file(&path, wal));
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, start) = (path.clone(), Arc::clone(&start));
+                    thread::spawn(move || {
+                        let mut conn = Connection::open(path).expect("open");
+                        start.wait();
+                        migrate(&mut conn)
+                    })
+                })
+                .collect();
+            let mut changed: Vec<bool> = workers
+                .into_iter()
+                .map(|worker| worker.join().expect("thread").expect("migration").changed())
+                .collect();
+            changed.sort_unstable();
+            assert_eq!(changed, [false, true], "WAL {wal}");
+            let conn = Connection::open(&path).expect("reopen");
+            assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION));
+        }
+    }
 }
 
 #[test]
