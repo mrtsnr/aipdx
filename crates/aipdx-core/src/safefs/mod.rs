@@ -6,7 +6,8 @@
 //!   absolute, free of `..`, inside the `projects` directory of a known root and
 //!   named like a transcript file. A symbolic link there is followed, so dotfile
 //!   managers keep working; the file it leads to must carry a transcript name too, so
-//!   a link cannot pass another file off as a transcript.
+//!   a link cannot pass another file off as a transcript. That real name must end in
+//!   `.jsonl`, not `.json`: settings and state files carry that ending.
 //! - "Is it safe to read?" is decided on the file actually opened. The path is
 //!   resolved one component at a time and the deny list is applied to every location
 //!   on the way, links included; the end of that resolution is opened without
@@ -235,7 +236,7 @@ impl SafeFs {
         if !walked.meta.is_file() {
             return Err(SafeFsError::NotRegularFile);
         }
-        if kind.checks_real_name() && !kind.accepts(&walked.path) {
+        if kind.checks_real_name() && !kind.accepts_real_name(&walked.path) {
             return Err(SafeFsError::NotAllowed);
         }
         let handle = self.open_handle(&walked)?;

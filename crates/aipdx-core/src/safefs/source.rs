@@ -6,10 +6,16 @@ use super::deny::fold;
 
 /// Directory of a configuration root that holds the transcripts.
 const TRANSCRIPT_DIR: &str = "projects";
-/// Name endings of transcript files: sessions, subagents, workflow journals and
-/// set-aside copies (`.jsonl`), subagent metadata, workflow runs, titles and the old
-/// session index (`.json`). Written in the matching form.
-const TRANSCRIPT_SUFFIXES: &[&str] = &[".jsonl", ".json"];
+/// Name ending of sessions, subagents, workflow journals and set-aside copies.
+const JSONL_SUFFIX: &str = ".jsonl";
+/// Name ending of subagent metadata, workflow runs, titles and the old session index.
+/// Settings and state files carry it too.
+const JSON_SUFFIX: &str = ".json";
+/// Name endings a transcript may be asked for by. Written in the matching form.
+const TRANSCRIPT_SUFFIXES: &[&str] = &[JSONL_SUFFIX, JSON_SUFFIX];
+/// Name endings a transcript may carry at its real path. Without `.json`, a link
+/// named like a transcript cannot lead to a settings or state file.
+const TRANSCRIPT_REAL_SUFFIXES: &[&str] = &[JSONL_SUFFIX];
 /// Name parts of set-aside transcripts that end in a time stamp.
 const TRANSCRIPT_INFIXES: &[&str] = &[".jsonl.superseded-"];
 /// Whole names of the other files below the transcript directory.
@@ -38,28 +44,50 @@ impl SourceKind {
         }
     }
 
-    /// Tells whether a file reached through a link must carry a name of this kind
-    /// at its real path too. When it must, a link may move a source file elsewhere,
-    /// as dotfile managers do while keeping its name, but cannot pass another file
-    /// off as a source by giving it a source name.
+    /// Tells whether a file must carry a name of this kind at its real path too
+    /// ([`Self::accepts_real_name`]). When it must, a link may move a source file
+    /// elsewhere, as dotfile managers do while keeping its name, but cannot pass
+    /// another file off as a source by giving it a source name.
     pub const fn checks_real_name(self) -> bool {
         match self {
             Self::Transcript => true,
         }
     }
 
-    /// Tells whether the last component of a path is a name of this kind, without
-    /// regard to letter case and Unicode normalization form.
+    /// Tells whether the last component of a requested path is a name of this kind,
+    /// without regard to letter case and Unicode normalization form.
     pub(super) fn accepts(self, path: &Path) -> bool {
+        self.has_name(path, self.suffixes())
+    }
+
+    /// Tells whether the last component of the real path of a file is a name of this
+    /// kind, the way [`Self::accepts`] does for the requested path.
+    pub(super) fn accepts_real_name(self, path: &Path) -> bool {
+        self.has_name(path, self.real_suffixes())
+    }
+
+    /// Name endings of this kind at the requested path.
+    const fn suffixes(self) -> &'static [&'static str] {
+        match self {
+            Self::Transcript => TRANSCRIPT_SUFFIXES,
+        }
+    }
+
+    /// Name endings of this kind at the real path.
+    const fn real_suffixes(self) -> &'static [&'static str] {
+        match self {
+            Self::Transcript => TRANSCRIPT_REAL_SUFFIXES,
+        }
+    }
+
+    fn has_name(self, path: &Path, suffixes: &[&str]) -> bool {
         let Some(name) = path.file_name().and_then(|name| fold(Path::new(name))) else {
             return false;
         };
         match self {
             Self::Transcript => {
                 !name.starts_with(HIDDEN_PREFIX)
-                    && (TRANSCRIPT_SUFFIXES
-                        .iter()
-                        .any(|suffix| name.ends_with(suffix))
+                    && (suffixes.iter().any(|suffix| name.ends_with(suffix))
                         || TRANSCRIPT_INFIXES.iter().any(|part| name.contains(part))
                         || TRANSCRIPT_NAMES.contains(&name.as_str()))
             }
