@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::walk::{Walked, walk};
+use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
     DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, SafeFs,
     SafeFsError, changed_since_resolution, normalize, read_handle,
@@ -518,30 +518,53 @@ fn refuses_to_pass_through_a_file_as_if_it_were_a_directory() {
     }
 }
 
+/// Builds a chain of links in `dir` whose resolution takes exactly `total` steps and
+/// ends at a transcript; returns the requested path. A step is a component of the
+/// requested path or of a link target, and `x/../` costs two.
+fn chain_of_steps(dir: &Path, total: usize) -> PathBuf {
+    // Short link targets: macOS keeps at most 1 023 bytes in one.
+    const LINKS: usize = 13;
+    const MAX_FILLER: usize = 180;
+    let name = |index: usize| format!("s{total}-{index}.jsonl");
+    let requested = dir.join(name(0));
+    let components = requested.components().count() - 1;
+    // Every link but the first is named in the target of the one before.
+    let rest = total - components - (LINKS - 1);
+    let (tail, tail_steps) = if rest.is_multiple_of(2) {
+        (format!("deep/{SESSION}"), 2)
+    } else {
+        (SESSION.to_owned(), 1)
+    };
+    let filler = (rest - tail_steps) / 2;
+    for index in 0..LINKS {
+        let repeats = filler / LINKS + usize::from(index < filler % LINKS);
+        assert!(repeats <= MAX_FILLER, "{repeats} repeats");
+        let next = if index + 1 == LINKS {
+            tail.clone()
+        } else {
+            name(index + 1)
+        };
+        let target = format!("{}{next}", "x/../".repeat(repeats));
+        symlink(&target, dir.join(name(index))).expect("link");
+    }
+    requested
+}
+
 #[test]
 fn bounds_the_steps_of_one_resolution() {
-    // Each link target spends about `PATH_MAX` bytes on steps that go nowhere.
-    const FILLER_REPEATS: usize = 800;
     let tree = Tree::new();
     let gate = tree.gate();
     let dir = tree.project.join("m");
     fs::create_dir_all(dir.join("x")).expect("directory");
-    let filler = "x/../".repeat(FILLER_REPEATS);
-    let chain = |links: usize| {
-        let prefix = format!("c{links}-");
-        for index in (0..links).rev() {
-            let next = if index + 1 == links {
-                format!("../{SESSION}")
-            } else {
-                format!("{prefix}{}.jsonl", index + 1)
-            };
-            let target = format!("{filler}{next}");
-            symlink(&target, dir.join(format!("{prefix}{index}.jsonl"))).expect("link");
-        }
-        dir.join(format!("{prefix}0.jsonl"))
-    };
-    assert!(gate.open(&chain(2)).is_ok());
-    tree.assert_refused(gate.open(&chain(3)), SafeFsError::PathTooLong);
+    fs::create_dir_all(dir.join("deep")).expect("directory");
+    tree.write(&dir.join(SESSION), CONTENT);
+    tree.write(&dir.join("deep").join(SESSION), CONTENT);
+    for total in [MAX_STEPS - 1, MAX_STEPS] {
+        let opened = gate.open(&chain_of_steps(&dir, total));
+        assert_eq!(read_all(opened.expect("within the limit").file()), CONTENT);
+    }
+    let over = chain_of_steps(&dir, MAX_STEPS + 1);
+    tree.assert_refused(gate.open(&over), SafeFsError::PathTooLong);
 }
 
 #[test]

@@ -23,7 +23,7 @@ const MAX_LINKS: usize = 40;
 /// Most steps (components and `..`) taken in one resolution, links included: twice
 /// the most components a path of `PATH_MAX` bytes can have. It bounds the work a
 /// hostile tree of links can cause.
-const MAX_STEPS: usize = MAX_PATH_BYTES;
+pub(super) const MAX_STEPS: usize = MAX_PATH_BYTES;
 
 /// What a location is on the way to the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
