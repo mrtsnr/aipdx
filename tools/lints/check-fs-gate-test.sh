@@ -163,6 +163,7 @@ RS
 
 dir=$(new_case tests-file-without-cfg-test)
 put "$dir/lib.rs" <<'RS'
+pub fn f() {}
 mod tests;
 RS
 put "$dir/tests.rs" <<'RS'
