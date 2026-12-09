@@ -52,6 +52,11 @@ SH
 chmod +x "$work/clock/date"
 # The PATH of every case, unless the variable search_path replaces it.
 readonly SEARCH_PATH=$work/bin:$PATH
+# A PATH with bash, jq and the stand-in cargo, but without python3.
+mkdir "$work/no-python"
+for tool in bash jq cargo; do
+    ln -s -- "$(PATH=$SEARCH_PATH command -v "$tool")" "$work/no-python/$tool"
+done
 failures=0
 
 # Creates the directory of a case with a copy of the check and a deny.toml that
@@ -79,15 +84,17 @@ report() {
 # Runs the check of a case and compares its exit status with the expected one.
 # The expected text has one line per error the case must print: the check must
 # print exactly that many errors, and each line must appear in them, so each case
-# shows the rules it was written for. An empty text expects no error.
+# shows the rules it was written for; nothing else may be printed beside them,
+# such as an error of bash itself. An empty text expects no error.
 expect() {
-    local name=$1 wanted=$2 text=$3 today=$4 status=0 errors wanted_errors=0 missing=''
+    local name=$1 wanted=$2 text=$3 today=$4 status=0 errors others=0 wanted_errors=0 missing=''
     shift 4
     ADVISORY_CHECK_TODAY=$today PATH=${search_path:-$SEARCH_PATH} \
         "$work/$name/tools/ci/check-advisory-exceptions.sh" "$@" >/dev/null 2>"$work/$name.err" ||
         status=$?
     errors=$(grep -c '^error: ' "$work/$name.err" || true)
     if [[ -n $text ]]; then
+        others=$(grep -vc '^error: ' "$work/$name.err" || true)
         wanted_errors=$(wc -l <<< "$text")
         missing=$(missing_text "$name" "$text")
     fi
@@ -95,6 +102,8 @@ expect() {
         report "$name" "exit $status, expected $wanted"
     elif ((errors != wanted_errors)); then
         report "$name" "$errors errors, expected $wanted_errors"
+    elif ((others > 0)); then
+        report "$name" "$others lines other than errors"
     elif [[ -n $missing ]]; then
         report "$name" "the errors do not contain '$missing'"
     else
@@ -281,6 +290,17 @@ reason = "test"
 TOML
 
 # Entries the rest of the check refuses.
+osv_case entry-without-id "$FAIL" "an IgnoredVulns entry has no id" <<TOML
+[[IgnoredVulns]]
+effectiveUntil = $TOMORROW
+reason = "test"
+TOML
+osv_case empty-id "$FAIL" "an IgnoredVulns entry has no id" <<TOML
+[[IgnoredVulns]]
+id = ""
+effectiveUntil = $TOMORROW
+reason = "test"
+TOML
 osv_case no-reason "$FAIL" "$ADVISORY has no reason" <<TOML
 [[IgnoredVulns]]
 id = "$ADVISORY"
@@ -322,6 +342,10 @@ put_osv "$(new_case today-not-a-date)" <<'TOML'
 # Nothing accepted.
 TOML
 expect today-not-a-date "$USAGE_ERROR" "ADVISORY_CHECK_TODAY is not a date" 2026-13-01
+put_osv "$(new_case python-not-installed)" <<'TOML'
+# Nothing accepted.
+TOML
+search_path=$work/no-python expect python-not-installed "$USAGE_ERROR" "python3 is not installed" "$TODAY"
 
 if ((failures > 0)); then
     echo "$failures case(s) failed" >&2

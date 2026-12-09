@@ -23,11 +23,16 @@
 # Usage: tools/ci/check-advisory-exceptions.sh
 # ADVISORY_CHECK_TODAY=YYYY-MM-DD replaces today's date; it exists only for the
 # test of this check, which needs a fixed date.
-# Exit status: 0 when every exception holds, 1 when one does not or a file is
-# unreadable, 2 on a usage error or an ADVISORY_CHECK_TODAY that is not a date.
+# Exit status: 0 when every exception holds; 1 when one does not or a file cannot
+# be read as TOML; 2 on a usage error, a missing tool (TOOLS) or an
+# ADVISORY_CHECK_TODAY that is not a date. A value whose TOML type the check does
+# not expect, such as a string for IgnoredVulns, stops jq with its own status
+# (5), so the check fails then as well.
 set -euo pipefail
 
 readonly USAGE="usage: $0"
+# The commands the check runs besides bash and coreutils.
+readonly -a TOOLS=(python3 jq cargo)
 # The one key of osv-scanner.toml that the check reads and allows.
 readonly ALLOWED_KEY=IgnoredVulns
 # The keys an IgnoredVulns entry may set, spelled exactly so.
@@ -53,6 +58,13 @@ if (($# > 0)); then
     echo "$USAGE" >&2
     exit 2
 fi
+
+for tool in "${TOOLS[@]}"; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "error: $tool is not installed; this check needs ${TOOLS[*]}" >&2
+        exit 2
+    fi
+done
 
 today=${ADVISORY_CHECK_TODAY:-$(date -u +%Y-%m-%d)}
 if [[ ! $today =~ $DATE_PATTERN ]] ||
@@ -101,7 +113,7 @@ entry_keys=$(jq -r '.IgnoredVulns // [] | .[] | keys_unsorted[]
     | select(IN($ARGS.positional[]) | not) | tojson' --args "${ENTRY_KEYS[@]}" <<< "$osv")
 # One line per entry; the unit separator keeps empty fields, which a tab would merge.
 entries=$(jq -r '.IgnoredVulns // [] | .[]
-    | [.id // "(entry without id)", .effectiveUntil // "", .reason // ""] | join("\u001f")' <<< "$osv")
+    | [.id // "", .effectiveUntil // "", .reason // ""] | join("\u001f")' <<< "$osv")
 
 while IFS= read -r key; do
     fail "osv-scanner.toml sets $key; only $ALLOWED_KEY may be set, so this check sees it all"
@@ -112,6 +124,10 @@ while IFS= read -r key; do
 done < <([[ -z $entry_keys ]] || printf '%s\n' "$entry_keys")
 
 while IFS=$'\x1f' read -r id until reason; do
+    if [[ -z $id ]]; then
+        fail "an IgnoredVulns entry has no id"
+        continue
+    fi
     check_until "$id" "$until"
     [[ -n $reason ]] || fail "$id has no reason in osv-scanner.toml"
     grep -qxF -- "$id" <<< "$deny_ids" || [[ -n ${LOCK_ONLY[$id]:-} ]] ||
