@@ -130,11 +130,6 @@ const SSH_KEY_PREFIX: &str = "id_";
 /// The application's own database, its journals and backups, inside its data directories.
 const INDEX_FILE_PREFIX: &str = "index.db";
 
-/// Lower-case sigma at the end of a word, and in any other place; case folding makes
-/// them one letter.
-const FINAL_SIGMA: char = '\u{3c2}';
-const MEDIAL_SIGMA: &str = "\u{3c3}";
-
 /// The credential file of Claude Code; its identity is recorded as well.
 const CREDENTIALS_FILE: &str = ".credentials.json";
 /// Most credential file identities kept: one per replacement of the file, which
@@ -414,17 +409,18 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
 /// ASCII text is the same in every normalization form, so it is only lower-cased.
 ///
 /// Case folding goes to lower case, upper case and lower case again, so letters with
-/// several lower-case forms meet: the long s and `s`, `ß`, `ẞ` and `ss`, the final and
-/// the medial sigma. This comes close to the full Unicode case folding of
-/// case-insensitive file systems without its tables; the dotless `ı` folds further,
-/// to `i`, which only makes the list stricter.
+/// several lower-case forms meet: the long s and `s`, `ß`, `ẞ` and `ss`; a sigma
+/// takes the final or the medial form by its place in the word, whichever form it
+/// had. This comes close to the full Unicode case folding of case-insensitive file
+/// systems without its tables; the dotless `ı` folds further, to `i`, which only
+/// makes the list stricter.
 pub(super) fn fold(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let folded = if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
         let upper = text.nfd().collect::<String>().to_lowercase().to_uppercase();
-        let lower = upper.to_lowercase().replace(FINAL_SIGMA, MEDIAL_SIGMA);
+        let lower = upper.to_lowercase();
         lower.nfc().collect()
     };
     // Windows accepts `/` as well; other systems have one separator only.
