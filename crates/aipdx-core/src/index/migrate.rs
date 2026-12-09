@@ -7,7 +7,8 @@
 //! already current is only read. A database with a newer version, with tables but
 //! no version, with an unreadable version, or at the current version with named
 //! objects other than those of [`SCHEMA_OBJECTS`] (one missing, one of another kind
-//! under its name, or one that the list lacks) is refused without any change.
+//! under its name, or one that the list lacks) or with a unique index of
+//! [`UNIQUE_INDEXES`] defined otherwise is refused without any change.
 //!
 //! The steps run with foreign key enforcement off, as the SQLite procedure for
 //! rebuilding a table requires: with enforcement on, dropping the old table deletes
@@ -35,7 +36,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use super::schema::{
     AUTO_VACUUM_INCREMENTAL, META_SCHEMA_VERSION_KEY, META_TABLE, MIGRATIONS, MIN_SQLITE_VERSION,
-    Migration, ObjectGroup, ObjectKind, SCHEMA_OBJECTS, SqliteVersion, parse_number,
+    Migration, ObjectGroup, ObjectKind, SCHEMA_OBJECTS, SqliteVersion, UNIQUE_INDEXES, UniqueIndex,
+    parse_number,
 };
 
 // Every statement names the `main` database: an unqualified name finds a temporary
@@ -57,6 +59,9 @@ const LIST_OBJECTS_SQL: &str = "SELECT type, name FROM main.sqlite_master";
 /// `sqlite_stat` tables of `ANALYZE`, the automatic indexes of constraints). SQLite
 /// refuses to create such a name in any letter case, so they are not schema objects.
 const INTERNAL_NAME_PREFIX: &str = "sqlite_";
+const INDEX_FLAGS_SQL: &str = "SELECT \"unique\", partial FROM pragma_index_list(?1, 'main') \
+     WHERE name = ?2 COLLATE NOCASE";
+const INDEX_COLUMNS_SQL: &str = "SELECT name FROM pragma_index_info(?1, 'main') ORDER BY seqno";
 const COUNT_TEMPORARY_OBJECT_SQL: &str = "SELECT count(*) FROM temp.sqlite_master \
      WHERE name = ?1 COLLATE NOCASE OR (type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE)";
 const COUNT_META_COLUMNS_SQL: &str = "SELECT count(*) FROM pragma_table_info(?1, 'main') \
@@ -87,8 +92,9 @@ pub enum SchemaError {
     },
     /// The database is not an index database: it has tables but no readable `meta`
     /// table or no schema version, or it lacks a table, an index, a view or a
-    /// trigger of its schema version, has one under the name of another kind, or has
-    /// one that its schema version does not list.
+    /// trigger of its schema version, has one under the name of another kind, has
+    /// one that its schema version does not list, or has a unique index of the
+    /// schema with another table, other columns or other flags.
     UnknownDatabase,
     /// The recorded schema version is not a positive whole number.
     InvalidVersion,
@@ -139,8 +145,10 @@ impl MigrationOutcome {
 pub(crate) struct Target<'a> {
     /// Every step in order, versions consecutive from 1.
     pub(crate) steps: &'a [Migration],
-    /// Named objects that a database at the last version has.
+    /// Named objects that a database at the last version has, and no others.
     pub(crate) objects: &'a [ObjectGroup],
+    /// Unique indexes among `objects` whose definition is checked as well.
+    pub(crate) unique_indexes: &'a [UniqueIndex],
     /// Oldest SQLite release that runs the steps.
     pub(crate) min_sqlite: SqliteVersion,
 }
@@ -149,6 +157,7 @@ pub(crate) struct Target<'a> {
 pub(crate) const CURRENT: Target<'static> = Target {
     steps: MIGRATIONS,
     objects: &SCHEMA_OBJECTS,
+    unique_indexes: &UNIQUE_INDEXES,
     min_sqlite: MIN_SQLITE_VERSION,
 };
 
@@ -257,7 +266,7 @@ fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOut
     // Read again under the write lock: another process may have migrated meanwhile.
     let from = known_version(schema_version(&tx)?, latest)?;
     if from == latest {
-        require_objects(&tx, target.objects)?;
+        require_schema(&tx, target)?;
         return Ok(MigrationOutcome { from, to: latest });
     }
     for step in target.steps.iter().filter(|step| step.version > from) {
@@ -304,7 +313,7 @@ fn current_version(
     let snapshot = conn.transaction()?;
     let version = known_version(schema_version(&snapshot)?, latest)?;
     if version == latest {
-        require_objects(&snapshot, target.objects)?;
+        require_schema(&snapshot, target)?;
     }
     Ok(version)
 }
@@ -333,6 +342,16 @@ fn refuse_temporary_clashes(conn: &Connection, objects: &[ObjectGroup]) -> Resul
     Ok(())
 }
 
+/// Refuses a database at the last version of `target` whose named objects or unique
+/// indexes differ from those of `target`.
+fn require_schema(conn: &Connection, target: Target<'_>) -> Result<(), SchemaError> {
+    require_objects(conn, target.objects)?;
+    target
+        .unique_indexes
+        .iter()
+        .try_for_each(|index| require_unique_index(conn, index))
+}
+
 /// Refuses a database whose named objects are not exactly `objects`: one of them is
 /// missing, an object of another kind stands under its name (a view named like a
 /// table), or a table, index, view or trigger is not listed. SQLite's own objects
@@ -354,6 +373,31 @@ fn require_objects(conn: &Connection, objects: &[ObjectGroup]) -> Result<(), Sch
         .iter()
         .all(|&(kind, names)| names.iter().all(|&name| present(kind, name)));
     if complete && found.iter().all(|(kind, name)| listed(kind, name)) {
+        Ok(())
+    } else {
+        Err(SchemaError::UnknownDatabase)
+    }
+}
+
+/// Refuses a database in which `index` is not a unique index of its table on its
+/// columns in order, partial as listed.
+fn require_unique_index(conn: &Connection, index: &UniqueIndex) -> Result<(), SchemaError> {
+    let flags: Option<(bool, bool)> = conn
+        .query_row(INDEX_FLAGS_SQL, (index.table, index.name), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    let mut stmt = conn.prepare(INDEX_COLUMNS_SQL)?;
+    let columns = stmt
+        .query_map([index.name], |row| row.get::<_, Option<String>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let same_columns = columns.len() == index.columns.len()
+        && columns.iter().zip(index.columns).all(|(found, listed)| {
+            found
+                .as_deref()
+                .is_some_and(|found| found.eq_ignore_ascii_case(listed))
+        });
+    if flags == Some((true, index.partial)) && same_columns {
         Ok(())
     } else {
         Err(SchemaError::UnknownDatabase)

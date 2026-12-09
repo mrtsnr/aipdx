@@ -66,11 +66,15 @@ pub const TABLES: [&str; 9] = [
     "content_blocks",
 ];
 
-/// Named indexes of the current schema. `files_live` keeps one live row per path and
-/// `content_blocks_doc` one block per search document id; without them a database
-/// takes rows that the schema refuses.
+/// Unique index that keeps one live row per path in `files`.
+pub const FILES_LIVE_INDEX: &str = "files_live";
+
+/// Unique index that keeps one block per search document id in `content_blocks`.
+pub const CONTENT_BLOCKS_DOC_INDEX: &str = "content_blocks_doc";
+
+/// Named indexes of the current schema.
 pub const INDEXES: [&str; 18] = [
-    "files_live",
+    FILES_LIVE_INDEX,
     "files_not_ok",
     "files_path",
     "files_session",
@@ -84,10 +88,42 @@ pub const INDEXES: [&str; 18] = [
     "messages_usage_key",
     "messages_uuid",
     "messages_api_msg",
-    "content_blocks_doc",
+    CONTENT_BLOCKS_DOC_INDEX,
     "content_blocks_pending",
     "content_blocks_tool",
     "content_blocks_dup",
+];
+
+/// A unique index of the schema as SQLite reports it: without it, or with another
+/// definition under its name, a database takes rows that the schema refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniqueIndex {
+    /// Name of the index.
+    pub name: &'static str,
+    /// Table that the index belongs to.
+    pub table: &'static str,
+    /// Indexed columns in order.
+    pub columns: &'static [&'static str],
+    /// Whether the index has a `WHERE` condition; the condition itself is stored
+    /// only as schema text and is not compared.
+    pub partial: bool,
+}
+
+/// The named unique indexes of the current schema, with the definition that a
+/// database at the current version must have.
+pub const UNIQUE_INDEXES: [UniqueIndex; 2] = [
+    UniqueIndex {
+        name: FILES_LIVE_INDEX,
+        table: "files",
+        columns: &["source_id", "rel_path"],
+        partial: true,
+    },
+    UniqueIndex {
+        name: CONTENT_BLOCKS_DOC_INDEX,
+        table: "content_blocks",
+        columns: &["doc_id"],
+        partial: true,
+    },
 ];
 
 /// Views of the current schema.
@@ -129,9 +165,11 @@ pub type ObjectGroup = (ObjectKind, &'static [&'static str]);
 /// version that lacks one of them, has an object of another kind under its name, or
 /// has a table, index, view or trigger that is not listed here (SQLite's own
 /// `sqlite_` objects aside) is not an index database; a version that adds a virtual
-/// table lists its shadow tables as well. Names and kinds are compared, not the
-/// stored schema text, so a changed column or `CHECK` goes unnoticed: comparing that
-/// text would tie the check to the way each SQLite release writes and rewrites it.
+/// table lists its shadow tables as well. Names and kinds are compared, and the
+/// indexes of [`UNIQUE_INDEXES`] by what SQLite reports of them, not the stored
+/// schema text, so a changed column, `CHECK` or index condition goes unnoticed:
+/// comparing that text would tie the check to the way each SQLite release writes and
+/// rewrites it.
 pub const SCHEMA_OBJECTS: [ObjectGroup; 4] = [
     (ObjectKind::Table, &TABLES),
     (ObjectKind::Index, &INDEXES),

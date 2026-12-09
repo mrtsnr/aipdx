@@ -522,6 +522,39 @@ fn a_current_database_with_objects_outside_the_schema_is_refused_untouched() {
 }
 
 #[test]
+fn a_unique_index_with_another_definition_is_refused_untouched() {
+    let live = "DROP INDEX files_live; ";
+    let cases = [
+        // Not unique: a path can have two live rows.
+        "CREATE INDEX files_live ON files(source_id, rel_path) WHERE status <> 'superseded';",
+        // One column more: two live rows of a path differ in it.
+        "CREATE UNIQUE INDEX files_live ON files(source_id, rel_path, generation) \
+         WHERE status <> 'superseded';",
+        "CREATE UNIQUE INDEX files_live ON files(rel_path, source_id) WHERE status <> 'superseded';",
+        "CREATE UNIQUE INDEX files_live ON files(source_id, rel_path);",
+        "CREATE UNIQUE INDEX files_live ON sessions(session_uuid) WHERE agent_id = '';",
+    ];
+    let mut sql: Vec<String> = cases.iter().map(|case| format!("{live}{case}")).collect();
+    sql.push(
+        "DROP INDEX content_blocks_doc; \
+         CREATE INDEX content_blocks_doc ON content_blocks(doc_id) WHERE doc_id IS NOT NULL;"
+            .to_owned(),
+    );
+    for sql in sql {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(&sql).expect("index defined otherwise");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+}
+
+#[test]
 fn sqlite_objects_of_maintenance_keep_a_database_current() {
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("index.db");

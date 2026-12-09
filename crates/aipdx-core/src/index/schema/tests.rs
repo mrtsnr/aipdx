@@ -8,7 +8,7 @@ use rusqlite::{Connection, ErrorCode, params};
 use super::{
     INDEXES, LIVE_FILE_BY_PATH, LIVE_FILE_CONDITION, LIVE_FILE_CONFLICT_TARGET, MIGRATIONS,
     MIN_SQLITE_VERSION, ObjectKind, SCHEMA_OBJECTS, SCHEMA_VERSION, SqliteVersion, TABLES,
-    TRIGGERS, VIEWS,
+    TRIGGERS, UNIQUE_INDEXES, UniqueIndex, VIEWS,
 };
 use crate::index::migrate::migrate;
 use crate::issue::{IssueCategory, IssueCode};
@@ -479,6 +479,40 @@ fn every_listed_object_has_its_kind_in_the_created_schema() {
         }
     }
     assert_eq!(listed, TABLES.len() + INDEXES.len());
+}
+
+#[test]
+fn every_named_unique_index_is_listed_with_its_definition() {
+    let conn = migrated();
+    let mut found = Vec::new();
+    for (name, table, unique, condition, columns) in EXPECTED_INDEXES {
+        if unique {
+            let columns: Vec<&str> = columns.iter().map(|&(column, _)| column).collect();
+            found.push((name, table, columns, condition.is_some()));
+        }
+    }
+    let listed: Vec<(&str, &str, Vec<&str>, bool)> = UNIQUE_INDEXES
+        .iter()
+        .map(
+            |&UniqueIndex {
+                 name,
+                 table,
+                 columns,
+                 partial,
+             }| (name, table, columns.to_vec(), partial),
+        )
+        .collect();
+    assert_eq!(listed, found);
+    // Every unique index written in the schema, counted from SQLite's own list.
+    let created: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master m, pragma_index_list(m.name) l \
+             WHERE m.type = 'table' AND l.origin = 'c' AND l.\"unique\" = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(usize::try_from(created), Ok(UNIQUE_INDEXES.len()));
 }
 
 #[test]
