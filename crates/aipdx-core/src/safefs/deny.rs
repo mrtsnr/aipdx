@@ -290,26 +290,27 @@ impl DenyList {
     }
 
     /// Scans the denied directories, links followed, and records the credential files.
-    /// Links that lead to a configuration root, to a directory above one or into the
-    /// source directories of one are skipped: denying them would deny the sources. A
-    /// source directory counts at its real path too, as when it is a link to a store.
+    /// Links that lead to a source directory of a configuration root, or to a directory
+    /// above one such as the root itself, are skipped: denying them would deny every
+    /// source. A source directory counts at its real path too, as when it is a link to
+    /// a store. A link to a file or a directory inside a source directory is followed
+    /// like any other: what a denied directory links to is taken for a secret, even
+    /// where sources live.
     pub(super) fn observe_denied_files(&self) {
-        let roots: Vec<PathBuf> = self
+        let sources: Vec<PathBuf> = self
             .config_dirs
             .iter()
             .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
             .flatten()
-            .collect();
-        let sources: Vec<PathBuf> = roots
-            .iter()
-            .flat_map(|root| SourceKind::ALL.iter().map(|kind| root.join(kind.dir())))
+            .flat_map(|root| {
+                SourceKind::ALL
+                    .iter()
+                    .map(move |kind| root.join(kind.dir()))
+            })
             .flat_map(|dir| [fs::canonicalize(&dir).ok(), Some(dir)])
             .flatten()
             .collect();
-        let keep_out = |path: &Path| {
-            roots.iter().any(|root| root.starts_with(path))
-                || sources.iter().any(|dir| path.starts_with(dir))
-        };
+        let keep_out = |path: &Path| sources.iter().any(|dir| dir.starts_with(path));
         let stores = scan::scan(&as_paths(&self.stores), keep_out);
         let changing = scan::scan(&as_paths(&self.changing_dirs), keep_out);
         let found = stores.targets.iter().chain(&changing.targets);

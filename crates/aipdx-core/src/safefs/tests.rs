@@ -964,41 +964,69 @@ fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
 }
 
 #[test]
-fn links_from_denied_directories_to_the_home_or_the_transcripts_deny_nothing() {
+fn links_from_denied_directories_to_the_home_or_a_whole_transcript_directory_deny_nothing() {
     let tree = Tree::new();
-    symlink(&tree.home, tree.home.join(".ssh").join("home")).expect("symbolic link");
-    symlink(&tree.project, tree.home.join(".ssh").join("project")).expect("symbolic link");
-    let aws = tree.home.join(".aws");
-    fs::create_dir_all(&aws).expect("directory");
-    symlink(tree.in_project(SESSION), aws.join("session")).expect("symbolic link");
+    let ssh = tree.home.join(".ssh");
+    symlink(&tree.home, ssh.join("home")).expect("symbolic link");
+    symlink(&tree.root, ssh.join("root")).expect("symbolic link");
+    symlink(tree.root.join("projects"), ssh.join("projects")).expect("symbolic link");
     let opened = tree.gate().open(&tree.in_project(SESSION));
     assert_eq!(read_all(opened.expect("a transcript").file()), CONTENT);
 }
 
 #[test]
-fn links_from_denied_directories_into_a_linked_transcript_directory_deny_nothing() {
+fn refuses_what_denied_directories_link_to_inside_the_transcript_directory() {
     let tree = Tree::new();
-    let store = tree.home.join("store").join("projects");
-    fs::create_dir_all(store.parent().expect("parent")).expect("directory");
-    fs::rename(tree.root.join("projects"), &store).expect("move");
-    symlink(&store, tree.root.join("projects")).expect("symbolic link");
-    let gate = tree.gate();
+    let token = tree.project.join("dotfiles").join("token.jsonl");
+    fs::create_dir_all(token.parent().expect("parent")).expect("directory");
+    tree.write(&token, SECRET);
     let aws = tree.home.join(".aws");
     fs::create_dir_all(&aws).expect("directory");
-    let stored = store.join("-home-user-app").join(SESSION);
-    symlink(&stored, aws.join("session")).expect("symbolic link");
+    symlink(&token, aws.join("token.jsonl")).expect("symbolic link");
+    let other = tree.root.join("projects").join("-home-user-lib");
+    fs::create_dir_all(&other).expect("directory");
+    tree.write(&other.join(SESSION), SECRET);
+    symlink(&other, tree.home.join(".ssh").join("project")).expect("symbolic link");
+    let gate = tree.gate();
+    tree.assert_refused(gate.open(&token), SafeFsError::Denied);
+    tree.assert_refused(gate.open(&other.join(SESSION)), SafeFsError::Denied);
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+}
+
+#[test]
+fn refuses_what_denied_directories_link_to_inside_a_linked_transcript_directory() {
+    let tree = Tree::new();
+    let sync = tree.home.join("sync");
+    fs::rename(tree.root.join("projects"), &sync).expect("move");
+    symlink(&sync, tree.root.join("projects")).expect("symbolic link");
+    let gate = tree.gate();
+    // A file and a directory of a store kept below the real transcript directory, and
+    // a transcript that a denied directory links to.
+    let stored = sync.join("dotfiles").join("aws");
+    fs::create_dir_all(stored.join("sso")).expect("directory");
+    tree.write(&stored.join("tokens.jsonl"), SECRET);
+    tree.write(&stored.join("sso").join("cache.jsonl"), SECRET);
+    tree.write(&sync.join("-home-user-app").join("b.jsonl"), CONTENT);
+    let aws = tree.home.join(".aws");
+    fs::create_dir_all(&aws).expect("directory");
+    symlink(stored.join("tokens.jsonl"), aws.join("tokens.jsonl")).expect("symbolic link");
+    symlink(stored.join("sso"), aws.join("sso")).expect("symbolic link");
+    let linked = sync.join("-home-user-app").join("b.jsonl");
+    symlink(linked, aws.join("session")).expect("symbolic link");
+    symlink(&sync, aws.join("all")).expect("symbolic link");
     gate.observe_denied_files();
-    assert_eq!(
-        read_all(gate.open(&tree.in_project(SESSION)).expect("opens").file()),
-        CONTENT
-    );
-    let other = tree.in_project("b.jsonl");
-    tree.write(&other, CONTENT);
-    symlink(&store, aws.join("all")).expect("symbolic link");
-    gate.observe_denied_files();
-    assert!(gate.open(&other).is_ok());
-    let rebuilt = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny());
-    assert!(rebuilt.expect("valid root").open(&other).is_ok());
+    let requested = tree.root.join("projects").join("dotfiles").join("aws");
+    for path in [
+        requested.join("tokens.jsonl"),
+        requested.join("sso").join("cache.jsonl"),
+        tree.in_project("b.jsonl"),
+    ] {
+        tree.assert_refused(gate.open(&path), SafeFsError::Denied);
+    }
+    // A link to the whole transcript directory denies nothing.
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    let rebuilt = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny()).expect("valid root");
+    assert!(rebuilt.open(&tree.in_project(SESSION)).is_ok());
 }
 
 #[test]
