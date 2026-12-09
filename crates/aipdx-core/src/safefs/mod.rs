@@ -16,6 +16,7 @@
 //! Errors and debug output carry no path and no file content.
 
 mod deny;
+mod identity;
 mod sys;
 #[cfg(all(test, unix))]
 mod tests;

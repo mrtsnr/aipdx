@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -22,6 +22,9 @@ const SECRET: &[u8] = b"secret-canary-6d1e";
 const SESSION: &str = "a.jsonl";
 /// Long enough for a blocked open to show up as a failure instead of a hung test.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// New files created to get a freed inode number back. ext4 and XFS hand it to one of
+/// the first new files; btrfs and tmpfs do not reuse numbers that soon.
+const REUSE_ATTEMPTS: usize = 2000;
 
 /// A home directory with a Claude configuration root, secrets and a data directory.
 struct Tree {
@@ -121,6 +124,20 @@ fn read_all(file: &File) -> Vec<u8> {
     let mut content = Vec::new();
     (&*file).read_to_end(&mut content).expect("readable");
     content
+}
+
+/// Creates transcripts until one gets the given inode number. `None` where the file
+/// system does not hand it out again soon, or keeps no birth time to tell the new file
+/// from the old one.
+fn transcript_reusing(tree: &Tree, inode: u64) -> Option<PathBuf> {
+    let probe = fs::metadata(tree.in_project(SESSION)).expect("transcript");
+    probe.created().ok()?;
+    (0..REUSE_ATTEMPTS).find_map(|index| {
+        let path = tree.in_project(&format!("new-{index}.jsonl"));
+        tree.write(&path, CONTENT);
+        let reused = fs::metadata(&path).expect("new file").ino() == inode;
+        reused.then_some(path)
+    })
 }
 
 fn make_fifo(path: &Path) {
@@ -686,6 +703,41 @@ fn recognises_a_credential_file_replaced_after_startup() {
     fs::hard_link(&credentials, &alias).expect("hard link");
     replace();
     tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn opens_a_new_transcript_that_reuses_the_inode_of_a_replaced_credential_file() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let credentials = tree.root.join(".credentials.json");
+    let old = fs::metadata(&credentials).expect("credentials").ino();
+    // A token refresh writes a new file over the old one and frees its inode.
+    let fresh = tree.root.join("fresh.tmp");
+    tree.write(&fresh, SECRET);
+    fs::rename(&fresh, &credentials).expect("replace");
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    if let Some(reused) = transcript_reusing(&tree, old) {
+        let opened = gate
+            .open(&reused)
+            .expect("a new file, not the old credentials");
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
+}
+
+#[test]
+fn opens_a_new_transcript_that_reuses_the_inode_of_a_removed_credential_file() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let credentials = tree.root.join(".credentials.json");
+    let old = fs::metadata(&credentials).expect("credentials").ino();
+    // Logging out removes the credential file.
+    fs::remove_file(&credentials).expect("log out");
+    if let Some(reused) = transcript_reusing(&tree, old) {
+        let opened = gate
+            .open(&reused)
+            .expect("a new file, not the old credentials");
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
 }
 
 #[test]

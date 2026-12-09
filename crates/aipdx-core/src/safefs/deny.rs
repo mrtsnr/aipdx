@@ -11,13 +11,15 @@
 //! token, history and browser locations, because a link in a transcript directory
 //! could otherwise lead the gate to any of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use unicode_normalization::UnicodeNormalization;
 
+use super::identity::Identities;
 use super::sys::{self, FileId};
 use super::walk::Hop;
 use super::{SafeFsError, normalize};
@@ -122,6 +124,9 @@ const INDEX_FILE_PREFIX: &str = "index.db";
 
 /// The credential file of Claude Code; its identity is recorded as well.
 const CREDENTIALS_FILE: &str = ".credentials.json";
+/// Most credential file identities kept: one per replacement of the file, which
+/// happens when a token is refreshed.
+const MAX_CREDENTIAL_IDENTITIES: usize = 4096;
 
 /// Locations the deny list is built from. The caller resolves them from the
 /// environment, so the list itself stays free of global state. Every path must be
@@ -144,7 +149,7 @@ pub struct DenyList {
     data_dirs: Vec<PathBuf>,
     config_dirs: Vec<PathBuf>,
     patterns: Patterns,
-    identities: Mutex<HashSet<FileId>>,
+    credentials: Mutex<Identities>,
 }
 
 /// The deny list with its locations resolved at one moment, in the matching form.
@@ -179,7 +184,7 @@ impl DenyList {
             data_dirs,
             config_dirs: Vec::new(),
             patterns: Patterns::empty(),
-            identities: Mutex::new(HashSet::new()),
+            credentials: Mutex::new(Identities::new(MAX_CREDENTIAL_IDENTITIES)),
         };
         list.add_config_dirs(&config_dirs);
         Ok(list)
@@ -207,8 +212,10 @@ impl DenyList {
     }
 
     /// Records the identity of the credential file of every configuration root as it
-    /// is now. Identities are never forgotten: a replaced credential file lives on
-    /// under any hard link made to it while it was current.
+    /// is now. A replaced credential file lives on under any hard link made to it
+    /// while it was current, so its identity is kept after it is replaced; the
+    /// identity includes the birth time, so a new file that reuses its inode number is
+    /// not taken for it.
     pub(super) fn observe_credentials(&self) {
         let seen: Vec<FileId> = self
             .config_dirs
@@ -217,7 +224,7 @@ impl DenyList {
             .filter_map(|meta| sys::facts(&meta).ok())
             .map(|facts| facts.id)
             .collect();
-        self.identities().extend(seen);
+        self.credentials().record(seen, Instant::now());
     }
 
     /// Resolves every location now.
@@ -231,13 +238,13 @@ impl DenyList {
 
     /// Tells whether the file is one of the credential files recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        self.identities().contains(&id)
+        self.credentials().contains(id)
     }
 
-    /// The recorded identities. A panic elsewhere cannot leave the set half written,
-    /// so a poisoned lock is still usable.
-    fn identities(&self) -> MutexGuard<'_, HashSet<FileId>> {
-        self.identities
+    /// The recorded credential identities. A panic elsewhere cannot leave the set half
+    /// written, so a poisoned lock is still usable.
+    fn credentials(&self) -> MutexGuard<'_, Identities> {
+        self.credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
