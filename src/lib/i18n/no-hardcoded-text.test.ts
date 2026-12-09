@@ -27,8 +27,8 @@ import {
  *     (BOUND_TEXT); a literal action argument (`use:x={'…'}`); a value assigned to a shown DOM
  *     property (TEXT_PROPERTIES), a `dataset` entry named like text, set under such a key with
  *     `Object.assign`, `Reflect.set` or `Object.defineProperty`; an argument of a call that
- *     draws text (TEXT_CALLS, `setAttribute` of a text attribute, `console`, the text of
- *     `new Option`); a thrown string; a literal interpolated into a template or added to another
+ *     draws text (TEXT_CALLS, `setAttribute` of a text attribute, the text of `new Option`, and
+ *     the literals of a `console` call); a thrown string; a literal interpolated into a template or added to another
  *     literal. A shown value is followed through `?:`, `??`, `||`, `+`, templates, arrays,
  *     objects, member access, `String()`, runes, string methods and formatters (TEXT_METHODS),
  *     the keys and values a shown call reads from a collection (COLLECTION_READERS,
@@ -38,10 +38,14 @@ import {
  *     (declarations, assignments, `{#each}` items, `{@const}`, destructuring and parameter
  *     defaults of functions and snippets, enums), and from a caught error to every value thrown
  *     in the file;
- *  1b. always, as the text of an error, when a shown value reads `.message` of anything or turns a
- *     caught error (`catch`, `{:catch}`, the callback of `.catch()` or the rejection callback of
- *     `.then()`) into text, wherever the error was thrown: an error reaches the screen only
- *     through a dictionary key;
+ *  1b. always, as the text of an error, when a shown value is an error or reads a field of one,
+ *     wherever the error was thrown. An error is what the file shows to be one: a caught error
+ *     (`catch`, `{:catch}`, the callback of `.catch()` or the rejection callback of `.then()`,
+ *     written in place or named), the parameter of a local function called with an error, the
+ *     `error`, `message` and `reason` of an error event listener's event, a name declared with an
+ *     error, error event or rejected result type, `new XError()`, and every name or field
+ *     (`state.error`) assigned one in the file. Logging an error to the `console` is not showing it;
+ *
  *  2. otherwise, unless `text-exemptions.ts` covers it: by one of its value classes (the
  *     string alone), or by its position (code attributes, name arguments of the listed calls,
  *     messages of built-in errors, `Intl` constructor arguments). Every rule there must keep a
@@ -259,7 +263,6 @@ const CSS_TEXT_PROPERTIES: ReadonlySet<string> = new Set([
   'symbols',
   'text-overflow',
 ])
-const ERROR_MESSAGE_PROPERTY = 'message'
 /** Reported, once per file, for an error whose own text is shown. */
 const ERROR_TEXT = '<text of an error>'
 /** Promise methods that pass a rejection to a callback, by the position of that callback. */
@@ -267,6 +270,20 @@ const REJECTION_CALLBACKS: ReadonlyMap<string, number> = new Map([
   ['catch', 0],
   ['then', 1],
 ])
+/** Events whose listener gets an event that carries an error. */
+const ERROR_EVENTS: ReadonlySet<string> = new Set(['error', 'rejectionhandled', 'unhandledrejection'])
+const LISTENER_METHOD = 'addEventListener'
+/** Fields of an error event or a rejected result that hold the error or its text. */
+const ERROR_CARRIER_FIELDS: ReadonlySet<string> = new Set(['error', 'message', 'reason'])
+/** Declared types of a value that carries an error on those fields. */
+const ERROR_CARRIER_TYPES: ReadonlySet<string> = new Set(['ErrorEvent', 'PromiseRejectedResult', 'PromiseRejectionEvent'])
+/** Names of error classes: a value made with `new` or declared with such a type is an error. */
+const ERROR_CLASS_NAME = /(?:Error|Exception)$/u
+/** A call that reads the property its second argument names from its first. */
+const PROPERTY_READER = 'Reflect.get'
+/** Methods that call their receiver with the arguments they are given. */
+const INVOKE_METHODS: ReadonlySet<string> = new Set(['apply', 'call'])
+const THIS_PATH = 'this'
 const TEMPLATE_PLACEHOLDER = '${…}'
 const SCRIPT_END = '</script'
 const REPLACEMENT_CHARACTER = '\uFFFD'
@@ -291,8 +308,11 @@ type Visitor = (node: Node, finder: Finder) => void
 /** Where a name in a file gets its value from. */
 type Binding =
   | { readonly kind: 'value'; readonly node: unknown }
-  | { readonly kind: 'thrown' }
+  | { readonly kind: ErrorKind }
   | { readonly kind: 'dictionary' }
+
+/** A name that holds an error (`thrown`), or an event or result whose fields hold one. */
+type ErrorKind = 'thrown' | 'error-carrier'
 
 /** What the scan knows about one file before it looks for text. */
 interface FileFacts {
@@ -300,6 +320,8 @@ interface FileFacts {
   readonly thrown: unknown[]
   readonly translators: Set<string>
   readonly shownAttributes: Set<string>
+  /** Member paths (`state.error`, `this.failure`) that are assigned an error. */
+  readonly errorPaths: Set<string>
 }
 
 const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null
@@ -321,7 +343,9 @@ class Finder {
   readonly #flagged = new WeakSet<object>()
   readonly #visitedAsCode = new WeakSet<object>()
   readonly #visitedAsShown = new WeakSet<object>()
+  readonly #visitedAsLogged = new WeakSet<object>()
   #errorTextShown = false
+  #logging = false
 
   constructor(readonly facts: FileFacts) {}
 
@@ -342,14 +366,23 @@ class Finder {
   /** Visits an expression whose value is shown to the user. */
   shown(value: unknown): void {
     if (Array.isArray(value)) return value.forEach((item) => this.shown(item))
-    if (!isNode(value) || this.#visitedAsShown.has(value)) return
-    this.#visitedAsShown.add(value)
+    const visited = this.#logging ? this.#visitedAsLogged : this.#visitedAsShown
+    if (!isNode(value) || visited.has(value)) return
+    visited.add(value)
     const type = typeof value.type === 'string' ? value.type : ''
     const visit = SHOWN_VISITORS.get(type)
     if (visit !== undefined) return visit(value, this)
     if (EXPRESSION_WRAPPERS.has(type)) return this.shown(value.expression)
     if (FUNCTION_NODES.has(type)) return shownFunction(value, this)
     this.code(value)
+  }
+
+  /** Visits what a call writes to the console: its literals are text, but an error there is not shown to the user. */
+  logged(value: unknown): void {
+    const logging = this.#logging
+    this.#logging = true
+    this.shown(value)
+    this.#logging = logging
   }
 
   /**
@@ -385,8 +418,9 @@ class Finder {
     }
   }
 
-  isCaughtError(name: string): boolean {
-    return (this.facts.bindings.get(name) ?? []).some((binding) => binding.kind === 'thrown')
+  /** True when `value` is an error, or a field that holds one, as far as this file shows. */
+  isError(value: unknown): boolean {
+    return isErrorValue(value, this.facts)
   }
 
   isDictionary(callee: unknown): boolean {
@@ -414,7 +448,7 @@ class Finder {
   }
 
   flagErrorText(): void {
-    if (this.#errorTextShown) return
+    if (this.#errorTextShown || this.#logging) return
     this.#errorTextShown = true
     this.found.push(ERROR_TEXT)
   }
@@ -484,7 +518,7 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   [
     'Identifier',
     (node, f) => {
-      if (f.isCaughtError(String(node.name))) f.flagErrorText()
+      if (f.isError(node)) f.flagErrorText()
       f.resolve(String(node.name))
     },
   ],
@@ -492,7 +526,7 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
     'MemberExpression',
     (node, f) => {
       if (COUNT_PROPERTIES.has(propertyName(node))) return f.code(node)
-      if (propertyName(node) === ERROR_MESSAGE_PROPERTY) f.flagErrorText()
+      if (f.isError(node) || f.isError(node.object)) f.flagErrorText()
       f.shown(node.object)
       if (node.computed === true) f.code(node.property)
     },
@@ -634,7 +668,7 @@ function visitCall(node: Node, f: Finder): void {
     f.exempt(args[0])
     return f.shown(args.slice(1))
   }
-  if (isMethodOf(callee, CONSOLE_OBJECT)) return f.shown(args)
+  if (isMethodOf(callee, CONSOLE_OBJECT)) return f.logged(args)
   const textFrom = TEXT_CALLS.get(name)
   if (textFrom !== undefined) {
     args.slice(0, textFrom).forEach((arg) => f.exempt(arg))
@@ -705,6 +739,14 @@ function visitShownCall(node: Node, f: Finder): void {
     return f.shown(args.slice(1))
   }
   if (isPassThrough(callee)) return f.shown(args)
+  if (qualifiedName(callee) === PROPERTY_READER) {
+    f.shown(args[0])
+    return f.exempt(args.slice(1))
+  }
+  if (isType(callee, 'MemberExpression') && INVOKE_METHODS.has(propertyName(callee))) {
+    f.shown(callee.object)
+    return f.shown(args)
+  }
   if (readsCollection(node, f)) return
   if (isType(callee, 'Identifier') && f.facts.bindings.has(String(callee.name))) {
     const name = String(callee.name)
@@ -740,6 +782,7 @@ function readsCollection(node: Node, f: Finder): boolean {
 /** Shows the part of a collection that is read, following names, object literals and pairs. */
 function shownEntries(value: unknown, part: CollectionPart, f: Finder): void {
   if (isNode(value) && EXPRESSION_WRAPPERS.has(String(value.type))) return shownEntries(value.expression, part, f)
+  if (f.isError(value)) f.flagErrorText()
   if (isType(value, 'Identifier')) {
     const bindings = f.facts.bindings.get(String(value.name)) ?? []
     return bindings.forEach((binding) => binding.kind === 'value' && shownEntries(binding.node, part, f))
@@ -904,6 +947,17 @@ function qualifiedName(value: unknown): string {
   return `${String(value.object.name)}.${propertyName(value)}`
 }
 
+/** `a.b.c` for a chain of names, `this.b` in a class; empty when a part is computed. */
+function memberPath(value: unknown): string {
+  if (isNode(value) && EXPRESSION_WRAPPERS.has(String(value.type))) return memberPath(value.expression)
+  if (isType(value, 'Identifier')) return String(value.name)
+  if (isType(value, 'ThisExpression')) return THIS_PATH
+  if (!isType(value, 'MemberExpression')) return ''
+  const object = memberPath(value.object)
+  const property = propertyName(value)
+  return object === '' || property === '' ? '' : `${object}.${property}`
+}
+
 /** The property a member expression reads: `b` for `a.b` and `a['b']`, empty when computed. */
 function propertyName(member: Node): string {
   if (member.computed !== true) return isType(member.property, 'Identifier') ? String(member.property.name) : ''
@@ -947,13 +1001,122 @@ function patternNames(pattern: unknown, fallback?: unknown): Array<readonly [str
 
 /** Bindings, thrown values and attributes shown by the stylesheet, for one parsed file. */
 function collectFacts(root: Node): FileFacts {
-  const facts: FileFacts = { bindings: new Map(), thrown: [], translators: new Set(), shownAttributes: new Set() }
+  const facts: FileFacts = {
+    bindings: new Map(),
+    thrown: [],
+    translators: new Set(),
+    shownAttributes: new Set(),
+    errorPaths: new Set(),
+  }
   const bind = (name: string, binding: Binding): void => {
     facts.bindings.set(name, [...(facts.bindings.get(name) ?? []), binding])
   }
   walk(root, (node) => collectImport(node, facts, bind))
   walk(root, (node) => collectBinding(node, facts, bind))
+  collectErrorFlow(root, facts)
   return facts
+}
+
+/**
+ * Where an error goes inside the file, one step at a time until nothing new turns up: a function
+ * given an error (as a rejection callback, an error event listener or an argument) holds it in that
+ * parameter, a name declared with an error type holds one, and a field assigned an error holds it.
+ */
+function collectErrorFlow(root: Node, facts: FileFacts): void {
+  let known = -1
+  while (known !== errorFactCount(facts)) {
+    known = errorFactCount(facts)
+    walk(root, (node) => collectErrorStep(node, facts))
+  }
+}
+
+function errorFactCount(facts: FileFacts): number {
+  return [...facts.bindings.values()].reduce((count, bindings) => count + bindings.length, facts.errorPaths.size)
+}
+
+function collectErrorStep(node: Node, facts: FileFacts): void {
+  if (FUNCTION_NODES.has(String(node.type))) (node.params as unknown[]).forEach((param) => markTyped(param, facts))
+  if (node.type === 'VariableDeclarator') markTyped(node.id, facts)
+  if (node.type === 'AssignmentExpression' && isType(node.left, 'MemberExpression') && isErrorValue(node.right, facts)) {
+    const path = memberPath(node.left)
+    if (path !== '') facts.errorPaths.add(path)
+  }
+  if (node.type !== 'CallExpression') return
+  const args = node.arguments as unknown[]
+  const callbackAt = isType(node.callee, 'MemberExpression') ? REJECTION_CALLBACKS.get(propertyName(node.callee)) : undefined
+  if (callbackAt !== undefined) markParameter(args[callbackAt], 0, 'thrown', facts)
+  const [event, listener] = args
+  if (calleeName(node.callee) === LISTENER_METHOD && isStringLiteral(event) && ERROR_EVENTS.has(String(event.value))) {
+    markParameter(listener, 0, 'error-carrier', facts)
+  }
+  if (!isType(node.callee, 'Identifier')) return
+  args.forEach((arg, index) => isErrorValue(arg, facts) && markParameter(node.callee, index, 'thrown', facts))
+}
+
+/** Binds a parameter of a function, written in place or named in this file, as an error or a carrier of one. */
+function markParameter(fn: unknown, index: number, kind: ErrorKind, facts: FileFacts): void {
+  const candidates = isType(fn, 'Identifier')
+    ? (facts.bindings.get(String(fn.name)) ?? []).map((binding) => (binding.kind === 'value' ? binding.node : undefined))
+    : [fn]
+  for (const candidate of candidates) {
+    if (!isNode(candidate) || !FUNCTION_NODES.has(String(candidate.type))) continue
+    patternNames((candidate.params as unknown[])[index]).forEach(([name]) => markError(name, kind, facts))
+  }
+}
+
+/** A name declared with an error type holds an error; with an error event or result type, it carries one. */
+function markTyped(declared: unknown, facts: FileFacts): void {
+  const id = isType(declared, 'AssignmentPattern') ? declared.left : declared
+  if (!isType(id, 'Identifier')) return
+  const types = typeNames(id.typeAnnotation)
+  if (types.some((type) => ERROR_CARRIER_TYPES.has(type))) markError(String(id.name), 'error-carrier', facts)
+  else if (types.some((type) => ERROR_CLASS_NAME.test(type))) markError(String(id.name), 'thrown', facts)
+}
+
+function markError(name: string, kind: ErrorKind, facts: FileFacts): void {
+  const bindings = facts.bindings.get(name) ?? []
+  if (!bindings.some((binding) => binding.kind === kind)) facts.bindings.set(name, [...bindings, { kind }])
+}
+
+/** Names of the types a type annotation names, through unions. */
+function typeNames(annotation: unknown): string[] {
+  if (isType(annotation, 'TSTypeAnnotation')) return typeNames(annotation.typeAnnotation)
+  if (isType(annotation, 'TSUnionType')) return (annotation.types as unknown[]).flatMap(typeNames)
+  if (!isType(annotation, 'TSTypeReference') || !isType(annotation.typeName, 'Identifier')) return []
+  return [String(annotation.typeName.name)]
+}
+
+/**
+ * True when a value is an error as far as the file shows: a name bound to one (a caught error, a
+ * rejection, a parameter given one, a name declared with an error type, a name assigned one), a
+ * field assigned one, a field of an error event or a rejected result that holds one, or `new XError()`.
+ */
+function isErrorValue(value: unknown, facts: FileFacts, seen = new Set<unknown>()): boolean {
+  if (!isNode(value) || seen.has(value)) return false
+  seen.add(value)
+  if (EXPRESSION_WRAPPERS.has(String(value.type))) return isErrorValue(value.expression, facts, seen)
+  switch (value.type) {
+    case 'Identifier':
+      return (facts.bindings.get(String(value.name)) ?? []).some(
+        (binding) => binding.kind === 'thrown' || (binding.kind === 'value' && isErrorValue(binding.node, facts, seen)),
+      )
+    case 'MemberExpression':
+      return facts.errorPaths.has(memberPath(value)) || (ERROR_CARRIER_FIELDS.has(propertyName(value)) && isCarrier(value.object, facts))
+    case 'NewExpression':
+      return isType(value.callee, 'Identifier') && ERROR_CLASS_NAME.test(String(value.callee.name))
+    case 'AwaitExpression':
+      return isErrorValue(value.argument, facts, seen)
+    case 'ConditionalExpression':
+      return [value.consequent, value.alternate].some((branch) => isErrorValue(branch, facts, seen))
+    case 'LogicalExpression':
+      return [value.left, value.right].some((side) => isErrorValue(side, facts, seen))
+  }
+  return false
+}
+
+function isCarrier(value: unknown, facts: FileFacts): boolean {
+  if (!isType(value, 'Identifier')) return false
+  return (facts.bindings.get(String(value.name)) ?? []).some((binding) => binding.kind === 'error-carrier')
 }
 
 function collectImport(node: Node, facts: FileFacts, bind: (name: string, binding: Binding) => void): void {
@@ -991,8 +1154,6 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
       return patternNames(node.value).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
     case 'EachBlock':
       return patternNames(node.context).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
-    case 'CallExpression':
-      return rejectionParameters(node).forEach((name) => bind(name, { kind: 'thrown' }))
     case 'ThrowStatement':
       facts.thrown.push(node.argument)
       return
@@ -1023,14 +1184,6 @@ function bindDefaults(params: unknown, bind: (name: string, binding: Binding) =>
   for (const [name, fallback] of params.flatMap((param) => patternNames(param))) {
     if (fallback !== undefined) bind(name, { kind: 'value', node: fallback })
   }
-}
-
-/** Names a `.catch()` or `.then()` callback gives to the rejection it receives. */
-function rejectionParameters(call: Node): string[] {
-  const at = isType(call.callee, 'MemberExpression') ? REJECTION_CALLBACKS.get(propertyName(call.callee)) : undefined
-  const callback = at === undefined ? undefined : (call.arguments as unknown[])[at]
-  if (!isNode(callback) || !FUNCTION_NODES.has(String(callback.type))) return []
-  return patternNames((callback.params as unknown[])[0]).map(([name]) => name)
 }
 
 function walk(value: unknown, visit: (node: Node) => void, seen = new WeakSet<object>()): void {
@@ -1324,6 +1477,42 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['a t from a messages module that is not the dictionary', `<script>import { t } from './smoke/messages'</script><p>{t('Close dialog')}</p>`],
 ]
 
+/** Ways the text of an error reaches a shown position inside one file: each must report it. */
+const ERROR_TEXT_FORMS: readonly Probe[] = [
+  [
+    'an error given to a named catch handler',
+    `<script lang="ts">let m = $state(''); function showError(err: unknown) { m = String(err) }; load().catch(showError)</script><p>{m}</p>`,
+  ],
+  [
+    'an error given to a local function',
+    '<script lang="ts">let m = $state(\'\'); function setError(x: unknown) { m = `${x}` }; try { run() } catch (e) { setError(e) }</script><p>{m}</p>',
+  ],
+  [
+    'a message destructured from a parameter typed as an error',
+    `<script lang="ts">function describe(err: Error) { const { message } = err; return message }</script><p>{describe(failure)}</p>`,
+  ],
+  [
+    'an error stored on a state object',
+    `<script lang="ts">const state = $state({ error: null as unknown }); try { run() } catch (e) { state.error = e }</script><p>{String(state.error)}</p>`,
+  ],
+  [
+    'the reason of an unhandled rejection',
+    `<script lang="ts">let m = $state(''); addEventListener('unhandledrejection', (ev) => { m = String(ev.reason) })</script><p>{m}</p>`,
+  ],
+  [
+    'the error of an error event turned into text',
+    `<script lang="ts">let m = $state(''); addEventListener('error', (ev) => { m = ev.error.toString() })</script><p>{m}</p>`,
+  ],
+  [
+    'the reason of a parameter typed as a rejected result',
+    `<script lang="ts">function why(r: PromiseRejectedResult) { return String(r.reason) }</script><p>{why(result)}</p>`,
+  ],
+  ['a message read with Reflect.get', `{#await p}{:catch e}<p>{Reflect.get(e, 'message')}</p>{/await}`],
+  ['an error written out as JSON', `{#await p}{:catch e}<p>{JSON.stringify(e, ['message'])}</p>{/await}`],
+  ['an error turned into text by a borrowed method', `{#await p}{:catch e}<p>{Error.prototype.toString.call(e)}</p>{/await}`],
+  ['the message of an error made with new', `<script lang="ts">const failure = new DOMException('x')</script><p>{failure.message}</p>`],
+]
+
 /** Forms of an earlier review that only some of the forms above restate in other words. */
 const EARLIER_FORMS: readonly Probe[] = [
   ['a template literal', '<p>{`Loading`}</p>'],
@@ -1413,8 +1602,18 @@ describe('literal text detection', () => {
     ['a key of a map that only its value is read by', `<script>const M = new Map([['idle', 1]])</script><p>{M.get(k)}</p>`],
     ['a count of object keys', `<script>const n = Object.keys({ idle: 1 }).length</script><p>{n}</p>`],
     ['an error read but not shown', `<script>let failed = $state(false); p.catch((e) => { failed = e.message.length > 0 })</script><p>{failed}</p>`],
+    ['a caught error logged to the console', `<script>try { run() } catch (e) { console.error(e) }</script>`],
+    ['a rejection logged to the console', `<script>load().catch((err) => console.warn(err.message))</script>`],
+    [
+      'a message field that holds dictionary text',
+      `<script>import { t } from './i18n/messages'; let toast = $state({ message: t('route.days') })</script><p>{toast.message}</p>`,
+    ],
   ])('ignores %s', (_case, source) => {
     expect(findInComponent(source)).toEqual([])
+  })
+
+  it.each(ERROR_TEXT_FORMS.map((probe) => [probe[0], probe] as const))('reports %s as the text of an error', (_name, probe) => {
+    expect(find(probe)).toContain(ERROR_TEXT)
   })
 
   it('reports a template literal by its text', () => {
