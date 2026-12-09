@@ -10,6 +10,7 @@ import {
   refusedByPolicy,
   restartsBounded,
   rounded,
+  scriptResult,
   summarize,
   unexpectedMarkup,
   type CheckResult,
@@ -19,20 +20,45 @@ import { CHECK_IDS } from './check-ids'
 
 const refused = { failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' }
 
+const CONNECT = ['connect-src']
+
 describe('refusedByPolicy', () => {
-  it('needs both a failure and a violation', () => {
-    expect(refusedByPolicy(refused)).toBe(true)
-    expect(refusedByPolicy({ ...refused, violations: 0 })).toBe(false)
-    expect(refusedByPolicy({ ...refused, failed: false })).toBe(false)
+  it('needs a failure and a violation of a directive that governs the request', () => {
+    expect(refusedByPolicy(refused, CONNECT)).toBe(true)
+    expect(refusedByPolicy({ ...refused, violations: 0 }, CONNECT)).toBe(false)
+    expect(refusedByPolicy({ ...refused, failed: false }, CONNECT)).toBe(false)
+    expect(refusedByPolicy({ ...refused, directive: 'img-src' }, CONNECT)).toBe(false)
   })
 
   it('turns an attempt into a row with its facts', () => {
-    expect(attemptResult('page-fetch', refused)).toEqual({
+    expect(attemptResult('page-fetch', refused, CONNECT)).toEqual({
       id: 'page-fetch',
       status: 'pass',
       facts: { failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' },
     })
-    expect(attemptResult('page-fetch', { ...refused, violations: 0 }).status).toBe('fail')
+    expect(attemptResult('page-fetch', { ...refused, violations: 0 }, CONNECT).status).toBe('fail')
+  })
+})
+
+describe('scriptResult', () => {
+  const ELEMENT = ['script-src-elem', 'script-src']
+  const blocked = { executed: false, thrown: '', directives: ['script-src-elem'] }
+
+  it('passes a script that did not run while the policy reported a matching violation', () => {
+    expect(scriptResult('inline-script', blocked, ELEMENT)).toEqual({
+      id: 'inline-script',
+      status: 'pass',
+      facts: { executed: false, thrown: '', violations: 1, directive: 'script-src-elem' },
+    })
+  })
+
+  it('fails a script that did not run without a violation, or with another directive only', () => {
+    expect(scriptResult('inline-script', { ...blocked, directives: [] }, ELEMENT).status).toBe('fail')
+    expect(scriptResult('inline-script', { ...blocked, directives: ['img-src'] }, ELEMENT).status).toBe('fail')
+  })
+
+  it('fails a script that ran, whatever the policy reported', () => {
+    expect(scriptResult('inline-script', { ...blocked, executed: true }, ELEMENT).status).toBe('fail')
   })
 })
 

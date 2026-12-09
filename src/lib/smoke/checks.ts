@@ -95,22 +95,47 @@ export function restartsBounded(workerStarts: number, maxOverruns: number): bool
   return workerStarts >= 1 && workerStarts <= 1 + maxOverruns
 }
 
-/** Refused by the policy: the attempt failed and the engine reported a violation for its host. */
-export function refusedByPolicy(outcome: AttemptOutcome): boolean {
-  return outcome.failed && outcome.violations > 0
+/**
+ * Refused by the policy: the attempt failed and the engine reported a violation for its host,
+ * naming one of the `directives` that govern this kind of request. A failure without such a
+ * violation is a network error, which the closed loopback target produces either way.
+ */
+export function refusedByPolicy(outcome: AttemptOutcome, directives: readonly string[]): boolean {
+  return outcome.failed && outcome.violations > 0 && directives.includes(outcome.directive)
 }
 
-/** The check row of one network attempt. */
-export function attemptResult(id: CheckId, outcome: AttemptOutcome): CheckResult {
+/** The check row of one network attempt, governed by `directives`. */
+export function attemptResult(id: CheckId, outcome: AttemptOutcome, directives: readonly string[]): CheckResult {
   return {
     id,
-    status: passIf(refusedByPolicy(outcome)),
+    status: passIf(refusedByPolicy(outcome, directives)),
     facts: {
       failed: outcome.failed,
       ending: outcome.ending,
       violations: outcome.violations,
       directive: outcome.directive,
     },
+  }
+}
+
+/** What one script check saw: whether its canary ran, what it threw and the violations meanwhile. */
+export interface ScriptRun {
+  readonly executed: boolean
+  readonly thrown: string
+  readonly directives: readonly string[]
+}
+
+/**
+ * The row of a script check: PASS only when the script did not run and the policy reported a
+ * violation of one of the `expected` directives, so a script that failed for any other reason
+ * does not read as refused.
+ */
+export function scriptResult(id: CheckId, run: ScriptRun, expected: readonly string[]): CheckResult {
+  const directive = run.directives.find((name) => expected.includes(name)) ?? run.directives[0] ?? ''
+  return {
+    id,
+    status: passIf(!run.executed && run.directives.some((name) => expected.includes(name))),
+    facts: { executed: run.executed, thrown: run.thrown, violations: run.directives.length, directive },
   }
 }
 

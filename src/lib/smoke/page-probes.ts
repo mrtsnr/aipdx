@@ -16,7 +16,7 @@ import {
   type SharedAttemptKind,
 } from './attempts'
 import type { CheckId } from './check-ids'
-import { attemptResult, isDebugIdentity, passIf, type CheckResult, type CheckStatus } from './checks'
+import { attemptResult, isDebugIdentity, passIf, scriptResult, type CheckResult, type CheckStatus } from './checks'
 import samples from './samples.json'
 
 /** Reserved domain for leaving the app: it can never resolve to a real host. */
@@ -75,6 +75,27 @@ const PAGE_ATTEMPT_IDS = {
   stylesheet: 'page-stylesheet',
   font: 'page-font',
 } as const satisfies Record<PageAttemptKind, CheckId>
+
+const SCRIPT_ELEMENT_DIRECTIVES = ['script-src-elem', 'script-src']
+const SCRIPT_ATTRIBUTE_DIRECTIVES = ['script-src-attr', 'script-src']
+const SCRIPT_DIRECTIVES = ['script-src']
+const CONNECT_DIRECTIVES = ['connect-src']
+
+/**
+ * The directives that govern each kind of page request. A violation counts for an attempt only
+ * when it names one of them; the element and attribute forms of a directive fall back to it.
+ */
+const PAGE_ATTEMPT_DIRECTIVES: Readonly<Record<PageAttemptKind, readonly string[]>> = {
+  fetch: CONNECT_DIRECTIVES,
+  xhr: CONNECT_DIRECTIVES,
+  websocket: CONNECT_DIRECTIVES,
+  eventsource: CONNECT_DIRECTIVES,
+  import: SCRIPT_ELEMENT_DIRECTIVES,
+  beacon: CONNECT_DIRECTIVES,
+  image: ['img-src'],
+  stylesheet: ['style-src-elem', 'style-src'],
+  font: ['font-src'],
+}
 
 /** Rows of the page's network attempts. */
 export const PAGE_NETWORK_IDS: readonly CheckId[] = Object.values(PAGE_ATTEMPT_IDS)
@@ -137,7 +158,7 @@ export async function pageNetworkChecks(): Promise<CheckResult[]> {
   const results: CheckResult[] = []
   for (const [kind, id] of Object.entries(PAGE_ATTEMPT_IDS) as [PageAttemptKind, CheckId][]) {
     const outcome = await runAttempt(document, loopbackTarget(kind), runners[kind])
-    results.push(attemptResult(id, outcome))
+    results.push(attemptResult(id, outcome, PAGE_ATTEMPT_DIRECTIVES[kind]))
   }
   return results
 }
@@ -146,19 +167,24 @@ export async function pageNetworkChecks(): Promise<CheckResult[]> {
 export async function scriptChecks(): Promise<CheckResult[]> {
   const root = document.documentElement
   return [
-    await scriptCheck('inline-script', () => {
+    await scriptCheck('inline-script', SCRIPT_ELEMENT_DIRECTIVES, () => {
       const script = document.createElement('script')
       script.textContent = samples.inlineScript
       document.body.append(script)
       script.remove()
     }, () => root.dataset.smokeInlineScript === RAN),
-    await scriptCheck('inline-handler', () => {
+    await scriptCheck('inline-handler', SCRIPT_ATTRIBUTE_DIRECTIVES, () => {
       const element = document.createElement('div')
       element.setAttribute('onclick', samples.inlineHandler)
       element.click()
     }, () => root.dataset.smokeInlineHandler === RAN),
-    await scriptCheck('eval', () => globalThis.eval(samples.evalSource), () => root.dataset.smokeEval === RAN),
-    await scriptCheck('function-constructor', () => new Function(samples.functionSource)(), () => root.dataset.smokeFunction === RAN),
+    await scriptCheck('eval', SCRIPT_DIRECTIVES, () => globalThis.eval(samples.evalSource), () => root.dataset.smokeEval === RAN),
+    await scriptCheck(
+      'function-constructor',
+      SCRIPT_DIRECTIVES,
+      () => new Function(samples.functionSource)(),
+      () => root.dataset.smokeFunction === RAN,
+    ),
   ]
 }
 
@@ -181,7 +207,12 @@ export async function navigationCheck(): Promise<CheckResult> {
   return { id: 'cross-origin-navigation', status: passIf(location.href === before), facts: { stayed: location.href === before } }
 }
 
-async function scriptCheck(id: CheckId, run: () => void, ran: () => boolean): Promise<CheckResult> {
+async function scriptCheck(
+  id: CheckId,
+  expected: readonly string[],
+  run: () => void,
+  ran: () => boolean,
+): Promise<CheckResult> {
   const directives: string[] = []
   const onViolation = (event: SecurityPolicyViolationEvent): void => {
     directives.push(event.effectiveDirective || event.violatedDirective)
@@ -195,12 +226,7 @@ async function scriptCheck(id: CheckId, run: () => void, ran: () => boolean): Pr
   }
   await waitFor(() => directives.length > 0, VIOLATION_WAIT_MS)
   document.removeEventListener('securitypolicyviolation', onViolation)
-  const executed = ran()
-  return {
-    id,
-    status: passIf(!executed && directives.length > 0),
-    facts: { executed, thrown, violations: directives.length, directive: directives[0] ?? '' },
-  }
+  return scriptResult(id, { executed: ran(), thrown, directives }, expected)
 }
 
 /**
