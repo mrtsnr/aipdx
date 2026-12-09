@@ -200,6 +200,69 @@ fn refuses_absolute_paths_outside_the_transcript_directory() {
 }
 
 #[test]
+fn refuses_siblings_that_share_a_prefix_with_the_root() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let siblings = [
+        tree.root.join("projects-evil").join("x.jsonl"),
+        tree.home
+            .join(".claude-evil")
+            .join("projects")
+            .join("x.jsonl"),
+    ];
+    for sibling in siblings {
+        fs::create_dir_all(sibling.parent().expect("parent")).expect("directory");
+        tree.write(&sibling, CONTENT);
+        tree.assert_refused(gate.open(&sibling), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn refuses_roots_that_are_relative_or_contain_parent_components() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tree = Tree::new();
+    let roots = [
+        (PathBuf::from(".claude"), SafeFsError::InvalidPath),
+        (
+            tree.home.join("..").join("home").join(".claude"),
+            SafeFsError::InvalidPath,
+        ),
+        (
+            tree.home.join(OsStr::from_bytes(b"\xff")),
+            SafeFsError::NonUtf8Path,
+        ),
+    ];
+    for (root, expected) in roots {
+        let result = SafeFs::new(&[tree.root.clone(), root], tree.deny());
+        tree.assert_refused(result, expected);
+    }
+}
+
+#[test]
+fn keeps_the_linux_limits_on_names_and_paths() {
+    // `NAME_MAX` and `PATH_MAX` of Linux.
+    const NAME_MAX: usize = 255;
+    const PATH_MAX: usize = 4096;
+    let base = Path::new("/r");
+    assert!(normalize(&base.join("n".repeat(NAME_MAX))).is_ok());
+    let long_name = base.join("n".repeat(NAME_MAX + 1));
+    assert_eq!(normalize(&long_name), Err(SafeFsError::PathTooLong));
+    // `/r/` and then directories of one letter and a separator each.
+    let fill = |bytes: usize| base.join("d/".repeat((bytes - 3) / 2)).join("x");
+    let longest = fill(PATH_MAX);
+    assert_eq!(longest.as_os_str().len(), PATH_MAX);
+    assert!(normalize(&longest).is_ok());
+    let mut too_long = longest.into_os_string();
+    too_long.push("x");
+    assert_eq!(
+        normalize(Path::new(&too_long)),
+        Err(SafeFsError::PathTooLong)
+    );
+}
+
+#[test]
 fn refuses_denied_names_inside_the_root_before_any_lookup() {
     let tree = Tree::new();
     let gate = tree.gate();
@@ -235,6 +298,67 @@ fn refuses_links_whose_target_is_denied() {
     tree.link("chain-2.jsonl", &tree.in_project("chain-3.jsonl"));
     let chain = tree.link("chain-1.jsonl", &tree.in_project("chain-2.jsonl"));
     tree.assert_refused(gate.open(&chain), SafeFsError::Denied);
+}
+
+#[test]
+fn refuses_links_named_like_denied_files() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let store = tree.home.join("dotfiles");
+    fs::create_dir_all(&store).expect("directory");
+    // A dotfile manager links single files; the stored files have plain names.
+    let linked = [
+        (
+            tree.home.join("certs").join("server.pem"),
+            store.join("server-cert"),
+        ),
+        (
+            tree.home.join("keys").join("id_deploy"),
+            store.join("deploy"),
+        ),
+    ];
+    for (index, (name, stored)) in linked.iter().enumerate() {
+        tree.write(stored, SECRET);
+        fs::create_dir_all(name.parent().expect("parent")).expect("directory");
+        symlink(stored, name).expect("symbolic link");
+        let link = tree.link(&format!("named-{index}.jsonl"), name);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn refuses_paths_that_pass_through_a_denied_directory() {
+    let tree = Tree::new();
+    // Nothing inside a denied directory is looked at, not even on the way back out.
+    let through = tree
+        .home
+        .join(".ssh")
+        .join("..")
+        .join("outside")
+        .join("notes.jsonl");
+    let link = tree.link("through.jsonl", &through);
+    tree.assert_refused(tree.gate().open(&link), SafeFsError::Denied);
+}
+
+#[test]
+fn refuses_links_to_credential_and_history_files() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let targets = [
+        tree.root.join("history.jsonl"),
+        tree.root.join(".credentials.json.bak"),
+        tree.home.join(".netrc"),
+        tree.home.join(".bash_history"),
+        tree.home.join(".config").join("gh").join("hosts.yml"),
+        tree.home.join("certs").join("server.pem"),
+        tree.home.join("keys").join("id_ed25519"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        tree.write(target, SECRET);
+        let link = tree.link(&format!("secret-{index}.jsonl"), target);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
 }
 
 #[test]
@@ -277,6 +401,34 @@ fn refuses_cycles_of_links() {
     let selfish = tree.in_project("self.jsonl");
     symlink(&selfish, &selfish).expect("symbolic link");
     tree.assert_refused(gate.open(&selfish), SafeFsError::SymlinkLoop);
+}
+
+#[test]
+fn follows_at_most_forty_links() {
+    // `MAXSYMLINKS` of Linux.
+    const MAX_LINKS: usize = 40;
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let mut target = tree.in_project(SESSION);
+    for index in 0..=MAX_LINKS {
+        target = tree.link(&format!("hop-{index}.jsonl"), &target);
+        let result = gate.open(&target);
+        if index < MAX_LINKS {
+            assert!(result.is_ok(), "{} links", index + 1);
+        } else {
+            tree.assert_refused(result, SafeFsError::SymlinkLoop);
+        }
+    }
+}
+
+#[test]
+fn applies_file_name_rules_to_files_only() {
+    let tree = Tree::new();
+    // Directories may carry names that the deny list reserves for files.
+    let dir = tree.project.join("id_work").join("history.jsonl");
+    fs::create_dir_all(&dir).expect("directory");
+    tree.write(&dir.join(SESSION), CONTENT);
+    assert!(tree.gate().open(&dir.join(SESSION)).is_ok());
 }
 
 #[test]

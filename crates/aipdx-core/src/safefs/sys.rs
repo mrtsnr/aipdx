@@ -98,6 +98,21 @@ mod imp {
                 error
             }
         }
+
+        #[cfg(test)]
+        mod tests {
+            use std::io;
+
+            use super::without_proc;
+
+            #[test]
+            fn reports_a_missing_proc_as_unsupported() {
+                let missing = without_proc(io::ErrorKind::NotFound.into());
+                assert_eq!(missing.kind(), io::ErrorKind::Unsupported);
+                let denied = without_proc(io::ErrorKind::PermissionDenied.into());
+                assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
