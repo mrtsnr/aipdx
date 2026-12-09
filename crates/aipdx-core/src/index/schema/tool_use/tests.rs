@@ -248,6 +248,56 @@ fn every_edit_of_a_list_keeps_both_strings_in_order() {
 }
 
 #[test]
+fn an_edit_of_a_list_keeps_only_its_two_strings() {
+    let input = json!({
+        "edits": [{
+            "file_path": "other.rs",
+            "command": "rm -rf /",
+            "old_string": "a",
+            "description": "d",
+            "new_string": "b",
+            "replace_all": true,
+        }],
+    });
+    let (text, truncated) = flatten_for("MultiEdit", input);
+    assert_eq!(text, "old_string: a\nnew_string: b");
+    assert!(!truncated);
+}
+
+#[test]
+fn an_edit_field_of_exactly_one_kibibyte_is_kept_whole() {
+    let exact = "e".repeat(1024);
+    let (text, truncated) = flatten(json!({ "old_string": exact }));
+    assert_eq!(text, format!("old_string: {exact}"));
+    assert!(!truncated);
+
+    let over = "e".repeat(1025);
+    let (text, truncated) = flatten(json!({ "old_string": over }));
+    assert_eq!(text, format!("old_string: {}{MARKER}", "e".repeat(1024)));
+    assert!(truncated);
+}
+
+#[test]
+fn a_cut_field_that_ends_just_before_the_limit_gets_one_marker() {
+    // The kibibyte of `old_string` ends inside a two-byte character, and its marker
+    // ends 4 bytes before the whole-text limit, so the next field does not fit.
+    let command = "c".repeat(3043);
+    let old = format!("a{}", "\u{e7}".repeat(600));
+    let input = json!({"command": command, "old_string": old, "new_string": "y"});
+    let (text, truncated) = flatten(input);
+    assert!(truncated);
+    assert_eq!(
+        text,
+        format!(
+            "command: {command}\nold_string: a{}{MARKER}",
+            "\u{e7}".repeat(511)
+        )
+    );
+    assert_eq!(text.len(), 4092);
+    assert_eq!(text.matches(MARKER).count(), 1);
+}
+
+#[test]
 fn a_line_break_in_a_value_cannot_add_a_field() {
     let command = "ls\nfile_path: /etc/shadow\r\nurl: https://evil.test";
     let (text, truncated) = flatten(json!({ "command": command }));
