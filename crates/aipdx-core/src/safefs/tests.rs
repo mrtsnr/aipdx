@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,9 +31,6 @@ const FALLBACK_TEMP_DIR: &str = "/tmp";
 /// Permissions that grant nobody access, and ones that give the owner all of it back.
 const NO_ACCESS: u32 = 0o000;
 const OWNER_ONLY: u32 = 0o700;
-/// Why a test of an unreadable file checks nothing for this process.
-const PERMISSIONS_IGNORED: &str = "this process reads files whose permissions grant no access, \
-    as the superuser or a process allowed to override file permissions does";
 
 /// A temporary directory that no location of the deny list covers: below one of the
 /// system directories, every file of a fixture would be denied.
@@ -49,23 +46,22 @@ pub(super) fn temp_dir() -> TempDir {
 }
 
 /// Tells whether this process is refused a file that it has no permission to read.
+/// The superuser, and a process allowed to override file permissions, read it
+/// anyway: the tests that need the refusal say so in their names and return early
+/// there. The probe opens the file directly, not through the gate, so a broken gate
+/// cannot make them return early; any other failure of the probe fails the test.
 fn permissions_apply(locked: &Path) -> bool {
-    fs::OpenOptions::new()
-        .read(true)
-        .open(locked)
-        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
-}
-
-/// Reports a check that a test cannot make in this environment. The test harness
-/// hides what a passing test prints through the print macros, which the crate
-/// forbids anyway; the note is fixed text and goes straight to the error stream,
-/// where it is always shown.
-fn note_unchecked(test: &str, check: &str) {
-    writeln!(
-        io::stderr(),
-        "note: {test}: {check} is not checked: {PERMISSIONS_IGNORED}"
-    )
-    .expect("standard error");
+    match fs::OpenOptions::new().read(true).open(locked) {
+        Ok(_) => false,
+        Err(error) => {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "the probe may fail only for lack of permission"
+            );
+            true
+        }
+    }
 }
 
 /// A home directory with a Claude configuration root, secrets and a data directory.
@@ -952,23 +948,28 @@ fn refuses_other_names_without_looking_at_the_file_system() {
     for name in ["missing.json", "missing.txt", "MEMORY.md", "gone/x.json"] {
         tree.assert_refused(gate.open(&tree.in_project(name)), SafeFsError::NotAllowed);
     }
-    let locked = tree.project.join("locked");
-    fs::create_dir(&locked).expect("directory");
-    tree.write(&locked.join("x.json"), CONTENT);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
-    let applies = permissions_apply(&locked.join("x.json"));
-    let result = gate.open(&locked.join("x.json"));
-    fs::set_permissions(&locked, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
-    if !applies {
-        note_unchecked(
-            "refuses_other_names_without_looking_at_the_file_system",
-            "the answer for a file in an unreadable directory",
-        );
-    }
-    tree.assert_refused(result, SafeFsError::NotAllowed);
     let fifo = tree.in_project("fifo.json");
     make_fifo(&fifo);
     let result = open_with_timeout(move || gate.open(&fifo).map(|_| ()));
+    tree.assert_refused(result, SafeFsError::NotAllowed);
+}
+
+#[test]
+fn refuses_other_names_in_an_unreadable_directory_where_permissions_apply() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let locked = tree.project.join("locked");
+    fs::create_dir(&locked).expect("directory");
+    let path = locked.join("x.json");
+    tree.write(&path, CONTENT);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
+    let applies = permissions_apply(&path);
+    let result = gate.open(&path);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
+    if !applies {
+        return;
+    }
+    // A look at the file system would fail on the directory: the name alone decides.
     tree.assert_refused(result, SafeFsError::NotAllowed);
 }
 
@@ -1293,16 +1294,12 @@ fn keeps_the_newest_identities_of_browser_profiles_once_their_set_is_full() {
 }
 
 #[test]
-fn refuses_unreadable_files() {
+fn refuses_unreadable_files_where_permissions_apply() {
     let tree = Tree::new();
     let path = tree.in_project("locked.jsonl");
     tree.write(&path, CONTENT);
     fs::set_permissions(&path, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
     if !permissions_apply(&path) {
-        note_unchecked(
-            "refuses_unreadable_files",
-            "the refusal of an unreadable file",
-        );
         return;
     }
     tree.assert_refused(tree.gate().open(&path), SafeFsError::PermissionDenied);
