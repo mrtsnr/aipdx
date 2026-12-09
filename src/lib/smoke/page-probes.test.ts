@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { IpcError, smokeInfo } from '../ipc'
+import {
+  COMMAND_NOT_FOUND_KIND,
+  invokeCommand,
+  IpcError,
+  NOT_ALLOWED_KIND,
+  smokeInfo,
+  UNKNOWN_ERROR_KIND,
+} from '../ipc'
 import {
   cssSupportCheck,
   identityChecks,
@@ -42,18 +49,23 @@ describe('identityChecks', () => {
   })
 
   it('fails the rows on any command error in a build that registers the command', async () => {
-    vi.mocked(smokeInfo).mockRejectedValue(new IpcError('smoke_info', 'unknown'))
+    vi.mocked(smokeInfo).mockRejectedValue(new IpcError('smoke_info', COMMAND_NOT_FOUND_KIND))
     const rows = await identityChecks(true)
     expect(rows.map(({ id, status }) => [id, status])).toEqual([
       ['identity', 'fail'],
       ['webkit-version', 'fail'],
       ['ipc-custom-protocol', 'fail'],
     ])
-    expect(rows[0].facts).toEqual({ command: 'smoke_info', error: 'IpcError', kind: 'unknown', commandExpected: true })
+    expect(rows[0].facts).toEqual({
+      command: 'smoke_info',
+      error: 'IpcError',
+      kind: COMMAND_NOT_FOUND_KIND,
+      commandExpected: true,
+    })
   })
 
   it('marks the rows unavailable only where the command is missing on purpose, without throwing', async () => {
-    vi.mocked(smokeInfo).mockRejectedValue(new IpcError('smoke_info', 'unknown'))
+    vi.mocked(smokeInfo).mockRejectedValue(new IpcError('smoke_info', COMMAND_NOT_FOUND_KIND))
     const rows = await identityChecks(false)
     expect(rows.map(({ id, status }) => [id, status])).toEqual([
       ['identity', 'unavailable'],
@@ -61,6 +73,21 @@ describe('identityChecks', () => {
       ['ipc-custom-protocol', 'fail'],
     ])
   })
+
+  it('fails the rows on a page with no Tauri runtime behind it', async () => {
+    // The real command call, from the module instance this file and page-probes were loaded with:
+    // a fresh import after a module reset would throw another IpcError class.
+    vi.mocked(smokeInfo).mockImplementation(() => invokeCommand('smoke_info'))
+    expect('__TAURI_INTERNALS__' in window).toBe(false)
+    const rows = await identityChecks(false)
+    expect(rows.map(({ id, status }) => [id, status])).toEqual([
+      ['identity', 'fail'],
+      ['webkit-version', 'fail'],
+      ['ipc-custom-protocol', 'fail'],
+    ])
+    expect(rows[0].facts).toMatchObject({ error: 'IpcError', kind: UNKNOWN_ERROR_KIND, commandExpected: false })
+  })
+
   it('counts IPC requests made with fetch and puts fetch back', async () => {
     const original = window.fetch
     vi.mocked(smokeInfo).mockImplementation(async () => {
@@ -99,12 +126,15 @@ describe('identityChecks', () => {
 
 describe('smokeInfoFailureStatus', () => {
   it('fails every error where the command must exist', () => {
+    expect(smokeInfoFailureStatus(new IpcError('smoke_info', COMMAND_NOT_FOUND_KIND), true)).toBe('fail')
     expect(smokeInfoFailureStatus(new IpcError('smoke_info', 'unknown'), true)).toBe('fail')
     expect(smokeInfoFailureStatus(new TypeError('x'), true)).toBe('fail')
   })
 
-  it('accepts only a command error without a kind where the command is missing on purpose', () => {
-    expect(smokeInfoFailureStatus(new IpcError('smoke_info', 'unknown'), false)).toBe('unavailable')
+  it('accepts only a missing command where the command is missing on purpose', () => {
+    expect(smokeInfoFailureStatus(new IpcError('smoke_info', COMMAND_NOT_FOUND_KIND), false)).toBe('unavailable')
+    expect(smokeInfoFailureStatus(new IpcError('smoke_info', NOT_ALLOWED_KIND), false)).toBe('fail')
+    expect(smokeInfoFailureStatus(new IpcError('smoke_info', 'unknown'), false)).toBe('fail')
     expect(smokeInfoFailureStatus(new IpcError('smoke_info', 'io'), false)).toBe('fail')
     expect(smokeInfoFailureStatus(new TypeError('x'), false)).toBe('fail')
   })

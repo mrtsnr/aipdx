@@ -60,6 +60,10 @@ describe('invokeCommand', () => {
   it.each([
     ['a backend error object', { kind: 'not_found', message: SECRET, detail: { path: SECRET } }],
     ['an Error with a cause', Object.assign(new Error(SECRET, { cause: new Error(SECRET) }), { kind: 'io' })],
+    ['a refusal with details', `get_session not allowed. ${SECRET}`],
+    ['a refusal on a window', `get_session not allowed on window "${SECRET}", webview "main", URL: local`],
+    ['an explicit deny', `get_session explicitly denied on origin ${SECRET}\n\nreferenced by: capability: main`],
+    ['a missing command followed by text', `Command get_session not found ${SECRET}`],
   ])('carries nothing of %s', async (_case, rejection) => {
     const { invokeCommand, IpcError } = await loadIpc()
     invokeMock.mockRejectedValueOnce(rejection)
@@ -111,6 +115,68 @@ describe('invokeCommand', () => {
     const error = await invokeCommand('index_status').catch((e: unknown) => e)
     expect(error).toMatchObject({ kind: UNKNOWN_ERROR_KIND })
     expect(String(error)).not.toContain(SECRET)
+  })
+})
+
+describe('runtime rejections', () => {
+  const COMMAND = 'get_session'
+
+  beforeEach(() => {
+    invokeMock.mockReset()
+  })
+
+  const kindOf = async (rejection: unknown): Promise<unknown> => {
+    const { invokeCommand } = await loadIpc()
+    invokeMock.mockRejectedValueOnce(rejection)
+    const error = await invokeCommand(COMMAND).catch((e: unknown) => e)
+    return (error as { readonly kind: unknown }).kind
+  }
+
+  it('tells a command the build does not register', async () => {
+    const { COMMAND_NOT_FOUND_KIND } = await loadIpc()
+    await expect(kindOf(`Command ${COMMAND} not found`)).resolves.toBe(COMMAND_NOT_FOUND_KIND)
+  })
+
+  it.each([
+    ['a release build', `Command ${COMMAND} not allowed by ACL`],
+    ['a missing permission', `${COMMAND} not allowed. Permissions associated with this command: allow-get-session`],
+    ['a command unknown to the access rules', `${COMMAND} not allowed. Command not found`],
+    ['another window', `${COMMAND} not allowed on window "other", webview "other", URL: local\n\nallowed on: []`],
+    ['another origin', `${COMMAND} not allowed on origin [https://example.invalid]. Please create a capability`],
+    ['an explicit deny', `${COMMAND} explicitly denied on origin local\n\nreferenced by: capability: main, permission: deny-get-session`],
+  ])('tells a command the access rules refuse in %s', async (_case, rejection) => {
+    const { NOT_ALLOWED_KIND } = await loadIpc()
+    await expect(kindOf(rejection)).resolves.toBe(NOT_ALLOWED_KIND)
+  })
+
+  it.each([
+    ['names another command', 'Command smoke_info not found'],
+    ['is refused for another command', 'smoke_info not allowed. Command not found'],
+    ['has text after the form', `Command ${COMMAND} not found.`],
+    ['has text before the form', `Error: Command ${COMMAND} not found`],
+    ['is in another case', `command ${COMMAND} not found`],
+    ['has no separator after the refusal', `${COMMAND} not allowedx`],
+    ['is denied for another command', 'smoke_info explicitly denied on origin local'],
+    ['has no separator after the deny', `${COMMAND} explicitly deniedx`],
+    ['is a handler message', SECRET],
+    ['is an empty string', ''],
+    ['is a String object', new String(`Command ${COMMAND} not found`)],
+    ['is the message of an Error', new Error(`Command ${COMMAND} not found`)],
+    ['is the message field of an object', { message: `Command ${COMMAND} not found` }],
+    ['is a backend kind that claims a missing command', { kind: 'ipc.command_not_found' }],
+    ['is a backend kind that claims a refusal', { kind: 'ipc.not_allowed' }],
+  ])('keeps the unknown kind for a rejection that %s', async (_case, rejection) => {
+    const { UNKNOWN_ERROR_KIND } = await loadIpc()
+    await expect(kindOf(rejection)).resolves.toBe(UNKNOWN_ERROR_KIND)
+  })
+
+  it('keeps no part of a runtime message', async () => {
+    const { invokeCommand, IpcError } = await loadIpc()
+    invokeMock.mockRejectedValueOnce(`Command ${COMMAND} not found`)
+    const error = await invokeCommand(COMMAND).catch((e: unknown) => e)
+    expect(Object.getPrototypeOf(error)).toBe(IpcError.prototype)
+    expect((error as Error).cause).toBeUndefined()
+    expect(reachableValues(error).filter((value) => typeof value === 'string' && value.includes('Command'))).toEqual([])
   })
 })
 
@@ -292,10 +358,10 @@ describe('smokeInfo', () => {
   })
 
   it('rejects with an IPC error where the build does not register the command', async () => {
-    const { smokeInfo, IpcError } = await loadIpc()
+    const { smokeInfo, IpcError, COMMAND_NOT_FOUND_KIND } = await loadIpc()
     invokeMock.mockRejectedValueOnce('Command smoke_info not found')
     const error = await smokeInfo().catch((e: unknown) => e)
     expect(error).toBeInstanceOf(IpcError)
-    expect(error).toMatchObject({ command: 'smoke_info', kind: 'unknown' })
+    expect(error).toMatchObject({ command: 'smoke_info', kind: COMMAND_NOT_FOUND_KIND })
   })
 })

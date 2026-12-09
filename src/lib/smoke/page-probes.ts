@@ -2,7 +2,7 @@
  * Checks that run in the page itself: identity, IPC transport, CSS support, network attempts,
  * script execution and leaving the app origin. Each returns check rows; none throws.
  */
-import { IpcError, smokeInfo, UNKNOWN_ERROR_KIND } from '../ipc'
+import { COMMAND_NOT_FOUND_KIND, IpcError, smokeInfo } from '../ipc'
 import {
   errorName,
   LOADED,
@@ -107,18 +107,21 @@ export const PAGE_NETWORK_IDS: readonly CheckId[] = Object.values(PAGE_ATTEMPT_I
 /**
  * True when the backend registers the debug-only command: Tauri builds the frontend with
  * `TAURI_ENV_DEBUG=true` for a debug binary (`build --debug`, `dev`), and only a debug binary
- * has the command. False only under a development server in front of a release binary or of
- * no app at all, the one case in which the command is missing on purpose.
+ * has the command. False under a development server in front of a release binary, the one case
+ * in which the command is missing on purpose, and on a page with no app behind it (plain Vite).
+ * There the call fails without the Tauri runtime, with the unknown kind, and the identity rows
+ * FAIL: what they measure exists only inside the app.
  */
 export const SMOKE_COMMAND_EXPECTED: boolean = import.meta.env.TAURI_ENV_DEBUG === 'true'
 
 /**
  * Status of the identity rows when the command failed. Where the command must exist any failure
- * is a FAIL; where it is missing on purpose, a failed command call (the backend answers an
- * unknown command with a bare message, so the error has no kind) only means "not measurable".
+ * is a FAIL; where it is missing on purpose, only the runtime's "no such command" answer means
+ * "not measurable": a refused command, a failing handler or a page without the Tauri runtime is
+ * still a FAIL.
  */
 export function smokeInfoFailureStatus(error: unknown, commandExpected: boolean): CheckStatus {
-  const missingCommand = error instanceof IpcError && error.kind === UNKNOWN_ERROR_KIND
+  const missingCommand = error instanceof IpcError && error.kind === COMMAND_NOT_FOUND_KIND
   return !commandExpected && missingCommand ? 'unavailable' : 'fail'
 }
 
