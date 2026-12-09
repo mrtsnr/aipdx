@@ -1,6 +1,10 @@
 /// Application commands exposed to the webview. Every entry also needs an
 /// `allow-<command>` permission in `capabilities/default.json`.
-const APP_COMMANDS: &[&str] = &[];
+///
+/// The list is the same for every profile, so the permission set does not depend on
+/// the build. A debug-only command is declared here as well; release builds simply
+/// do not register its handler, and a call to it is rejected as not found.
+const APP_COMMANDS: &[&str] = &["smoke_info"];
 
 fn main() {
     let manifest = tauri_build::AppManifest::new().commands(APP_COMMANDS);

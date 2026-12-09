@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SmokeInfo } from './gen/SmokeInfo'
 
 // Hoisted so every fresh copy of the module under test sees the same mocks.
 const invokeMock = vi.hoisted(() => vi.fn())
@@ -265,5 +266,36 @@ describe('window theme', () => {
     })
     await expect(windowTheme()).rejects.toThrow(TypeError)
     await expect(onWindowThemeChanged(() => {})).rejects.toThrow(TypeError)
+  })
+})
+
+describe('smokeInfo', () => {
+  beforeEach(() => {
+    invokeMock.mockReset()
+  })
+
+  it('calls the smoke command and returns its report', async () => {
+    const { smokeInfo } = await loadIpc()
+    const report: SmokeInfo = {
+      webkit_version: '2.52.6',
+      identifier: 'com.example.app.dev',
+      data_dir: '/data/com.example.app.dev',
+    }
+    invokeMock.mockResolvedValueOnce(report)
+    const info = await smokeInfo()
+    expect(invokeMock).toHaveBeenCalledWith('smoke_info', undefined)
+    expect([info.webkit_version, info.identifier, info.data_dir]).toEqual([
+      '2.52.6',
+      'com.example.app.dev',
+      '/data/com.example.app.dev',
+    ])
+  })
+
+  it('rejects with an IPC error where the build does not register the command', async () => {
+    const { smokeInfo, IpcError } = await loadIpc()
+    invokeMock.mockRejectedValueOnce('Command smoke_info not found')
+    const error = await smokeInfo().catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(IpcError)
+    expect(error).toMatchObject({ command: 'smoke_info', kind: 'unknown' })
   })
 })
