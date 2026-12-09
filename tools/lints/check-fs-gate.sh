@@ -119,6 +119,20 @@
 #   given: the argument is then a bare name, which this check cannot tell from any
 #   other word.
 #
+# What fails although it opens no file, and the way out:
+# - text that says "attach" and later "as" anywhere in one string literal, at any
+#   distance and across lines, or "attach" followed by what can only begin an SQL
+#   expression (`"attach database"`, `"attach (optional) files"`, `"attach - then
+#   send"`); and the same anywhere in a file that `include_str!` or `include_bytes!`
+#   takes in, its SQL comments included, where the error names the line of "attach".
+#   Comments of Rust code are not read. No allow list entry lifts the SQL rule, not
+#   even the gate one: rewording the text is the way out;
+# - a function or method of the crate itself named `export`, `backup` or `restore`,
+#   called or taken as a value (`report.export()`, `Type::restore`); defining one
+#   passes. Outside the gate entry, renaming it is the way out;
+# - every identifier named `export_name`, such as a parameter. Outside the gate
+#   entry, renaming it is the way out.
+#
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
 #   `fs-gate-allow.txt` next to this script.
