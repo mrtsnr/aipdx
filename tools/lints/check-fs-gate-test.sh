@@ -285,6 +285,17 @@ lib_case unsafe-code-under-an-attribute-of-another-crate-named-deny "$FAIL" <<'R
 #[lint_tools::deny(unsafe_code)]
 pub fn f() {}
 RS
+because "$LINT_LIFTED"
+lib_case unsafe-code-under-a-raw-attribute-of-another-crate-named-deny "$FAIL" <<'RS'
+#[lint_tools::r#deny(unsafe_code)]
+pub fn f() {}
+RS
+# An attribute of another crate can turn a ban among its arguments into an allowance.
+because "$LINT_LIFTED"
+lib_case unsafe-code-banned-in-the-arguments-of-another-attribute "$FAIL" <<'RS'
+#[lint_tools::wrap(deny(unsafe_code))]
+pub fn f() {}
+RS
 # Functions of dependencies that write or read a file at a path.
 because "$FILE_FUNCTION"
 lib_case export-type-bindings "$FAIL" <<'RS'
@@ -1048,6 +1059,10 @@ pub fn external(asm: u8, linked: bool) -> &'static str {
     let _ = (asm, linked);
     "extern \"C\" { } and allow(unsafe_code) in a string"
 }
+RS
+lib_case unsafe-code-banned-among-the-attributes-of-cfg-attr "$PASS" <<'RS'
+#[cfg_attr(test, allow(dead_code), forbid(unsafe_code),)]
+pub fn f() {}
 RS
 lib_case unsafe-code-banned-after-a-macro-call "$PASS" <<'RS'
 macro_rules! two { () => { 2 } }

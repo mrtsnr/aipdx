@@ -24,11 +24,14 @@
 #   `#[link_name]` act on an `extern` block only), `asm!`, `global_asm!` and
 #   `naked_asm!`, the symbol attributes `no_mangle`, `export_name` and
 #   `link_section`, which can replace a system function the gate calls, and the lint
-#   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)` of an
-#   attribute (also inside `cfg_attr`), so that no `allow`, `expect` or `warn` lifts
-#   the ban on unsafe code of the crate root; an attribute inside a macro call or
-#   definition, and every macro argument, counts as anywhere: a macro can turn
-#   `deny(unsafe_code)` into `allow(unsafe_code)`;
+#   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)` that is a
+#   whole attribute (`#![forbid(...)]`) or one of the attributes that `cfg_attr` adds
+#   after its condition, so that no `allow`, `expect` or `warn` lifts the ban on
+#   unsafe code of the crate root; a path (`tool::deny`), a raw identifier
+#   (`r#deny`), an argument of another attribute (`wrap(deny(...))`), an attribute
+#   inside a macro call or definition and every macro argument count as anywhere: an
+#   attribute macro or any other macro can turn `deny(unsafe_code)` into
+#   `allow(unsafe_code)`;
 # - the functions of dependencies that write or read a file at a path, named after
 #   `::`, also as a value, or called as a method, also with type arguments, and also
 #   as a raw identifier (`r#export`): `export`, `export_all`, `export_all_into` and
@@ -183,6 +186,10 @@ my $BRACKETS = qr/(\[(?:[^\[\]]++|(?-1))*\])/;
 # A bracketed group of tokens of any of the three kinds, brackets nested; it holds one
 # capture group.
 my $TOKEN_TREE = qr/([(\[{](?:[^(){}\[\]]++|(?-1))*[)\]}])/;
+# One argument of an attribute, up to the comma or bracket that ends it.
+my $ATTRIBUTE_ARGUMENT = qr/(?:[^(){}\[\],]++|$TOKEN_TREE)*/;
+# A lint ban, `forbid(...)` or `deny(...)`; it holds one capture group.
+my $LINT_BAN = qr/(?:forbid|deny)\s*(\((?:[^()]++|(?-1))*\))/;
 # Attributes, written without white space, that may stand next to a test attribute:
 # none of them can turn code on.
 my $NEUTRAL_ATTRIBUTE = qr/\A(?:(?:allow|expect|warn|deny|forbid)\(|doc[=(])/;
@@ -568,11 +575,14 @@ sub file_sql_at {
     return min(@starts);
 }
 
-# The code with `forbid(...)` and `deny(...)` blanked where they ban lints: inside an
-# attribute, also inside `cfg_attr`, and not as a path segment (`tool::deny`), which
-# names some other attribute. An attribute inside a macro call or definition keeps its
-# text, and so does every macro argument: the macro may take a lint name out of it and
-# put it into any other attribute.
+# The code with `forbid(...)` and `deny(...)` blanked where they ban lints: as the
+# whole of an attribute, or as one of the attributes that a `cfg_attr` attribute
+# adds after its condition. Every other spelling keeps its text: a path (`tool::deny`)
+# or a raw identifier (`r#deny`) names some other attribute, and an argument of
+# another attribute (`wrap(deny(...))`) goes to whatever that attribute does. An
+# attribute inside a macro call or definition keeps its text, and so does every macro
+# argument: the macro may take a lint name out of it and put it into any other
+# attribute.
 sub without_lint_bans {
     my ($code) = @_;
     my $lints = $code;
@@ -580,10 +590,29 @@ sub without_lint_bans {
     while ($code =~ /\#\s*!?\s*$BRACKETS/g) {
         my ($start, $attribute) = ($-[0], $&);
         next if grep { $start >= $_->[0] && $start < $_->[1] } @macros;
-        $attribute =~ s/(?<=[^\w:\s])\s*\K(?:forbid|deny)\s*(\((?:[^()]++|(?-1))*\))/blank($&)/ge;
-        substr($lints, $start, length $attribute) = $attribute;
+        substr($lints, $start, length $attribute) = without_bans_in_attribute($attribute);
     }
     return $lints;
+}
+
+# An attribute, `#[...]` or `#![...]`, with the lint bans it holds blanked: its whole
+# body when that is `forbid(...)` or `deny(...)`, or each argument of `cfg_attr` after
+# the condition that is.
+sub without_bans_in_attribute {
+    my ($attribute) = @_;
+    return $attribute =~ s/\A\#\s*!?\s*\[\s*\K$LINT_BAN(?=\s*\]\z)/blank($&)/er
+        if $attribute !~ /\A\#\s*!?\s*\[\s*cfg_attr\s*\(/gc;
+    my $blanked = $attribute;
+    $attribute =~ /\G$ATTRIBUTE_ARGUMENT/gc;
+    while ($attribute =~ /\G,\s*/gc) {
+        my $at = pos($attribute);
+        if ($attribute =~ /\G$LINT_BAN(?=\s*[,)])/gc) {
+            substr($blanked, $at, pos($attribute) - $at) = blank($&);
+        } else {
+            $attribute =~ /\G$ATTRIBUTE_ARGUMENT/gc;
+        }
+    }
+    return $blanked;
 }
 
 # The spans of the macro calls and definitions in the code, from the name of the
