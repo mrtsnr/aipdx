@@ -133,8 +133,14 @@
 # - a function or method of the crate itself named `export`, `backup` or `restore`,
 #   called or taken as a value (`report.export()`, `Type::restore`); defining one
 #   passes. Outside the gate entry, renaming it is the way out;
-# - every identifier named `export_name`, such as a parameter. Outside the gate
-#   entry, renaming it is the way out.
+# - every identifier named `no_mangle`, `export_name` or `link_section`, such as a
+#   parameter, the raw identifier `r#extern`, and every identifier named
+#   `unsafe_code` in any case (`const UNSAFE_CODE`), though not one that only holds
+#   it (`unsafe_code_free`). Outside the gate entry, renaming it is the way out;
+# - `deny(unsafe_code)` or `forbid(unsafe_code)` inside a macro call or definition,
+#   even where the macro only passes it on. Putting the attribute outside the macro,
+#   on the macro call or on a module around it, is the way out; the crate root bans
+#   unsafe code already.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
