@@ -77,11 +77,11 @@ impl Tree {
     }
 
     fn gate(&self) -> SafeFs {
-        SafeFs::new(
-            std::slice::from_ref(&self.root),
-            DenyList::new(&self.context()),
-        )
-        .expect("valid root")
+        SafeFs::new(std::slice::from_ref(&self.root), self.deny()).expect("valid root")
+    }
+
+    fn deny(&self) -> DenyList {
+        DenyList::new(&self.context()).expect("valid context")
     }
 
     fn in_project(&self, name: &str) -> PathBuf {
@@ -280,8 +280,9 @@ fn refuses_files_that_are_not_regular() {
     );
     // A device opened behind the early checks is refused on the handle itself.
     let device = Path::new("/dev/null");
+    let patterns = gate.deny.resolve();
     tree.assert_refused(
-        gate.open_checked(device, device),
+        gate.open_checked(device, device, &patterns),
         SafeFsError::NotRegularFile,
     );
 }
@@ -291,24 +292,26 @@ fn decides_on_the_opened_file_when_the_path_is_swapped_for_a_link() {
     let tree = Tree::new();
     let gate = tree.gate();
     let path = tree.in_project(SESSION);
-    let checked = gate.check_resolved(&path).expect("regular transcript");
+    let patterns = gate.deny.resolve();
+    let checked = SafeFs::check_resolved(&path, &patterns).expect("regular transcript");
     fs::remove_file(&path).expect("remove");
     symlink(tree.home.join(".ssh").join("id_ed25519"), &path).expect("swap");
-    tree.assert_refused(gate.open_checked(&path, &checked), SafeFsError::Denied);
+    tree.assert_refused(
+        gate.open_checked(&path, &checked, &patterns),
+        SafeFsError::Denied,
+    );
 }
 
 #[test]
 fn does_not_block_when_the_path_is_swapped_for_a_fifo() {
     let tree = Tree::new();
     let path = tree.in_project(SESSION);
-    let checked = tree
-        .gate()
-        .check_resolved(&path)
-        .expect("regular transcript");
+    let gate = tree.gate();
+    let patterns = gate.deny.resolve();
+    let checked = SafeFs::check_resolved(&path, &patterns).expect("regular transcript");
     fs::remove_file(&path).expect("remove");
     make_fifo(&path);
-    let gate = tree.gate();
-    let result = open_with_timeout(move || gate.open_checked(&path, &checked));
+    let result = open_with_timeout(move || gate.open_checked(&path, &checked, &patterns));
     tree.assert_refused(result, SafeFsError::NotRegularFile);
 }
 
@@ -426,4 +429,55 @@ fn normalized_paths_never_leave_the_given_prefix() {
             }
         }
     }
+}
+
+#[test]
+fn covers_directories_created_after_startup_below_a_linked_root() {
+    let tree = Tree::new();
+    let real = tree.home.join("dotfiles").join("claude");
+    let project = real.join("projects").join("-home-user-app");
+    fs::create_dir_all(&project).expect("directory");
+    let linked = tree.home.join(".claude-linked");
+    symlink(&real, &linked).expect("symbolic link");
+    let context = DenyContext {
+        claude_config_dirs: vec![linked.clone()],
+        ..tree.context()
+    };
+    let deny = DenyList::new(&context).expect("valid context");
+    let gate = SafeFs::new(std::slice::from_ref(&linked), deny).expect("valid root");
+    for dir in ["jobs", "state", "daemon", "shell-snapshots", "file-history"] {
+        let secret = real.join(dir).join("secret.json");
+        fs::create_dir_all(real.join(dir)).expect("directory");
+        tree.write(&secret, SECRET);
+        let name = format!("{dir}.jsonl");
+        symlink(&secret, project.join(&name)).expect("symbolic link");
+        let requested = linked.join("projects").join("-home-user-app").join(&name);
+        tree.assert_refused(gate.open(&requested), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn resolves_the_deny_list_again_on_every_open() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let store = tree.home.join("dotfiles").join("aws");
+    fs::create_dir_all(&store).expect("directory");
+    tree.write(&store.join("credentials"), SECRET);
+    // A dotfile manager links the directory after the gate was built.
+    symlink(&store, tree.home.join(".aws")).expect("symbolic link");
+    let link = tree.link("aws.jsonl", &store.join("credentials"));
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+}
+
+#[test]
+fn denies_the_secret_directories_of_the_gate_roots() {
+    let tree = Tree::new();
+    let context = DenyContext {
+        claude_config_dirs: vec![tree.home.join(".claude-other")],
+        ..tree.context()
+    };
+    let deny = DenyList::new(&context).expect("valid context");
+    let gate = SafeFs::new(std::slice::from_ref(&tree.root), deny).expect("valid root");
+    let link = tree.link("state.jsonl", &tree.root.join("state").join("run.json"));
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
 }

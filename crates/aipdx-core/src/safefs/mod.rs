@@ -22,6 +22,7 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use deny::Patterns;
 pub use deny::{DenyContext, DenyList};
 
 /// Default upper bound of a readable file: far above the largest transcript seen.
@@ -62,6 +63,9 @@ pub enum SafeFsError {
     Changed,
     /// The platform offers no way to verify the opened file yet.
     Unsupported,
+    /// The deny list context is incomplete: a location is missing, relative or
+    /// contains `..`.
+    InvalidContext,
     /// Any other input or output error.
     Io(io::ErrorKind),
 }
@@ -82,6 +86,7 @@ impl fmt::Display for SafeFsError {
             Self::TooLarge => "the file is larger than the limit",
             Self::Changed => "the file changed while it was being opened",
             Self::Unsupported => "opening files is not supported on this platform",
+            Self::InvalidContext => "the deny list context is incomplete",
             Self::Io(kind) => return write!(f, "the file could not be opened: {kind}"),
         };
         f.write_str(text)
@@ -149,11 +154,19 @@ pub struct SafeFs {
 impl SafeFs {
     /// Creates the gate for the given configuration roots; transcripts are read from
     /// their `projects` directories. Each root must be an absolute path without `..`.
-    pub fn new(roots: &[PathBuf], deny: DenyList) -> Result<Self, SafeFsError> {
-        let transcript_dirs = roots
+    /// The roots are added to the configuration roots of the deny list, so their
+    /// secret directories are denied even when the deny list context missed them.
+    ///
+    /// # Errors
+    /// [`SafeFsError::InvalidPath`] (or another path form error) for a root that is
+    /// relative, contains `..`, is too long or is not UTF-8.
+    pub fn new(roots: &[PathBuf], mut deny: DenyList) -> Result<Self, SafeFsError> {
+        let roots: Vec<PathBuf> = roots
             .iter()
-            .map(|root| normalize(root).map(|root| root.join(TRANSCRIPT_DIR)))
+            .map(|root| normalize(root))
             .collect::<Result<_, _>>()?;
+        deny.add_config_dirs(&roots);
+        let transcript_dirs = roots.iter().map(|root| root.join(TRANSCRIPT_DIR)).collect();
         Ok(Self {
             transcript_dirs,
             deny,
@@ -168,21 +181,26 @@ impl SafeFs {
         self
     }
 
-    /// Opens a transcript file for reading after all checks.
+    /// Opens a transcript file for reading after all checks. The deny list locations
+    /// are resolved again for each call.
+    ///
+    /// # Errors
+    /// The [`SafeFsError`] that names the first check the file failed.
     pub fn open(&self, path: &Path) -> Result<OpenedFile, SafeFsError> {
-        let logical = self.check_logical(path)?;
-        let resolved = self.check_resolved(&logical)?;
-        self.open_checked(&logical, &resolved)
+        let patterns = self.deny.resolve();
+        let logical = self.check_logical(path, &patterns)?;
+        let resolved = Self::check_resolved(&logical, &patterns)?;
+        self.open_checked(&logical, &resolved, &patterns)
     }
 
     /// Source decision on the requested path, before touching the file system.
-    fn check_logical(&self, path: &Path) -> Result<PathBuf, SafeFsError> {
+    fn check_logical(&self, path: &Path, patterns: &Patterns) -> Result<PathBuf, SafeFsError> {
         let logical = normalize(path)?;
         let inside = |dir: &PathBuf| logical.starts_with(dir) && logical != *dir;
         if !self.transcript_dirs.iter().any(inside) {
             return Err(SafeFsError::NotAllowed);
         }
-        if self.deny.denies(&logical) {
+        if patterns.denies(&logical) {
             return Err(SafeFsError::Denied);
         }
         Ok(logical)
@@ -190,9 +208,9 @@ impl SafeFs {
 
     /// Early refusal of denied and special files, so that the common case never
     /// opens them. The checks on the opened handle remain the binding ones.
-    fn check_resolved(&self, logical: &Path) -> Result<PathBuf, SafeFsError> {
+    fn check_resolved(logical: &Path, patterns: &Patterns) -> Result<PathBuf, SafeFsError> {
         let resolved = normalize(&fs::canonicalize(logical).map_err(from_io)?)?;
-        if self.deny.denies(&resolved) {
+        if patterns.denies(&resolved) {
             return Err(SafeFsError::Denied);
         }
         if !fs::metadata(&resolved).map_err(from_io)?.is_file() {
@@ -202,12 +220,17 @@ impl SafeFs {
     }
 
     /// Opens the file and decides on what was actually opened.
-    fn open_checked(&self, logical: &Path, resolved: &Path) -> Result<OpenedFile, SafeFsError> {
+    fn open_checked(
+        &self,
+        logical: &Path,
+        resolved: &Path,
+        patterns: &Patterns,
+    ) -> Result<OpenedFile, SafeFsError> {
         let file = sys::open_read(resolved).map_err(from_io)?;
         let meta = file.metadata().map_err(from_io)?;
         let facts = self.check_handle(&meta)?;
         let real_path = normalize(&sys::real_path(&file, resolved).map_err(from_io)?)?;
-        if self.deny.denies(&real_path) {
+        if patterns.denies(&real_path) {
             return Err(SafeFsError::Denied);
         }
         let named = sys::facts(&fs::metadata(&real_path).map_err(from_io)?).map_err(from_io)?;
