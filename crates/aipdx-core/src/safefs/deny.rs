@@ -271,9 +271,11 @@ impl DenyList {
     /// Each call resolves the locations, which costs about as much as an open; the
     /// gate also checks file identities and source names, which a path alone cannot
     /// tell. The path is checked and its `.` components and repeated separators are
-    /// dropped first, as the gate does with a requested path. A path the gate would
-    /// refuse for its form is denied: one that is relative, contains `..`, is too long
-    /// or is not valid UTF-8, which cannot be compared without regard to case.
+    /// dropped first, as the gate does with a requested path. A path that cannot be
+    /// normalized is denied: one that is relative, contains `..`, is too long or is
+    /// not valid UTF-8, which cannot be compared without regard to case. A path that
+    /// ends in a separator or a `.` component is judged without it, although the gate
+    /// refuses such a request as one for a directory.
     pub fn denies(&self, path: &Path) -> bool {
         let Ok(path) = normalize(path) else {
             return true;
