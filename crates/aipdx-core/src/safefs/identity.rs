@@ -11,11 +11,17 @@
 //! [`UNBORN_LIFETIME`]: a reused number is refused for at most that long, and a hard
 //! link that outlives its secret by longer is no longer recognised.
 //!
-//! The set is bounded, and what happens past its limit depends on what it holds
-//! ([`WhenFull`]). A set of secrets keeps every identity it has: one that does not fit
-//! is not recorded, and the set reports the overflow for good, so that the gate can
-//! refuse every file instead of forgetting a secret. A set of files that change all
-//! the time drops the identities seen longest ago; an identity seen again counts as new.
+//! Identities live in memory: they are kept for the lifetime of the process and
+//! forgotten when the application starts again.
+//!
+//! The set is bounded. Once it is full, it forgets the identities that went unseen
+//! longest. Every observation marks each identity it finds as seen by it, so the
+//! identity of a file that is still in place is renewed by each observation and stays,
+//! while the identity of a file that was removed or moved away ages and goes first.
+//! Identities seen by the same observation go in the order of their numbers, lowest
+//! first. A hard link left to a secret whose original name was removed is therefore
+//! recognised only until the set has seen as many other identities as its limit after
+//! the secret was last seen, those of files still in place included.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,21 +31,12 @@ use super::sys::FileId;
 /// How long an identity without a birth time is kept after it was last seen.
 pub(super) const UNBORN_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
-/// What a set does with an identity that does not fit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WhenFull {
-    /// Keeps the identities it has, leaves the new one out and reports the overflow.
-    Overflow,
-    /// Drops the identities seen longest ago.
-    DropOldest,
-}
-
 /// A bounded set of file identities.
 pub(super) struct Identities {
     limit: usize,
-    when_full: WhenFull,
     seen: HashMap<(u64, u64), Seen>,
-    overflowed: bool,
+    /// Number of observations recorded so far; the latest one is the newest.
+    observations: u64,
 }
 
 /// What is kept of one identity.
@@ -47,16 +44,17 @@ pub(super) struct Identities {
 struct Seen {
     born: Option<SystemTime>,
     last_seen: Instant,
+    /// The latest observation that saw the identity.
+    observation: u64,
 }
 
 impl Identities {
     /// An empty set that keeps at most `limit` identities.
-    pub(super) fn new(limit: usize, when_full: WhenFull) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
-            when_full,
             seen: HashMap::new(),
-            overflowed: false,
+            observations: 0,
         }
     }
 
@@ -65,27 +63,23 @@ impl Identities {
         self.limit = limit;
     }
 
-    /// Records identities seen at `now`, after dropping what has expired. An identity
-    /// with the numbers of a recorded one replaces it: the numbers were freed and
-    /// handed out again, so no file has the old identity any more.
+    /// Records the identities one observation found at `now`, after dropping what has
+    /// expired, then forgets the identities unseen longest beyond the limit. An
+    /// identity seen before is renewed. An identity with the numbers of a recorded one
+    /// replaces it: the numbers were freed and handed out again, so no file has the old
+    /// identity any more.
     pub(super) fn record(&mut self, ids: impl IntoIterator<Item = FileId>, now: Instant) {
         self.expire(now);
+        self.observations += 1;
         for id in ids {
-            let number = id.number();
-            let fits = self.seen.len() < self.limit || self.seen.contains_key(&number);
-            if !fits && self.when_full == WhenFull::Overflow {
-                self.overflowed = true;
-                continue;
-            }
             let seen = Seen {
                 born: id.born(),
                 last_seen: now,
+                observation: self.observations,
             };
-            self.seen.insert(number, seen);
+            self.seen.insert(id.number(), seen);
         }
-        if self.when_full == WhenFull::DropOldest {
-            self.drop_oldest();
-        }
+        self.drop_unseen_longest();
     }
 
     /// Tells whether the file is one of the recorded files. Without a birth time on
@@ -97,11 +91,6 @@ impl Identities {
                 (Some(recorded), Some(born)) => recorded == born,
                 _ => true,
             })
-    }
-
-    /// Tells whether an identity was ever left out for want of room.
-    pub(super) const fn overflowed(&self) -> bool {
-        self.overflowed
     }
 
     /// Number of identities kept.
@@ -122,19 +111,23 @@ impl Identities {
         });
     }
 
-    fn drop_oldest(&mut self) {
+    /// Forgets the identities beyond the limit: first those whose latest observation
+    /// came earliest and, within one observation, the lowest numbers. Every key is
+    /// distinct, so the identities that go are the same whatever the order of the map.
+    fn drop_unseen_longest(&mut self) {
         let excess = self.seen.len().saturating_sub(self.limit);
         if excess == 0 {
             return;
         }
-        let mut by_age: Vec<(Instant, (u64, u64))> = self
+        let mut by_age: Vec<(u64, (u64, u64))> = self
             .seen
             .iter()
-            .map(|(number, seen)| (seen.last_seen, *number))
+            .map(|(number, seen)| (seen.observation, *number))
             .collect();
-        by_age.sort_unstable();
-        for (_, number) in by_age.into_iter().take(excess) {
-            self.seen.remove(&number);
+        // Only which ones go matters, not their order: a partial sort in linear time.
+        by_age.select_nth_unstable(excess - 1);
+        for (_, number) in &by_age[..excess] {
+            self.seen.remove(number);
         }
     }
 }
@@ -143,7 +136,7 @@ impl Identities {
 mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
-    use super::{FileId, Identities, UNBORN_LIFETIME, WhenFull};
+    use super::{FileId, Identities, UNBORN_LIFETIME};
 
     const LIMIT: usize = 16;
     const DEVICE: u64 = 7;
@@ -158,7 +151,7 @@ mod tests {
 
     #[test]
     fn tells_a_reused_inode_number_from_the_recorded_file_by_birth_time() {
-        let mut set = Identities::new(LIMIT, WhenFull::Overflow);
+        let mut set = Identities::new(LIMIT);
         set.record([id(1, born(10))], Instant::now());
         assert!(set.contains(id(1, born(10))));
         assert!(!set.contains(id(1, born(11))));
@@ -168,7 +161,7 @@ mod tests {
 
     #[test]
     fn matches_on_the_numbers_alone_without_a_birth_time() {
-        let mut set = Identities::new(LIMIT, WhenFull::Overflow);
+        let mut set = Identities::new(LIMIT);
         set.record([id(1, None), id(2, born(10))], Instant::now());
         assert!(set.contains(id(1, born(10))));
         assert!(set.contains(id(1, None)));
@@ -177,7 +170,7 @@ mod tests {
 
     #[test]
     fn forgets_an_identity_without_a_birth_time_after_its_lifetime() {
-        let mut set = Identities::new(LIMIT, WhenFull::Overflow);
+        let mut set = Identities::new(LIMIT);
         let start = Instant::now();
         set.record([id(1, None), id(2, born(10))], start);
         set.record([], start + UNBORN_LIFETIME);
@@ -189,7 +182,7 @@ mod tests {
 
     #[test]
     fn seeing_an_identity_again_renews_its_lifetime() {
-        let mut set = Identities::new(LIMIT, WhenFull::Overflow);
+        let mut set = Identities::new(LIMIT);
         let start = Instant::now();
         set.record([id(1, None)], start);
         set.record([id(1, None)], start + UNBORN_LIFETIME);
@@ -198,9 +191,9 @@ mod tests {
     }
 
     #[test]
-    fn drops_the_identities_seen_longest_ago_past_the_limit() {
+    fn forgets_the_identities_unseen_longest_past_the_limit() {
         const SMALL: usize = 2;
-        let mut set = Identities::new(SMALL, WhenFull::DropOldest);
+        let mut set = Identities::new(SMALL);
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         set.record([id(1, born(1))], at(1));
@@ -215,38 +208,59 @@ mod tests {
     }
 
     #[test]
-    fn keeps_every_identity_and_reports_one_that_does_not_fit() {
+    fn renews_an_identity_seen_again_and_replaces_one_whose_number_was_handed_out_again() {
         const SMALL: usize = 2;
-        let mut set = Identities::new(SMALL, WhenFull::Overflow);
+        let mut set = Identities::new(SMALL);
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         set.record([id(1, born(1)), id(2, born(2))], at(1));
-        // Seen again, and a freed number handed out again: both fit.
+        // Seen again, and a freed number handed out again: neither takes more room.
         set.record([id(1, born(1)), id(2, born(3))], at(2));
-        assert!(!set.overflowed());
-        assert!(set.contains(id(2, born(3))));
-        assert!(!set.contains(id(2, born(2))));
-        set.record([id(3, born(4))], at(3));
-        assert!(set.overflowed());
         assert_eq!(set.len(), SMALL);
         assert!(set.contains(id(1, born(1))));
-        assert!(!set.contains(id(3, born(4))));
-        // The overflow is not forgotten when room comes back.
-        set.set_limit(SMALL + 1);
-        set.record([id(3, born(4))], at(4));
-        assert!(set.contains(id(3, born(4))));
-        assert!(set.overflowed());
+        assert!(set.contains(id(2, born(3))));
+        assert!(!set.contains(id(2, born(2))));
     }
 
     #[test]
-    fn expired_identities_make_room_before_new_ones_are_recorded() {
-        const SMALL: usize = 1;
-        let mut set = Identities::new(SMALL, WhenFull::Overflow);
-        let start = Instant::now();
-        set.record([id(1, None)], start);
-        let later = start + UNBORN_LIFETIME + Duration::from_secs(1);
-        set.record([id(2, born(2))], later);
-        assert!(!set.overflowed());
+    fn orders_identities_by_the_observations_that_saw_them_whatever_the_clock_says() {
+        const SMALL: usize = 2;
+        let mut set = Identities::new(SMALL);
+        // Three observations at one clock reading, the first with the highest number.
+        let now = Instant::now();
+        set.record([id(9, born(9))], now);
+        set.record([id(1, born(1))], now);
+        set.record([id(5, born(5))], now);
+        assert!(!set.contains(id(9, born(9))));
+        assert!(set.contains(id(1, born(1))));
+        assert!(set.contains(id(5, born(5))));
+    }
+
+    #[test]
+    fn drops_the_lowest_numbers_first_among_identities_seen_by_one_observation() {
+        const SMALL: usize = 2;
+        let mut set = Identities::new(SMALL);
+        set.record(
+            [id(3, born(3)), id(1, born(1)), id(2, born(2))],
+            Instant::now(),
+        );
+        assert_eq!(set.len(), SMALL);
+        assert!(!set.contains(id(1, born(1))));
         assert!(set.contains(id(2, born(2))));
+        assert!(set.contains(id(3, born(3))));
+    }
+
+    #[test]
+    fn expired_identities_make_room_before_any_identity_is_dropped() {
+        const SMALL: usize = 2;
+        let mut set = Identities::new(SMALL);
+        let start = Instant::now();
+        set.record([id(1, born(1))], start);
+        set.record([id(2, None)], start);
+        let later = start + UNBORN_LIFETIME + Duration::from_secs(1);
+        set.record([id(3, born(3))], later);
+        assert!(set.contains(id(1, born(1))));
+        assert!(!set.contains(id(2, None)));
+        assert!(set.contains(id(3, born(3))));
     }
 }

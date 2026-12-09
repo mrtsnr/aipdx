@@ -74,10 +74,6 @@ pub enum SafeFsError {
     Changed,
     /// The platform offers no way to verify the opened file yet.
     Unsupported,
-    /// More credential files were replaced, or more files found in the secret
-    /// stores, than the gate can keep track of: it refuses every file until it is
-    /// built again, as when the application starts again.
-    IdentityLimit,
     /// The deny list context is incomplete: a location is missing, relative or
     /// contains `..`.
     InvalidContext,
@@ -101,9 +97,6 @@ impl fmt::Display for SafeFsError {
             Self::TooLarge => "the file is larger than the limit",
             Self::Changed => "the file changed while it was being opened",
             Self::Unsupported => "opening files is not supported on this platform",
-            Self::IdentityLimit => {
-                "too many secret files to keep track of; restart the application"
-            }
             Self::InvalidContext => "the deny list context is incomplete",
             Self::Io(kind) => return write!(f, "the file could not be opened: {kind}"),
         };
@@ -215,10 +208,9 @@ impl SafeFs {
     /// but does not scan. Call it whenever a watcher reports a change in a
     /// configuration root or a denied directory, and now and then while the
     /// application is idle: a secret linked or hard linked into place since the last
-    /// scan is recognised only by its path or name until then. The identities of the
-    /// files of the key and token stores are kept for good; once more of them were
-    /// seen than the gate has room for, every open fails with
-    /// [`SafeFsError::IdentityLimit`].
+    /// scan is recognised only by its path or name until then. The identities found
+    /// are kept until the application stops, as many as their bounded sets hold; a
+    /// full set forgets the identity that went unseen longest (see [`DenyList`]).
     pub fn observe_denied_files(&self) {
         self.deny.observe_denied_files();
     }
@@ -240,9 +232,6 @@ impl SafeFs {
     /// The [`SafeFsError`] that names the first check the file failed.
     pub fn open_source(&self, kind: SourceKind, path: &Path) -> Result<OpenedFile, SafeFsError> {
         self.deny.observe_credentials();
-        if self.deny.identities_overflowed() {
-            return Err(SafeFsError::IdentityLimit);
-        }
         let patterns = self.deny.resolve();
         let logical = self.check_logical(kind, path, &patterns)?;
         let walked = walk(&logical, |location, hop| patterns.denies_hop(location, hop))?;

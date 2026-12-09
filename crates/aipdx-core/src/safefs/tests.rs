@@ -1050,7 +1050,7 @@ fn gate_with_limits(tree: &Tree, limits: Limits) -> SafeFs {
 }
 
 #[test]
-fn refuses_every_file_once_more_credential_files_were_replaced_than_it_can_keep() {
+fn opens_transcripts_past_the_credential_limit_and_forgets_the_oldest_one_a_known_limit() {
     const KEPT: usize = 3;
     let tree = Tree::new();
     let limits = Limits {
@@ -1079,14 +1079,24 @@ fn refuses_every_file_once_more_credential_files_were_replaced_than_it_can_keep(
         assert!(gate.open(&tree.in_project(SESSION)).is_ok());
     }
     tree.assert_refused(gate.open(&first), SafeFsError::Denied);
-    replace(KEPT - 1);
-    let refused = SafeFsError::IdentityLimit;
-    tree.assert_refused(gate.open(&tree.in_project(SESSION)), refused);
-    tree.assert_refused(gate.open(&first), refused);
+    // Past the limit transcripts keep opening.
+    for index in KEPT - 1..2 * KEPT {
+        replace(index);
+        assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    }
+    // Every open sees the current credential file, so its identity stays.
+    let current = tree.in_project("current.jsonl");
+    fs::hard_link(&credentials, &current).expect("hard link");
+    fs::remove_file(&credentials).expect("remove the original name");
+    tree.assert_refused(gate.open(&current), SafeFsError::Denied);
+    // Known limit: the first credential file went unseen longest, its identity was
+    // forgotten, and its hard link is read like a transcript.
+    let opened = gate.open(&first).expect("a forgotten identity");
+    assert_eq!(read_all(opened.file()), SECRET);
 }
 
 #[test]
-fn refuses_every_file_once_the_secret_stores_held_more_files_than_it_can_keep() {
+fn forgets_only_the_removed_store_secret_unseen_longest_past_the_limit_a_known_limit() {
     let tree = Tree::new();
     let limits = Limits {
         credentials: ROOMY,
@@ -1095,18 +1105,36 @@ fn refuses_every_file_once_the_secret_stores_held_more_files_than_it_can_keep() 
     };
     let gate = gate_with_limits(&tree, limits);
     let [_, room, _] = gate.deny.identity_limits();
+    // The key in `.ssh` stays in place; it was seen before any other file.
+    let key = tree.home.join(".ssh").join("id_ed25519");
     let aws = tree.home.join(".aws");
     fs::create_dir_all(&aws).expect("directory");
-    // The key in `.ssh` takes one place.
-    for index in 1..room {
+    let token = aws.join("token");
+    tree.write(&token, SECRET);
+    gate.observe_denied_files();
+    // The token is removed; its hard link keeps the inode number in use.
+    let removed = tree.in_project("token.jsonl");
+    fs::hard_link(&token, &removed).expect("hard link");
+    fs::remove_file(&token).expect("remove the original name");
+    // Files that stay in place fill the set with the key and the removed token.
+    let profiles = room - 2;
+    for index in 0..profiles {
         tree.write(&aws.join(format!("profile-{index}")), SECRET);
     }
     gate.observe_denied_files();
-    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
-    tree.write(&aws.join("one-more"), SECRET);
+    tree.assert_refused(gate.open(&removed), SafeFsError::Denied);
+    tree.write(&aws.join(format!("profile-{profiles}")), SECRET);
     gate.observe_denied_files();
-    let result = gate.open(&tree.in_project(SESSION));
-    tree.assert_refused(result, SafeFsError::IdentityLimit);
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    // Seen by every observation, the key is kept past the limit.
+    let alias = tree.in_project("key.jsonl");
+    fs::hard_link(&key, &alias).expect("hard link");
+    fs::remove_file(&key).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+    // Known limit: the removed token went unseen longest, its identity was forgotten,
+    // and its hard link is read like a transcript.
+    let opened = gate.open(&removed).expect("a forgotten identity");
+    assert_eq!(read_all(opened.file()), SECRET);
 }
 
 #[test]
@@ -1125,6 +1153,8 @@ fn keeps_the_identity_of_a_removed_key_however_often_browser_profiles_change() {
     fs::remove_file(&key).expect("remove the original name");
     let [_, _, room] = gate.deny.identity_limits();
     let cache = tree.home.join(".mozilla").join("cache");
+    // Browser files go to a set of their own: churn of several times its limit, more
+    // than the store set holds, cannot push the identity of the key out.
     for round in 0..ROUNDS {
         fs::create_dir_all(&cache).expect("directory");
         for index in 0..=room {
