@@ -32,6 +32,14 @@
 #   the directory this check reads. The manifest is read as TOML, so quoted, escaped
 #   and dotted keys and inline tables count too, and a manifest the check cannot read
 #   fails it;
+# - cargo configuration that can build exempt test code into the library or change
+#   how the compiler runs, in `.cargo/config.toml` or `.cargo/config` of the crate
+#   directory and of every directory above it up to the repository root (the first
+#   that holds `.git`): `rustflags` with `--cfg`, an argument file (`@file`) or
+#   `crate-attr`; an `[env]` entry that sets `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
+#   `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<triple>_RUSTFLAGS`, `RUSTC_WRAPPER` or
+#   `RUSTC_WORKSPACE_WRAPPER`; `build.rustc`, `build.rustc-wrapper` and
+#   `build.rustc-workspace-wrapper`; and `include`, which reads another file;
 # - a symbolic link below the source directory, which would hide files from it.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
@@ -60,7 +68,11 @@
 # - code of other crates, such as a new workspace crate or a path dependency: only the
 #   source directory of the core crate is read;
 # - sockets, which are not files: clippy's disallowed types and methods forbid them in
-#   every crate.
+#   every crate;
+# - build flags and compilers given outside the files above: the environment variables
+#   named above, `--config` on the command line and the configuration in the cargo
+#   home directory. `--cfg test` there builds every exempt test module into the
+#   library, so CI must build with none of them set.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -92,6 +104,7 @@ fi
 exec perl - "$source_dir" "$allow_file" <<'PERL'
 use strict;
 use warnings;
+use Cwd qw(abs_path);
 use File::Find;
 
 binmode(STDERR, ":encoding(UTF-8)");
@@ -118,11 +131,19 @@ my $EXEMPTABLE = qr{(?:\A|/)(?:tests|testutil)\.rs\z|(?:\A|/)testutil/};
 my $ATTACH_SQL = qr/\battach\s+(?:database\b|[^\s\w]|x'|\w+\s*(?:\(|\|\||as\b))|\bvacuum\s+into\b/i;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
+# Compiler arguments that turn code on: a `cfg` flag, an argument file, a crate
+# attribute.
+my $CODE_FLAG = qr/--cfg|(?:\A|\s)@|crate-attr/;
+# Environment variables that carry compiler flags or name a compiler wrapper.
+my $BUILD_VARIABLE = qr/\A(?:(?:CARGO_ENCODED_|CARGO_BUILD_|CARGO_TARGET_\w+_)?RUSTFLAGS|RUSTC(?:_WORKSPACE)?_WRAPPER)\z/i;
+# Keys of the `build` table that name the compiler or a wrapper around it.
+my $COMPILER_KEY = qr/\Arustc(?:-wrapper|-workspace-wrapper)?\z/;
 
 my %allow = read_allow($allow_file);
 my $status = 0;
 
 check_manifest();
+check_cargo_config();
 my @files;
 find({ no_chdir => 1, wanted => sub {
     if (-l $_) {
@@ -198,6 +219,38 @@ sub check_manifest {
             report($manifest, $line, $build, $shown);
         } elsif ($key->[-1] eq "path" && !dependency_path(@$key)) {
             report($manifest, $line, "a target path moves source files out of reach of this check", $shown);
+        }
+    }
+}
+
+# Checks the cargo configuration files that a build in the crate directory reads, up
+# to the repository root.
+sub check_cargo_config {
+    my $at = abs_path("$dir/..");
+    while (defined $at) {
+        for my $name ("config.toml", "config") {
+            my $file = "$at/.cargo/$name";
+            check_config_file($file) if -f $file;
+        }
+        last if -e "$at/.git" || $at eq "/";
+        $at = $at =~ m{\A(.+)/[^/]*\z} ? $1 : "/";
+    }
+}
+
+sub check_config_file {
+    my ($file) = @_;
+    my %seen;
+    for my $entry (toml_entries($file)) {
+        my ($key, $line, $strings) = @$entry;
+        my $shown = join ".", @$key;
+        if ($key->[-1] eq "rustflags" && grep { $_ =~ $CODE_FLAG } @$strings) {
+            report($file, $line, "a compiler flag can build test code into the library", $shown);
+        } elsif ($key->[0] eq "env" && @$key > 1 && $key->[1] =~ $BUILD_VARIABLE && !$seen{ $key->[1] }++) {
+            report($file, $line, "an environment entry can set compiler flags or a compiler", "env.$key->[1]");
+        } elsif ($key->[0] eq "build" && @$key == 2 && $key->[1] =~ $COMPILER_KEY) {
+            report($file, $line, "a compiler wrapper can add compiler flags", $shown);
+        } elsif ($key->[0] eq "include") {
+            report($file, $line, "an included configuration file is out of reach of this check", $shown);
         }
     }
 }
@@ -299,7 +352,10 @@ sub toml_value {
         while (1) {
             toml_space($text, 1);
             last if $$text =~ /\G\]/gc;
-            push @strings, toml_value($text, $key, $line, $entries);
+            # An element is an entry of its own only as an inline table.
+            my @inner;
+            push @strings, toml_value($text, $key, $line, \@inner);
+            push @$entries, grep { @{ $_->[0] } > @$key } @inner;
             toml_space($text, 1);
             $$text =~ /\G,/gc or $$text =~ /\G\]/gc ? last : die "`,` or `]` expected\n";
         }

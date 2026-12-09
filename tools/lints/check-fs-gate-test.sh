@@ -23,6 +23,9 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 readonly CHECK=$script_dir/check-fs-gate.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# The check reads cargo configuration up to the repository root, the first directory
+# that holds `.git`; this one keeps it inside the cases.
+mkdir "$work/.git"
 failures=0
 
 # Creates the source directory of a case and prints its path.
@@ -466,6 +469,54 @@ name = "p
 path = "other/lib.rs"
 TOML
 
+# Cargo configuration that turns test code on or changes the compiler. Each case is
+# a repository of its own, with `.git` at its root, the crate in `crates/core` and the
+# configuration file at the given place.
+config_case() {
+    local name=$1 place=$2 repo=$work/$1
+    mkdir -p "$repo/.git" "$repo/crates/core/src"
+    put "$repo/crates/core/src/lib.rs" <<'RS'
+#[cfg(test)]
+pub mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+    put "$repo/$place"
+    expect "$name" "$FAIL" "$repo/crates/core/src"
+}
+config_case cfg-test-flag-next-to-the-crate crates/core/.cargo/config.toml <<'TOML'
+[build]
+rustflags = ["--cfg", "test"]
+TOML
+config_case cfg-test-flag-at-the-repository-root .cargo/config <<'TOML'
+[target.x86_64-unknown-linux-gnu]
+rustflags = "-C debuginfo=1 --cfg=test"
+TOML
+config_case argument-file-between-root-and-crate crates/.cargo/config.toml <<'TOML'
+target.'cfg(unix)'.rustflags = ["-C", "debuginfo=1", "@flags.txt"]
+TOML
+config_case escaped-cfg-flag .cargo/config.toml <<'TOML'
+build = { rustflags = ["--cfg", "test"] }
+TOML
+config_case compiler-flags-in-the-environment-table .cargo/config.toml <<'TOML'
+[env]
+RUSTFLAGS = "--cfg test"
+TOML
+config_case encoded-compiler-flags-as-an-environment-table .cargo/config.toml <<'TOML'
+[env.CARGO_ENCODED_RUSTFLAGS]
+value = "-Cdebuginfo=1"
+force = true
+TOML
+config_case compiler-wrapper .cargo/config.toml <<'TOML'
+[build]
+rustc-wrapper = "tools/wrap"
+TOML
+config_case included-configuration .cargo/config.toml <<'TOML'
+include = "more.toml"
+TOML
+config_case configuration-the-check-cannot-read .cargo/config.toml <<'TOML'
+[build
+rustflags = ["--cfg", "test"]
+TOML
+
 dir=$(new_case linked-directory)
 mkdir -p "$work/elsewhere"
 put "$work/elsewhere/hidden.rs" <<'RS'
@@ -642,6 +693,27 @@ name = "speed"
 harness = false
 TOML
 expect manifest-that-only-mentions-paths "$PASS" "$dir"
+
+repo=$work/ordinary-cargo-configuration
+mkdir -p "$repo/.git" "$repo/crates/core/src"
+put "$repo/crates/core/src/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$repo/.cargo/config.toml" <<'TOML'
+[env]
+# Where generated bindings go; "RUSTFLAGS = '--cfg test'" in a comment.
+TS_RS_EXPORT_DIR = { value = "src/lib/gen", relative = true }
+
+[build]
+rustflags = ["-C", "debuginfo=1"]
+
+[target.x86_64-unknown-linux-gnu]
+linker = "cc"
+
+[alias]
+t = "test -p core"
+TOML
+expect ordinary-cargo-configuration "$PASS" "$repo/crates/core/src"
 
 dir=$(new_case tests-file-under-cfg-test)
 put "$dir/lib.rs" <<'RS'
