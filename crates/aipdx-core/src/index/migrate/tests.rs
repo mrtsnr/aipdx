@@ -543,6 +543,47 @@ fn a_temporary_object_named_like_the_schema_is_refused_untouched() {
 }
 
 #[test]
+fn a_temporary_trigger_on_a_table_of_the_schema_is_refused_untouched() {
+    for sql in [
+        "CREATE TEMP TRIGGER keep_rows BEFORE DELETE ON main.files BEGIN SELECT 1; END;",
+        "CREATE TEMP TRIGGER on_insert AFTER INSERT ON main.Sessions BEGIN SELECT 1; END;",
+    ] {
+        let dir = TempDir::new().expect("temporary directory");
+        let path = dir.path().join("index.db");
+        let mut conn = Connection::open(&path).expect("open");
+        migrate(&mut conn).expect("current database");
+        let before = snapshot(&conn);
+        conn.execute_batch(sql).expect("temporary trigger");
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::TemporaryObjectClash),
+            "{sql}"
+        );
+        drop(conn);
+        let mut fresh = Connection::open(&path).expect("reopen");
+        assert_eq!(snapshot(&fresh), before, "{sql}");
+        assert!(migrate(&mut fresh).is_ok(), "{sql}");
+    }
+}
+
+#[test]
+fn temporary_objects_under_other_names_are_left_alone() {
+    let others = "CREATE TEMP TABLE scratch (x); \
+         CREATE INDEX temp.scratch_x ON scratch (x); \
+         CREATE TEMP VIEW recent AS SELECT x FROM scratch; \
+         CREATE TEMP TRIGGER scratch_log AFTER INSERT ON scratch BEGIN SELECT 1; END;";
+    for existing in [false, true] {
+        let mut conn = memory();
+        if existing {
+            migrate(&mut conn).expect("current database");
+        }
+        conn.execute_batch(others).expect("temporary objects");
+        assert!(migrate(&mut conn).is_ok(), "existing {existing}");
+        assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION));
+    }
+}
+
+#[test]
 fn names_of_the_main_database_match_in_any_letter_case() {
     // An index of the schema created again under its name in capitals.
     let mut conn = memory();
