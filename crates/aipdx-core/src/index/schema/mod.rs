@@ -32,6 +32,21 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 /// Schema version that this build creates and reads.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].version;
 
+// The framework applies the steps in list order and records each version, so the
+// list must count up from 1 without gaps; the build fails otherwise.
+const _: () = {
+    let mut index = 0;
+    let mut expected = 1;
+    while index < MIGRATIONS.len() {
+        assert!(
+            MIGRATIONS[index].version == expected,
+            "schema versions count up from 1"
+        );
+        index += 1;
+        expected += 1;
+    }
+};
+
 /// Table that holds the schema version and the other database settings.
 pub const META_TABLE: &str = "meta";
 
