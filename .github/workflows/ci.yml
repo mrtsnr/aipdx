@@ -49,6 +49,7 @@ jobs:
       distro_build: ${{ steps.select.outputs.distro_build }}
       core_tests: ${{ steps.select.outputs.core_tests }}
       gitleaks: ${{ steps.select.outputs.gitleaks }}
+      osv_scanner: ${{ steps.select.outputs.osv_scanner }}
     steps:
       # The merge commit of a pull request and its first parent, the base branch.
       - name: Check out
@@ -362,9 +363,61 @@ jobs:
       - name: Scan the full history
         run: gitleaks git --no-banner --redact --config .gitleaks.toml .
 
+  osv-scanner:
+    name: Dependency vulnerability scan
+    needs: select-jobs
+    if: needs.select-jobs.outputs.osv_scanner == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OSV_SCANNER_VERSION: 2.7.1
+      # SHA-256 of osv-scanner_linux_amd64; the install step also compares it with
+      # the checksums file of the release.
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download osv-scanner
+        run: |
+          url="https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}"
+          mkdir -p "$RUNNER_TEMP/osv-scanner-download"
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/osv-scanner-download/osv-scanner" \
+            "$url/osv-scanner_linux_amd64"
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/osv-scanner-download/SHA256SUMS" \
+            "$url/osv-scanner_SHA256SUMS"
+
+      - name: Verify and install osv-scanner
+        run: |
+          download="$RUNNER_TEMP/osv-scanner-download"
+          published=$(awk '$2 == "osv-scanner_linux_amd64" { print $1 }' "$download/SHA256SUMS")
+          if [[ ${published,,} != "$OSV_SCANNER_SHA256" ]]; then
+            echo "error: the release lists SHA-256 $published, the workflow pins $OSV_SCANNER_SHA256" >&2
+            exit 1
+          fi
+          echo "$OSV_SCANNER_SHA256  $download/osv-scanner" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/osv-scanner-bin"
+          install -m 0755 "$download/osv-scanner" "$RUNNER_TEMP/osv-scanner-bin/osv-scanner"
+          version_output=$("$RUNNER_TEMP/osv-scanner-bin/osv-scanner" --version)
+          installed=${version_output%%$'\n'*}
+          if [[ $installed != "osv-scanner version: $OSV_SCANNER_VERSION" ]]; then
+            echo "error: osv-scanner reports $installed" >&2
+            exit 1
+          fi
+          echo "$RUNNER_TEMP/osv-scanner-bin" >> "$GITHUB_PATH"
+
+      # Sends only package names and versions to the OSV database, at run time: a
+      # newly published advisory can fail a pull request that did not change
+      # dependencies. Any reported advisory fails the job, and so does a missing lock
+      # file.
+      - name: Scan the npm and Cargo lock files
+        run: osv-scanner scan source --lockfile pnpm-lock.yaml --lockfile Cargo.lock
+
   ci-result:
     name: CI result
-    needs: [select-jobs, lint-test, distro-build, core-tests, gitleaks]
+    needs: [select-jobs, lint-test, distro-build, core-tests, gitleaks, osv-scanner]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
