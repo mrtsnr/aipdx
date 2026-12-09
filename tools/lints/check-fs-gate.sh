@@ -42,6 +42,8 @@
 #   `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<triple>_RUSTFLAGS`, `RUSTC_WRAPPER` or
 #   `RUSTC_WORKSPACE_WRAPPER`; `build.rustc`, `build.rustc-wrapper` and
 #   `build.rustc-workspace-wrapper`; and `include`, which reads another file;
+# - an `examples` or `benches` directory next to the source directory: Cargo builds
+#   the programs there, and this check does not read them;
 # - a symbolic link below the source directory, which would hide files from it.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
@@ -49,7 +51,9 @@
 # - an inline module, `mod name { ... }`, under a test attribute;
 # - a `tests.rs` file or a file of the `testutil` module, when every declaration of
 #   that module in the crate (`mod tests;`) is under a test attribute or inside test
-#   code, and no module of that name is declared anywhere outside test code.
+#   code, and no module of that name is declared anywhere outside test code. A file
+#   that Cargo builds as a program of its own (`main.rs`, `bin/*.rs`,
+#   `bin/*/main.rs`) is never exempt, whatever declares it.
 # A test attribute is `#[cfg(test)]`, or `#[cfg(all(...))]` with `test` itself one
 # of the conditions of `all`. Next to it a declaration may carry only further `cfg`,
 # `allow`, `expect`, `warn`, `deny`, `forbid` and `doc` attributes, which cannot turn
@@ -128,6 +132,12 @@ my $BRACKETS = qr/(\[(?:[^\[\]]++|(?-1))*\])/;
 my $NEUTRAL_ATTRIBUTE = qr/\A(?:(?:allow|expect|warn|deny|forbid)\(|doc[=(])/;
 # Files that may be exempt as test code: `tests.rs` and the `testutil` module.
 my $EXEMPTABLE = qr{(?:\A|/)(?:tests|testutil)\.rs\z|(?:\A|/)testutil/};
+# Files that Cargo finds and builds as programs of their own, whatever declares them
+# as modules too: never test code.
+my $PROGRAM_ROOT = qr{\A(?:main\.rs|bin/[^/]+\.rs|bin/[^/]+/main\.rs)\z};
+# Directories next to the source directory whose files Cargo builds as programs of
+# their own and which this check does not read.
+my @PROGRAM_DIRS = ("examples", "benches");
 # What separates SQL words: white space and comments, `/* ... */` and `-- ...`.
 my $SQL_SPACE = qr{(?:\s|(?s:/\*.*?\*/)|--[^\n]*(?:\n|\z))};
 # SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, whose
@@ -219,6 +229,10 @@ sub check_manifest {
     my $crate = "$dir/..";
     my $build = "a build script can read any file into the crate";
     report("$crate/build.rs", 0, $build, "") if -e "$crate/build.rs";
+    for my $programs (@PROGRAM_DIRS) {
+        report("$crate/$programs", 0, "programs that Cargo builds from here are out of reach of this check", "")
+            if -e "$crate/$programs";
+    }
     my $manifest = "$crate/Cargo.toml";
     return if !-e $manifest;
     for my $entry (toml_entries($manifest)) {
@@ -639,7 +653,7 @@ sub test_only_files {
         }
         $grown = 0;
         for my $relative (keys %$sources) {
-            next if $test{$relative} || $relative !~ $EXEMPTABLE;
+            next if $test{$relative} || $relative !~ $EXEMPTABLE || $relative =~ $PROGRAM_ROOT;
             my $declarations = $declared{$relative} or next;
             next if grep { !$_ } @$declarations;
             next if $production{$ANY_MODULE} || $production{ module_name($relative) };

@@ -346,6 +346,51 @@ pub fn f() { let _ = std::fs::read("x"); }
 RS
 expect testutil-also-declared-for-builds-without-tests "$FAIL" "$dir"
 
+# Cargo also builds `src/bin/<name>.rs` as a program of its own, so a test declaration
+# of a neighbour program cannot exempt it.
+for name in tests testutil; do
+    dir=$(new_case "program-named-$name-in-the-bin-directory")
+    put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+    put "$dir/bin/app.rs" <<RS
+#[cfg(test)]
+mod $name;
+fn main() {}
+RS
+    put "$dir/bin/$name.rs" <<'RS'
+fn main() { let _ = std::fs::read("x"); }
+RS
+    expect "program-named-$name-in-the-bin-directory" "$FAIL" "$dir"
+done
+# A program in a directory of its own keeps its test file next to `main.rs`; Cargo
+# does not build that file as a program.
+dir=$(new_case test-file-of-a-program-in-its-own-directory)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/bin/app/main.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+fn main() {}
+RS
+put "$dir/bin/app/tests.rs" <<'RS'
+fn reads() { let _ = std::fs::read("x"); }
+RS
+expect test-file-of-a-program-in-its-own-directory "$PASS" "$dir"
+
+# Programs that Cargo builds from directories next to the source directory.
+for programs in examples benches; do
+    dir=$(new_case "programs-in-$programs")
+    put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+    put "$dir/../$programs/tests.rs" <<'RS'
+fn main() { let _ = std::fs::read("x"); }
+RS
+    expect "programs-in-$programs" "$FAIL" "$dir"
+done
+
 # The test declaration sits in an inner module and names `a/tests.rs`; the plain one
 # at the top names `tests.rs`.
 dir=$(new_case tests-file-declared-for-tests-only-in-another-module)
