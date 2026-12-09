@@ -1,0 +1,381 @@
+name: CI
+
+# Pull requests run without a base branch filter, so stacked pull requests are
+# checked too. The select-jobs job decides which jobs run: everything after a merge
+# to main; on pull requests everything but the macOS and Windows tests (runner
+# minutes while the repository is private), and only the secret scan when the
+# change touches documentation alone; on a manual run the jobs chosen in the form.
+# The ci-result job fails unless every selected job passed and every other job was
+# skipped; it is the one check to require on pull requests.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: Jobs to run
+        type: choice
+        options: [all, linux, core-tests]
+        default: all
+
+permissions:
+  contents: read
+
+# A newer run of the same pull request or branch cancels the older one while it is
+# in progress, except on main. GitHub still keeps only one pending run per group:
+# when several merges land while a run on main is in progress, the runs waiting
+# behind it are replaced by the newest, so an intermediate merge may get no run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  RUST_TOOLCHAIN: 1.100.1
+  NODE_VERSION: 24.14.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  select-jobs:
+    name: Select jobs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      lint_test: ${{ steps.select.outputs.lint_test }}
+      distro_build: ${{ steps.select.outputs.distro_build }}
+      core_tests: ${{ steps.select.outputs.core_tests }}
+      gitleaks: ${{ steps.select.outputs.gitleaks }}
+    steps:
+      # The merge commit of a pull request and its first parent, the base branch.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select jobs
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DISPATCH_JOBS: ${{ inputs.jobs }}
+        run: tools/ci/select-jobs.sh
+
+  lint-test:
+    name: Lint and test (Ubuntu 24.04)
+    needs: select-jobs
+    if: needs.select-jobs.outputs.lint_test == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_DENY_VERSION: 0.20.2
+      # SHA-256 of cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz; the install
+      # step also compares it with the checksum file of the release.
+      CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component clippy,rustfmt --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      # Only main writes the cache; pull requests read it and cannot replace it.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install front-end dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Tauri security settings
+        run: tools/ci/check-csp.sh
+
+      - name: Check capabilities
+        run: tools/ci/check-capabilities.sh
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Check lint scope
+        run: tools/lints/check-lint-scope.sh
+
+      # The feature trees cover all gate targets, so their crates must be present.
+      - name: Fetch crates
+        run: cargo fetch --locked
+
+      - name: Compare tokio and mio feature trees with the golden files
+        run: tools/golden/cargo-tree-golden.sh
+
+      - name: Type-check front end
+        run: pnpm check
+
+      - name: Test front end
+        run: pnpm test
+
+      # The network rules are clippy lints at forbid level: this step is part of the
+      # network gate. A clippy configuration directory from the environment would
+      # replace the repository one.
+      - name: Clippy
+        run: env -u CLIPPY_CONF_DIR cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The code behind the TypeScript bindings feature is compiled by the bindings
+      # check below but not linted there.
+      - name: Clippy with the TypeScript bindings feature
+        run: |
+          env -u CLIPPY_CONF_DIR cargo clippy --workspace --all-targets --locked \
+            --features aipdx-core/ts -- -D warnings
+
+      - name: Test Rust
+        run: cargo test --workspace --locked
+
+      - name: Check generated TypeScript bindings
+        run: tools/bindings/check-ts-bindings.sh
+
+      - name: Download cargo-deny
+        run: |
+          archive="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${archive}"
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/cargo-deny.tar.gz" "$url"
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/cargo-deny.tar.gz.sha256" "$url.sha256"
+
+      - name: Verify and install cargo-deny
+        run: |
+          published=$(tr -d '[:space:]' < "$RUNNER_TEMP/cargo-deny.tar.gz.sha256")
+          if [[ ${published,,} != "$CARGO_DENY_SHA256" ]]; then
+            echo "error: the release lists SHA-256 $published, the workflow pins $CARGO_DENY_SHA256" >&2
+            exit 1
+          fi
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/cargo-deny-bin"
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP/cargo-deny-bin" --strip-components=1 \
+            "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          installed=$("$RUNNER_TEMP/cargo-deny-bin/cargo-deny" --version)
+          if [[ $installed != "cargo-deny $CARGO_DENY_VERSION" ]]; then
+            echo "error: cargo-deny reports version $installed" >&2
+            exit 1
+          fi
+          # Cargo looks up subcommands in its own bin directory first.
+          install -m 0755 "$RUNNER_TEMP/cargo-deny-bin/cargo-deny" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-deny"
+
+      - name: Check dependency bans, licenses and sources
+        run: cargo deny --locked check bans licenses sources
+
+      # Reads the advisory database at run time, so a newly published advisory can
+      # fail a pull request that did not change dependencies.
+      - name: Check dependencies for security advisories
+        run: cargo deny --locked check advisories
+
+      # No bundling: bundlers download extra tools at build time.
+      - name: Build release binary
+        run: pnpm tauri build --no-bundle
+
+      - name: Check release build for debug-only code
+        run: tools/ci/check-release-artifacts.sh target/release/aipdx dist
+
+  distro-build:
+    name: Build (${{ matrix.name }})
+    needs: select-jobs
+    if: needs.select-jobs.outputs.distro_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+            family: fedora
+          - name: Arch Linux
+            image: archlinux:latest
+            family: arch
+    steps:
+      # git before checkout (otherwise it downloads an archive without history),
+      # tar and xz for the Node and cache archives, D-Bus headers for the libdbus
+      # binding that Tauri's window library builds.
+      - name: Install system packages (Fedora)
+        if: matrix.family == 'fedora'
+        run: |
+          dnf install -y --setopt=install_weak_deps=False webkit2gtk4.1-devel dbus-devel \
+            gcc gcc-c++ make pkgconf-pkg-config git tar gzip xz rustup
+
+      # Arch Linux ships headers in the main packages; dbus is listed for the same
+      # binding.
+      - name: Install system packages (Arch Linux)
+        if: matrix.family == 'arch'
+        run: pacman -Syu --noconfirm --needed webkit2gtk-4.1 dbus base-devel git rustup
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Fedora packages only the rustup installer; Arch packages rustup itself.
+      - name: Install Rust toolchain (Fedora)
+        if: matrix.family == 'fedora'
+        run: |
+          rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain (Arch Linux)
+        if: matrix.family == 'arch'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Show Rust version
+        run: rustc --version
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.family }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install front-end dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Rust workspace
+        run: cargo check --workspace --locked
+
+      - name: Build front end
+        run: pnpm build
+
+  core-tests:
+    name: Core tests (${{ matrix.os }})
+    needs: select-jobs
+    if: needs.select-jobs.outputs.core_tests == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # The built-in bash shell resolves to Git Bash on Windows; it stops on errors and
+    # on failed pipes.
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - name: Test core crate
+        run: cargo test -p aipdx-core --locked
+
+  gitleaks:
+    name: Secret scan
+    needs: select-jobs
+    if: needs.select-jobs.outputs.gitleaks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz from the release checksums file.
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download gitleaks
+        run: |
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+
+      - name: Verify and install gitleaks
+        run: |
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          installed=$("$RUNNER_TEMP/gitleaks-bin/gitleaks" version)
+          if [[ $installed != "$GITLEAKS_VERSION" ]]; then
+            echo "error: gitleaks reports version $installed" >&2
+            exit 1
+          fi
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      # Fails when the scanner does not report the synthetic token, scanned outside
+      # the repository configuration.
+      - name: Check that gitleaks reports the fixture token
+        run: tools/ci/gitleaks-self-check.sh builtin "$RUNNER_TEMP"
+
+      # Fails when the repository configuration no longer reports the same token
+      # under a path its exemption does not cover.
+      - name: Check that the repository configuration reports the fixture token
+        run: tools/ci/gitleaks-self-check.sh repository "$RUNNER_TEMP"
+
+      - name: Scan the full history
+        run: gitleaks git --no-banner --redact --config .gitleaks.toml .
+
+  ci-result:
+    name: CI result
+    needs: [select-jobs, lint-test, distro-build, core-tests, gitleaks]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # A job skipped by its condition counts as passed for a required check, so
+      # each result is compared with the selection.
+      - name: Check that every selected job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r '
+            .["select-jobs"] as $select
+            | to_entries[]
+            | (if .key == "select-jobs" or $select.outputs[.key | gsub("-"; "_")] == "true"
+               then "success" else "skipped" end) as $expected
+            | "\(.key) \(.value.result) \($expected)"' <<< "$NEEDS" > "$RUNNER_TEMP/results"
+          failed=false
+          while read -r job result expected; do
+            echo "$job: $result (expected $expected)"
+            [[ $result == "$expected" ]] || failed=true
+          done < "$RUNNER_TEMP/results"
+          [[ $failed == false ]]
