@@ -729,6 +729,9 @@ fn refuses_files_not_named_like_transcripts() {
         tree.write(&path, CONTENT);
         tree.assert_refused(gate.open(&path), SafeFsError::NotAllowed);
     }
+    // The requested name counts even when it is a link to a transcript.
+    let link = tree.link("session.bin", &tree.in_project(SESSION));
+    tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
 }
 
 #[test]
