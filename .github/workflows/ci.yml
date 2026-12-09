@@ -125,6 +125,14 @@ jobs:
       - name: Check lint scope
         run: tools/lints/check-lint-scope.sh
 
+      # Fails when a way around the file gate of the core crate no longer fails the
+      # check, so the check below cannot pass by missing it.
+      - name: Test the file gate check
+        run: tools/lints/check-fs-gate-test.sh
+
+      - name: Check that the core crate reads files only through its gate
+        run: tools/lints/check-fs-gate.sh
+
       # The feature trees cover all gate targets, so their crates must be present.
       - name: Fetch crates
         run: cargo fetch --locked
