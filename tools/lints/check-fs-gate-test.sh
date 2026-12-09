@@ -23,6 +23,9 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 readonly CHECK=$script_dir/check-fs-gate.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+# The check reads cargo configuration up to the repository root, the first directory
+# that holds `.git`; this one keeps it inside the cases.
+mkdir "$work/.git"
 failures=0
 
 # Creates the source directory of a case and prints its path.
@@ -153,8 +156,40 @@ RS
 lib_case attach-a-database "$FAIL" <<'RS'
 pub const SQL: &str = "attach database 'other.db' as other";
 RS
+for sql in "ATTACH 'other.db' AS other" "attach ?1 as other" "ATTACH :path AS other" \
+    "attach other_db as other" "ATTACH lower('A.DB') AS other" "attach 'a' || '.db' as other"; do
+    lib_case "attach-a-database-as-$(printf '%s' "$sql" | tr -c 'A-Za-z0-9' '-')" "$FAIL" <<RS
+pub const SQL: &str = "$sql";
+RS
+done
 lib_case copy-a-database-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM INTO 'copy.db'";
+RS
+# SQLite needs no white space after `ATTACH` and takes comments for white space.
+lib_case attach-a-database-in-parentheses "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH('a.db') AS x";
+RS
+lib_case attach-a-database-after-a-block-comment "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH/**/'a.db' AS x";
+RS
+lib_case attach-a-database-without-spaces "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH'a.db'AS x";
+RS
+lib_case attach-a-database-after-a-line-comment "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH--note
+'a.db' AS x";
+RS
+lib_case attach-a-database-after-an-escaped-line-break "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH--note\n'a.db' AS x";
+RS
+lib_case copy-a-database-of-a-schema-into-a-file "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM main INTO 'copy.db'";
+RS
+lib_case copy-a-database-into-a-file-after-a-comment "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM/**/INTO 'copy.db'";
+RS
+lib_case copy-a-database-of-a-quoted-schema-into-a-file "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM\"main\"INTO'copy.db'";
 RS
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
@@ -169,6 +204,28 @@ keep! {
 #[cfg(test)]
 mod evil { pub fn f() { let _ = std::fs::read("x"); } }
 }
+RS
+lib_case test-module-in-a-nested-macro-definition "$FAIL" <<'RS'
+macro_rules! outer { () => { macro_rules! inner { () => {
+    #[cfg(test)] mod t { pub fn f() { let _ = std::fs::read("x"); } }
+} } } }
+RS
+lib_case test-module-under-cfg-attr "$FAIL" <<'RS'
+#[cfg_attr(feature = "extra", cfg(test))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case test-module-under-not-not-test "$FAIL" <<'RS'
+#[cfg(not(not(test)))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case test-module-whose-all-holds-test-only-inside "$FAIL" <<'RS'
+#[cfg(all(any(test, feature = "extra")))]
+mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case code-after-a-raw-string-that-holds-a-quote "$FAIL" <<'RS'
+#[cfg(test)]
+mod t { const S: &str = r##"a"#}b"##; }
+pub fn f() { let _ = std::fs::read("x"); }
 RS
 
 # A `tests.rs` file whose declaration only looks like a test module.
@@ -202,6 +259,184 @@ keep! {
 mod tests;
 }
 RS
+
+tests_file_case tests-file-also-declared-for-builds-without-tests <<'RS'
+#[cfg(test)]
+mod tests;
+#[cfg(not(test))]
+pub mod tests;
+RS
+tests_file_case tests-file-also-declared-for-a-feature <<'RS'
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "extra")]
+pub mod tests;
+RS
+tests_file_case tests-file-also-declared-under-a-raw-name <<'RS'
+#[cfg(test)]
+mod tests;
+#[cfg(not(test))]
+pub mod r#tests;
+RS
+tests_file_case tests-file-declared-under-cfg-attr <<'RS'
+#[cfg_attr(all(), cfg(test))]
+mod tests;
+RS
+tests_file_case tests-file-declared-under-any-test <<'RS'
+#[cfg(any(test, feature = "extra"))]
+mod tests;
+RS
+tests_file_case tests-file-declared-under-not-not-test <<'RS'
+#[cfg(not(not(test)))]
+mod tests;
+RS
+tests_file_case tests-file-declared-under-another-attribute <<'RS'
+#[cfg(test)]
+#[some_crate::keep]
+mod tests;
+RS
+tests_file_case tests-file-whose-name-a-macro-also-declares <<'RS'
+#[cfg(test)]
+mod tests;
+macro_rules! declare { () => { pub mod tests; } }
+declare!();
+RS
+tests_file_case tests-file-next-to-a-module-named-by-a-macro <<'RS'
+#[cfg(test)]
+mod tests;
+macro_rules! declare { ($name:ident) => { pub mod $name; } }
+declare!(tests);
+RS
+tests_file_case tests-file-whose-attribute-a-macro-definition-drops <<'RS'
+macro_rules! keep { () => {
+#[cfg(test)]
+mod tests;
+} }
+RS
+
+dir=$(new_case tests-file-with-an-inner-test-attribute)
+put "$dir/lib.rs" <<'RS'
+pub mod tests;
+RS
+put "$dir/tests.rs" <<'RS'
+#![cfg(test)]
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect tests-file-with-an-inner-test-attribute "$FAIL" "$dir"
+
+dir=$(new_case module-with-an-inner-test-attribute)
+put "$dir/lib.rs" <<'RS'
+mod helper;
+RS
+put "$dir/helper.rs" <<'RS'
+#![cfg(test)]
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect module-with-an-inner-test-attribute "$FAIL" "$dir"
+
+dir=$(new_case testutil-also-declared-for-builds-without-tests)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod testutil;
+#[cfg(not(test))]
+pub mod testutil;
+RS
+put "$dir/testutil.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect testutil-also-declared-for-builds-without-tests "$FAIL" "$dir"
+
+# Cargo also builds `src/bin/<name>.rs` as a program of its own, so a test declaration
+# of a neighbour program cannot exempt it.
+for name in tests testutil; do
+    dir=$(new_case "program-named-$name-in-the-bin-directory")
+    put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+    put "$dir/bin/app.rs" <<RS
+#[cfg(test)]
+mod $name;
+fn main() {}
+RS
+    put "$dir/bin/$name.rs" <<'RS'
+fn main() { let _ = std::fs::read("x"); }
+RS
+    expect "program-named-$name-in-the-bin-directory" "$FAIL" "$dir"
+done
+# A program in a directory of its own keeps its test file next to `main.rs`; Cargo
+# does not build that file as a program.
+dir=$(new_case test-file-of-a-program-in-its-own-directory)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/bin/app/main.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+fn main() {}
+RS
+put "$dir/bin/app/tests.rs" <<'RS'
+fn reads() { let _ = std::fs::read("x"); }
+RS
+expect test-file-of-a-program-in-its-own-directory "$PASS" "$dir"
+
+# Programs that Cargo builds from directories next to the source directory.
+for programs in examples benches; do
+    dir=$(new_case "programs-in-$programs")
+    put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+    put "$dir/../$programs/tests.rs" <<'RS'
+fn main() { let _ = std::fs::read("x"); }
+RS
+    expect "programs-in-$programs" "$FAIL" "$dir"
+done
+
+# The exemption is for `tests.rs` and the `testutil` module only, not for names that
+# merely contain them.
+for name in tests2 mytests testutil_extra helpers; do
+    dir=$(new_case "test-file-named-$name")
+    put "$dir/lib.rs" <<RS
+#[cfg(test)]
+mod $name;
+RS
+    put "$dir/$name.rs" <<'RS'
+fn f() { let _ = std::fs::read("x"); }
+RS
+    expect "test-file-named-$name" "$FAIL" "$dir"
+done
+
+# The test declaration sits in an inner module and names `a/tests.rs`; the plain one
+# at the top names `tests.rs`.
+dir=$(new_case tests-file-declared-for-tests-only-in-another-module)
+put "$dir/lib.rs" <<'RS'
+pub mod tests;
+mod a {
+    #[cfg(test)]
+    mod tests;
+}
+RS
+put "$dir/a/tests.rs" <<'RS'
+RS
+put "$dir/tests.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect tests-file-declared-for-tests-only-in-another-module "$FAIL" "$dir"
+
+dir=$(new_case testutil-file-below-a-production-module)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod testutil;
+pub mod helpers;
+RS
+put "$dir/testutil/mod.rs" <<'RS'
+RS
+put "$dir/helpers.rs" <<'RS'
+pub mod testutil;
+RS
+put "$dir/helpers/testutil.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+expect testutil-file-below-a-production-module "$FAIL" "$dir"
 
 dir=$(new_case tests-file-without-cfg-test)
 put "$dir/lib.rs" <<'RS'
@@ -256,6 +491,113 @@ lib.path = "other/lib.rs"
 
 [package]
 name = "p"
+TOML
+manifest_case library-path-under-a-quoted-key <<'TOML'
+[package]
+name = "p"
+[lib]
+"path" = "other/lib.rs"
+TOML
+manifest_case library-path-under-a-literal-key <<'TOML'
+[package]
+name = "p"
+[lib]
+'path' = "other/lib.rs"
+TOML
+manifest_case library-path-under-an-escaped-key <<'TOML'
+[package]
+name = "p"
+[lib]
+"pat\u0068" = "other/lib.rs"
+TOML
+manifest_case library-path-as-a-dotted-quoted-key <<'TOML'
+lib."path" = "other/lib.rs"
+[package]
+name = "p"
+TOML
+manifest_case library-path-in-an-inline-table <<'TOML'
+lib = { name = "p", path = "other/lib.rs" }
+[package]
+name = "p"
+TOML
+manifest_case binary-path-in-an-array-of-inline-tables <<'TOML'
+bin = [
+    { name = "b", path = "other/lib.rs" },
+]
+[package]
+name = "p"
+TOML
+manifest_case library-path-under-a-spaced-header <<'TOML'
+[package]
+name = "p"
+[ lib ]
+path = "other/lib.rs"
+TOML
+manifest_case build-script-key <<'TOML'
+[package]
+name = "p"
+build = "gen.rs"
+TOML
+manifest_case build-script-under-a-quoted-key <<'TOML'
+[package]
+name = "p"
+"build" = "gen.rs"
+TOML
+manifest_case build-script-as-a-dotted-key <<'TOML'
+package.name = "p"
+package.build = "gen.rs"
+TOML
+manifest_case manifest-the-check-cannot-read <<'TOML'
+[package]
+name = "p
+TOML
+
+# Cargo configuration that turns test code on or changes the compiler. Each case is
+# a repository of its own, with `.git` at its root, the crate in `crates/core` and the
+# configuration file at the given place.
+config_case() {
+    local name=$1 place=$2 repo=$work/$1
+    mkdir -p "$repo/.git" "$repo/crates/core/src"
+    put "$repo/crates/core/src/lib.rs" <<'RS'
+#[cfg(test)]
+pub mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+    put "$repo/$place"
+    expect "$name" "$FAIL" "$repo/crates/core/src"
+}
+config_case cfg-test-flag-next-to-the-crate crates/core/.cargo/config.toml <<'TOML'
+[build]
+rustflags = ["--cfg", "test"]
+TOML
+config_case cfg-test-flag-at-the-repository-root .cargo/config <<'TOML'
+[target.x86_64-unknown-linux-gnu]
+rustflags = "-C debuginfo=1 --cfg=test"
+TOML
+config_case argument-file-between-root-and-crate crates/.cargo/config.toml <<'TOML'
+target.'cfg(unix)'.rustflags = ["-C", "debuginfo=1", "@flags.txt"]
+TOML
+config_case escaped-cfg-flag .cargo/config.toml <<'TOML'
+build = { rustflags = ["\u002d-cfg", "test"] }
+TOML
+config_case compiler-flags-in-the-environment-table .cargo/config.toml <<'TOML'
+[env]
+RUSTFLAGS = "--cfg test"
+TOML
+config_case encoded-compiler-flags-as-an-environment-table .cargo/config.toml <<'TOML'
+[env.CARGO_ENCODED_RUSTFLAGS]
+value = "-Cdebuginfo=1"
+force = true
+TOML
+config_case compiler-wrapper .cargo/config.toml <<'TOML'
+[build]
+rustc-wrapper = "tools/wrap"
+TOML
+config_case included-configuration .cargo/config.toml <<'TOML'
+include = "more.toml"
+TOML
+config_case configuration-the-check-cannot-read .cargo/config.toml <<'TOML'
+[build
+rustflags = ["--cfg", "test"]
 TOML
 
 dir=$(new_case linked-directory)
@@ -350,6 +692,31 @@ mod unix_tests {
     fn helper() { if true { let _ = std::fs::read_dir("."); } }
 }
 RS
+lib_case test-modules-under-nested-and-stacked-conditions "$PASS" <<'RS'
+pub fn f() {}
+
+#[cfg(all(test, any(unix, all(windows, target_env = "msvc"))))]
+mod nested {
+    fn reads() { let _ = std::fs::read("x"); }
+}
+
+/// Tests that need a Unix file system.
+#[cfg(unix)]
+#[cfg(all(target_os = "linux", test))]
+#[allow(clippy::unwrap_used, reason = "tests")]
+pub(crate) mod stacked {
+    fn reads() { let _ = std::fs::read("x"); }
+}
+RS
+lib_case messages-that-say-attach "$PASS" <<'RS'
+pub const HINT: &str = "Attach the log file to the issue";
+pub const NOTE: &str = "attachments are kept; attach them again later";
+pub const ASK: &str = "Please attach, then send";
+pub const ITEM: &str = "a vacuum cleaner";
+RS
+lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
+pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
+RS
 lib_case test-module-inside-an-inline-module "$PASS" <<'RS'
 pub mod platform {
     pub fn f() {}
@@ -377,8 +744,61 @@ path = "../far"
 
 [dev-dependencies]
 helper = { path = "../helper" } # a [lib] path = "x" in a comment
+
+[ target . "cfg(windows)" . build-dependencies . tool ]
+path = "../tool"
 TOML
 expect dependency-paths-in-the-manifest "$PASS" "$dir"
+
+dir=$(new_case manifest-that-only-mentions-paths)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/../Cargo.toml" <<'TOML'
+[package]
+name = "p"
+version.workspace = true # build = "gen.rs" in a comment
+description = """
+[lib]
+path = "other/lib.rs"
+"""
+readme = 'README.md'
+
+[lib]
+crate-type = ["rlib"] # path = "other/lib.rs" in a comment
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[features]
+extra = ["dep:serde"]
+
+[[bench]]
+name = "speed"
+harness = false
+TOML
+expect manifest-that-only-mentions-paths "$PASS" "$dir"
+
+repo=$work/ordinary-cargo-configuration
+mkdir -p "$repo/.git" "$repo/crates/core/src"
+put "$repo/crates/core/src/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$repo/.cargo/config.toml" <<'TOML'
+[env]
+# Where generated bindings go; "RUSTFLAGS = '--cfg test'" in a comment.
+TS_RS_EXPORT_DIR = { value = "src/lib/gen", relative = true }
+
+[build]
+rustflags = ["-C", "debuginfo=1"]
+
+[target.x86_64-unknown-linux-gnu]
+linker = "cc"
+
+[alias]
+t = "test -p core"
+TOML
+expect ordinary-cargo-configuration "$PASS" "$repo/crates/core/src"
 
 dir=$(new_case tests-file-under-cfg-test)
 put "$dir/lib.rs" <<'RS'
@@ -389,6 +809,34 @@ put "$dir/tests.rs" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
 expect tests-file-under-cfg-test "$PASS" "$dir"
+
+dir=$(new_case test-files-declared-in-several-ways)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod testutil;
+pub mod gate;
+pub mod plain;
+#[cfg(test)]
+mod inline {
+    mod tests;
+}
+RS
+put "$dir/plain.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+RS
+put "$dir/gate/mod.rs" <<'RS'
+#[cfg(unix)]
+#[cfg(all(unix, test))]
+pub(crate) mod tests;
+RS
+for file in testutil/mod.rs testutil/fixtures.rs gate/tests.rs plain/tests.rs inline/tests.rs; do
+    put "$dir/$file" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+done
+printf 'pub mod fixtures;\n' >>"$dir/testutil/mod.rs"
+expect test-files-declared-in-several-ways "$PASS" "$dir"
 
 dir=$(new_case the-gate-itself)
 put "$dir/safefs/mod.rs" <<'RS'

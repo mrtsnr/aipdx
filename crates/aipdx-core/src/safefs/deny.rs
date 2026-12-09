@@ -15,10 +15,19 @@
 //! whenever the gate is asked to observe them again: the real paths that links there
 //! lead to are denied as well, and the identities of the files found are recorded, so
 //! the stored copy of a secret that a dotfile manager links into a denied directory is
-//! refused by path and under any hard link. The identities found in the key and token
-//! stores are kept for good, like those of the credential files: once one does not fit,
-//! the gate refuses every file. Browser profiles and the state directories of Claude
-//! change all the time; the identities found there are kept only while there is room.
+//! refused by path and under any hard link.
+//!
+//! Identities are kept for the lifetime of the process and forgotten when the
+//! application starts again. They go to three bounded sets: the credential files, the
+//! key and token stores with the identity profiles, and the directories that change
+//! all the time (browser profiles, the state directories of Claude). A full set forgets
+//! the identity that went unseen longest; a file still in place is seen again by every
+//! observation, so what goes first is the identity of a file removed or moved away.
+//! The sets are separate so that the directories that change all the time cannot push
+//! the identities of the stores and credential files out. As a result, a hard link
+//! left to a secret whose original name was removed is no longer recognised once its
+//! set has seen as many other identities as its limit after the secret was last seen,
+//! nor after the application starts again.
 
 use std::collections::HashMap;
 use std::fs;
@@ -28,7 +37,7 @@ use std::time::Instant;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::identity::{Identities, WhenFull};
+use super::identity::Identities;
 use super::scan::{self, MAX_SCAN_ENTRIES};
 use super::source::SourceKind;
 use super::sys::{self, FileId};
@@ -138,9 +147,10 @@ const CREDENTIALS_FILE: &str = ".credentials.json";
 /// Most credential file identities kept: one per replacement of the file, which
 /// happens when a token is refreshed.
 const MAX_CREDENTIAL_IDENTITIES: usize = 4096;
-/// Full scans of the secret stores whose files their identity set has room for:
-/// files that are gone stay in it, so a store that changes now and then fills it
-/// slowly.
+/// Full scans of the secret stores whose files their identity set has room for: the
+/// identities of files that are gone stay in it until room is needed, so a hard link
+/// to a removed secret is recognised until the stores have been renewed this many
+/// times over.
 const STORE_SCANS_KEPT: usize = 16;
 /// Bounds of the identity sets.
 const LIMITS: Limits = Limits {
@@ -149,18 +159,17 @@ const LIMITS: Limits = Limits {
     per_changing_dir: MAX_SCAN_ENTRIES,
 };
 
-/// Bounds of the identity sets of a deny list. Each scan looks at most at
-/// [`MAX_SCAN_ENTRIES`] files below one location.
+/// Bounds of the identity sets of a deny list; past its bound a set forgets the
+/// identities unseen longest. Each scan looks at most at [`MAX_SCAN_ENTRIES`] files
+/// below one location.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
-    /// Credential file identities. The set keeps every one; past the limit the gate
-    /// refuses every file.
+    /// Credential file identities.
     pub(super) credentials: usize,
-    /// Identities per secret store (key and token stores, identity profiles). The set
-    /// keeps every one; past the limit the gate refuses every file.
+    /// Identities per secret store (key and token stores, identity profiles).
     pub(super) per_store: usize,
     /// Identities per directory that changes all the time (browser profiles, Claude
-    /// state); past the limit the identities seen longest ago go.
+    /// state).
     pub(super) per_changing_dir: usize,
 }
 
@@ -181,12 +190,12 @@ pub struct DenyContext {
 
 /// The deny list of the file-opening gate. Build it once at startup.
 pub struct DenyList {
-    /// Key and token stores and identity profiles: their files change seldom, and the
-    /// identity of every file found there is kept.
+    /// Key and token stores and identity profiles: their files change seldom, and
+    /// their identity set has room for many full scans.
     stores: Vec<PathBuf>,
     /// Browser profiles and the secret directories of the configuration roots: their
-    /// files change all the time, so the path rule protects them and their identities
-    /// are kept only while there is room.
+    /// files change all the time, so the path rule protects them, and their identities
+    /// have a set of their own with room for one full scan.
     changing_dirs: Vec<PathBuf>,
     data_dirs: Vec<PathBuf>,
     config_dirs: Vec<PathBuf>,
@@ -200,7 +209,7 @@ struct Targets {
     /// Real paths that links in denied directories lead to, as of the last scan, in
     /// the matching form.
     paths: Vec<String>,
-    /// Identities of the files found in the secret stores by every scan so far.
+    /// Identities of the files found in the secret stores, as many as fit.
     stores: Identities,
     /// Identities of the files found in the changing directories lately.
     changing: Identities,
@@ -246,11 +255,11 @@ impl DenyList {
             data_dirs,
             config_dirs: Vec::new(),
             limits,
-            credentials: Mutex::new(Identities::new(limits.credentials, WhenFull::Overflow)),
+            credentials: Mutex::new(Identities::new(limits.credentials)),
             targets: Mutex::new(Targets {
                 paths: Vec::new(),
-                stores: Identities::new(stores_limit, WhenFull::Overflow),
-                changing: Identities::new(0, WhenFull::DropOldest),
+                stores: Identities::new(stores_limit),
+                changing: Identities::new(0),
             }),
         };
         list.add_config_dirs(&config_dirs);
@@ -290,26 +299,27 @@ impl DenyList {
     }
 
     /// Scans the denied directories, links followed, and records the credential files.
-    /// Links that lead to a configuration root, to a directory above one or into the
-    /// source directories of one are skipped: denying them would deny the sources. A
-    /// source directory counts at its real path too, as when it is a link to a store.
+    /// Links that lead to a source directory of a configuration root, or to a directory
+    /// above one such as the root itself, are skipped: denying them would deny every
+    /// source. A source directory counts at its real path too, as when it is a link to
+    /// a store. A link to a file or a directory inside a source directory is followed
+    /// like any other: what a denied directory links to is taken for a secret, even
+    /// where sources live.
     pub(super) fn observe_denied_files(&self) {
-        let roots: Vec<PathBuf> = self
+        let sources: Vec<PathBuf> = self
             .config_dirs
             .iter()
             .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
             .flatten()
-            .collect();
-        let sources: Vec<PathBuf> = roots
-            .iter()
-            .flat_map(|root| SourceKind::ALL.iter().map(|kind| root.join(kind.dir())))
+            .flat_map(|root| {
+                SourceKind::ALL
+                    .iter()
+                    .map(move |kind| root.join(kind.dir()))
+            })
             .flat_map(|dir| [fs::canonicalize(&dir).ok(), Some(dir)])
             .flatten()
             .collect();
-        let keep_out = |path: &Path| {
-            roots.iter().any(|root| root.starts_with(path))
-                || sources.iter().any(|dir| path.starts_with(dir))
-        };
+        let keep_out = |path: &Path| sources.iter().any(|dir| dir.starts_with(path));
         let stores = scan::scan(&as_paths(&self.stores), keep_out);
         let changing = scan::scan(&as_paths(&self.changing_dirs), keep_out);
         let found = stores.targets.iter().chain(&changing.targets);
@@ -327,9 +337,9 @@ impl DenyList {
 
     /// Records the identity of the credential file of every configuration root as it
     /// is now. A replaced credential file lives on under any hard link made to it
-    /// while it was current, so its identity is kept after it is replaced; the
-    /// identity includes the birth time, so a new file that reuses its inode number is
-    /// not taken for it.
+    /// while it was current, so its identity is kept after it is replaced, until the
+    /// set needs its room; the identity includes the birth time, so a new file that
+    /// reuses its inode number is not taken for it.
     pub(super) fn observe_credentials(&self) {
         let seen: Vec<FileId> = self
             .config_dirs
@@ -359,20 +369,13 @@ impl DenyList {
     /// Tells whether the file is a credential file or a file of a denied directory
     /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        // One lock at a time: concurrent opens and scans cannot wait on each other.
+        // The credential lock is released before the target lock is taken: like every
+        // method here this holds one lock at a time, so no lock order has to be kept.
         if self.credentials().contains(id) {
             return true;
         }
         let targets = self.targets();
         targets.stores.contains(id) || targets.changing.contains(id)
-    }
-
-    /// Tells whether a credential file or a file of a secret store was ever left out
-    /// of its identity set for want of room. A hard link to that file would not be
-    /// recognised, so the gate refuses every file from then on.
-    pub(super) fn identities_overflowed(&self) -> bool {
-        let credentials = self.credentials().overflowed();
-        credentials || self.targets().stores.overflowed()
     }
 
     /// Records a credential file identity as if a scan had found it.

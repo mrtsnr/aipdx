@@ -33,8 +33,8 @@ pub(super) struct Scanned {
 }
 
 /// Scans the given locations. `keep_out` names the real paths a link target must not
-/// have: covering or entering, say, the home directory, a configuration root or the
-/// transcripts would deny them.
+/// have: covering, say, the home directory, a configuration root or the transcript
+/// directory would deny every transcript.
 pub(super) fn scan(locations: &[&Path], keep_out: impl Fn(&Path) -> bool) -> Scanned {
     let mut found = Scanned::default();
     for location in locations {

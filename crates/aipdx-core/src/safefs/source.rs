@@ -121,6 +121,10 @@ mod tests {
             "a.jsonl.bak",
             "a.jsonl.",
             "a.jsonl ",
+            "jsonl",
+            "xjsonl",
+            "a-jsonl",
+            "a_JSONL",
             "",
         ];
         for name in names {

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::deny::Limits;
+use super::deny::{Limits, same_location};
 use super::sys::{self, FileId};
 use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
@@ -864,7 +864,11 @@ fn refuses_side_files_and_links_named_like_them_even_to_a_transcript() {
         let plain = dir.join(name);
         tree.write(&plain, CONTENT);
         tree.assert_refused(gate.open(&plain), SafeFsError::NotAllowed);
-        let linked = tree.link(name, &notes);
+        // Each link gets a directory of its own: two of the names differ only in letter
+        // case, and a file system that ignores case would take them for one name.
+        let links = format!("link-{index}");
+        fs::create_dir_all(tree.in_project(&links)).expect("directory");
+        let linked = tree.link(&format!("{links}/{name}"), &notes);
         tree.assert_refused(gate.open(&linked), SafeFsError::NotAllowed);
     }
     let renamed = tree.link("x.json", &notes);
@@ -964,41 +968,69 @@ fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
 }
 
 #[test]
-fn links_from_denied_directories_to_the_home_or_the_transcripts_deny_nothing() {
+fn links_from_denied_directories_to_the_home_or_a_whole_transcript_directory_deny_nothing() {
     let tree = Tree::new();
-    symlink(&tree.home, tree.home.join(".ssh").join("home")).expect("symbolic link");
-    symlink(&tree.project, tree.home.join(".ssh").join("project")).expect("symbolic link");
-    let aws = tree.home.join(".aws");
-    fs::create_dir_all(&aws).expect("directory");
-    symlink(tree.in_project(SESSION), aws.join("session")).expect("symbolic link");
+    let ssh = tree.home.join(".ssh");
+    symlink(&tree.home, ssh.join("home")).expect("symbolic link");
+    symlink(&tree.root, ssh.join("root")).expect("symbolic link");
+    symlink(tree.root.join("projects"), ssh.join("projects")).expect("symbolic link");
     let opened = tree.gate().open(&tree.in_project(SESSION));
     assert_eq!(read_all(opened.expect("a transcript").file()), CONTENT);
 }
 
 #[test]
-fn links_from_denied_directories_into_a_linked_transcript_directory_deny_nothing() {
+fn refuses_what_denied_directories_link_to_inside_the_transcript_directory() {
     let tree = Tree::new();
-    let store = tree.home.join("store").join("projects");
-    fs::create_dir_all(store.parent().expect("parent")).expect("directory");
-    fs::rename(tree.root.join("projects"), &store).expect("move");
-    symlink(&store, tree.root.join("projects")).expect("symbolic link");
-    let gate = tree.gate();
+    let token = tree.project.join("dotfiles").join("token.jsonl");
+    fs::create_dir_all(token.parent().expect("parent")).expect("directory");
+    tree.write(&token, SECRET);
     let aws = tree.home.join(".aws");
     fs::create_dir_all(&aws).expect("directory");
-    let stored = store.join("-home-user-app").join(SESSION);
-    symlink(&stored, aws.join("session")).expect("symbolic link");
+    symlink(&token, aws.join("token.jsonl")).expect("symbolic link");
+    let other = tree.root.join("projects").join("-home-user-lib");
+    fs::create_dir_all(&other).expect("directory");
+    tree.write(&other.join(SESSION), SECRET);
+    symlink(&other, tree.home.join(".ssh").join("project")).expect("symbolic link");
+    let gate = tree.gate();
+    tree.assert_refused(gate.open(&token), SafeFsError::Denied);
+    tree.assert_refused(gate.open(&other.join(SESSION)), SafeFsError::Denied);
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+}
+
+#[test]
+fn refuses_what_denied_directories_link_to_inside_a_linked_transcript_directory() {
+    let tree = Tree::new();
+    let sync = tree.home.join("sync");
+    fs::rename(tree.root.join("projects"), &sync).expect("move");
+    symlink(&sync, tree.root.join("projects")).expect("symbolic link");
+    let gate = tree.gate();
+    // A file and a directory of a store kept below the real transcript directory, and
+    // a transcript that a denied directory links to.
+    let stored = sync.join("dotfiles").join("aws");
+    fs::create_dir_all(stored.join("sso")).expect("directory");
+    tree.write(&stored.join("tokens.jsonl"), SECRET);
+    tree.write(&stored.join("sso").join("cache.jsonl"), SECRET);
+    tree.write(&sync.join("-home-user-app").join("b.jsonl"), CONTENT);
+    let aws = tree.home.join(".aws");
+    fs::create_dir_all(&aws).expect("directory");
+    symlink(stored.join("tokens.jsonl"), aws.join("tokens.jsonl")).expect("symbolic link");
+    symlink(stored.join("sso"), aws.join("sso")).expect("symbolic link");
+    let linked = sync.join("-home-user-app").join("b.jsonl");
+    symlink(linked, aws.join("session")).expect("symbolic link");
+    symlink(&sync, aws.join("all")).expect("symbolic link");
     gate.observe_denied_files();
-    assert_eq!(
-        read_all(gate.open(&tree.in_project(SESSION)).expect("opens").file()),
-        CONTENT
-    );
-    let other = tree.in_project("b.jsonl");
-    tree.write(&other, CONTENT);
-    symlink(&store, aws.join("all")).expect("symbolic link");
-    gate.observe_denied_files();
-    assert!(gate.open(&other).is_ok());
-    let rebuilt = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny());
-    assert!(rebuilt.expect("valid root").open(&other).is_ok());
+    let requested = tree.root.join("projects").join("dotfiles").join("aws");
+    for path in [
+        requested.join("tokens.jsonl"),
+        requested.join("sso").join("cache.jsonl"),
+        tree.in_project("b.jsonl"),
+    ] {
+        tree.assert_refused(gate.open(&path), SafeFsError::Denied);
+    }
+    // A link to the whole transcript directory denies nothing.
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    let rebuilt = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny()).expect("valid root");
+    assert!(rebuilt.open(&tree.in_project(SESSION)).is_ok());
 }
 
 #[test]
@@ -1022,7 +1054,7 @@ fn gate_with_limits(tree: &Tree, limits: Limits) -> SafeFs {
 }
 
 #[test]
-fn refuses_every_file_once_more_credential_files_were_replaced_than_it_can_keep() {
+fn opens_transcripts_past_the_credential_limit_and_forgets_the_oldest_one_a_known_limit() {
     const KEPT: usize = 3;
     let tree = Tree::new();
     let limits = Limits {
@@ -1051,14 +1083,24 @@ fn refuses_every_file_once_more_credential_files_were_replaced_than_it_can_keep(
         assert!(gate.open(&tree.in_project(SESSION)).is_ok());
     }
     tree.assert_refused(gate.open(&first), SafeFsError::Denied);
-    replace(KEPT - 1);
-    let refused = SafeFsError::IdentityLimit;
-    tree.assert_refused(gate.open(&tree.in_project(SESSION)), refused);
-    tree.assert_refused(gate.open(&first), refused);
+    // Past the limit transcripts keep opening.
+    for index in KEPT - 1..2 * KEPT {
+        replace(index);
+        assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    }
+    // Every open sees the current credential file, so its identity stays.
+    let current = tree.in_project("current.jsonl");
+    fs::hard_link(&credentials, &current).expect("hard link");
+    fs::remove_file(&credentials).expect("remove the original name");
+    tree.assert_refused(gate.open(&current), SafeFsError::Denied);
+    // Known limit: the first credential file went unseen longest, its identity was
+    // forgotten, and its hard link is read like a transcript.
+    let opened = gate.open(&first).expect("a forgotten identity");
+    assert_eq!(read_all(opened.file()), SECRET);
 }
 
 #[test]
-fn refuses_every_file_once_the_secret_stores_held_more_files_than_it_can_keep() {
+fn forgets_only_the_removed_store_secret_unseen_longest_past_the_limit_a_known_limit() {
     let tree = Tree::new();
     let limits = Limits {
         credentials: ROOMY,
@@ -1067,18 +1109,36 @@ fn refuses_every_file_once_the_secret_stores_held_more_files_than_it_can_keep() 
     };
     let gate = gate_with_limits(&tree, limits);
     let [_, room, _] = gate.deny.identity_limits();
+    // The key in `.ssh` stays in place; it was seen before any other file.
+    let key = tree.home.join(".ssh").join("id_ed25519");
     let aws = tree.home.join(".aws");
     fs::create_dir_all(&aws).expect("directory");
-    // The key in `.ssh` takes one place.
-    for index in 1..room {
+    let token = aws.join("token");
+    tree.write(&token, SECRET);
+    gate.observe_denied_files();
+    // The token is removed; its hard link keeps the inode number in use.
+    let removed = tree.in_project("token.jsonl");
+    fs::hard_link(&token, &removed).expect("hard link");
+    fs::remove_file(&token).expect("remove the original name");
+    // Files that stay in place fill the set with the key and the removed token.
+    let profiles = room - 2;
+    for index in 0..profiles {
         tree.write(&aws.join(format!("profile-{index}")), SECRET);
     }
     gate.observe_denied_files();
-    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
-    tree.write(&aws.join("one-more"), SECRET);
+    tree.assert_refused(gate.open(&removed), SafeFsError::Denied);
+    tree.write(&aws.join(format!("profile-{profiles}")), SECRET);
     gate.observe_denied_files();
-    let result = gate.open(&tree.in_project(SESSION));
-    tree.assert_refused(result, SafeFsError::IdentityLimit);
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    // Seen by every observation, the key is kept past the limit.
+    let alias = tree.in_project("key.jsonl");
+    fs::hard_link(&key, &alias).expect("hard link");
+    fs::remove_file(&key).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+    // Known limit: the removed token went unseen longest, its identity was forgotten,
+    // and its hard link is read like a transcript.
+    let opened = gate.open(&removed).expect("a forgotten identity");
+    assert_eq!(read_all(opened.file()), SECRET);
 }
 
 #[test]
@@ -1097,6 +1157,8 @@ fn keeps_the_identity_of_a_removed_key_however_often_browser_profiles_change() {
     fs::remove_file(&key).expect("remove the original name");
     let [_, _, room] = gate.deny.identity_limits();
     let cache = tree.home.join(".mozilla").join("cache");
+    // Browser files go to a set of their own: churn of several times its limit, more
+    // than the store set holds, cannot push the identity of the key out.
     for round in 0..ROUNDS {
         fs::create_dir_all(&cache).expect("directory");
         for index in 0..=room {
@@ -1106,6 +1168,51 @@ fn keeps_the_identity_of_a_removed_key_however_often_browser_profiles_change() {
         fs::remove_dir_all(&cache).expect("clear the cache");
         tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
     }
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+}
+
+#[test]
+fn refuses_a_hard_link_to_a_browser_or_state_file_whose_original_name_is_gone() {
+    let tree = Tree::new();
+    let cookies = tree.home.join(".mozilla").join("firefox").join("cookies");
+    fs::create_dir_all(cookies.parent().expect("parent")).expect("directory");
+    tree.write(&cookies, SECRET);
+    let state = tree.root.join("state").join("run.json");
+    let gate = tree.gate();
+    for (index, original) in [cookies, state].iter().enumerate() {
+        let alias = tree.in_project(&format!("alias-{index}.jsonl"));
+        fs::hard_link(original, &alias).expect("hard link");
+        fs::remove_file(original).expect("remove the original name");
+        tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn keeps_the_newest_identities_of_browser_profiles_once_their_set_is_full() {
+    let tree = Tree::new();
+    let limits = Limits {
+        credentials: ROOMY,
+        per_store: ROOMY,
+        per_changing_dir: 1,
+    };
+    let gate = gate_with_limits(&tree, limits);
+    let [_, _, room] = gate.deny.identity_limits();
+    let cache = tree.home.join(".mozilla").join("cache");
+    fs::create_dir_all(&cache).expect("directory");
+    for index in 0..room {
+        tree.write(&cache.join(format!("old-{index}")), b"c");
+    }
+    gate.observe_denied_files();
+    // The old files live on elsewhere, so that no inode number is handed out again.
+    fs::rename(&cache, tree.home.join("outside").join("cache")).expect("move");
+    fs::create_dir_all(&cache).expect("directory");
+    let newest = cache.join("cookies");
+    tree.write(&newest, SECRET);
+    gate.observe_denied_files();
+    let alias = tree.in_project("cookies.jsonl");
+    fs::hard_link(&newest, &alias).expect("hard link");
+    fs::remove_file(&newest).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
     assert!(gate.open(&tree.in_project(SESSION)).is_ok());
 }
 
@@ -1314,9 +1421,30 @@ fn recognises_a_credential_file_kept_elsewhere_through_its_link() {
 }
 
 #[test]
-fn compares_the_real_path_without_regard_to_letter_case() {
+fn compares_real_paths_without_regard_to_letter_case_or_normal_form() {
     // A case-insensitive file system may report the real path in another spelling
-    // than the one the resolution looked up.
+    // than the one the resolution looked up. The comparison folds both, whatever the
+    // file system of the test does.
+    let dir = Path::new("/home/user/.claude/projects/-home-user-app");
+    let same = [
+        ("a.jsonl", "A.JSONL"),
+        ("stra\u{df}e.jsonl", "STRASSE.jsonl"),
+        ("\u{17f}ession.jsonl", "Session.jsonl"),
+        ("caf\u{e9}.jsonl", "CAFE\u{301}.jsonl"),
+    ];
+    for (left, right) in same {
+        assert!(same_location(&dir.join(left), &dir.join(right)), "{right}");
+    }
+    for (left, right) in [("a.jsonl", "b.jsonl"), ("a.jsonl", "a.jsonl.json")] {
+        assert!(!same_location(&dir.join(left), &dir.join(right)), "{right}");
+    }
+}
+
+// The real path comes from the open handle here, so the test holds on any file
+// system; elsewhere the gate looks the reported spelling up by name.
+#[cfg(target_os = "linux")]
+#[test]
+fn compares_the_real_path_without_regard_to_letter_case() {
     let tree = Tree::new();
     let gate = tree.gate();
     let path = tree.in_project(SESSION);
