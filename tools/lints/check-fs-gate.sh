@@ -23,8 +23,8 @@
 # - opening a database file: `Connection::open*` but `open_in_memory`, a renamed
 #   `rusqlite` item (`as _` names nothing and stays allowed) and a type alias of
 #   `Connection`;
-# - a string that attaches a database (`ATTACH`, `VACUUM INTO`), which opens a file
-#   from SQL;
+# - a string with SQL that attaches a database (`ATTACH ... AS`) or copies one into
+#   a file (`VACUUM INTO`), which opens a file from SQL;
 # - a build script, which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
 #   `[[example]]`, `[[test]]` and `[[bench]]` have: it moves a target's source out of
@@ -109,6 +109,10 @@ my $BRACKETS = qr/(\[(?:[^\[\]]++|(?-1))*\])/;
 my $NEUTRAL_ATTRIBUTE = qr/\A(?:(?:allow|expect|warn|deny|forbid)\(|doc[=(])/;
 # Files that may be exempt as test code: `tests.rs` and the `testutil` module.
 my $EXEMPTABLE = qr{(?:\A|/)(?:tests|testutil)\.rs\z|(?:\A|/)testutil/};
+# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, whose
+# expression is a literal, a parameter, a call, a concatenation or a bare name, and
+# `VACUUM INTO`. Plain text that merely says "attach" does not match.
+my $ATTACH_SQL = qr/\battach\s+(?:database\b|[^\s\w]|x'|\w+\s*(?:\(|\|\||as\b))|\bvacuum\s+into\b/i;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
 
@@ -246,8 +250,7 @@ sub check_file {
         $at->($offset, "including anything but a plain file name next to the source");
     }
     while ($code =~ /"S(\d+)"/g) {
-        $at->($-[0], "attaching a database opens a file")
-            if $strings[$1] =~ /\battach\b|\bvacuum\s+into\b/i;
+        $at->($-[0], "attaching a database opens a file") if $strings[$1] =~ $ATTACH_SQL;
     }
 }
 

@@ -153,6 +153,12 @@ RS
 lib_case attach-a-database "$FAIL" <<'RS'
 pub const SQL: &str = "attach database 'other.db' as other";
 RS
+for sql in "ATTACH 'other.db' AS other" "attach ?1 as other" "ATTACH :path AS other" \
+    "attach other_db as other" "ATTACH lower('A.DB') AS other" "attach 'a' || '.db' as other"; do
+    lib_case "attach-a-database-as-$(printf '%s' "$sql" | tr -c 'A-Za-z0-9' '-')" "$FAIL" <<RS
+pub const SQL: &str = "$sql";
+RS
+done
 lib_case copy-a-database-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM INTO 'copy.db'";
 RS
@@ -506,6 +512,10 @@ mod nested {
 pub(crate) mod stacked {
     fn reads() { let _ = std::fs::read("x"); }
 }
+RS
+lib_case messages-that-say-attach "$PASS" <<'RS'
+pub const HINT: &str = "Attach the log file to the issue";
+pub const NOTE: &str = "attachments are kept; attach them again later";
 RS
 lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
 pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
