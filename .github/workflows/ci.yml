@@ -138,6 +138,11 @@ jobs:
       - name: Fetch crates
         run: cargo fetch --locked
 
+      # Fails when a way to accept an advisory past the rules no longer fails the
+      # check, so the check below cannot pass by missing it.
+      - name: Test the accepted advisory check
+        run: tools/ci/check-advisory-exceptions-test.sh
+
       # The advisories that the dependency scan accepts must be accepted in deny.toml
       # too, or belong to a crate that no target builds.
       - name: Check the accepted advisories of the dependency scan
