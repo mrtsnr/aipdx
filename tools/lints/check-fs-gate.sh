@@ -5,8 +5,8 @@
 # workspace crate; the desktop crate needs the rest of the file system API. In the
 # core crate this check forbids, under any name, everything that can open, list or
 # resolve a file or run a program, except where the allow list permits it (the
-# file-opening gate may use the file system module, the system call crates and the
-# listing and resolving calls; every other rule holds there too):
+# file-opening gate may use the file system module, the system call crates, foreign
+# code and the listing and resolving calls; every other rule holds there too):
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
@@ -17,6 +17,14 @@
 # - `#[path = ...]` and `cfg_attr(..., path = ...)`, which pull in any file;
 # - the system call crates `libc`, `nix` and `rustix`, and `extern crate`, which
 #   renames crates;
+# - foreign code, which can call the system directly: `extern` in every other form
+#   (an `extern` block, also `unsafe extern`, whose `safe fn` items need no unsafe
+#   code to call, an `extern "C" fn` and its pointer type; `#[link]` and
+#   `#[link_name]` act on an `extern` block only), `asm!`, `global_asm!` and
+#   `naked_asm!`, the symbol attributes `no_mangle`, `export_name` and
+#   `link_section`, which can replace a system function the gate calls, and the lint
+#   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)`, so that no
+#   `allow`, `expect` or `warn` lifts the ban on unsafe code of the crate root;
 # - listing a directory or resolving a link through `Path` (`read_dir`, `read_link`,
 #   `canonicalize`); `Path::metadata` and `Path::exists` stay allowed, they cannot
 #   read a file;
@@ -122,7 +130,7 @@ $dir =~ s{/+\z}{};
 
 # What an allow list entry permits.
 my %KINDS = (
-    gate     => "the file system rules: the file-opening gate itself",
+    gate     => "the file system and foreign code rules: the file-opening gate itself",
     database => "opening the database file",
 );
 # A plain file name next to the source, the only thing `include_str!` may name.
@@ -432,6 +440,9 @@ sub check_file {
         [qr/(?<![\w\$])fs(?!\w)/, "the file system module, under any name"],
         [qr/\b(?:libc|nix|rustix)\b/, "system calls that open or read files"],
         [qr/\b(?:read_dir|read_link|canonicalize)\b/, "listing a directory or resolving a link"],
+        [qr/\bextern\b(?!\s*crate\b)/, "a foreign function can open a file around the gate"],
+        [qr/\b(?:global_|naked_)?asm\s*!/, "assembly can make system calls that open files"],
+        [qr/\b(?:no_mangle|export_name|link_section)\b/, "an exported symbol can replace a system function"],
     );
     push @rules, @file_system_rules if $kind ne "gate";
     my @database_rules = (
@@ -442,6 +453,14 @@ sub check_file {
     for my $rule (@rules) {
         while ($code =~ /$rule->[0]/g) {
             $at->($-[0], $rule->[1]);
+        }
+    }
+    if ($kind ne "gate") {
+        # The lint name outside `forbid(...)` and `deny(...)`, in an attribute or as a
+        # macro argument that a macro may put into one.
+        (my $lints = $code) =~ s/\b(?:forbid|deny)\s*(\((?:[^()]++|(?-1))*\))/blank($&)/ge;
+        while ($lints =~ /\bunsafe_code\b/gi) {
+            $at->($-[0], "lifting the ban on unsafe code lets code call the system directly");
         }
     }
     while ($code =~ /\#\s*!?\s*(\[(?:[^\[\]]++|(?1))*\])/g) {

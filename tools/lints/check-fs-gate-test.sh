@@ -138,6 +138,58 @@ RS
 lib_case renamed-crate "$FAIL" <<'RS'
 extern crate std as s;
 RS
+# Foreign code: a system function called around the gate, and the lint levels that
+# would let unsafe code do so.
+lib_case foreign-function-that-needs-no-unsafe-call "$FAIL" <<'RS'
+unsafe extern "C" { safe fn getpid() -> i32; }
+pub fn f() -> i32 { getpid() }
+RS
+lib_case linked-foreign-block-without-an-abi "$FAIL" <<'RS'
+#[link(name = "c")]
+extern { fn open(path: *const u8, flags: i32) -> i32; }
+RS
+lib_case function-with-a-foreign-abi "$FAIL" <<'RS'
+pub extern "C" fn f() {}
+RS
+lib_case foreign-function-pointer "$FAIL" <<'RS'
+pub type Open = unsafe extern "C" fn(*const u8, i32) -> i32;
+RS
+lib_case inline-assembly "$FAIL" <<'RS'
+pub fn f() { core::arch::asm!("syscall"); }
+RS
+lib_case global-assembly "$FAIL" <<'RS'
+std::arch::global_asm!(".globl open");
+RS
+for symbol in 'no_mangle' 'export_name = "open"' 'link_section = ".init_array"'; do
+    lib_case "exported-symbol-$(printf '%s' "$symbol" | tr -c 'a-z' '-')" "$FAIL" <<RS
+#[unsafe($symbol)]
+pub static HOOK: u8 = 0;
+RS
+done
+lib_case unsafe-code-allowed-on-an-item "$FAIL" <<'RS'
+#[allow(unsafe_code)]
+pub fn f() {}
+RS
+lib_case unsafe-code-allowed-for-the-module "$FAIL" <<'RS'
+#![allow(unsafe_code)]
+pub fn f() {}
+RS
+lib_case unsafe-code-expected "$FAIL" <<'RS'
+#[expect(unsafe_code, reason = "a system call")]
+pub fn f() {}
+RS
+lib_case unsafe-code-lowered-to-a-warning "$FAIL" <<'RS'
+#[warn(clippy::all, unsafe_code)]
+pub fn f() {}
+RS
+lib_case unsafe-code-allowed-on-one-platform "$FAIL" <<'RS'
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
+pub fn f() {}
+RS
+lib_case unsafe-code-allowed-through-a-macro "$FAIL" <<'RS'
+macro_rules! lint { ($level:meta) => { #[$level] pub fn f() {} } }
+lint!(allow(unsafe_code));
+RS
 lib_case list-a-directory-through-path "$FAIL" <<'RS'
 pub fn f(p: &std::path::Path) { let _ = p.read_dir(); }
 RS
@@ -621,6 +673,17 @@ TXT
 expect database-entry-allows-only-the-database "$FAIL" "$dir" \
     "$work/database-entry-allows-only-the-database/allow.txt"
 
+dir=$(new_case database-entry-allows-no-foreign-code)
+put "$dir/db.rs" <<'RS'
+#[allow(unsafe_code)]
+unsafe extern "C" { fn sqlite3_open(name: *const u8, db: *mut *mut u8) -> i32; }
+RS
+put "$work/database-entry-allows-no-foreign-code/allow.txt" <<'TXT'
+db.rs database
+TXT
+expect database-entry-allows-no-foreign-code "$FAIL" "$dir" \
+    "$work/database-entry-allows-no-foreign-code/allow.txt"
+
 # The gate entry lifts the file system rules only.
 gate_case() {
     local name=$1 dir
@@ -670,6 +733,16 @@ pub fn f() -> (&'static str, &'static str, &'static str) {
     (a, b, std::str::from_utf8(c).unwrap_or_default())
 }
 pub fn g<'a>(x: &'a str) -> &'a str { let _ = ('\'', '"', '\u{1F600}'); x }
+RS
+lib_case unsafe-code-banned-and-foreign-words-elsewhere "$PASS" <<'RS'
+#![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), deny(unsafe_code, clippy::undocumented_unsafe_blocks))]
+//! No `extern "C"` block, `asm!`, `#[no_mangle]` or `allow(unsafe_code)` here.
+#[deny(UNSAFE_CODE)]
+pub fn external(asm: u8, linked: bool) -> &'static str {
+    let _ = (asm, linked);
+    "extern \"C\" { } and allow(unsafe_code) in a string"
+}
 RS
 lib_case include-a-file-next-to-the-source "$PASS" <<'RS'
 pub const SCHEMA: &str = include_str!("v1.sql");
@@ -847,6 +920,14 @@ pub fn f(p: &std::path::Path) {
 }
 RS
 expect the-gate-itself "$PASS" "$dir"
+
+dir=$(new_case foreign-code-in-the-gate)
+put "$dir/safefs/sys.rs" <<'RS'
+#![allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the system call the standard library does not wrap")]
+unsafe extern "C" { fn openat(dir: i32, path: *const u8, flags: i32) -> i32; }
+RS
+expect foreign-code-in-the-gate "$PASS" "$dir"
 
 dir=$(new_case database-entry)
 put "$dir/db.rs" <<'RS'
