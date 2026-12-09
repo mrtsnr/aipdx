@@ -200,6 +200,69 @@ fn refuses_absolute_paths_outside_the_transcript_directory() {
 }
 
 #[test]
+fn refuses_siblings_that_share_a_prefix_with_the_root() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let siblings = [
+        tree.root.join("projects-evil").join("x.jsonl"),
+        tree.home
+            .join(".claude-evil")
+            .join("projects")
+            .join("x.jsonl"),
+    ];
+    for sibling in siblings {
+        fs::create_dir_all(sibling.parent().expect("parent")).expect("directory");
+        tree.write(&sibling, CONTENT);
+        tree.assert_refused(gate.open(&sibling), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn refuses_roots_that_are_relative_or_contain_parent_components() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tree = Tree::new();
+    let roots = [
+        (PathBuf::from(".claude"), SafeFsError::InvalidPath),
+        (
+            tree.home.join("..").join("home").join(".claude"),
+            SafeFsError::InvalidPath,
+        ),
+        (
+            tree.home.join(OsStr::from_bytes(b"\xff")),
+            SafeFsError::NonUtf8Path,
+        ),
+    ];
+    for (root, expected) in roots {
+        let result = SafeFs::new(&[tree.root.clone(), root], tree.deny());
+        tree.assert_refused(result, expected);
+    }
+}
+
+#[test]
+fn keeps_the_linux_limits_on_names_and_paths() {
+    // `NAME_MAX` and `PATH_MAX` of Linux.
+    const NAME_MAX: usize = 255;
+    const PATH_MAX: usize = 4096;
+    let base = Path::new("/r");
+    assert!(normalize(&base.join("n".repeat(NAME_MAX))).is_ok());
+    let long_name = base.join("n".repeat(NAME_MAX + 1));
+    assert_eq!(normalize(&long_name), Err(SafeFsError::PathTooLong));
+    // `/r/` and then directories of one letter and a separator each.
+    let fill = |bytes: usize| base.join("d/".repeat((bytes - 3) / 2)).join("x");
+    let longest = fill(PATH_MAX);
+    assert_eq!(longest.as_os_str().len(), PATH_MAX);
+    assert!(normalize(&longest).is_ok());
+    let mut too_long = longest.into_os_string();
+    too_long.push("x");
+    assert_eq!(
+        normalize(Path::new(&too_long)),
+        Err(SafeFsError::PathTooLong)
+    );
+}
+
+#[test]
 fn refuses_denied_names_inside_the_root_before_any_lookup() {
     let tree = Tree::new();
     let gate = tree.gate();

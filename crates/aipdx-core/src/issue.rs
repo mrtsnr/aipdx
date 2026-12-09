@@ -150,6 +150,16 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_column_reported_by_the_parser() {
+        // The parser reports the column of the last character it read: the `e` of
+        // `true`, the fourteenth character of the line.
+        const COLUMN: u64 = 14;
+        let issue = ParseIssue::from_json_error(&json_error("{\"n\":     true}"), LINE);
+        assert_eq!(issue.column, COLUMN);
+        assert_eq!(issue.line, LINE);
+    }
+
+    #[test]
     fn serializes_with_stable_names() {
         let issue = ParseIssue::from_json_error(&json_error("{\"n\":true}"), LINE);
         let json = serde_json::to_value(issue).expect("serializable");
