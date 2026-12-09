@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{flatten_tool_input, sorted_strings};
+use super::{flatten_tool_input, sorted_entries};
 use crate::sensitive::Sensitive;
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
@@ -137,16 +137,19 @@ fn every_known_field_is_kept_in_the_documented_order() {
 }
 
 #[test]
-fn falls_back_to_sorted_top_level_strings() {
+fn falls_back_to_every_string_in_key_order() {
     let input = json!({
         "query": "find me",
         "count": 3,
-        "nested": {"command": "not top level"},
+        "nested": {"command": "below the top level"},
         "empty": "",
         "area": "docs",
     });
     let (text, truncated) = flatten_for(OTHER_TOOL, input);
-    assert_eq!(text, "area: docs\nquery: find me");
+    assert_eq!(
+        text,
+        "area: docs\ncommand: below the top level\nquery: find me"
+    );
     assert!(!truncated);
 }
 
@@ -155,9 +158,142 @@ fn the_fallback_order_does_not_depend_on_the_map_order() {
     let (zeta, alpha, count) = (json!("z"), json!("a"), json!(1));
     let unsorted = [("zeta", &zeta), ("count", &count), ("alpha", &alpha)];
     assert_eq!(
-        sorted_strings(unsorted.into_iter()),
-        [("alpha", "a"), ("zeta", "z")]
+        sorted_entries(unsorted.into_iter()),
+        [("alpha", &alpha), ("count", &count), ("zeta", &zeta)]
     );
+}
+
+#[test]
+fn nested_objects_of_an_unknown_tool_keep_their_strings() {
+    let input = json!({
+        "params": {"query": "find the bug", "limit": 5, "scope": {"repo": "aipdx"}},
+        "area": "docs",
+        "zone": "z",
+    });
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
+    assert_eq!(
+        text,
+        "area: docs\nquery: find the bug\nrepo: aipdx\nzone: z"
+    );
+    assert!(!truncated);
+}
+
+#[test]
+fn arrays_of_an_unknown_tool_keep_their_order() {
+    let input = json!({
+        "filters": [
+            {"value": "rust", "field": "lang"},
+            "loose",
+            {"field": "size", "max": 10},
+            ["inner", ["deeper"]],
+        ],
+        "tags": ["b", "", "a"],
+    });
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
+    assert_eq!(
+        text,
+        "field: lang\nvalue: rust\nfilters: loose\nfield: size\nfilters: inner\n\
+         filters: deeper\ntags: b\ntags: a"
+    );
+    assert!(!truncated);
+    assert_eq!(read_back(&text).len(), 8);
+}
+
+/// Input whose string `leaf` lies inside `containers` objects, the input included,
+/// each under the key `inner`.
+fn nested_leaf(containers: usize) -> Value {
+    let mut value = json!("leaf");
+    for _ in 0..containers {
+        value = json!({ "inner": value });
+    }
+    value
+}
+
+#[test]
+fn strings_deeper_than_the_limit_are_marked_as_left_out() {
+    let (text, truncated) = flatten_for(OTHER_TOOL, nested_leaf(8));
+    assert_eq!((text.as_str(), truncated), ("inner: leaf", false));
+
+    let (text, truncated) = flatten_for(OTHER_TOOL, nested_leaf(9));
+    assert_eq!(text, format!("inner: {MARKER}"));
+    assert!(truncated);
+    assert_eq!(
+        read_back(&text),
+        [("inner".to_owned(), String::new(), true)]
+    );
+
+    // Arrays count like objects; the left-out line comes in key order.
+    let mut deep = json!(["leaf"]);
+    for _ in 0..7 {
+        deep = json!([deep]);
+    }
+    let (text, truncated) =
+        flatten_for(OTHER_TOOL, json!({"a": "first", "list": deep, "z": "last"}));
+    assert_eq!(text, format!("a: first\nlist: {MARKER}\nz: last"));
+    assert!(truncated);
+}
+
+#[test]
+fn deep_values_without_text_are_left_out_unmarked() {
+    let mut deep = json!({"n": 1, "b": true, "z": null, "e": "", "f": 1.5, "a": []});
+    for _ in 0..20 {
+        deep = json!({ "inner": deep });
+    }
+    for input in [
+        deep,
+        json!({"p": {"n": 1, "b": false, "z": null, "f": -2.5, "e": "", "o": {}, "a": []}}),
+    ] {
+        assert_eq!(flatten_for(OTHER_TOOL, input), (String::new(), false));
+    }
+}
+
+#[test]
+fn nested_strings_are_escaped_and_cut_like_top_level_ones() {
+    let input = json!({
+        "p": {
+            "tr": "\u{e7}\u{11f}\u{131}\u{15f}",
+            "emoji": "\u{1F600}",
+            "ar": "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+            "nul": "a\u{0}b\nfile_path: x",
+            "k: v": "name",
+        },
+    });
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
+    assert_eq!(
+        text,
+        "ar: \u{645}\u{631}\u{62d}\u{628}\u{627}\nemoji: \u{1F600}\n\
+         k\\u{3a} v: name\nnul: a\\u{0}b\\nfile_path: x\ntr: \u{e7}\u{11f}\u{131}\u{15f}"
+    );
+    assert!(!truncated);
+
+    // A nested edit field keeps its kibibyte, as at the top level.
+    let (text, truncated) = flatten_for(
+        OTHER_TOOL,
+        json!({"change": {"old_string": "x".repeat(2000)}}),
+    );
+    assert_eq!(text, format!("old_string: {}{MARKER}", "x".repeat(1024)));
+    assert!(truncated);
+}
+
+#[test]
+fn large_nested_input_stays_within_the_limit_in_a_fixed_order() {
+    let items: Vec<Value> = (0..10_000)
+        .map(|n| json!({"text": format!("item {n:05}"), "id": n}))
+        .collect();
+    let input = json!({"items": items, "big": {"body": "b".repeat(6 * 1024 * 1024)}});
+    let (text, truncated) = flatten_for(OTHER_TOOL, input.clone());
+    assert!(truncated);
+    assert_eq!(text.len(), 4096);
+    assert!(text.starts_with("body: bbb"));
+    assert!(text.ends_with(MARKER));
+    assert_eq!(flatten_for(OTHER_TOOL, input), (text, true));
+
+    let input = json!({"items": items});
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
+    assert!(truncated);
+    assert!(text.len() <= 4096);
+    assert!(text.starts_with("text: item 00000\ntext: item 00001\n"));
+    assert!(text.ends_with(MARKER));
 }
 
 #[test]
@@ -449,14 +585,12 @@ fn a_cut_splits_no_escape_sequence() {
 
 #[test]
 fn deeply_nested_input_is_left_out() {
-    let mut deep = json!("leaf");
-    for _ in 0..1000 {
-        deep = json!({ "inner": deep });
-    }
-    let (text, _) = flatten(json!({"command": "ls", "deep": deep.clone()}));
-    assert_eq!(text, "command: ls");
-    let (text, _) = flatten_for(OTHER_TOOL, json!({"query": "q", "deep": deep}));
-    assert_eq!(text, "query: q");
+    let deep = nested_leaf(1000);
+    let (text, truncated) = flatten(json!({"command": "ls", "deep": deep.clone()}));
+    assert_eq!((text.as_str(), truncated), ("command: ls", false));
+    let (text, truncated) = flatten_for(OTHER_TOOL, json!({"query": "q", "deep": deep}));
+    assert_eq!(text, format!("inner: {MARKER}\nquery: q"));
+    assert!(truncated);
 }
 
 #[test]

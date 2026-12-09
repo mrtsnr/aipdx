@@ -7,10 +7,15 @@
 //! - One field per line, `name: value`, lines separated by a line feed.
 //! - For a tool of [`KNOWN_TOOLS`], the fields of [`TOOL_INPUT_FIELDS`] that hold a
 //!   non-empty string, in that order, then the `old_string` and `new_string` of
-//!   each entry of an [`EDIT_LIST_FIELD`] list, in list order. For any other tool
-//!   (an MCP tool, a built-in tool with other field names) every top-level
-//!   non-empty string field, sorted by name. Other value types and other nested
-//!   values are left out.
+//!   each entry of an [`EDIT_LIST_FIELD`] list, in list order; nothing else.
+//! - For any other tool (an MCP tool, a built-in tool with other field names) every
+//!   non-empty string of the input down to [`NESTING_LIMIT`] objects and arrays,
+//!   depth first: the keys of every object in sorted order, the items of every array
+//!   in their order. A string is written under the key of the nearest object around
+//!   it, so `{"params": {"query": "x"}}` gives `query: x` and an array of strings
+//!   repeats its key. Numbers, booleans and nulls are left out. An object or array
+//!   deeper than the limit that holds a string is written as its key with an empty
+//!   value that is cut at once, `key: \…`, and nothing below it is kept.
 //! - Names and values are escaped: a backslash becomes `\\`, a line feed `\n`, a
 //!   carriage return `\r`, a tab `\t`; any other control character and the Unicode
 //!   line and paragraph separators become `\u{…}` with the code point in lowercase
@@ -70,6 +75,10 @@ pub const EDIT_FIELD_LIMIT: usize = 1024;
 /// Most bytes of the whole stored text, the marker included.
 pub const TOOL_INPUT_LIMIT: usize = 4 * 1024;
 
+/// Most objects and arrays around a string kept from the input of a tool outside
+/// [`KNOWN_TOOLS`], the input object included: a top-level string has one.
+pub const NESTING_LIMIT: usize = 8;
+
 /// Separator between the fields.
 pub const FIELD_SEPARATOR: &str = "\n";
 
@@ -110,16 +119,14 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> Flattene
         };
     };
     let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
-    let selected = if KNOWN_TOOLS.contains(&tool_name) {
-        known_fields(fields)
-    } else {
-        sorted_strings(fields.iter().map(|(name, value)| (name.as_str(), value)))
-    };
-    for (index, (name, value)) in selected.into_iter().enumerate() {
-        let limit = EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT);
-        if !text.push_field(index == 0, name, value, limit) {
-            break;
+    if KNOWN_TOOLS.contains(&tool_name) {
+        for (name, value) in known_fields(fields) {
+            if !push_value(&mut text, name, value) {
+                break;
+            }
         }
+    } else {
+        push_object_strings(&mut text, fields, 1);
     }
     let (text, truncated) = text.finish();
     FlattenedToolInput {
@@ -150,17 +157,61 @@ fn known_fields(fields: &Map<String, Value>) -> Vec<(&str, &str)> {
     kept
 }
 
-/// Keeps the non-empty string values sorted by name. The map keeps insertion order
-/// when another crate turns on serde_json's `preserve_order` (the desktop crate
-/// does), so the order is fixed here.
-fn sorted_strings<'a>(
-    fields: impl Iterator<Item = (&'a str, &'a Value)>,
-) -> Vec<(&'a str, &'a str)> {
-    let mut kept: Vec<(&str, &str)> = fields
-        .filter_map(|(name, value)| non_empty_string(Some(value)).map(|text| (name, text)))
-        .collect();
-    kept.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    kept
+/// Appends one field; a field of [`EDIT_FIELDS`] is cut to [`EDIT_FIELD_LIMIT`].
+/// Returns `false` once the text is full.
+fn push_value(text: &mut BoundedText, name: &str, value: &str) -> bool {
+    let limit = EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT);
+    text.push_field(name, value, limit)
+}
+
+/// Appends the strings below the values of `fields`, which `depth` objects and
+/// arrays surround. Returns `false` once the text is full.
+fn push_object_strings(text: &mut BoundedText, fields: &Map<String, Value>, depth: usize) -> bool {
+    sorted_entries(fields.iter().map(|(name, value)| (name.as_str(), value)))
+        .into_iter()
+        .all(|(name, value)| push_strings(text, name, value, depth))
+}
+
+/// Appends the strings in `value` under `name`, the key of the nearest object around
+/// them; `depth` objects and arrays surround `value`.
+fn push_strings(text: &mut BoundedText, name: &str, value: &Value, depth: usize) -> bool {
+    match value {
+        Value::String(string) if !string.is_empty() => push_value(text, name, string),
+        Value::Object(_) | Value::Array(_) if depth >= NESTING_LIMIT => {
+            !contains_text(value) || text.push_omitted(name)
+        }
+        Value::Object(map) => push_object_strings(text, map, depth + 1),
+        Value::Array(items) => items
+            .iter()
+            .all(|item| push_strings(text, name, item, depth + 1)),
+        _ => true,
+    }
+}
+
+/// Puts the entries in key order. The map keeps insertion order when another crate
+/// turns on serde_json's `preserve_order` (the desktop crate does), so the order is
+/// fixed here.
+fn sorted_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> Vec<(&'a str, &'a Value)> {
+    let mut entries: Vec<(&str, &Value)> = entries.collect();
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    entries
+}
+
+/// Whether a non-empty string lies anywhere in `value`. Walks the tree with a list
+/// instead of recursion, so no depth can exhaust the stack.
+fn contains_text(value: &Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(next) = pending.pop() {
+        match next {
+            Value::String(string) if !string.is_empty() => return true,
+            Value::Array(items) => pending.extend(items),
+            Value::Object(map) => pending.extend(map.values()),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<&str> {
@@ -179,6 +230,8 @@ struct BoundedText {
     room_for_marker: usize,
     /// Length right after the last marker of a cut field.
     after_marker: Option<usize>,
+    /// Whether a field was started, so the next one needs a separator.
+    started: bool,
     full: bool,
 }
 
@@ -189,33 +242,41 @@ impl BoundedText {
             limit,
             room_for_marker: 0,
             after_marker: None,
+            started: false,
             full: false,
         }
     }
 
     /// Appends one `name: value` line; `value_limit` caps the bytes taken from the
     /// value. Returns `false` once the text is full.
-    fn push_field(
-        &mut self,
-        first: bool,
-        name: &str,
-        value: &str,
-        value_limit: Option<usize>,
-    ) -> bool {
+    fn push_field(&mut self, name: &str, value: &str, value_limit: Option<usize>) -> bool {
         let (kept, cut) = match value_limit {
             Some(limit) if value.len() > limit => {
                 (&value[..value.floor_char_boundary(limit)], true)
             }
             _ => (value, false),
         };
-        let pushed = (first || self.push(FIELD_SEPARATOR))
-            && self.push_escaped(name, true)
-            && self.push(NAME_SEPARATOR)
-            && self.push_escaped(kept, false);
+        let pushed = self.push_name(name) && self.push_escaped(kept, false);
         if pushed && cut {
             return self.push_marker();
         }
         pushed
+    }
+
+    /// Appends a `name: ` line whose value is cut at once: something below `name`
+    /// was left out. Returns `false` once the text is full.
+    fn push_omitted(&mut self, name: &str) -> bool {
+        self.push_name(name) && self.push_marker()
+    }
+
+    /// Starts a line: the separator (except before the first field), the escaped
+    /// name and the name separator.
+    fn push_name(&mut self, name: &str) -> bool {
+        let first = !self.started;
+        self.started = true;
+        (first || self.push(FIELD_SEPARATOR))
+            && self.push_escaped(name, true)
+            && self.push(NAME_SEPARATOR)
     }
 
     fn push_escaped(&mut self, text: &str, in_name: bool) -> bool {
