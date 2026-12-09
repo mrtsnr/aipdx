@@ -21,9 +21,17 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-        # ashpd 0.14 pulls in zbus 6, whose socket2 use deny.toml bans; it arrives as its
-        # own pull request so the rest of the group is not held back.
+        # ashpd stays out of the group, so an ashpd update that deny.toml rejects cannot
+        # hold back the rest of the group.
         exclude-patterns: ["ashpd"]
+    ignore:
+      # ashpd 0.14 needs zbus 6, which always depends on socket2; deny.toml allows socket2
+      # only as a dependency of tokio. The Tauri plugins still use zbus 5. Remove this
+      # entry once they move to zbus 6, or if 0.13 gets an advisory that only 0.14 fixes.
+      # The entry also stops Dependabot security updates for ashpd; the cargo-deny
+      # advisory check and the vulnerability scan in CI still report them.
+      - dependency-name: "ashpd"
+        versions: [">=0.14"]
 
   - package-ecosystem: npm
     directory: /
