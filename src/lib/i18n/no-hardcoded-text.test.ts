@@ -25,17 +25,20 @@ import {
  *     arguments); a text attribute (TEXT_ATTRIBUTES, a `data-` attribute named like text, an
  *     attribute a stylesheet shows with `attr()`, `value` of a text input), also when bound
  *     (BOUND_TEXT); a literal action argument (`use:x={'…'}`); a value assigned to a shown DOM
- *     property (TEXT_PROPERTIES), a `dataset` entry named like text, set under such a key with
- *     `Object.assign`, `Reflect.set` or `Object.defineProperty`; an argument of a call that
- *     draws text (TEXT_CALLS, `setAttribute` of a text attribute, the text of `new Option`, and
- *     the literals of a `console` call); a thrown string; a literal interpolated into a template or added to another
- *     literal. A shown value is followed through `?:`, `??`, `||`, `+`, templates, arrays,
- *     objects, member access, `String()`, runes, string methods and formatters (TEXT_METHODS),
- *     the keys and values a shown call reads from a collection (COLLECTION_READERS,
- *     STATIC_READERS: an object literal, `new Map` and `Object.fromEntries` pairs),
- *     tagged templates, local functions (arguments and return values), instances of local
- *     classes (field values and getters) and every binding of a name in the same file
- *     (declarations, assignments, `{#each}` items, `{@const}`, destructuring and parameter
+ *     property (TEXT_PROPERTIES; `value` unless the object is known not to draw it: an element of
+ *     another type, an object literal, a local class instance, `this`), a `dataset` entry named
+ *     like text, set under such a key with `Object.assign`, `Reflect.set` or
+ *     `Object.defineProperty`; an argument of a call that draws text (TEXT_CALLS, `setAttribute`
+ *     of a text attribute, the text of `new Option`, the literals of a `console` call); a thrown
+ *     string; a literal interpolated into a template or added to another literal. A shown value
+ *     is followed through `?:`, `??`, `||`, `+`, templates, arrays, objects, member access (only
+ *     the member read, when the object is an object literal or a local class instance),
+ *     `String()`, runes, string methods and formatters (TEXT_METHODS), the keys and values a
+ *     shown call reads from a collection (COLLECTION_READERS, STATIC_READERS: an object literal,
+ *     `new Map` and `Object.fromEntries` pairs), tagged templates, local functions (arguments and
+ *     return values), instances of local classes (field values and getters) and every binding of
+ *     a name in the same file (declarations, assignments, `{#each}` items, where the `[key, value]`
+ *     items of an entries call hold only their part, `{@const}`, destructuring and parameter
  *     defaults of functions and snippets, enums), and from a caught error to every value thrown
  *     in the file;
  *  1b. always, as the text of an error, when a shown value is an error or reads a field of one,
@@ -45,7 +48,6 @@ import {
  *     `error`, `message` and `reason` of an error event listener's event, a name declared with an
  *     error, error event or rejected result type, `new XError()`, and every name or field
  *     (`state.error`) assigned one in the file. Logging an error to the `console` is not showing it;
- *
  *  2. otherwise, unless `text-exemptions.ts` covers it: by one of its value classes (the
  *     string alone), or by its position (code attributes, name arguments of the listed calls,
  *     messages of built-in errors, `Intl` constructor arguments). Every rule there must keep a
@@ -239,6 +241,27 @@ const EXEMPT_FILES: ReadonlySet<string> = new Set(FILE_EXEMPTIONS.map(({ path })
 const TYPE_NODE_PREFIX = 'TS'
 const REGULAR_ELEMENT = 'RegularElement'
 const TEXT_VALUE_ELEMENTS: ReadonlySet<string> = new Set(['input', 'textarea'])
+/** Input types whose value the engine keeps to a number, date or colour format and draws as a control. */
+const FORMATTED_INPUT_TYPES: ReadonlySet<string> = new Set([
+  'color',
+  'date',
+  'datetime-local',
+  'month',
+  'number',
+  'range',
+  'time',
+  'week',
+])
+/** DOM types whose `value` may be drawn as text; any other element type does not draw it. */
+const VALUE_TEXT_TYPES: ReadonlySet<string> = new Set([
+  'Element',
+  'HTMLElement',
+  'HTMLInputElement',
+  'HTMLOutputElement',
+  'HTMLTextAreaElement',
+])
+const ELEMENT_TYPE = /^(?:HTML|SVG)\w*Element$|^Element$/u
+const THIS_BINDING = 'this'
 const TYPE_ATTRIBUTE = 'type'
 const DATA_ATTRIBUTE_PREFIX = 'data-'
 const DATASET_PROPERTY = 'dataset'
@@ -308,6 +331,7 @@ type Visitor = (node: Node, finder: Finder) => void
 /** Where a name in a file gets its value from. */
 type Binding =
   | { readonly kind: 'value'; readonly node: unknown }
+  | { readonly kind: 'entry'; readonly node: unknown; readonly part: 'keys' | 'values' }
   | { readonly kind: ErrorKind }
   | { readonly kind: 'dictionary' }
 
@@ -322,6 +346,8 @@ interface FileFacts {
   readonly shownAttributes: Set<string>
   /** Member paths (`state.error`, `this.failure`) that are assigned an error. */
   readonly errorPaths: Set<string>
+  /** For a name bound to an element (`bind:this`, a declared DOM type): whether that element draws its `value`. */
+  readonly elementValues: Map<string, boolean[]>
 }
 
 const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null
@@ -415,6 +441,7 @@ class Finder {
     for (const binding of this.facts.bindings.get(name) ?? []) {
       if (binding.kind === 'value') this.shown(binding.node)
       else if (binding.kind === 'thrown') this.shown(this.facts.thrown)
+      else if (binding.kind === 'entry') shownEntries(binding.node, binding.part, this)
     }
   }
 
@@ -527,8 +554,8 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
     (node, f) => {
       if (COUNT_PROPERTIES.has(propertyName(node))) return f.code(node)
       if (f.isError(node) || f.isError(node.object)) f.flagErrorText()
-      f.shown(node.object)
       if (node.computed === true) f.code(node.property)
+      if (!shownMember(node.object, propertyName(node), f)) f.shown(node.object)
     },
   ],
   ['ArrayExpression', (node, f) => f.shown(node.elements)],
@@ -597,17 +624,40 @@ function useAttribute(node: Node, rule: string | undefined, f: Finder): void {
 
 // `value` is drawn only by text inputs and text areas; elsewhere it is a form value.
 function isTextValue(element: Node): boolean {
-  return TEXT_VALUE_ELEMENTS.has(String(element.name)) && hiddenValueRule(element) === undefined
+  return (
+    TEXT_VALUE_ELEMENTS.has(String(element.name)) &&
+    hiddenValueRule(element) === undefined &&
+    !FORMATTED_INPUT_TYPES.has(inputType(element))
+  )
 }
 
 /** The rule that hides the value of an input of a listed type. */
 function hiddenValueRule(element: Node): string | undefined {
+  const name = inputType(element)
+  return VALUE_HIDDEN_TYPES.has(name) ? ruleId(VALUE_HIDDEN_INPUT_TYPES, name) : undefined
+}
+
+/** The `type` an element is written with, when it is plain text. */
+function inputType(element: Node): string {
   const type = (element.attributes as unknown[]).find(
     (attribute) => isType(attribute, 'Attribute') && String(attribute.name).toLowerCase() === TYPE_ATTRIBUTE,
   )
   const parts = isNode(type) && Array.isArray(type.value) ? (type.value as Node[]) : []
-  const name = parts.length === 1 && parts[0].type === 'Text' ? String(parts[0].data).toLowerCase() : ''
-  return VALUE_HIDDEN_TYPES.has(name) ? ruleId(VALUE_HIDDEN_INPUT_TYPES, name) : undefined
+  return parts.length === 1 && parts[0].type === 'Text' ? String(parts[0].data).toLowerCase() : ''
+}
+
+/**
+ * Whether setting `value` on this object may draw text. Not on `this`, on a name bound only to an
+ * element that does not draw its value, or on an object literal or a local class instance; an
+ * object of unknown type may be a text input, so it counts as one.
+ */
+function mayDrawValue(object: unknown, f: Finder): boolean {
+  if (isType(object, 'ThisExpression')) return false
+  if (!isType(object, 'Identifier')) return true
+  const drawn = f.facts.elementValues.get(String(object.name))
+  if (drawn !== undefined) return drawn.some(Boolean)
+  const sources = memberSources(object, f)
+  return sources === undefined || sources.length === 0
 }
 
 function visitRender(node: Node, f: Finder): void {
@@ -721,12 +771,13 @@ function visitNew(node: Node, f: Finder): void {
 function visitAssignment(node: Node, f: Finder): void {
   f.code(node.left)
   const target = node.left
+  const property = isType(target, 'MemberExpression') ? propertyName(target) : ''
   const shown =
     isType(target, 'MemberExpression') &&
-    (TEXT_PROPERTIES.has(propertyName(target)) ||
+    ((TEXT_PROPERTIES.has(property) && (property !== VALUE_ATTRIBUTE_NAME || mayDrawValue(target.object, f))) ||
       (isType(target.object, 'MemberExpression') &&
         propertyName(target.object) === DATASET_PROPERTY &&
-        TEXT_DATA_WORDS.has(lastWord(propertyName(target)))))
+        TEXT_DATA_WORDS.has(lastWord(property))))
   if (shown) f.shown(node.right)
   else f.code(node.right)
 }
@@ -827,18 +878,85 @@ function shownObjectEntries(object: Node, part: CollectionPart, f: Finder): void
   }
 }
 
-/** An instance of a local class is shown: so are its field values and what its getters return. */
-function shownInstance(callee: unknown, f: Finder): void {
-  if (!isType(callee, 'Identifier')) return
-  for (const binding of f.facts.bindings.get(String(callee.name)) ?? []) {
+/**
+ * An instance of a local class is shown: so are its field values and what its getters return. When
+ * one member is read by name, only that member, if the class declares it.
+ */
+function shownInstance(callee: unknown, f: Finder, name?: string): void {
+  for (const members of localClassMembers(callee, f)) {
+    const values = members.filter(
+      (member) =>
+        member.static !== true &&
+        (member.type === 'PropertyDefinition' || (member.type === 'MethodDefinition' && member.kind === GETTER_KIND)),
+    )
+    const named = values.filter((member) => keyName(member) === name)
+    for (const member of named.length > 0 ? named : values) f.shown(member.value)
+  }
+}
+
+/** The members of each local class a name is bound to. */
+function localClassMembers(callee: unknown, f: Finder): Node[][] {
+  if (!isType(callee, 'Identifier')) return []
+  return (f.facts.bindings.get(String(callee.name)) ?? []).flatMap((binding) => {
     const node = binding.kind === 'value' ? binding.node : undefined
-    if (!isNode(node) || !CLASS_NODES.has(String(node.type))) continue
-    for (const member of (node.body as Node).body as Node[]) {
-      if (member.static === true) continue
-      if (member.type === 'PropertyDefinition') f.shown(member.value)
-      else if (member.type === 'MethodDefinition' && member.kind === GETTER_KIND) f.shown(member.value)
+    return isNode(node) && CLASS_NODES.has(String(node.type)) ? [(node.body as Node).body as Node[]] : []
+  })
+}
+
+/** Shows only the member `name` of an object literal or local class instance; false when the object is neither. */
+function shownMember(object: unknown, name: string, f: Finder): boolean {
+  const sources = name === '' ? undefined : memberSources(object, f)
+  if (sources === undefined) return false
+  for (const source of sources) {
+    if (source.type === 'NewExpression') {
+      shownInstance(source.callee, f, name)
+      f.shown(source.arguments)
+    } else {
+      shownObjectMember(source, name, f)
     }
   }
+  return true
+}
+
+function shownObjectMember(object: Node, name: string, f: Finder): void {
+  for (const property of object.properties as unknown[]) {
+    if (isType(property, 'SpreadElement')) {
+      if (!shownMember(property.argument, name, f)) f.shown(property.argument)
+    } else if (isType(property, 'Property') && property.computed === true) {
+      f.code(property.key)
+      f.shown(property.value)
+    } else if (isType(property, 'Property') && keyName(property) === name) {
+      f.shown(property.value)
+    }
+  }
+}
+
+/**
+ * The object literals and local class instances a value can be, through names and runes; undefined
+ * when any of them is something else.
+ */
+function memberSources(value: unknown, f: Finder, seen = new Set<string>()): Node[] | undefined {
+  if (isNode(value) && EXPRESSION_WRAPPERS.has(String(value.type))) return memberSources(value.expression, f, seen)
+  if (isType(value, 'ObjectExpression')) return [value]
+  if (isType(value, 'NewExpression')) return localClassMembers(value.callee, f).length > 0 ? [value] : undefined
+  if (isType(value, 'CallExpression') && isPassThrough(value.callee)) {
+    const args = value.arguments as unknown[]
+    return args.length === 1 ? memberSources(args[0], f, seen) : undefined
+  }
+  if (!isType(value, 'Identifier')) return undefined
+  const name = String(value.name)
+  if (seen.has(name)) return []
+  seen.add(name)
+  const bindings = f.facts.bindings.get(name) ?? []
+  if (bindings.length === 0) return undefined
+  const sources: Node[] = []
+  for (const binding of bindings) {
+    if (binding.kind !== 'value') return undefined
+    const found = binding.node === null ? [] : memberSources(binding.node, f, seen)
+    if (found === undefined) return undefined
+    sources.push(...found)
+  }
+  return sources
 }
 
 // A function whose call is shown: each value it returns is shown.
@@ -1007,6 +1125,7 @@ function collectFacts(root: Node): FileFacts {
     translators: new Set(),
     shownAttributes: new Set(),
     errorPaths: new Set(),
+    elementValues: new Map(),
   }
   const bind = (name: string, binding: Binding): void => {
     facts.bindings.set(name, [...(facts.bindings.get(name) ?? []), binding])
@@ -1153,7 +1272,9 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
       patternNames(node.error).forEach(([name]) => bind(name, { kind: 'thrown' }))
       return patternNames(node.value).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
     case 'EachBlock':
-      return patternNames(node.context).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
+      return bindItems(node.context, node.expression, bind)
+    case 'RegularElement':
+      return collectElementBinding(node, facts)
     case 'ThrowStatement':
       facts.thrown.push(node.argument)
       return
@@ -1166,6 +1287,7 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
 
 function collectDeclarator(node: Node, facts: FileFacts, bind: (name: string, binding: Binding) => void): void {
   const { init } = node
+  collectElementType(node.id, facts)
   const fromTranslator =
     isType(init, 'CallExpression') && isType(init.callee, 'Identifier') && facts.translators.has(String(init.callee.name))
   for (const [name, fallback] of patternNames(node.id)) {
@@ -1176,6 +1298,48 @@ function collectDeclarator(node: Node, facts: FileFacts, bind: (name: string, bi
     bind(name, { kind: 'value', node: init })
     if (fallback !== undefined) bind(name, { kind: 'value', node: fallback })
   }
+}
+
+/**
+ * Binds the item names of a loop to the collection it goes through; `[key, value]` items of an
+ * entries call hold only the keys or only the values of what it reads.
+ */
+function bindItems(pattern: unknown, collection: unknown, bind: (name: string, binding: Binding) => void): void {
+  const read = entriesRead(collection)
+  if (read === undefined || !isType(pattern, 'ArrayPattern')) {
+    return patternNames(pattern).forEach(([name]) => bind(name, { kind: 'value', node: collection }))
+  }
+  const [key, value, ...rest] = pattern.elements as unknown[]
+  patternNames(key).forEach(([name]) => bind(name, { kind: 'entry', node: read, part: 'keys' }))
+  patternNames(value).forEach(([name]) => bind(name, { kind: 'entry', node: read, part: 'values' }))
+  rest.flatMap((item) => patternNames(item)).forEach(([name]) => bind(name, { kind: 'value', node: collection }))
+}
+
+/** What an entries call reads: `x` of `Object.entries(x)` or `x.entries()`. */
+function entriesRead(collection: unknown): unknown {
+  if (!isType(collection, 'CallExpression') || !isType(collection.callee, 'MemberExpression')) return undefined
+  if (STATIC_READERS.get(qualifiedName(collection.callee)) === 'entries') return (collection.arguments as unknown[])[0]
+  return COLLECTION_READERS.get(propertyName(collection.callee)) === 'entries' ? collection.callee.object : undefined
+}
+
+/** A name bound to an element with `bind:this`: whether that element draws its `value`. */
+function collectElementBinding(element: Node, facts: FileFacts): void {
+  for (const attribute of element.attributes as unknown[]) {
+    if (!isType(attribute, 'BindDirective') || attribute.name !== THIS_BINDING || !isType(attribute.expression, 'Identifier')) continue
+    recordElement(String(attribute.expression.name), isTextValue(element), facts)
+  }
+}
+
+/** A name declared with a DOM element type: whether an element of that type may draw its `value`. */
+function collectElementType(id: unknown, facts: FileFacts): void {
+  if (!isType(id, 'Identifier')) return
+  for (const type of typeNames(id.typeAnnotation)) {
+    if (ELEMENT_TYPE.test(type)) recordElement(String(id.name), VALUE_TEXT_TYPES.has(type), facts)
+  }
+}
+
+function recordElement(name: string, drawsValue: boolean, facts: FileFacts): void {
+  facts.elementValues.set(name, [...(facts.elementValues.get(name) ?? []), drawsValue])
 }
 
 /** A parameter with a default may hold that default: binds it as a value of the name. */
@@ -1475,6 +1639,12 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['a CSS list marker', '<ul><li></li></ul><style>li { list-style-type: "Step "; }</style>'],
   ['a one-word aria description', '<button aria-description="settings"></button>'],
   ['a t from a messages module that is not the dictionary', `<script>import { t } from './smoke/messages'</script><p>{t('Close dialog')}</p>`],
+  // Only the member a shown value reads, and only the part of a pair a loop item holds.
+  ['a store field read by name', `<script lang="ts">class Store { label = $state('loading'); count = 0 }\nconst store = new Store()</script><p>{store.label}</p>`],
+  ['a state field read by name', `<script lang="ts">let toast = $state({ text: 'saved', level: 1 })</script><p>{toast.text}</p>`],
+  ['the value of an entries pair', `{#each Object.entries({ a: 'loading' }) as [, label]}<p>{label}</p>{/each}`],
+  ['an input value set through bind:this', `<script lang="ts">let box; box.value = 'untitled'</script><input bind:this={box} />`],
+  ['a value set on an element of unknown type', `export function fill(el) { el.value = 'untitled' }`, 'm'],
 ]
 
 /** Ways the text of an error reaches a shown position inside one file: each must report it. */
@@ -1604,6 +1774,27 @@ describe('literal text detection', () => {
     ['an error read but not shown', `<script>let failed = $state(false); p.catch((e) => { failed = e.message.length > 0 })</script><p>{failed}</p>`],
     ['a caught error logged to the console', `<script>try { run() } catch (e) { console.error(e) }</script>`],
     ['a rejection logged to the console', `<script>load().catch((err) => console.warn(err.message))</script>`],
+    [
+      'a field of a state object next to the one read',
+      `<script>import { t } from './i18n/messages'; let toast = $state({ message: t('route.days'), level: 'info' })</script><p>{toast.message}</p>`,
+    ],
+    [
+      'a value set on a plain object',
+      `<script>const theme = $state({ value: 'system' }); function pick() { theme.value = 'dark' }</script><button onclick={pick}></button>`,
+    ],
+    [
+      'a value set on a select element',
+      `<script lang="ts">let sel: HTMLSelectElement; let other; function reset() { sel.value = 'system'; other.value = 'dark' }</script><select bind:this={other}></select>`,
+    ],
+    [
+      'a store field next to the getter read',
+      `<script lang="ts">class Store { status = $state('idle'); items = $state<string[]>([]); get count() { return this.items.length } }\nconst store = new Store()</script><p>{store.count}</p>`,
+    ],
+    ['a value of a colour input', `<script>let colour = $state('#1e90ff')</script><input type="color" bind:value={colour} />`],
+    [
+      'the key of an entries pair whose value alone is shown',
+      `<script>import { t } from './i18n/messages'; const LIMITS = { sessions: 100, projects: 20 }</script>{#each Object.entries(LIMITS) as [id, max]}<label for={id}>{t(\`limits.\${id}\`)}</label><span>{max}</span>{/each}`,
+    ],
     [
       'a message field that holds dictionary text',
       `<script>import { t } from './i18n/messages'; let toast = $state({ message: t('route.days') })</script><p>{toast.message}</p>`,
