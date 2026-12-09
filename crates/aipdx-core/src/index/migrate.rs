@@ -38,9 +38,9 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use super::schema::{
-    AUTO_VACUUM_INCREMENTAL, META_SCHEMA_VERSION_KEY, META_TABLE, MIGRATIONS, MIN_SQLITE_VERSION,
-    Migration, ObjectGroup, ObjectKind, SCHEMA_OBJECTS, SqliteVersion, UNIQUE_INDEXES, UniqueIndex,
-    parse_number,
+    AUTO_VACUUM_INCREMENTAL, INDEX_KEY_COLLATION, META_SCHEMA_VERSION_KEY, META_TABLE, MIGRATIONS,
+    MIN_SQLITE_VERSION, Migration, ObjectGroup, ObjectKind, SCHEMA_OBJECTS, SqliteVersion,
+    UNIQUE_INDEXES, UniqueIndex, parse_number,
 };
 
 // Every statement names the `main` database: an unqualified name finds a temporary
@@ -73,7 +73,9 @@ const SQLITE_TABLES: [&str; 5] = [
 ];
 const INDEX_FLAGS_SQL: &str = "SELECT \"unique\", partial FROM pragma_index_list(?1, 'main') \
      WHERE name = ?2 COLLATE NOCASE";
-const INDEX_COLUMNS_SQL: &str = "SELECT name FROM pragma_index_info(?1, 'main') ORDER BY seqno";
+/// The key columns of an index in order, each with the collation that compares it.
+const INDEX_KEYS_SQL: &str =
+    "SELECT name, coll FROM pragma_index_xinfo(?1, 'main') WHERE key = 1 ORDER BY seqno";
 const COUNT_TEMPORARY_OBJECT_SQL: &str = "SELECT count(*) FROM temp.sqlite_master \
      WHERE name = ?1 COLLATE NOCASE OR (type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE)";
 const COUNT_META_COLUMNS_SQL: &str = "SELECT count(*) FROM pragma_table_info(?1, 'main') \
@@ -106,7 +108,7 @@ pub enum SchemaError {
     /// table or no schema version, or it lacks a table, an index, a view or a
     /// trigger of its schema version, has one under the name of another kind, has
     /// one that its schema version does not list, or has a unique index of the
-    /// schema with another table, other columns or other flags.
+    /// schema with another table, other columns, another collation or other flags.
     UnknownDatabase,
     /// The recorded schema version is not a positive whole number.
     InvalidVersion,
@@ -394,28 +396,41 @@ fn require_objects(conn: &Connection, objects: &[ObjectGroup]) -> Result<(), Sch
 }
 
 /// Refuses a database in which `index` is not a unique index of its table on its
-/// columns in order, partial as listed.
+/// columns in order, each compared with [`INDEX_KEY_COLLATION`], partial as listed.
 fn require_unique_index(conn: &Connection, index: &UniqueIndex) -> Result<(), SchemaError> {
     let flags: Option<(bool, bool)> = conn
         .query_row(INDEX_FLAGS_SQL, (index.table, index.name), |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
-    let mut stmt = conn.prepare(INDEX_COLUMNS_SQL)?;
-    let columns = stmt
-        .query_map([index.name], |row| row.get::<_, Option<String>>(0))?
+    let mut stmt = conn.prepare(INDEX_KEYS_SQL)?;
+    let keys = stmt
+        .query_map([index.name], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    let same_columns = columns.len() == index.columns.len()
-        && columns.iter().zip(index.columns).all(|(found, listed)| {
-            found
-                .as_deref()
-                .is_some_and(|found| found.eq_ignore_ascii_case(listed))
-        });
-    if flags == Some((true, index.partial)) && same_columns {
+    let same_keys = keys.len() == index.columns.len()
+        && keys
+            .iter()
+            .zip(index.columns)
+            .all(|((column, collation), listed)| {
+                same_name(column.as_deref(), listed)
+                    && same_name(collation.as_deref(), INDEX_KEY_COLLATION)
+            });
+    if flags == Some((true, index.partial)) && same_keys {
         Ok(())
     } else {
         Err(SchemaError::UnknownDatabase)
     }
+}
+
+/// Whether SQLite reported `expected`: the name of a column or a collation, which
+/// SQLite matches without regard to ASCII case.
+fn same_name(found: Option<&str>, expected: &str) -> bool {
+    found.is_some_and(|found| found.eq_ignore_ascii_case(expected))
 }
 
 /// The `(type, name)` of every object of the main database except those that SQLite

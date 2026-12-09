@@ -560,6 +560,47 @@ fn a_unique_index_with_another_definition_is_refused_untouched() {
 }
 
 #[test]
+fn the_collation_of_a_unique_index_is_compared() {
+    let refused = [
+        // `A.jsonl` and `a.jsonl` could not both be live.
+        "DROP INDEX files_live; CREATE UNIQUE INDEX files_live \
+         ON files(source_id, rel_path COLLATE NOCASE) WHERE status <> 'superseded';",
+        "DROP INDEX files_live; CREATE UNIQUE INDEX files_live \
+         ON files(source_id COLLATE RTRIM, rel_path) WHERE status <> 'superseded';",
+        "DROP INDEX content_blocks_doc; CREATE UNIQUE INDEX content_blocks_doc \
+         ON content_blocks(doc_id COLLATE NOCASE) WHERE doc_id IS NOT NULL;",
+    ];
+    for sql in refused {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(sql)
+            .expect("index with another collation");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+    // The collation of the schema, named in another letter case.
+    let mut conn = memory();
+    migrate(&mut conn).expect("migration");
+    conn.execute_batch(
+        "DROP INDEX files_live; CREATE UNIQUE INDEX files_live \
+         ON files(source_id COLLATE binary, rel_path COLLATE Binary) WHERE status <> 'superseded';",
+    )
+    .expect("index with the collation named in lower case");
+    assert_eq!(
+        migrate(&mut conn),
+        Ok(MigrationOutcome {
+            from: SCHEMA_VERSION,
+            to: SCHEMA_VERSION
+        })
+    );
+}
+
+#[test]
 fn sqlite_objects_of_maintenance_keep_a_database_current() {
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("index.db");

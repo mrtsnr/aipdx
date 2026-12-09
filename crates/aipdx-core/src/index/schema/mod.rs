@@ -110,12 +110,16 @@ pub struct UniqueIndex {
     pub name: &'static str,
     /// Table that the index belongs to.
     pub table: &'static str,
-    /// Indexed columns in order.
+    /// Indexed columns in order, each compared with [`INDEX_KEY_COLLATION`].
     pub columns: &'static [&'static str],
     /// Whether the index has a `WHERE` condition; the condition itself is stored
     /// only as schema text and is not compared.
     pub partial: bool,
 }
+
+/// Collation of the key columns of the unique indexes: keys compare byte by byte, so
+/// two paths that differ only in letter case are two keys.
+pub const INDEX_KEY_COLLATION: &str = "BINARY";
 
 /// The named unique indexes of the current schema, with the definition that a
 /// database at the current version must have.
