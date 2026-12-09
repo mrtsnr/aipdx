@@ -16,8 +16,8 @@ import {
  *
  * Scanned: every file under `src/` except tests (`*.test.ts`), type declarations (`*.d.ts`) and
  * the files listed in `text-exemptions.ts`. Components (`.svelte`: markup, scripts, styles) and
- * modules (`.ts`, `.js`, `.mjs`, `.cjs`, `.mts`, `.cts`) are parsed; stylesheets are read for
- * generated content; data files (`.json`, `.txt`) are read as strings. Any other file type fails.
+ * modules (`.ts`, `.js`, `.mjs`, `.cjs`, `.mts`, `.cts`) are parsed; stylesheets are read for the
+ * strings CSS draws (CSS_TEXT_PROPERTIES); data files (`.json`, `.txt`) are read as strings. Any other file type fails.
  *
  * Every string literal, template literal and text node with a letter is a suspect. It is flagged
  *  1. always, when it is shown: markup text; an output tag (`{…}`, `{@html …}`, `{@render …}`
@@ -242,7 +242,20 @@ const OPTION_CONSTRUCTOR = 'Option'
 const CLASS_NODES: ReadonlySet<string> = new Set(['ClassDeclaration', 'ClassExpression'])
 const GETTER_KIND = 'get'
 const RUNE_PREFIX = '$'
-const CSS_CONTENT = 'content'
+/** CSS properties and `@counter-style` descriptors whose strings are drawn; `attr()` in them shows an attribute. */
+const CSS_TEXT_PROPERTIES: ReadonlySet<string> = new Set([
+  'additive-symbols',
+  'content',
+  'list-style',
+  'list-style-type',
+  'negative',
+  'pad',
+  'prefix',
+  'quotes',
+  'suffix',
+  'symbols',
+  'text-overflow',
+])
 const ERROR_MESSAGE_PROPERTY = 'message'
 /** Reported, once per file, for an error whose own text is shown. */
 const ERROR_TEXT = '<text of an error>'
@@ -530,7 +543,7 @@ function visitRender(node: Node, f: Finder): void {
 }
 
 function visitDeclaration(node: Node, f: Finder): void {
-  if (node.property !== CSS_CONTENT || typeof node.value !== 'string') return
+  if (!CSS_TEXT_PROPERTIES.has(String(node.property)) || typeof node.value !== 'string') return
   for (const [, , text] of node.value.matchAll(CSS_STRING)) f.flag(undefined, decodeCssEscapes(text), hasLetter)
 }
 
@@ -937,7 +950,7 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
       facts.thrown.push(node.argument)
       return
     case 'Declaration':
-      if (node.property === CSS_CONTENT && typeof node.value === 'string') {
+      if (CSS_TEXT_PROPERTIES.has(String(node.property)) && typeof node.value === 'string') {
         for (const [, name] of node.value.matchAll(CSS_ATTR)) facts.shownAttributes.add(name.toLowerCase())
       }
   }
@@ -1192,6 +1205,7 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['a snippet parameter default', `{#snippet row(label = 'empty')}<p>{label}</p>{/snippet}{@render row()}`],
   ['a literal action argument', `<script lang="ts">function tip(node: HTMLElement, text: string) { node.title = text }</script><button use:tip={'copy'}></button>`],
   ['the text of a new option', `<script lang="ts">let sel: HTMLSelectElement; sel.add(new Option('dark'))</script>`],
+  ['a CSS list marker', '<ul><li></li></ul><style>li { list-style-type: "Step "; }</style>'],
 ]
 
 /** Forms of an earlier review that only some of the forms above restate in other words. */
@@ -1348,6 +1362,22 @@ describe('literal text detection in stylesheets', () => {
     expect(findInStylesheet('a::after { content: " (opens a dialog)"; } b::before { content: "·"; }')).toEqual([
       '(opens a dialog)',
     ])
+  })
+
+  it.each([
+    ['a list marker', 'li { list-style-type: "Step "; }', 'Step'],
+    ['a list marker in the shorthand', 'li { list-style: inside "Step "; }', 'Step'],
+    ['quotation marks', 'q { quotes: "Begin" "End"; }', 'Begin'],
+    ['an overflow marker', 'p { text-overflow: " more"; }', 'more'],
+    ['a counter style prefix', '@counter-style steps { system: numeric; symbols: "0" "1"; prefix: "Step "; }', 'Step'],
+    ['a counter style suffix', '@counter-style steps { system: cyclic; symbols: "*"; suffix: " done"; }', 'done'],
+    ['counter style symbols', '@counter-style marks { system: cyclic; symbols: "yes" "no"; }', 'yes'],
+  ])('flags %s', (_case, source, text) => {
+    expect(findInStylesheet(source)).toContain(text)
+  })
+
+  it('ignores strings without letters and keywords', () => {
+    expect(findInStylesheet('q { quotes: "«" "»"; } p { text-overflow: ellipsis; } li { list-style: none; }')).toEqual([])
   })
 })
 
