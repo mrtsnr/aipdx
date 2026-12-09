@@ -213,9 +213,9 @@ fn push_strings(text: &mut BoundedText, name: &str, value: &Value, depth: usize)
     }
 }
 
-/// Puts the entries in key order. The map keeps insertion order when another crate
-/// turns on serde_json's `preserve_order` (the desktop crate does), so the order is
-/// fixed here.
+/// Puts the entries in key order. serde_json's map is sorted by key, or keeps the
+/// insertion order once any crate of the build turns on its `preserve_order` feature
+/// (none does today); sorting here gives the same text either way.
 fn sorted_entries<'a>(
     entries: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> Vec<(&'a str, &'a Value)> {
