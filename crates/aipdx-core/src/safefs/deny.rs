@@ -413,17 +413,17 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
 /// then composed again (NFC), with one kind of separator; `None` for any other path.
 /// ASCII text is the same in every normalization form, so it is only lower-cased.
 ///
-/// Case folding goes through upper case and back, so letters with several lower-case
-/// forms meet: the long s and `s`, `ß` and `ss`, the final and the medial sigma. This
-/// matches the full Unicode case folding that case-insensitive file systems use, but
-/// for a few letters it folds more: the dotless `ı` meets `i`, which only makes the
-/// list stricter.
+/// Case folding goes to lower case, upper case and lower case again, so letters with
+/// several lower-case forms meet: the long s and `s`, `ß`, `ẞ` and `ss`, the final and
+/// the medial sigma. This comes close to the full Unicode case folding of
+/// case-insensitive file systems without its tables; the dotless `ı` folds further,
+/// to `i`, which only makes the list stricter.
 pub(super) fn fold(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let folded = if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
-        let upper = text.nfd().collect::<String>().to_uppercase();
+        let upper = text.nfd().collect::<String>().to_lowercase().to_uppercase();
         let lower = upper.to_lowercase().replace(FINAL_SIGMA, MEDIAL_SIGMA);
         lower.nfc().collect()
     };
@@ -735,6 +735,7 @@ mod tests {
             home.join(".\u{17f}sh").join("config"),
             home.join(".\u{17f}\u{17f}h").join("config"),
             home.join(".pa\u{df}word-store").join("mail.gpg"),
+            home.join(".pa\u{1e9e}word-store").join("mail.gpg"),
             home.join(".SSH").join("id_rsa"),
             fixture.root().join("State").join("run.json"),
             fixture.data().join("INDEX.DB"),
