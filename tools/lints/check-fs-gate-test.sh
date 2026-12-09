@@ -212,6 +212,16 @@ RS
 lib_case load-a-database-extension "$FAIL" <<'RS'
 pub fn f(c: &rusqlite::Connection) { let _ = rusqlite::Connection::load_extension_enable(c); }
 RS
+# A raw identifier names the same function.
+lib_case export-type-bindings-through-a-raw-identifier "$FAIL" <<'RS'
+pub fn f(cfg: &ts_rs::Config) { let _ = crate::Info::r#export(cfg); }
+RS
+lib_case back-up-a-database-through-a-raw-identifier "$FAIL" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.r#backup(rusqlite::MAIN_DB, "copy.db", None); }
+RS
+lib_case open-a-database-through-a-raw-identifier "$FAIL" <<'RS'
+pub fn f() { let _ = rusqlite::Connection::r#open("x.db"); }
+RS
 lib_case list-a-directory-through-path "$FAIL" <<'RS'
 pub fn f(p: &std::path::Path) { let _ = p.read_dir(); }
 RS
@@ -864,6 +874,10 @@ expect include-a-file-next-to-the-source "$PASS" "$dir"
 lib_case anonymous-database-import "$PASS" <<'RS'
 use rusqlite as _;
 pub fn f() { let _ = rusqlite::Connection::open_in_memory(); }
+RS
+lib_case raw-identifiers-named-like-file-functions "$PASS" <<'RS'
+pub fn f() -> crate::r#export::Report { crate::r#export::Report::default() }
+pub fn g() { let _ = rusqlite::Connection::r#open_in_memory(); }
 RS
 lib_case inline-test-modules "$PASS" <<'RS'
 pub fn f() {}

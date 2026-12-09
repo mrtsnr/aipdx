@@ -27,17 +27,18 @@
 #   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)`, so that no
 #   `allow`, `expect` or `warn` lifts the ban on unsafe code of the crate root;
 # - the functions of dependencies that write or read a file at a path, named after
-#   `::`, also as a value, or called as a method, also with type arguments: `export`,
-#   `export_all`, `export_all_into` and `export_to` of ts-rs, `backup`, `restore` and
-#   `load_extension...` of rusqlite; a module of the same name stays allowed inside a
-#   path (`crate::export::Item`), though not at its end (`use crate::export;`), and a
-#   field of the same name stays allowed;
+#   `::`, also as a value, or called as a method, also with type arguments, and also
+#   as a raw identifier (`r#export`): `export`, `export_all`, `export_all_into` and
+#   `export_to` of ts-rs, `backup`, `restore` and `load_extension...` of rusqlite; a
+#   module of the same name stays allowed inside a path (`crate::export::Item`),
+#   though not at its end (`use crate::export;`), and a field of the same name stays
+#   allowed;
 # - listing a directory or resolving a link through `Path` (`read_dir`, `read_link`,
 #   `canonicalize`); `Path::metadata` and `Path::exists` stay allowed, they cannot
 #   read a file;
-# - opening a database file: `Connection::open*` but `open_in_memory`, a renamed
-#   `rusqlite` item (`as _` names nothing and stays allowed) and a type alias of
-#   `Connection`;
+# - opening a database file: `Connection::open*`, also `Connection::r#open`, but
+#   `open_in_memory`, a renamed `rusqlite` item (`as _` names nothing and stays
+#   allowed) and a type alias of `Connection`;
 # - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
 #   it, whatever expression stands between, also right after a number as in `?1AS`;
 #   or `ATTACH` followed by what can only begin its expression, such as `DATABASE`, a
@@ -190,8 +191,9 @@ my $VACUUM_INTO = qr{
 # A function of a dependency that writes or reads a file at a path: the binding export
 # of ts-rs and the backup, restore and extension loading of rusqlite. After `::` it
 # counts unless a path goes on (`crate::export::Item` is a module), so a function
-# taken as a value counts too; after `.` only as a method call, not as a field.
-my $FILE_FUNCTION = qr/(?:export(?:_all|_all_into|_to)?|backup|restore|load_extension\w*)\b/;
+# taken as a value counts too; after `.` only as a method call, not as a field. A raw
+# identifier (`r#export`) names the same function.
+my $FILE_FUNCTION = qr/(?:r\#)?(?:export(?:_all|_all_into|_to)?|backup|restore|load_extension\w*)\b/;
 my $DEPENDENCY_FILE_CALL = qr/
     ::\s*$FILE_FUNCTION(?!\s*::\s*[\w\{*])
     |\.\s*$FILE_FUNCTION\s*(?:\(|::\s*<)
@@ -485,7 +487,7 @@ sub check_file {
     );
     push @rules, @file_system_rules if $kind ne "gate";
     my @database_rules = (
-        [qr/\bConnection\s*>?\s*::\s*open(?!_in_memory\b)\w*/, "a database connection opens a file"],
+        [qr/\bConnection\s*>?\s*::\s*(?:r\#)?open(?!_in_memory\b)\w*/, "a database connection opens a file"],
         [qr/\btype\s+\w+[^;=]*=[^;]*\bConnection\b/, "an alias of the database connection hides from this check"],
     );
     push @rules, @database_rules if $kind ne "database";
