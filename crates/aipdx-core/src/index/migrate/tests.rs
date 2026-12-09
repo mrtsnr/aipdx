@@ -713,6 +713,26 @@ fn foreign_key_enforcement_comes_back_after_every_run() {
 }
 
 #[test]
+fn a_call_inside_the_callers_transaction_changes_nothing() {
+    for existing in [false, true] {
+        let mut conn = memory();
+        if existing {
+            migrate(&mut conn).expect("current database");
+        }
+        let before = snapshot_without_meta(&conn);
+        conn.execute_batch("BEGIN;").expect("caller's transaction");
+        assert_eq!(
+            migrate(&mut conn),
+            Err(GENERIC_ERROR),
+            "existing {existing}"
+        );
+        assert!(!conn.is_autocommit(), "the caller's transaction stays open");
+        assert_eq!(snapshot_without_meta(&conn), before);
+        conn.execute_batch("ROLLBACK;").expect("caller ends it");
+    }
+}
+
+#[test]
 fn a_locked_database_is_reported_without_changes() {
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("index.db");

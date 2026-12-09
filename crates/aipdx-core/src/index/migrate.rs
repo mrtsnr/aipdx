@@ -139,6 +139,22 @@ pub(crate) const CURRENT: Target<'static> = Target {
 };
 
 /// Checks the SQLite library and brings the database to the current schema version.
+///
+/// What the call expects of the connection; it checks none of it beyond what is said
+/// here:
+/// - No transaction is open. Inside the caller's transaction the call fails with a
+///   database error, changes nothing and leaves that transaction open.
+/// - The busy timeout is the caller's setting (rusqlite opens connections with 5
+///   seconds). Two connections that migrate one file at once wait for each other up
+///   to that timeout. With a timeout of zero a call that meets the other one's lock
+///   fails with `DatabaseBusy` (in a close race without WAL both calls can), changes
+///   nothing and may be made again.
+/// - Foreign key enforcement is the caller's setting as well: the steps run with it
+///   off, and the connection gets its previous value back afterwards, on success and
+///   on failure. A connection with enforcement off still has it off afterwards.
+/// - No temporary table, index, view or trigger has the name of an object of the
+///   schema; otherwise the call fails with [`SchemaError::TemporaryObjectClash`].
+/// - Only the `main` database is read and migrated; attached databases are ignored.
 pub fn migrate(conn: &mut Connection) -> Result<MigrationOutcome, SchemaError> {
     run(conn, CURRENT)
 }
