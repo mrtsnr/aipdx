@@ -280,6 +280,16 @@ lib_case unsafe-code-allowed-through-a-macro-from-a-ban-attribute "$FAIL" <<'RS'
 macro_rules! lint { (#[forbid($l:ident)]) => { #[allow($l)] pub fn f() {} } }
 lint!(#[forbid(unsafe_code)]);
 RS
+# White space may stand between the name of a macro and its `!`.
+because "$LINT_LIFTED"
+lib_case unsafe-code-banned-in-a-macro-call-spaced-out "$FAIL" <<'RS'
+macro_rules! lint { (#[deny($l:ident)] $i:item) => { #[allow($l)] $i } }
+lint ! { #[deny(unsafe_code)] pub fn f() {} }
+RS
+because "$LINT_LIFTED"
+lib_case unsafe-code-banned-in-a-macro-definition "$FAIL" <<'RS'
+macro_rules! lint { () => { #[deny(unsafe_code)] pub fn f() {} } }
+RS
 because "$LINT_LIFTED"
 lib_case unsafe-code-under-an-attribute-of-another-crate-named-deny "$FAIL" <<'RS'
 #[lint_tools::deny(unsafe_code)]
@@ -442,6 +452,9 @@ because "$FILE_SQL"
 sql_case attach-a-database-across-lines "$FAIL" "ATTACH
     'a.db'
 AS x"
+because "$FILE_SQL"
+sql_case attach-a-database-from-an-expression-with-as-on-the-next-line "$FAIL" "ATTACH NOT ?1
+AS x"
 # A numbered parameter ends at its last digit, so `AS` may follow it right away.
 because "$FILE_SQL"
 sql_case attach-a-database-from-a-numbered-parameter-right-before-as "$FAIL" "ATTACH ?1AS x"
@@ -478,6 +491,18 @@ VACUUM /* the whole file */ INTO 'copy.db';
 SQL
 because "$FILE_SQL"
 expect copy-a-database-from-included-bytes "$FAIL" "$dir"
+# The check reports the line of the first SQL that opens a file.
+dir=$(new_case copy-and-attach-a-database-in-an-included-file)
+put "$dir/lib.rs" <<'RS'
+pub const SCHEMA: &str = include_str!("v1.sql");
+RS
+put "$dir/v1.sql" <<'SQL'
+VACUUM INTO ?1;
+CREATE TABLE t (x INTEGER);
+ATTACH 'other.db' AS other;
+SQL
+because "/v1.sql:1: $FILE_SQL"
+expect copy-and-attach-a-database-in-an-included-file "$FAIL" "$dir"
 because "$UNREADABLE_INCLUDE"
 lib_case include-a-file-that-is-not-there "$FAIL" <<'RS'
 pub const SCHEMA: &str = include_str!("missing.sql");
@@ -1079,6 +1104,10 @@ pub fn f(info: &Info, cfg: &ts_rs::Config) -> (Report, bool, String) {
     let text = <Info as ts_rs::TS>::export_to_string(cfg).unwrap_or_default();
     (crate::export::Report::default(), info.backup && report::restored(), text)
 }
+RS
+lib_case glob-import-from-a-module-named-like-a-file-function "$PASS" <<'RS'
+pub mod export;
+use crate::export::*;
 RS
 dir=$(new_case include-a-file-next-to-the-source)
 put "$dir/lib.rs" <<'RS'
