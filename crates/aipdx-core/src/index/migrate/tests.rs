@@ -496,13 +496,22 @@ fn an_object_of_another_kind_cannot_stand_in_for_one_of_the_schema() {
     }
 }
 
-/// Temporary objects named like objects of the schema: tables, a view and an index.
-const TEMPORARY_CLASHES: [&str; 5] = [
+/// Temporary objects named like objects of the schema: tables, a view and an index,
+/// in the case of the schema and in other cases, which SQLite takes for the same name.
+/// A table with the indexed columns of `files` or `content_blocks` would take the
+/// indexes of a new database if the check missed it.
+const TEMPORARY_CLASHES: [&str; 10] = [
     "CREATE TEMP TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     "CREATE TEMP TABLE sessions (x);",
     "CREATE TEMP VIEW files AS SELECT 1 AS id;",
     "CREATE TEMP TABLE scratch (x); CREATE INDEX temp.files_live ON scratch (x);",
     "CREATE TEMP TABLE content_blocks_doc (x);",
+    "CREATE TEMP TABLE FILES (id, source_id, rel_path, status, session_id);",
+    "CREATE TEMP TABLE Content_Blocks (session_id, text_hash, doc_id, ts, id, fts_state, \
+     tool_name);",
+    "CREATE TEMP TABLE Meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    "CREATE TEMP TABLE mEtA (x);",
+    "CREATE TEMP TABLE scratch (x); CREATE INDEX temp.Files_Live ON scratch (x);",
 ];
 
 #[test]
@@ -531,6 +540,34 @@ fn a_temporary_object_named_like_the_schema_is_refused_untouched() {
             assert!(migrate(&mut fresh).is_ok(), "{sql}");
         }
     }
+}
+
+#[test]
+fn names_of_the_main_database_match_in_any_letter_case() {
+    // An index of the schema created again under its name in capitals.
+    let mut conn = memory();
+    migrate(&mut conn).expect("migration");
+    conn.execute_batch(
+        "DROP INDEX files_live; \
+         CREATE UNIQUE INDEX FILES_LIVE ON files(source_id, rel_path) WHERE status <> 'superseded';",
+    )
+    .expect("index in capitals");
+    assert_eq!(
+        migrate(&mut conn),
+        Ok(MigrationOutcome {
+            from: SCHEMA_VERSION,
+            to: SCHEMA_VERSION
+        })
+    );
+
+    // A `meta` table and columns in capitals hold the version as well.
+    let conn = memory();
+    conn.execute_batch(
+        "CREATE TABLE META (KEY TEXT PRIMARY KEY, VALUE TEXT NOT NULL) WITHOUT ROWID; \
+         INSERT INTO META VALUES ('schema_version', '1');",
+    )
+    .expect("meta in capitals");
+    assert_eq!(schema_version(&conn), Ok(1));
 }
 
 #[test]

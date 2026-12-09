@@ -19,7 +19,8 @@
 //! Every statement of the framework names the `main` database, and a connection with
 //! a temporary object named like an object of the schema is refused before anything
 //! is read or written: the scripts name their tables without a database, and SQLite
-//! looks a bare name up in the temporary database first.
+//! looks a bare name up in the temporary database first. SQLite matches names without
+//! regard to the case of ASCII letters, and so does every name comparison here.
 //!
 //! Errors keep no SQLite message: a message can quote SQL text, a value or a path.
 //! Only the error codes stay.
@@ -45,11 +46,14 @@ const READ_AUTO_VACUUM_SQL: &str = "PRAGMA main.auto_vacuum";
 const VACUUM_SQL: &str = "VACUUM main";
 const SQLITE_VERSION_SQL: &str = "SELECT sqlite_version()";
 const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM main.sqlite_master";
+// SQLite matches the names of objects and columns without regard to ASCII case, so
+// every comparison of a name uses `NOCASE`, which folds ASCII letters only as well.
 const COUNT_OBJECT_SQL: &str =
-    "SELECT count(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2";
-const COUNT_TEMPORARY_OBJECT_SQL: &str = "SELECT count(*) FROM temp.sqlite_master WHERE name = ?1";
-const COUNT_META_COLUMNS_SQL: &str =
-    "SELECT count(*) FROM pragma_table_info(?1, 'main') WHERE name IN ('key', 'value')";
+    "SELECT count(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2 COLLATE NOCASE";
+const COUNT_TEMPORARY_OBJECT_SQL: &str =
+    "SELECT count(*) FROM temp.sqlite_master WHERE name = ?1 COLLATE NOCASE";
+const COUNT_META_COLUMNS_SQL: &str = "SELECT count(*) FROM pragma_table_info(?1, 'main') \
+     WHERE name COLLATE NOCASE IN ('key', 'value')";
 /// Both columns of the `meta` table.
 const META_COLUMNS: i64 = 2;
 const READ_VERSION_SQL: &str = "SELECT value FROM main.meta WHERE key = ?1";
@@ -153,7 +157,8 @@ pub(crate) const CURRENT: Target<'static> = Target {
 ///   off, and the connection gets its previous value back afterwards, on success and
 ///   on failure. A connection with enforcement off still has it off afterwards.
 /// - No temporary table, index, view or trigger has the name of an object of the
-///   schema; otherwise the call fails with [`SchemaError::TemporaryObjectClash`].
+///   schema in any letter case (`FILES` is `files` to SQLite); otherwise the call
+///   fails with [`SchemaError::TemporaryObjectClash`].
 /// - Only the `main` database is read and migrated; attached databases are ignored.
 pub fn migrate(conn: &mut Connection) -> Result<MigrationOutcome, SchemaError> {
     run(conn, CURRENT)
