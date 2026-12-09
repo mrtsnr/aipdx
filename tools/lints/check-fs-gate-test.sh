@@ -153,12 +153,54 @@ RS
 lib_case attach-a-database "$FAIL" <<'RS'
 pub const SQL: &str = "attach database 'other.db' as other";
 RS
+lib_case copy-a-database-into-a-file "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM INTO 'copy.db'";
+RS
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
 RS
 lib_case test-module-also-built-with-a-feature "$FAIL" <<'RS'
 #[cfg(any(test, feature = "extra"))]
 mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
+RS
+lib_case test-module-whose-attribute-a-macro-drops "$FAIL" <<'RS'
+macro_rules! keep { (#[$a:meta] mod $n:ident { $($b:tt)* }) => { pub mod $n { $($b)* } } }
+keep! {
+#[cfg(test)]
+mod evil { pub fn f() { let _ = std::fs::read("x"); } }
+}
+RS
+
+# A `tests.rs` file whose declaration only looks like a test module.
+tests_file_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs"
+    put "$dir/tests.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+    expect "$name" "$FAIL" "$dir"
+}
+tests_file_case tests-file-declared-under-cfg-test-in-a-comment <<'RS'
+/*
+#[cfg(test)]
+mod tests;
+*/
+pub mod tests;
+RS
+tests_file_case tests-file-declared-under-cfg-test-in-a-string <<'RS'
+pub const NOTE: &str = "
+#[cfg(test)]
+mod tests;
+";
+pub mod tests;
+RS
+tests_file_case tests-file-whose-attribute-a-macro-drops <<'RS'
+macro_rules! keep { (#[$a:meta] mod $n:ident;) => { pub mod $n; } }
+keep! {
+#[cfg(test)]
+mod tests;
+}
 RS
 
 dir=$(new_case tests-file-without-cfg-test)
@@ -180,6 +222,42 @@ fn main() {}
 RS
 expect build-script "$FAIL" "$dir"
 
+# A manifest that moves a target's source elsewhere.
+manifest_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+    mkdir -p "$dir/../other"
+    put "$dir/../other/lib.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+    put "$dir/../Cargo.toml"
+    expect "$name" "$FAIL" "$dir"
+}
+manifest_case library-path-in-the-manifest <<'TOML'
+[package]
+name = "p"
+
+[lib]
+path = "other/lib.rs"
+TOML
+manifest_case binary-path-in-the-manifest <<'TOML'
+[package]
+name = "p"
+
+[[bin]]
+name = "b"
+path = "other/lib.rs"
+TOML
+manifest_case library-path-as-a-dotted-key <<'TOML'
+lib.path = "other/lib.rs"
+
+[package]
+name = "p"
+TOML
+
 dir=$(new_case linked-directory)
 mkdir -p "$work/elsewhere"
 put "$work/elsewhere/hidden.rs" <<'RS'
@@ -200,6 +278,33 @@ db.rs database
 TXT
 expect database-entry-allows-only-the-database "$FAIL" "$dir" \
     "$work/database-entry-allows-only-the-database/allow.txt"
+
+# The gate entry lifts the file system rules only.
+gate_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs" <<'RS'
+pub mod safefs;
+RS
+    put "$dir/safefs/mod.rs" <<'RS'
+pub mod helper;
+RS
+    put "$dir/safefs/helper.rs"
+    expect "$name" "$FAIL" "$dir" "$work/gate-allow.txt"
+}
+put "$work/gate-allow.txt" <<'TXT'
+safefs/ gate
+TXT
+gate_case program-run-by-the-gate <<'RS'
+pub fn f() { let _ = std::fs::read("x"); let _ = std::process::Command::new("sh"); }
+RS
+gate_case module-path-attribute-in-the-gate <<'RS'
+#[path = "/etc/evil.rs"]
+mod evil;
+RS
+gate_case code-included-by-the-gate <<'RS'
+include!("evil.inc");
+RS
 
 # Ordinary code: each one must pass.
 lib_case plain-code "$PASS" <<'RS'
@@ -245,6 +350,35 @@ mod unix_tests {
     fn helper() { if true { let _ = std::fs::read_dir("."); } }
 }
 RS
+lib_case test-module-inside-an-inline-module "$PASS" <<'RS'
+pub mod platform {
+    pub fn f() {}
+
+    #[cfg(test)]
+    mod tests {
+        fn reads() { let _ = std::fs::read("x"); }
+    }
+}
+RS
+
+dir=$(new_case dependency-paths-in-the-manifest)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/../Cargo.toml" <<'TOML'
+[package]
+name = "p"
+
+[dependencies]
+near = { path = "../near" }
+
+[target.'cfg(unix)'.dependencies.far]
+path = "../far"
+
+[dev-dependencies]
+helper = { path = "../helper" } # a [lib] path = "x" in a comment
+TOML
+expect dependency-paths-in-the-manifest "$PASS" "$dir"
 
 dir=$(new_case tests-file-under-cfg-test)
 put "$dir/lib.rs" <<'RS'
@@ -258,7 +392,11 @@ expect tests-file-under-cfg-test "$PASS" "$dir"
 
 dir=$(new_case the-gate-itself)
 put "$dir/safefs/mod.rs" <<'RS'
-pub fn f() { let _ = std::fs::read("x"); }
+use std::fs::{self, OpenOptions};
+pub fn f(p: &std::path::Path) {
+    let _ = fs::read_link(p);
+    let _ = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p);
+}
 RS
 expect the-gate-itself "$PASS" "$dir"
 

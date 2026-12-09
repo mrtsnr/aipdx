@@ -359,38 +359,42 @@ impl DenyList {
     /// Tells whether the file is a credential file or a file of a denied directory
     /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
+        // One lock at a time: concurrent opens and scans cannot wait on each other.
+        if self.credentials().contains(id) {
+            return true;
+        }
         let targets = self.targets();
-        self.credentials().contains(id)
-            || targets.stores.contains(id)
-            || targets.changing.contains(id)
+        targets.stores.contains(id) || targets.changing.contains(id)
     }
 
     /// Tells whether a credential file or a file of a secret store was ever left out
     /// of its identity set for want of room. A hard link to that file would not be
     /// recognised, so the gate refuses every file from then on.
     pub(super) fn identities_overflowed(&self) -> bool {
-        self.credentials().overflowed() || self.targets().stores.overflowed()
+        let credentials = self.credentials().overflowed();
+        credentials || self.targets().stores.overflowed()
     }
 
     /// Records a credential file identity as if a scan had found it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn remember_credential(&self, id: FileId) {
         self.credentials().record([id], Instant::now());
     }
 
     /// Records the identity of a file of a secret store as if a scan had found it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn remember_store_file(&self, id: FileId) {
         self.targets().stores.record([id], Instant::now());
     }
 
     /// Most identities each set keeps: credential files, secret stores, changing
     /// directories.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn identity_limits(&self) -> [usize; 3] {
+        let credentials = self.credentials().limit();
         let targets = self.targets();
         [
-            self.credentials().limit(),
+            credentials,
             targets.stores.limit(),
             targets.changing.limit(),
         ]
