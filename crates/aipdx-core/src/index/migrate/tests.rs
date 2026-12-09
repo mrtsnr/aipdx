@@ -50,7 +50,9 @@ INSERT INTO files_new SELECT * FROM files ",
 DROP TABLE files;
 ALTER TABLE files_new RENAME TO files;
 CREATE UNIQUE INDEX files_live ON files(source_id, rel_path) WHERE status <> 'superseded';
-CREATE INDEX files_not_ok ON files(status) WHERE status <> 'ok';"
+CREATE INDEX files_not_ok ON files(status) WHERE status <> 'ok';
+CREATE INDEX files_path ON files(source_id, rel_path);
+CREATE INDEX files_session ON files(session_id) WHERE session_id IS NOT NULL;"
         )
     };
 }

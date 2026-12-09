@@ -199,7 +199,7 @@ const DESC: bool = true;
 
 /// Indexes written in the schema; the automatic ones of UNIQUE and PRIMARY KEY
 /// constraints are listed separately below.
-const EXPECTED_INDEXES: [Index; 13] = [
+const EXPECTED_INDEXES: [Index; 18] = [
     (
         "files_live",
         "files",
@@ -208,6 +208,20 @@ const EXPECTED_INDEXES: [Index; 13] = [
         &[("source_id", ASC), ("rel_path", ASC)],
     ),
     ("files_not_ok", "files", false, true, &[("status", ASC)]),
+    (
+        "files_path",
+        "files",
+        false,
+        false,
+        &[("source_id", ASC), ("rel_path", ASC)],
+    ),
+    (
+        "files_session",
+        "files",
+        false,
+        true,
+        &[("session_id", ASC)],
+    ),
     (
         "sessions_recent",
         "sessions",
@@ -228,6 +242,27 @@ const EXPECTED_INDEXES: [Index; 13] = [
         false,
         true,
         &[("parent_id", ASC)],
+    ),
+    (
+        "sessions_file",
+        "sessions",
+        false,
+        true,
+        &[("file_id", ASC)],
+    ),
+    (
+        "sessions_project",
+        "sessions",
+        false,
+        true,
+        &[("project_id", ASC)],
+    ),
+    (
+        "sessions_copy_of",
+        "sessions",
+        false,
+        true,
+        &[("copy_of", ASC)],
     ),
     (
         "messages_session_order",
@@ -548,6 +583,35 @@ fn foreign_keys_match_the_description() {
         })
         .collect();
     assert_eq!(found, expected);
+}
+
+/// Foreign key columns without an index: `models` rows are never deleted, and an
+/// index on the largest table would cost every insert.
+const UNINDEXED_FOREIGN_KEYS: [(&str, &str); 1] = [("messages", "model_id")];
+
+/// The plan of a query, one detail line per step.
+fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("prepare");
+    // EXPLAIN needs every parameter bound; the value does not matter.
+    let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
+    stmt.query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+#[test]
+fn deletes_find_the_child_rows_through_an_index() {
+    let conn = migrated();
+    for (table, column, ..) in EXPECTED_FOREIGN_KEYS {
+        // The lookup that a delete or an id change of the parent row runs.
+        let plan = query_plan(&conn, &format!("SELECT 1 FROM {table} WHERE {column} = ?1"));
+        let searched = plan.iter().any(|step| step.starts_with("SEARCH "));
+        let expected = !UNINDEXED_FOREIGN_KEYS.contains(&(table, column));
+        assert_eq!(searched, expected, "{table}.{column}: {plan:?}");
+    }
 }
 
 #[test]

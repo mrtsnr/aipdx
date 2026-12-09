@@ -48,6 +48,9 @@ CREATE TABLE files (
 -- revives its old row instead of opening a new one.
 CREATE UNIQUE INDEX files_live ON files(source_id, rel_path) WHERE status <> 'superseded';
 CREATE INDEX files_not_ok ON files(status) WHERE status <> 'ok';
+-- Every generation of a path, and the rows of a source when the source is deleted.
+CREATE INDEX files_path ON files(source_id, rel_path);
+CREATE INDEX files_session ON files(session_id) WHERE session_id IS NOT NULL;
 
 -- Lines that could not be parsed, without any of their text: only the position,
 -- the class of the failure and the format version seen before the line.
@@ -116,6 +119,10 @@ CREATE TABLE sessions (
 CREATE INDEX sessions_recent         ON sessions(last_ts DESC, id DESC) WHERE agent_id = '';
 CREATE INDEX sessions_project_recent ON sessions(project_id, last_ts DESC, id DESC) WHERE agent_id = '';
 CREATE INDEX sessions_parent         ON sessions(parent_id) WHERE parent_id IS NOT NULL;
+-- Foreign key columns: deleting a file, a project or a session looks its rows up.
+CREATE INDEX sessions_file           ON sessions(file_id) WHERE file_id IS NOT NULL;
+CREATE INDEX sessions_project        ON sessions(project_id) WHERE project_id IS NOT NULL;
+CREATE INDEX sessions_copy_of        ON sessions(copy_of) WHERE copy_of IS NOT NULL;
 
 -- One row per transcript line; (file_id, byte_offset) leads back to the source.
 CREATE TABLE messages (
