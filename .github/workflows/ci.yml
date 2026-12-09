@@ -217,13 +217,15 @@ jobs:
       image: ${{ matrix.image }}
     strategy:
       fail-fast: false
+      # Images are pinned to the digest of their multi-architecture index; the tag
+      # each digest was read from is in the comment. Updated by hand.
       matrix:
         include:
           - name: Fedora 44
-            image: fedora:44
+            image: fedora@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e # fedora:44
             family: fedora
           - name: Arch Linux
-            image: archlinux:latest
+            image: archlinux@sha256:7ce4d7b3fadf988721f261c0905557907eaa30f6edc3ada279b0515cdfe567bc # archlinux:latest
             family: arch
     steps:
       # git before checkout (otherwise it downloads an archive without history),
