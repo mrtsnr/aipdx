@@ -6,7 +6,9 @@
 #   and needs no expiry date; a file that sets any of them fails the check, even
 #   with an empty value, so nothing narrows the scan past the rules below.
 # - Every entry has a `reason` and an `effectiveUntil` date, so each exception
-#   expires (`ignoreUntil`, its deprecated name, does not count).
+#   expires (`ignoreUntil`, its deprecated name, does not count). The date is a
+#   plain TOML date after today, in UTC, and at most MAX_DAYS_AHEAD days later:
+#   an expired exception fails the check, and no exception is set far ahead.
 # - Every advisory is either ignored in deny.toml as well, for the reason given
 #   there, or listed in LOCK_ONLY below with its crate.
 # - No crate in LOCK_ONLY is built: `cargo tree -i` prints nothing for it on any
@@ -15,13 +17,25 @@
 #
 # Needs the crates in the cargo cache (`cargo fetch --locked`); reads no network.
 # Usage: tools/ci/check-advisory-exceptions.sh
+# ADVISORY_CHECK_TODAY=YYYY-MM-DD replaces today's date; it exists only for the
+# test of this check, which needs a fixed date.
 # Exit status: 0 when every exception holds, 1 when one does not or a file is
-# unreadable, 2 on a usage error.
+# unreadable, 2 on a usage error or an ADVISORY_CHECK_TODAY that is not a date.
 set -euo pipefail
 
 readonly USAGE="usage: $0"
 # The one key of osv-scanner.toml that the check reads and allows.
 readonly ALLOWED_KEY=IgnoredVulns
+# How many days after today an exception may expire at the latest.
+readonly MAX_DAYS_AHEAD=180
+# A plain TOML date as the TOML reader below prints it; it prints a date with a
+# time or an offset differently, so those do not match.
+readonly DATE_PATTERN='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+# Prints how many days the second date lies after the first, both YYYY-MM-DD;
+# fails on a date that does not exist.
+readonly DAYS_BETWEEN='import datetime, sys
+first, second = (datetime.date.fromisoformat(arg) for arg in sys.argv[1:3])
+print((second - first).days)'
 # Advisories accepted because their crate is in Cargo.lock only: advisory ID, crate.
 declare -rA LOCK_ONLY=([RUSTSEC-2026-0543]=chrono)
 # Reads a TOML file and prints it as JSON; dates become strings.
@@ -34,6 +48,14 @@ if (($# > 0)); then
     exit 2
 fi
 
+today=${ADVISORY_CHECK_TODAY:-$(date -u +%Y-%m-%d)}
+if [[ ! $today =~ $DATE_PATTERN ]] ||
+    ! python3 -I -c "$DAYS_BETWEEN" "$today" "$today" >/dev/null 2>&1; then
+    echo "error: ADVISORY_CHECK_TODAY is not a date (YYYY-MM-DD): $today" >&2
+    exit 2
+fi
+readonly TODAY=$today
+
 # An empty CDPATH keeps `cd` from printing the directory into `root`.
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 readonly ROOT=$root
@@ -44,6 +66,22 @@ failed=false
 fail() {
     echo "error: $1" >&2
     failed=true
+}
+
+# Checks that the effectiveUntil date of an advisory lies after today and at most
+# MAX_DAYS_AHEAD days later.
+check_until() {
+    local id=$1 until=$2 days
+    if [[ -z $until ]]; then
+        fail "$id has no effectiveUntil date in osv-scanner.toml"
+    elif [[ ! $until =~ $DATE_PATTERN ]] ||
+        ! days=$(python3 -I -c "$DAYS_BETWEEN" "$TODAY" "$until" 2>/dev/null); then
+        fail "$id has an effectiveUntil that is not a date (YYYY-MM-DD): $until"
+    elif ((days <= 0)); then
+        fail "$id expired: its effectiveUntil $until is not after today, $TODAY"
+    elif ((days > MAX_DAYS_AHEAD)); then
+        fail "$id expires on $until, more than $MAX_DAYS_AHEAD days after today, $TODAY"
+    fi
 }
 
 osv=$(python3 -I -c "$TOML_TO_JSON" "$ROOT/osv-scanner.toml")
@@ -60,7 +98,7 @@ while IFS= read -r key; do
 done < <([[ -z $other_keys ]] || printf '%s\n' "$other_keys")
 
 while IFS=$'\x1f' read -r id until reason; do
-    [[ -n $until ]] || fail "$id has no effectiveUntil date in osv-scanner.toml"
+    check_until "$id" "$until"
     [[ -n $reason ]] || fail "$id has no reason in osv-scanner.toml"
     grep -qxF -- "$id" <<< "$deny_ids" || [[ -n ${LOCK_ONLY[$id]:-} ]] ||
         fail "$id is neither ignored in deny.toml nor listed as lock-file-only"
