@@ -505,6 +505,67 @@ fn matches_the_deny_list_in_any_unicode_normalization_form() {
 }
 
 #[test]
+fn recognises_a_credential_file_created_after_startup() {
+    let tree = Tree::new();
+    let credentials = tree.root.join(".credentials.json");
+    fs::remove_file(&credentials).expect("no credentials at startup");
+    let gate = tree.gate();
+    tree.write(&credentials, SECRET);
+    let alias = tree.in_project("copy.jsonl");
+    fs::hard_link(&credentials, &alias).expect("hard link");
+    tree.assert_refused(gate.open(&alias), SafeFsError::MultipleLinks);
+    fs::remove_file(&credentials).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn recognises_a_credential_file_replaced_after_startup() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let credentials = tree.root.join(".credentials.json");
+    let replace = || {
+        let fresh = tree.root.join("fresh.tmp");
+        tree.write(&fresh, SECRET);
+        fs::rename(&fresh, &credentials).expect("replace");
+    };
+    replace();
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    let alias = tree.in_project("copy.jsonl");
+    fs::hard_link(&credentials, &alias).expect("hard link");
+    replace();
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn recognises_credential_files_reported_by_a_watcher() {
+    let tree = Tree::new();
+    let credentials = tree.root.join(".credentials.json");
+    fs::remove_file(&credentials).expect("no credentials at startup");
+    let gate = tree.gate();
+    tree.write(&credentials, SECRET);
+    gate.observe_credentials();
+    let alias = tree.in_project("copy.jsonl");
+    fs::hard_link(&credentials, &alias).expect("hard link");
+    fs::remove_file(&credentials).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn recognises_the_credential_file_of_every_root() {
+    let tree = Tree::new();
+    let second = tree.home.join(".config").join("claude");
+    fs::create_dir_all(second.join("projects")).expect("directory");
+    let credentials = second.join(".credentials.json");
+    tree.write(&credentials, SECRET);
+    let roots = [tree.root.clone(), second];
+    let gate = SafeFs::new(&roots, tree.deny()).expect("valid roots");
+    let alias = tree.in_project("copy.jsonl");
+    fs::hard_link(&credentials, &alias).expect("hard link");
+    fs::remove_file(&credentials).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
 fn normalized_paths_never_leave_the_given_prefix() {
     const PARTS: [&str; 4] = ["a", "..", ".", "b"];
     const MAX_DEPTH: u32 = 5;

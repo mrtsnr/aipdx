@@ -186,12 +186,21 @@ impl SafeFs {
         self
     }
 
+    /// Records the identity of every credential file as it is now. Each open does
+    /// this as well; call it also whenever a watcher reports a change in a
+    /// configuration root, so that a credential file replaced between two opens is
+    /// still recognised through a hard link that outlives its name.
+    pub fn observe_credentials(&self) {
+        self.deny.observe_credentials();
+    }
+
     /// Opens a transcript file for reading after all checks. The deny list locations
-    /// are resolved again for each call.
+    /// are resolved and the credential files observed again for each call.
     ///
     /// # Errors
     /// The [`SafeFsError`] that names the first check the file failed.
     pub fn open(&self, path: &Path) -> Result<OpenedFile, SafeFsError> {
+        self.deny.observe_credentials();
         let patterns = self.deny.resolve();
         let logical = self.check_logical(path, &patterns)?;
         let walked = walk(&logical, |location, hop| patterns.denies_hop(location, hop))?;

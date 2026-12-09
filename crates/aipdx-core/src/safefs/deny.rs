@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -55,7 +56,7 @@ pub struct DenyList {
     data_dirs: Vec<PathBuf>,
     config_dirs: Vec<PathBuf>,
     patterns: Patterns,
-    identities: HashSet<FileId>,
+    identities: Mutex<HashSet<FileId>>,
 }
 
 /// The deny list with its locations resolved at one moment.
@@ -67,6 +68,7 @@ pub(super) struct Patterns {
 impl DenyList {
     /// Builds the list and records the identity of each credential file that exists
     /// now, so a hard link to it is caught even after the original name is removed.
+    /// The gate records them again on every open.
     ///
     /// # Errors
     /// [`SafeFsError::InvalidContext`] when a path of the context is relative,
@@ -88,7 +90,7 @@ impl DenyList {
             data_dirs,
             config_dirs: Vec::new(),
             patterns: Patterns::empty(),
-            identities: HashSet::new(),
+            identities: Mutex::new(HashSet::new()),
         };
         list.add_config_dirs(&config_dirs);
         Ok(list)
@@ -111,14 +113,22 @@ impl DenyList {
                 self.locations.extend(dirs);
             }
         }
-        let identities = self
+        self.observe_credentials();
+        self.patterns = self.resolve();
+    }
+
+    /// Records the identity of the credential file of every configuration root as it
+    /// is now. Identities are never forgotten: a replaced credential file lives on
+    /// under any hard link made to it while it was current.
+    pub(super) fn observe_credentials(&self) {
+        let seen: Vec<FileId> = self
             .config_dirs
             .iter()
             .filter_map(|root| fs::metadata(root.join(CREDENTIALS_FILE)).ok())
             .filter_map(|meta| sys::facts(&meta).ok())
-            .map(|facts| facts.id);
-        self.identities.extend(identities);
-        self.patterns = self.resolve();
+            .map(|facts| facts.id)
+            .collect();
+        self.identities().extend(seen);
     }
 
     /// Resolves every location now.
@@ -129,9 +139,17 @@ impl DenyList {
         }
     }
 
-    /// Tells whether the file is one of the credential files seen at startup.
+    /// Tells whether the file is one of the credential files recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        self.identities.contains(&id)
+        self.identities().contains(&id)
+    }
+
+    /// The recorded identities. A panic elsewhere cannot leave the set half written,
+    /// so a poisoned lock is still usable.
+    fn identities(&self) -> MutexGuard<'_, HashSet<FileId>> {
+        self.identities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
