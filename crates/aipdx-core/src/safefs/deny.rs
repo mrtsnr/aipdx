@@ -1,12 +1,17 @@
 //! Paths that are never read, whatever root they sit under.
 //!
 //! Matching ignores letter case and the Unicode normalization form, so a differently
-//! cased or differently composed spelling of a denied path is denied as well. Every location is kept as given and with the symbolic links of its
-//! longest existing part resolved, because the gate compares against real paths. The
-//! gate resolves the locations again on every open, so a location that is created or
-//! linked elsewhere after startup is covered too.
+//! cased or differently composed spelling of a denied path is denied as well. Every
+//! location is kept as given and with the symbolic links of its longest existing part
+//! resolved, because the gate compares against real paths. The gate resolves the
+//! locations again on every open, so a location that is created or linked elsewhere
+//! after startup is covered too.
+//!
+//! The list goes beyond the files Claude Code keeps: it also covers common credential,
+//! token, history and browser locations, because a link in a transcript directory
+//! could otherwise lead the gate to any of them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,22 +23,106 @@ use super::sys::{self, FileId};
 use super::walk::Hop;
 use super::{SafeFsError, normalize};
 
-/// Pseudo file systems of the kernel and devices.
-const SYSTEM_DIRS: [&str; 3] = ["/proc", "/sys", "/dev"];
-/// Key and cloud credential directories under the home directory.
-const HOME_SECRET_DIRS: [&str; 3] = [".ssh", ".gnupg", ".aws"];
-/// Default location of the identity profiles, relative to the home directory.
+// The deny list, one class per constant. Everything at or below a listed location
+// is denied; the name rules apply to the last component in any directory. Names are
+// written in the matching form: lower case, composed.
+
+/// Kernel and device pseudo file systems.
+const SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev"];
+/// Keys, keyrings and password stores, relative to the home directory.
+const HOME_KEY_STORES: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".password-store",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
+    "Library/Keychains",
+];
+/// Cloud, cluster, container, code hosting and Git credentials, relative to the home
+/// directory.
+const HOME_TOKEN_STORES: &[&str] = &[
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".config/git/credentials",
+];
+/// Browser profiles, which hold cookies, saved passwords and session tokens, relative
+/// to the home directory (Linux, Flatpak and Snap, macOS, Windows).
+const HOME_BROWSER_PROFILES: &[&str] = &[
+    ".mozilla",
+    ".librewolf",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/google-chrome-unstable",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/opera",
+    ".local/share/epiphany",
+    ".var/app/org.mozilla.firefox",
+    ".var/app/com.google.Chrome",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/com.brave.Browser",
+    ".var/app/com.microsoft.Edge",
+    "snap/firefox",
+    "snap/chromium",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Firefox",
+    "Library/Safari",
+    "Library/Cookies",
+    "AppData/Local/Google/Chrome/User Data",
+    "AppData/Local/Microsoft/Edge/User Data",
+    "AppData/Local/BraveSoftware",
+    "AppData/Roaming/Mozilla/Firefox",
+];
+/// Default location of the Claude identity profiles, relative to the home directory;
+/// `ANTHROPIC_CONFIG_DIR` replaces it.
 const DEFAULT_ANTHROPIC_CONFIG_DIR: &str = ".config/anthropic";
 /// Directories of a Claude configuration root that hold no transcripts but may hold
 /// secrets: running processes, background jobs, state, shell snapshots and file backups.
-const CONFIG_SECRET_DIRS: [&str; 5] =
-    ["daemon", "jobs", "state", "shell-snapshots", "file-history"];
-/// The credential file of Claude Code, denied under any name of its directory.
-const CREDENTIALS_FILE: &str = ".credentials.json";
-/// Private keys, denied anywhere.
-const KEY_FILE_SUFFIX: &str = ".key";
+const CONFIG_SECRET_DIRS: &[&str] = &["daemon", "jobs", "state", "shell-snapshots", "file-history"];
+/// File names denied anywhere: token files of Git and package registries, and the
+/// histories of shells, interpreters, database clients and Claude prompts.
+const SECRET_NAMES: &[&str] = &[
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".bash_history",
+    ".zsh_history",
+    ".zhistory",
+    ".sh_history",
+    ".histfile",
+    "fish_history",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".mysql_history",
+    ".sqlite_history",
+    "history.jsonl",
+];
+/// Name prefixes denied anywhere: the Claude credential file with any backup or
+/// temporary suffix (`.bak`, `~`, `.old`, `.tmp` and others), and the corrupted copies
+/// of the Claude state file, which the application only lists.
+const SECRET_NAME_PREFIXES: &[&str] = &[CREDENTIALS_FILE, ".claude.json.corrupted"];
+/// Name suffixes denied anywhere: private keys and certificate bundles.
+const SECRET_NAME_SUFFIXES: &[&str] = &[".key", ".pem", ".p12", ".pfx"];
+/// OpenSSH private keys are named `id_<type>`, with any suffix but no extension; the
+/// public halves end in `.pub`.
+const SSH_KEY_PREFIX: &str = "id_";
 /// The application's own database, its journals and backups, inside its data directories.
 const INDEX_FILE_PREFIX: &str = "index.db";
+
+/// The credential file of Claude Code; its identity is recorded as well.
+const CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// Locations the deny list is built from. The caller resolves them from the
 /// environment, so the list itself stays free of global state. Every path must be
@@ -83,7 +172,8 @@ impl DenyList {
         let config_dirs = checked_all(&context.claude_config_dirs)?;
         let data_dirs = checked_all(&context.data_dirs)?;
         let mut locations: Vec<PathBuf> = SYSTEM_DIRS.iter().map(PathBuf::from).collect();
-        locations.extend(HOME_SECRET_DIRS.iter().map(|dir| home.join(dir)));
+        let home_locations = [HOME_KEY_STORES, HOME_TOKEN_STORES, HOME_BROWSER_PROFILES];
+        locations.extend(home_locations.concat().iter().map(|dir| home.join(dir)));
         locations.push(anthropic);
         let mut list = Self {
             locations,
@@ -170,8 +260,7 @@ impl Patterns {
             .file_name()
             .and_then(OsStr::to_str)
             .unwrap_or_default();
-        name == CREDENTIALS_FILE
-            || name.ends_with(KEY_FILE_SUFFIX)
+        denies_name(name)
             || self.in_denied_dir(&folded)
             || (name.starts_with(INDEX_FILE_PREFIX)
                 && folded
@@ -192,6 +281,18 @@ impl Patterns {
     fn in_denied_dir(&self, folded: &Path) -> bool {
         self.dirs.iter().any(|dir| folded.starts_with(dir))
     }
+}
+
+/// Tells whether a folded file name is denied wherever it is.
+fn denies_name(name: &str) -> bool {
+    SECRET_NAMES.contains(&name)
+        || SECRET_NAME_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || SECRET_NAME_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        || (name.starts_with(SSH_KEY_PREFIX) && !name.contains('.'))
 }
 
 /// Tells whether two paths name the same location under the matching rules of the
@@ -225,9 +326,10 @@ fn fold(path: &Path) -> Option<PathBuf> {
 /// Folds each location as given and with the links of its longest existing part
 /// resolved; the part that does not exist yet is appended as written.
 fn with_resolved(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut resolved = HashMap::new();
     let mut folded: Vec<PathBuf> = paths
         .iter()
-        .flat_map(|path| [Some(path.clone()), resolve_existing(path)])
+        .flat_map(|path| [Some(path.clone()), resolve_existing(path, &mut resolved)])
         .flatten()
         .filter_map(|path| fold(&path))
         .collect();
@@ -236,21 +338,27 @@ fn with_resolved(paths: &[PathBuf]) -> Vec<PathBuf> {
     folded
 }
 
-/// Resolves the longest existing part of an absolute path.
-fn resolve_existing(path: &Path) -> Option<PathBuf> {
-    let mut missing = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = fs::canonicalize(existing) {
-            let joined = missing
-                .iter()
-                .rev()
-                .fold(real, |path, name| path.join(name));
-            return Some(joined);
-        }
-        missing.push(existing.file_name()?);
-        existing = existing.parent()?;
+/// Resolves the links of the longest existing part of an absolute path, one
+/// component at a time; `known` keeps the prefixes resolved so far, so locations that
+/// share a parent cost one lookup for it.
+fn resolve_existing(path: &Path, known: &mut HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
+    if let Some(real) = known.get(path) {
+        return Some(real.clone());
     }
+    let real = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let joined = resolve_existing(parent, known)?.join(name);
+            match fs::symlink_metadata(&joined) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::canonicalize(&joined).unwrap_or(joined)
+                }
+                _ => joined,
+            }
+        }
+        _ => fs::canonicalize(path).ok()?,
+    };
+    known.insert(path.to_path_buf(), real.clone());
+    Some(real)
 }
 
 #[cfg(all(test, unix))]
@@ -261,7 +369,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{DenyContext, DenyList, SafeFsError};
+    use super::{
+        DenyContext, DenyList, SECRET_NAME_PREFIXES, SECRET_NAME_SUFFIXES, SECRET_NAMES,
+        SSH_KEY_PREFIX, SafeFsError, fold,
+    };
 
     /// A home directory with a Claude configuration root and a data directory.
     struct Home {
@@ -343,6 +454,116 @@ mod tests {
             home.join("monkey"),
         ];
         assert_all(&deny, &allowed, false);
+    }
+
+    #[test]
+    fn covers_credential_history_and_browser_locations() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        let (home, root) = (&fixture.home, fixture.root());
+        let at_home = [
+            ".password-store/mail.gpg",
+            ".local/share/keyrings/login.keyring",
+            ".local/share/kwalletd/kdewallet.kwl",
+            "Library/Keychains/login.keychain-db",
+            ".azure/msal_token_cache.json",
+            ".config/gcloud/credentials.db",
+            ".kube/config",
+            ".docker/config.json",
+            ".config/gh/hosts.yml",
+            ".config/git/credentials",
+            ".mozilla/firefox/p/logins.json",
+            ".librewolf/p/cookies.sqlite",
+            ".config/google-chrome/Default/Cookies",
+            ".config/google-chrome-beta/Default/Cookies",
+            ".config/google-chrome-unstable/Default/Cookies",
+            ".config/chromium/Default/Login Data",
+            ".config/BraveSoftware/Brave-Browser/Default/Cookies",
+            ".config/microsoft-edge/Default/Cookies",
+            ".config/vivaldi/Default/Cookies",
+            ".config/opera/Cookies",
+            ".local/share/epiphany/cookies.sqlite",
+            ".var/app/org.mozilla.firefox/.mozilla/p/logins.json",
+            ".var/app/com.google.Chrome/config/google-chrome/Default/Cookies",
+            ".var/app/org.chromium.Chromium/config/chromium/Default/Cookies",
+            ".var/app/com.brave.Browser/config/BraveSoftware/Default/Cookies",
+            ".var/app/com.microsoft.Edge/config/microsoft-edge/Default/Cookies",
+            "snap/firefox/common/.mozilla/p/logins.json",
+            "snap/chromium/common/chromium/Default/Cookies",
+            "Library/Application Support/Google/Chrome/Default/Cookies",
+            "Library/Application Support/Chromium/Default/Cookies",
+            "Library/Application Support/BraveSoftware/Default/Cookies",
+            "Library/Application Support/Microsoft Edge/Default/Cookies",
+            "Library/Application Support/Firefox/Profiles/p/logins.json",
+            "Library/Safari/History.db",
+            "Library/Cookies/Cookies.binarycookies",
+            "AppData/Local/Google/Chrome/User Data/Default/Cookies",
+            "AppData/Local/Microsoft/Edge/User Data/Default/Cookies",
+            "AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Cookies",
+            "AppData/Roaming/Mozilla/Firefox/Profiles/p/logins.json",
+        ];
+        let anywhere = [
+            ".netrc",
+            "_netrc",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".bash_history",
+            ".zsh_history",
+            ".zhistory",
+            ".sh_history",
+            ".histfile",
+            "fish_history",
+            ".python_history",
+            ".node_repl_history",
+            ".psql_history",
+            ".mysql_history",
+            ".sqlite_history",
+            "history.jsonl",
+            ".credentials.json.bak",
+            ".credentials.json~",
+            ".credentials.json.old",
+            ".credentials.json.tmp",
+            ".credentials.json (deleted)",
+            ".claude.json.corrupted.1700000000",
+            "server.pem",
+            "client.p12",
+            "client.pfx",
+            "id_rsa",
+            "id_ed25519_work",
+        ];
+        let mut denied: Vec<PathBuf> = at_home.iter().map(|rest| home.join(rest)).collect();
+        for name in anywhere {
+            denied.push(home.join("work").join(name));
+            denied.push(root.join(name));
+        }
+        assert_all(&deny, &denied, true);
+        // Read by the application: the Claude state file and its backups, public keys,
+        // transcripts, and look-alike names.
+        let allowed = [
+            home.join(".claude.json"),
+            root.join("backups").join(".claude.json.backup.1700000000"),
+            home.join(".ssh-notes").join("id_rsa.pub"),
+            home.join("work").join("id_rsa.pub"),
+            root.join("projects").join("p").join("history.jsonl.md"),
+            home.join(".config").join("claude").join("settings.json"),
+            home.join(".config").join("ghostty").join("config"),
+            home.join(".dockerfile"),
+            home.join("snap").join("code").join("x"),
+        ];
+        assert_all(&deny, &allowed, false);
+    }
+
+    #[test]
+    fn name_rules_are_written_in_the_matching_form() {
+        let names = SECRET_NAMES
+            .iter()
+            .chain(SECRET_NAME_PREFIXES)
+            .chain(SECRET_NAME_SUFFIXES)
+            .chain([&SSH_KEY_PREFIX]);
+        for name in names {
+            assert_eq!(fold(Path::new(name)).as_deref(), Some(Path::new(name)));
+        }
     }
 
     #[test]

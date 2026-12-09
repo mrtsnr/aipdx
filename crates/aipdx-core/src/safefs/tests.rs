@@ -238,6 +238,27 @@ fn refuses_links_whose_target_is_denied() {
 }
 
 #[test]
+fn refuses_links_to_credential_and_history_files() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let targets = [
+        tree.root.join("history.jsonl"),
+        tree.root.join(".credentials.json.bak"),
+        tree.home.join(".netrc"),
+        tree.home.join(".bash_history"),
+        tree.home.join(".config").join("gh").join("hosts.yml"),
+        tree.home.join("certs").join("server.pem"),
+        tree.home.join("keys").join("id_ed25519"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        tree.write(target, SECRET);
+        let link = tree.link(&format!("secret-{index}.jsonl"), target);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
+}
+
+#[test]
 fn follows_links_to_files_that_are_not_denied() {
     let tree = Tree::new();
     let gate = tree.gate();
