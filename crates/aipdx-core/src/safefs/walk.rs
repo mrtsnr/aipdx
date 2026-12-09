@@ -23,7 +23,7 @@ const MAX_LINKS: usize = 40;
 /// Most steps (components and `..`) taken in one resolution, links included: twice
 /// the most components a path of `PATH_MAX` bytes can have. It bounds the work a
 /// hostile tree of links can cause.
-const MAX_STEPS: usize = MAX_PATH_BYTES;
+pub(super) const MAX_STEPS: usize = MAX_PATH_BYTES;
 
 /// What a location is on the way to the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,10 +98,7 @@ pub(super) fn walk(
         if links > MAX_LINKS {
             return Err(SafeFsError::SymlinkLoop);
         }
-        let target = fs::read_link(&next).map_err(from_io)?;
-        if target.as_os_str().is_empty() {
-            return Err(SafeFsError::NotFound);
-        }
+        let target = read_target(&next)?;
         if target.has_root() {
             current = root_of(&target);
         }
@@ -112,6 +109,22 @@ pub(super) fn walk(
         path: current,
         meta,
     })
+}
+
+/// Reads the target of a link found a moment ago. A link that is no longer one
+/// (`EINVAL`) was replaced in between: the path changed under the resolution.
+fn read_target(link: &Path) -> Result<PathBuf, SafeFsError> {
+    let target = fs::read_link(link).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            SafeFsError::Changed
+        } else {
+            from_io(error)
+        }
+    })?;
+    if target.as_os_str().is_empty() {
+        return Err(SafeFsError::NotFound);
+    }
+    Ok(target)
 }
 
 /// What a location stands for: with more steps after it, a directory, whether it is
@@ -157,4 +170,26 @@ fn ends_as_directory(path: &Path) -> bool {
     };
     let bytes = path.as_os_str().as_encoded_bytes();
     ends_in_separator(bytes) || bytes.strip_suffix(b".").is_some_and(ends_in_separator)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::read_target;
+    use crate::safefs::SafeFsError;
+
+    #[test]
+    fn reports_a_link_that_turned_into_a_file_as_changed() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let link = dir.path().join("link");
+        symlink("target", &link).expect("symbolic link");
+        assert_eq!(read_target(&link).ok(), Some("target".into()));
+        fs::remove_file(&link).expect("remove the link");
+        fs::write(&link, b"x").expect("a file in its place");
+        assert_eq!(read_target(&link), Err(SafeFsError::Changed));
+        fs::remove_file(&link).expect("remove the file");
+        assert_eq!(read_target(&link), Err(SafeFsError::NotFound));
+    }
 }

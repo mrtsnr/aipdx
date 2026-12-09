@@ -4,9 +4,10 @@
 //! answered separately:
 //! - "Is this a transcript?" is decided on the requested (logical) path: it must be
 //!   absolute, free of `..`, inside the `projects` directory of a known root and
-//!   named like a transcript file. A symbolic link there is followed, so dotfile
-//!   managers keep working; the file it leads to must carry a transcript name too, so
-//!   a link cannot pass another file off as a transcript.
+//!   named like a transcript file, which ends in `.jsonl`. A request by any other
+//!   name is refused before the file system is looked at. A symbolic link there is
+//!   followed, so dotfile managers keep working; the file it leads to must carry a
+//!   transcript name too, so a link cannot pass another file off as a transcript.
 //! - "Is it safe to read?" is decided on the file actually opened. The path is
 //!   resolved one component at a time and the deny list is applied to every location
 //!   on the way, links included; the end of that resolution is opened without
@@ -73,6 +74,10 @@ pub enum SafeFsError {
     Changed,
     /// The platform offers no way to verify the opened file yet.
     Unsupported,
+    /// More credential files were replaced, or more files found in the secret
+    /// stores, than the gate can keep track of: it refuses every file until it is
+    /// built again, as when the application starts again.
+    IdentityLimit,
     /// The deny list context is incomplete: a location is missing, relative or
     /// contains `..`.
     InvalidContext,
@@ -96,6 +101,9 @@ impl fmt::Display for SafeFsError {
             Self::TooLarge => "the file is larger than the limit",
             Self::Changed => "the file changed while it was being opened",
             Self::Unsupported => "opening files is not supported on this platform",
+            Self::IdentityLimit => {
+                "too many secret files to keep track of; restart the application"
+            }
             Self::InvalidContext => "the deny list context is incomplete",
             Self::Io(kind) => return write!(f, "the file could not be opened: {kind}"),
         };
@@ -207,7 +215,10 @@ impl SafeFs {
     /// but does not scan. Call it whenever a watcher reports a change in a
     /// configuration root or a denied directory, and now and then while the
     /// application is idle: a secret linked or hard linked into place since the last
-    /// scan is recognised only by its path or name until then.
+    /// scan is recognised only by its path or name until then. The identities of the
+    /// files of the key and token stores are kept for good; once more of them were
+    /// seen than the gate has room for, every open fails with
+    /// [`SafeFsError::IdentityLimit`].
     pub fn observe_denied_files(&self) {
         self.deny.observe_denied_files();
     }
@@ -229,20 +240,24 @@ impl SafeFs {
     /// The [`SafeFsError`] that names the first check the file failed.
     pub fn open_source(&self, kind: SourceKind, path: &Path) -> Result<OpenedFile, SafeFsError> {
         self.deny.observe_credentials();
+        if self.deny.identities_overflowed() {
+            return Err(SafeFsError::IdentityLimit);
+        }
         let patterns = self.deny.resolve();
         let logical = self.check_logical(kind, path, &patterns)?;
         let walked = walk(&logical, |location, hop| patterns.denies_hop(location, hop))?;
         if !walked.meta.is_file() {
             return Err(SafeFsError::NotRegularFile);
         }
-        if kind.checks_real_name() && !kind.accepts(&walked.path) {
+        if !kind.accepts(&walked.path) {
             return Err(SafeFsError::NotAllowed);
         }
         let handle = self.open_handle(&walked)?;
         read_handle(&logical, &walked, &handle)
     }
 
-    /// Source decision on the requested path, before touching the file system.
+    /// Source decision on the requested path, before touching the file system: a path
+    /// refused here gets the same answer whether or not it exists.
     fn check_logical(
         &self,
         kind: SourceKind,
@@ -275,10 +290,11 @@ impl SafeFs {
 
     /// Opens the end of a resolution without following links and checks that the
     /// handle is the file the resolution found, and that it may be read.
+    /// Where the platform reports no file identity, nothing is opened at all.
     fn open_handle(&self, walked: &Walked) -> Result<Handle, SafeFsError> {
-        let file = sys::open_handle(&walked.path).map_err(from_io)?;
-        let meta = file.metadata().map_err(from_io)?;
         let expected = sys::facts(&walked.meta).map_err(from_io)?;
+        let file = sys::open_handle(&walked.path).map_err(changed_since_resolution)?;
+        let meta = file.metadata().map_err(from_io)?;
         if sys::facts(&meta).map_err(from_io)?.id != expected.id {
             return Err(SafeFsError::Changed);
         }
@@ -327,13 +343,15 @@ fn read_handle(
     handle: &Handle,
 ) -> Result<OpenedFile, SafeFsError> {
     let file = sys::reopen_for_reading(&handle.file).map_err(from_io)?;
-    let real_path = normalize(&sys::real_path(&file, &walked.path).map_err(from_io)?)?;
+    let real_path = sys::real_path(&file, &walked.path).map_err(changed_since_resolution)?;
+    let real_path = normalize(&real_path)?;
     if !deny::same_location(&real_path, &walked.path) {
         return Err(SafeFsError::Changed);
     }
     // Without a handle-based lookup the real path was resolved from the name again.
     if cfg!(not(target_os = "linux")) {
-        let named = sys::facts(&fs::metadata(&real_path).map_err(from_io)?).map_err(from_io)?;
+        let named = fs::metadata(&real_path).map_err(changed_since_resolution)?;
+        let named = sys::facts(&named).map_err(from_io)?;
         if named.id != handle.facts.id {
             return Err(SafeFsError::Changed);
         }
@@ -366,6 +384,16 @@ fn normalize(path: &Path) -> Result<PathBuf, SafeFsError> {
         }
     }
     Ok(normalized)
+}
+
+/// Maps an error met at the real path the resolution found. That path held the file
+/// and no link, so a file that is gone, or a link that the platform refuses to open
+/// without following (a cycle error under `O_NOFOLLOW`), means the path changed.
+fn changed_since_resolution(error: io::Error) -> SafeFsError {
+    match from_io(error) {
+        SafeFsError::NotFound | SafeFsError::SymlinkLoop => SafeFsError::Changed,
+        other => other,
+    }
 }
 
 fn from_io(error: io::Error) -> SafeFsError {

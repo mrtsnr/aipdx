@@ -6,14 +6,12 @@ use super::deny::fold;
 
 /// Directory of a configuration root that holds the transcripts.
 const TRANSCRIPT_DIR: &str = "projects";
-/// Name endings of transcript files: sessions, subagents, workflow journals and
-/// set-aside copies (`.jsonl`), subagent metadata, workflow runs, titles and the old
-/// session index (`.json`). Written in the matching form.
-const TRANSCRIPT_SUFFIXES: &[&str] = &[".jsonl", ".json"];
-/// Name parts of set-aside transcripts that end in a time stamp.
-const TRANSCRIPT_INFIXES: &[&str] = &[".jsonl.superseded-"];
-/// Whole names of the other files below the transcript directory.
-const TRANSCRIPT_NAMES: &[&str] = &["memory.md", "auto-mode-classifier-error.txt"];
+/// Name ending of sessions, subagents and workflow journals.
+const JSONL_SUFFIX: &str = ".jsonl";
+/// Name endings of a transcript, written in the matching form. The side files of the
+/// transcript directory (metadata and titles ending in `.json`, auto memory, error
+/// notes and set-aside copies) are not transcripts; a kind of their own will read them.
+const TRANSCRIPT_SUFFIXES: &[&str] = &[JSONL_SUFFIX];
 /// Hidden files are never transcripts: Claude Code names them after a session, an
 /// agent or a run.
 const HIDDEN_PREFIX: char = '.';
@@ -23,7 +21,7 @@ const HIDDEN_PREFIX: char = '.';
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SourceKind {
-    /// Session transcripts and their side files.
+    /// Session transcripts.
     Transcript,
 }
 
@@ -38,18 +36,11 @@ impl SourceKind {
         }
     }
 
-    /// Tells whether a file reached through a link must carry a name of this kind
-    /// at its real path too. When it must, a link may move a source file elsewhere,
-    /// as dotfile managers do while keeping its name, but cannot pass another file
-    /// off as a source by giving it a source name.
-    pub const fn checks_real_name(self) -> bool {
-        match self {
-            Self::Transcript => true,
-        }
-    }
-
     /// Tells whether the last component of a path is a name of this kind, without
-    /// regard to letter case and Unicode normalization form.
+    /// regard to letter case and Unicode normalization form. The gate asks it about
+    /// the requested path and about the real path of the file: a link may move a
+    /// source file elsewhere, as dotfile managers do while keeping its name, but
+    /// cannot pass another file off as a source by giving it a source name.
     pub(super) fn accepts(self, path: &Path) -> bool {
         let Some(name) = path.file_name().and_then(|name| fold(Path::new(name))) else {
             return false;
@@ -57,11 +48,9 @@ impl SourceKind {
         match self {
             Self::Transcript => {
                 !name.starts_with(HIDDEN_PREFIX)
-                    && (TRANSCRIPT_SUFFIXES
+                    && TRANSCRIPT_SUFFIXES
                         .iter()
                         .any(|suffix| name.ends_with(suffix))
-                        || TRANSCRIPT_INFIXES.iter().any(|part| name.contains(part))
-                        || TRANSCRIPT_NAMES.contains(&name.as_str()))
             }
         }
     }
@@ -71,31 +60,44 @@ impl SourceKind {
 mod tests {
     use std::path::Path;
 
-    use super::{SourceKind, TRANSCRIPT_INFIXES, TRANSCRIPT_NAMES, TRANSCRIPT_SUFFIXES};
+    use super::{SourceKind, TRANSCRIPT_SUFFIXES};
     use crate::safefs::deny::fold;
 
     const SESSION: &str = "2f0c8a8e-1b7d-4c55-9b39-0d6f2c9b8a11";
 
     #[test]
-    fn accepts_every_file_name_below_the_transcript_directory() {
+    fn accepts_names_that_end_in_jsonl() {
         let names = [
             format!("{SESSION}.jsonl"),
             "agent-a1b2c3.jsonl".to_owned(),
-            "agent-a1b2c3.meta.json".to_owned(),
             "agent-x.jsonl".to_owned(),
-            "wf_TEST.json".to_owned(),
-            "custom-title.json".to_owned(),
-            "auto-mode-classifier-error.txt".to_owned(),
-            "MEMORY.md".to_owned(),
             "journal.jsonl".to_owned(),
-            "sessions-index.json".to_owned(),
             format!("{SESSION}.orphaned-1700000000-abc.jsonl"),
-            format!("{SESSION}.jsonl.superseded-1700000000"),
             "id_session.jsonl".to_owned(),
             "KEY.JSONL".to_owned(),
+            "agent-x.json.jsonl".to_owned(),
+            "\u{17f}ession.JSONL".to_owned(),
         ];
         for name in &names {
             assert!(SourceKind::Transcript.accepts(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn refuses_side_files_of_the_transcript_directory() {
+        let names = [
+            "agent-a1b2c3.meta.json",
+            "wf_TEST.json",
+            "custom-title.json",
+            "sessions-index.json",
+            "MEMORY.md",
+            "memory.md",
+            "auto-mode-classifier-error.txt",
+            "2f0c8a8e.jsonl.superseded-1700000000",
+            "private.jsonl.superseded-anything.txt",
+        ];
+        for name in names {
+            assert!(!SourceKind::Transcript.accepts(Path::new(name)), "{name}");
         }
     }
 
@@ -106,13 +108,19 @@ mod tests {
             "config",
             "hosts.yml",
             "abcd-ssh-known-hosts",
+            "settings.json",
+            "SETTINGS.JSON",
+            "\u{17f}ettings.JSON",
             ".claude.json",
             ".credentials.json",
             ".claude.json.backup.1700000000",
             ".hidden.jsonl",
             "notes.md",
             "error.txt",
+            "x.jsonl.json",
             "a.jsonl.bak",
+            "a.jsonl.",
+            "a.jsonl ",
             "",
         ];
         for name in names {
@@ -122,11 +130,7 @@ mod tests {
 
     #[test]
     fn name_forms_are_written_in_the_matching_form() {
-        let forms = TRANSCRIPT_SUFFIXES
-            .iter()
-            .chain(TRANSCRIPT_INFIXES)
-            .chain(TRANSCRIPT_NAMES);
-        for form in forms {
+        for form in TRANSCRIPT_SUFFIXES {
             assert_eq!(fold(Path::new(form)).as_deref(), Some(*form));
         }
     }
