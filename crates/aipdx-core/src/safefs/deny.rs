@@ -360,7 +360,8 @@ impl DenyList {
     /// Tells whether the file is a credential file or a file of a denied directory
     /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        // One lock at a time: concurrent opens and scans cannot wait on each other.
+        // The credential lock is released before the target lock is taken: like every
+        // method here this holds one lock at a time, so no lock order has to be kept.
         if self.credentials().contains(id) {
             return true;
         }
