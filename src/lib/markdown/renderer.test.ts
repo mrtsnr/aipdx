@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
+import { MAX_WORKER_HTML_LENGTH } from './client'
 import { createShikiHighlighter, type CodeHighlighter } from './highlighter'
 import { isLanguageName, MAX_LANGUAGES_PER_MESSAGE } from './protocol'
 import { createMarkdownRenderer, type MarkdownRenderer } from './renderer'
@@ -6,10 +7,15 @@ import { sanitizeMarkdownHtml } from './sanitize'
 
 const fence = (lang: string, code: string) => `\`\`\`${lang}\n${code}\n\`\`\`\n`
 
+const PREPARED = ['ts', 'typescript', 'md', 'rust', 'json']
+
+let highlighter: CodeHighlighter
 let render: MarkdownRenderer
 
 beforeAll(async () => {
-  render = createMarkdownRenderer(await createShikiHighlighter())
+  highlighter = await createShikiHighlighter()
+  for (const name of PREPARED) await highlighter.prepareLanguage(name)
+  render = createMarkdownRenderer(highlighter)
 })
 
 describe('markdown-it settings', () => {
@@ -34,7 +40,7 @@ describe('markdown-it settings', () => {
 })
 
 describe('code blocks', () => {
-  it('highlights a startup language with classes, never inline styles', async () => {
+  it('highlights a prepared language with classes, never inline styles', async () => {
     const output = await render(fence('ts', 'const a = "<b>"'))
     expect(output.html).toMatch(/^<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+"/u)
     expect(output.html).not.toContain('style=')
@@ -52,21 +58,22 @@ describe('code blocks', () => {
     expect(output.css).toContain('--shiki-dark-bg:')
   })
 
-  it('leaves a grammar outside the startup set plain and reports it missing', async () => {
-    const output = await render(fence('zig', 'const x: u8 = 1;') + fence('ts', 'let a'))
+  it('leaves a language that is not prepared plain and reports it missing', async () => {
+    const output = await render(fence('zig', 'const x: u8 = 1;') + fence('cpp', 'int a;') + fence('ts', 'let a'))
     expect(output.html).toContain('<pre><code class="language-zig">const x: u8 = 1;\n</code></pre>')
+    // A startup grammar is loaded, but compiling it is left to its own request too.
+    expect(output.html).toContain('<pre><code class="language-cpp">int a;\n</code></pre>')
     expect(output.html).toContain('class="shiki')
-    expect(output.missingLanguages).toEqual(['zig'])
+    expect(output.missingLanguages).toEqual(['zig', 'cpp'])
     expect(output.errors).toEqual([])
   })
 
-  it('loads the requested grammars before rendering', async () => {
-    const output = await render(fence('zig', 'const x: u8 = 1;'), ['zig'])
+  it('highlights a language once it is prepared', async () => {
+    await highlighter.prepareLanguage('zig')
+    const output = await render(fence('zig', 'const x: u8 = 1;'))
     expect(output.html).toMatch(/^<pre class="shiki /u)
     expect(output.missingLanguages).toEqual([])
-    expect((await render(fence('zig', 'var y = 2;'))).missingLanguages).toEqual([])
   })
-
 
   it.each(['no-such-language', 'constructor', '__proto__', 'toString'])(
     'leaves a %s block as escaped plain code',
@@ -85,24 +92,27 @@ describe('code blocks', () => {
   })
 })
 
-describe('grammar loading', () => {
-  function recordingHighlighter(loaded: Set<string>, loads: string[]): CodeHighlighter {
+describe('grammar preparation', () => {
+  function recordingHighlighter(ready: Set<string>, calls: string[]): CodeHighlighter {
     return {
-      languageStatus: (name) => (loaded.has(name) ? 'loaded' : name.startsWith('lazy') ? 'lazy' : 'unknown'),
-      ensureLanguage: async (name) => {
-        loads.push(name)
-        loaded.add(name)
+      languageStatus: (name) => (ready.has(name) ? 'ready' : name.startsWith('lazy') ? 'pending' : 'unknown'),
+      prepareLanguage: async (name) => {
+        calls.push(`prepare ${name}`)
+        ready.add(name)
         return true
       },
-      highlight: (code) => ({ html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }),
+      highlight: (code, name) => {
+        calls.push(`highlight ${name}`)
+        return { html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }
+      },
     }
   }
 
-  it('never loads a grammar while rendering an ordinary block', async () => {
-    const loads: string[] = []
+  it('never prepares a grammar or highlights with one that is not prepared', async () => {
+    const calls: string[] = []
     const many = Array.from({ length: 40 }, (_, index) => fence(`lazy${index}`, 'x')).join('')
-    const output = await createMarkdownRenderer(recordingHighlighter(new Set(), loads))(many)
-    expect(loads).toEqual([])
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(), calls))(many)
+    expect(calls).toEqual([])
     expect(output.html).not.toContain('class="shiki"')
     expect(output.missingLanguages).toHaveLength(MAX_LANGUAGES_PER_MESSAGE)
     expect(output.missingLanguages.every(isLanguageName)).toBe(true)
@@ -121,37 +131,31 @@ describe('grammar loading', () => {
     expect(output.missingLanguages).toEqual(['lazy-a', 'lazy-b'])
   })
 
-  it('loads only the requested grammars and reports one that is still missing', async () => {
-    const loads: string[] = []
-    const highlighter = recordingHighlighter(new Set(), loads)
-    highlighter.ensureLanguage = async (name) => {
-      loads.push(name)
-      return false
-    }
-    const output = await createMarkdownRenderer(highlighter)(fence('lazy-a', '1') + fence('lazy-b', '2'), ['lazy-a'])
-    expect(loads).toEqual(['lazy-a'])
-    expect(output.missingLanguages).toEqual(['lazy-a', 'lazy-b'])
+  it('highlights the prepared languages of a block and reports only the others', async () => {
+    const calls: string[] = []
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(['lazy-a']), calls))(
+      fence('lazy-a', '1') + fence('lazy-b', '2'),
+    )
+    expect(calls).toEqual(['highlight lazy-a'])
+    expect(output.missingLanguages).toEqual(['lazy-b'])
   })
 })
 
 describe('highlighter failures', () => {
   const failing: CodeHighlighter = {
-    languageStatus: (name) => (name === 'ts' ? 'loaded' : 'lazy'),
-    ensureLanguage: async (name) => {
-      if (name === 'broken') throw new Error('grammar load failed: secret transcript text')
-      return true
-    },
+    languageStatus: (name) => (name === 'ts' ? 'ready' : 'pending'),
+    prepareLanguage: async () => true,
     highlight: () => {
       throw new Error('tokenizer failed: secret transcript text')
     },
   }
 
   it('falls back to plain code and reports codes only', async () => {
-    const output = await createMarkdownRenderer(failing)(fence('broken', 'a') + fence('ts', 'b'), ['broken'])
+    const output = await createMarkdownRenderer(failing)(fence('broken', 'a') + fence('ts', 'b'))
     expect(output.html).toBe(
       '<pre><code class="language-broken">a\n</code></pre>\n<pre><code class="language-ts">b\n</code></pre>\n',
     )
-    expect(output.errors.sort()).toEqual(['highlight_failed', 'language_load_failed'])
+    expect(output.errors).toEqual(['highlight_failed'])
     expect(JSON.stringify(output)).not.toContain('secret')
   })
 })
@@ -168,8 +172,8 @@ describe('worker output through the sanitizer', () => {
 
   it('cleans a highlighter that returns unescaped code', async () => {
     const unescaped: CodeHighlighter = {
-      languageStatus: () => 'loaded',
-      ensureLanguage: async () => true,
+      languageStatus: () => 'ready',
+      prepareLanguage: async () => true,
       highlight: (code) => ({ html: `<pre class="shiki"><code>${code}</code></pre>`, css: '' }),
     }
     const { html } = await createMarkdownRenderer(unescaped)(
@@ -177,5 +181,28 @@ describe('worker output through the sanitizer', () => {
     )
     expect(html).toContain('onerror="alert(1)"')
     expect(sanitizeMarkdownHtml(html)).toBe('<pre class="shiki"><code><a>x</a>\n</code></pre>\n')
+  })
+})
+
+describe('output length', () => {
+  const KIB = 1024
+  const BLOCK_LENGTH = 64 * KIB
+  const ORDINARY_CODE_GROWTH = 5
+  const DENSE_CODE_GROWTH = 20
+  const fill = (line: string) => line.repeat(Math.floor(BLOCK_LENGTH / line.length))
+
+  // The main thread cleans at most MAX_WORKER_HTML_LENGTH of worker HTML; highlighting multiplies code.
+  it('keeps 64 KB of ordinary code within the length the main thread cleans', async () => {
+    const markdown = fence('typescript', fill('export function add(a: number, b: number): number { return a + b } // sum\n'))
+    const { html } = await render(markdown)
+    expect(html.length / markdown.length).toBeGreaterThan(ORDINARY_CODE_GROWTH)
+    expect(html.length).toBeLessThan(MAX_WORKER_HTML_LENGTH)
+  })
+
+  it('makes 64 KB of dense short lines longer than the main thread cleans', async () => {
+    const markdown = fence('typescript', fill('a = 1;\n'))
+    const { html } = await render(markdown)
+    expect(html.length / markdown.length).toBeGreaterThan(DENSE_CODE_GROWTH)
+    expect(html.length).toBeGreaterThan(MAX_WORKER_HTML_LENGTH)
   })
 })

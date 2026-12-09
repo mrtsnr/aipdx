@@ -1,0 +1,4 @@
+#include <x>
+template <class T> class A : B { public: A() { for (;;) { if (a < b) { return [1, 'c', "s\n"]; } } } }; /* c */
+export class A<T> { f(a: T): void { x = `${a}` } }
+x = f("s", 1) // c

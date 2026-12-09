@@ -1,0 +1,18 @@
+/*
+ * Highlighted code. Shiki puts each token's light and dark values in variables on a class
+ * (collected by styles.ts); light-dark() picks one by the colour scheme, as the design tokens
+ * do, so code follows the system scheme before any script runs and data-theme once it is set.
+ * The GitHub light and dark themes use the same font styles, so the light set serves both.
+ */
+
+.shiki,
+.shiki span {
+  color: light-dark(var(--shiki-light), var(--shiki-dark));
+  font-style: var(--shiki-light-font-style);
+  font-weight: var(--shiki-light-font-weight);
+  text-decoration: var(--shiki-light-text-decoration);
+}
+
+.shiki {
+  background-color: light-dark(var(--shiki-light-bg), var(--shiki-dark-bg));
+}
