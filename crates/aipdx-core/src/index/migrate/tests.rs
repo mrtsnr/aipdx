@@ -566,6 +566,78 @@ fn errors_keep_no_sql_value_or_message() {
     );
 }
 
+/// The codes of a generic SQLite error (`SQLITE_ERROR`).
+const GENERIC_ERROR: SchemaError = SchemaError::Database(DatabaseFailure {
+    code: Some(ErrorCode::Unknown),
+    extended_code: Some(rusqlite::ffi::SQLITE_ERROR),
+});
+
+#[test]
+fn errors_found_while_preparing_keep_their_codes() {
+    let mut conn = memory();
+    migrate(&mut conn).expect("migration");
+    let steps: [&'static str; 3] = [
+        "CREATE TABL \"canary-3d8b-transcript\" (x);",
+        // Brackets: an unknown double-quoted name would be read as a string.
+        "SELECT [canary-3d8b-transcript] FROM meta;",
+        "CREATE TABLE meta (\"canary-3d8b-transcript\");",
+    ];
+    for sql in steps {
+        // rusqlite reports these with the SQL text and the position in it.
+        let raw = conn.execute_batch(sql).expect_err("invalid statement");
+        assert!(
+            matches!(raw, rusqlite::Error::SqlInputError { .. }),
+            "{sql}: {raw:?}"
+        );
+        let error = run(&mut conn, &with_step(sql)).expect_err("failing step");
+        assert_eq!(error, GENERIC_ERROR, "{sql}");
+        assert_no_canary(&error);
+    }
+    assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION));
+}
+
+#[test]
+fn errors_of_the_rusqlite_layer_have_no_code_and_no_content() {
+    let canary_error = || Box::new(std::io::Error::other(CANARY));
+    let errors = [
+        rusqlite::Error::QueryReturnedNoRows,
+        rusqlite::Error::ExecuteReturnedResults,
+        rusqlite::Error::InvalidColumnName(CANARY.to_owned()),
+        rusqlite::Error::InvalidParameterName(CANARY.to_owned()),
+        rusqlite::Error::InvalidPath(Path::new(CANARY).to_path_buf()),
+        rusqlite::Error::InvalidColumnType(0, CANARY.to_owned(), rusqlite::types::Type::Text),
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, canary_error()),
+        rusqlite::Error::ToSqlConversionFailure(canary_error()),
+        rusqlite::Error::NulError(
+            std::ffi::CString::new(format!("{CANARY}\0")).expect_err("inner nul"),
+        ),
+    ];
+    for raw in errors {
+        let error = SchemaError::from(raw);
+        assert_eq!(
+            error,
+            SchemaError::Database(DatabaseFailure {
+                code: None,
+                extended_code: None
+            })
+        );
+        assert_no_canary(&error);
+    }
+    let failure = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+        Some(format!("UNIQUE constraint failed: {CANARY}")),
+    );
+    let error = SchemaError::from(failure);
+    assert_eq!(
+        error,
+        SchemaError::Database(DatabaseFailure {
+            code: Some(ErrorCode::ConstraintViolation),
+            extended_code: Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+        })
+    );
+    assert_no_canary(&error);
+}
+
 #[test]
 fn a_file_that_is_not_a_database_is_reported_without_its_path() {
     let dir = TempDir::new().expect("temporary directory");

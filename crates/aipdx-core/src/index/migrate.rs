@@ -70,9 +70,14 @@ pub enum SchemaError {
 }
 
 /// Codes of a SQLite error, without its message.
+///
+/// The codes come from every error that SQLite reported, whether a statement failed
+/// while it ran or already while it was prepared (a syntax error, a missing table or
+/// column). The message, the SQL text and the position in it are dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatabaseFailure {
-    /// Primary result code; `None` when the error did not come from SQLite itself.
+    /// Primary result code; `None` when the error came from the rusqlite layer and
+    /// not from SQLite (a value of an unexpected type, a query without rows).
     pub code: Option<ErrorCode>,
     /// Extended result code, which names the failed constraint for example.
     pub extended_code: Option<i32>,
@@ -220,9 +225,14 @@ fn parse_version(text: &str) -> Option<u32> {
 
 impl From<rusqlite::Error> for SchemaError {
     fn from(error: rusqlite::Error) -> Self {
+        let failure = match &error {
+            rusqlite::Error::SqliteFailure(failure, _)
+            | rusqlite::Error::SqlInputError { error: failure, .. } => Some(failure),
+            _ => None,
+        };
         Self::Database(DatabaseFailure {
-            code: error.sqlite_error_code(),
-            extended_code: error.sqlite_error().map(|failure| failure.extended_code),
+            code: failure.map(|failure| failure.code),
+            extended_code: failure.map(|failure| failure.extended_code),
         })
     }
 }
