@@ -10,14 +10,23 @@
 //! The list goes beyond the files Claude Code keeps: it also covers common credential,
 //! token, history and browser locations, because a link in a transcript directory
 //! could otherwise lead the gate to any of them.
+//!
+//! The denied directories are scanned, links followed, when the list is built and
+//! whenever the gate is asked to observe them again: the real paths that links there
+//! lead to are denied as well, and the identities of the files found are recorded, so
+//! the stored copy of a secret that a dotfile manager links into a denied directory is
+//! refused by path and under any hard link.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use unicode_normalization::UnicodeNormalization;
 
+use super::identity::Identities;
+use super::scan;
 use super::sys::{self, FileId};
 use super::walk::Hop;
 use super::{SafeFsError, normalize};
@@ -120,8 +129,19 @@ const SSH_KEY_PREFIX: &str = "id_";
 /// The application's own database, its journals and backups, inside its data directories.
 const INDEX_FILE_PREFIX: &str = "index.db";
 
+/// Lower-case sigma at the end of a word, and in any other place; case folding makes
+/// them one letter.
+const FINAL_SIGMA: char = '\u{3c2}';
+const MEDIAL_SIGMA: &str = "\u{3c3}";
+
 /// The credential file of Claude Code; its identity is recorded as well.
 const CREDENTIALS_FILE: &str = ".credentials.json";
+/// Most credential file identities kept: one per replacement of the file, which
+/// happens when a token is refreshed.
+const MAX_CREDENTIAL_IDENTITIES: usize = 4096;
+/// Most identities of files in denied directories kept: room for one full scan of
+/// every location.
+const MAX_TARGET_IDENTITIES: usize = 1 << 15;
 
 /// Locations the deny list is built from. The caller resolves them from the
 /// environment, so the list itself stays free of global state. Every path must be
@@ -143,8 +163,17 @@ pub struct DenyList {
     locations: Vec<PathBuf>,
     data_dirs: Vec<PathBuf>,
     config_dirs: Vec<PathBuf>,
-    patterns: Patterns,
-    identities: Mutex<HashSet<FileId>>,
+    credentials: Mutex<Identities>,
+    targets: Mutex<Targets>,
+}
+
+/// What the scans of the denied directories found.
+struct Targets {
+    /// Real paths that links in denied directories lead to, as of the last scan, in
+    /// the matching form.
+    paths: Vec<String>,
+    /// Identities of the files found by every scan so far.
+    ids: Identities,
 }
 
 /// The deny list with its locations resolved at one moment, in the matching form.
@@ -154,14 +183,16 @@ pub(super) struct Patterns {
 }
 
 impl DenyList {
-    /// Builds the list and records the identity of each credential file that exists
-    /// now, so a hard link to it is caught even after the original name is removed.
-    /// The gate records them again on every open.
+    /// Builds the list, scans the denied directories and records the identity of each
+    /// credential file that exists now, so a hard link to it is caught even after the
+    /// original name is removed. The gate records the credential files again on every
+    /// open.
     ///
     /// # Errors
     /// [`SafeFsError::InvalidContext`] when a path of the context is relative,
-    /// contains `..` or is not UTF-8, or when no configuration root or no data
-    /// directory is given: a list built from such a context would miss locations.
+    /// contains `..`, is not UTF-8 or is the file system root, or when no
+    /// configuration root or no data directory is given: a list built from such a
+    /// context would miss locations or deny everything.
     pub fn new(context: &DenyContext) -> Result<Self, SafeFsError> {
         let home = checked(&context.home)?;
         let anthropic = match &context.anthropic_config_dir {
@@ -178,37 +209,80 @@ impl DenyList {
             locations,
             data_dirs,
             config_dirs: Vec::new(),
-            patterns: Patterns::empty(),
-            identities: Mutex::new(HashSet::new()),
+            credentials: Mutex::new(Identities::new(MAX_CREDENTIAL_IDENTITIES)),
+            targets: Mutex::new(Targets {
+                paths: Vec::new(),
+                ids: Identities::new(MAX_TARGET_IDENTITIES),
+            }),
         };
         list.add_config_dirs(&config_dirs);
         Ok(list)
     }
 
-    /// Tells whether the path is denied, with the locations as resolved when the list
-    /// was built. A path that is not valid UTF-8 cannot be compared without regard to
-    /// case and is denied.
+    /// Tells whether the path is denied by its path alone, with the locations resolved
+    /// now: the same decision the gate takes for each location on the way to a file.
+    /// Each call resolves the locations, which costs about as much as an open; the
+    /// gate also checks file identities and source names, which a path alone cannot
+    /// tell. A path that is not valid UTF-8 cannot be compared without regard to case
+    /// and is denied.
     pub fn denies(&self, path: &Path) -> bool {
-        self.patterns.denies(path)
+        self.resolve().denies(path)
     }
 
-    /// Adds configuration roots, such as the roots the gate reads transcripts from.
-    /// Each path must already be checked by the caller.
+    /// Adds configuration roots, such as the roots the gate reads transcripts from,
+    /// and scans the denied directories again when a root is new. Each path must
+    /// already be checked by the caller.
     pub(super) fn add_config_dirs(&mut self, roots: &[PathBuf]) {
+        let mut added = false;
         for root in roots {
             if !self.config_dirs.contains(root) {
                 self.config_dirs.push(root.clone());
                 let dirs = CONFIG_SECRET_DIRS.iter().map(|dir| root.join(dir));
                 self.locations.extend(dirs);
+                added = true;
             }
         }
+        if added {
+            self.observe_denied_files();
+        } else {
+            self.observe_credentials();
+        }
+    }
+
+    /// Scans the denied directories, links followed, and records the credential files.
+    /// Links that lead to a configuration root or to a directory above one are
+    /// skipped: denying them would deny every transcript.
+    pub(super) fn observe_denied_files(&self) {
+        let roots: Vec<PathBuf> = self
+            .config_dirs
+            .iter()
+            .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
+            .flatten()
+            .collect();
+        let locations: Vec<&Path> = self
+            .locations
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|location| !SYSTEM_DIRS.iter().any(|dir| Path::new(dir) == *location))
+            .collect();
+        let found = scan::scan(&locations, |dir| {
+            roots.iter().any(|root| root.starts_with(dir))
+        });
+        let mut paths: Vec<String> = found.targets.iter().filter_map(|path| fold(path)).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let mut targets = self.targets();
+        targets.paths = paths;
+        targets.ids.record(found.ids, Instant::now());
+        drop(targets);
         self.observe_credentials();
-        self.patterns = self.resolve();
     }
 
     /// Records the identity of the credential file of every configuration root as it
-    /// is now. Identities are never forgotten: a replaced credential file lives on
-    /// under any hard link made to it while it was current.
+    /// is now. A replaced credential file lives on under any hard link made to it
+    /// while it was current, so its identity is kept after it is replaced; the
+    /// identity includes the birth time, so a new file that reuses its inode number is
+    /// not taken for it.
     pub(super) fn observe_credentials(&self) {
         let seen: Vec<FileId> = self
             .config_dirs
@@ -217,40 +291,43 @@ impl DenyList {
             .filter_map(|meta| sys::facts(&meta).ok())
             .map(|facts| facts.id)
             .collect();
-        self.identities().extend(seen);
+        self.credentials().record(seen, Instant::now());
     }
 
-    /// Resolves every location now.
+    /// Resolves every location now; the link targets of the last scan join them.
     pub(super) fn resolve(&self) -> Patterns {
         let mut known = HashMap::new();
+        let mut dirs = with_resolved(&self.locations, &mut known);
+        dirs.extend(self.targets().paths.iter().cloned());
+        dirs.sort_unstable();
+        dirs.dedup();
         Patterns {
-            dirs: with_resolved(&self.locations, &mut known),
+            dirs,
             data_dirs: with_resolved(&self.data_dirs, &mut known),
         }
     }
 
-    /// Tells whether the file is one of the credential files recorded so far.
+    /// Tells whether the file is a credential file or a file of a denied directory
+    /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        self.identities().contains(&id)
+        self.credentials().contains(id) || self.targets().ids.contains(id)
     }
 
-    /// The recorded identities. A panic elsewhere cannot leave the set half written,
-    /// so a poisoned lock is still usable.
-    fn identities(&self) -> MutexGuard<'_, HashSet<FileId>> {
-        self.identities
+    /// The recorded credential identities. A panic elsewhere cannot leave the set half
+    /// written, so a poisoned lock is still usable.
+    fn credentials(&self) -> MutexGuard<'_, Identities> {
+        self.credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the scans found; usable after a panic elsewhere like the credentials.
+    fn targets(&self) -> MutexGuard<'_, Targets> {
+        self.targets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Patterns {
-    const fn empty() -> Self {
-        Self {
-            dirs: Vec::new(),
-            data_dirs: Vec::new(),
-        }
-    }
-
     /// Tells whether the path is denied. See [`DenyList::denies`].
     pub(super) fn denies(&self, path: &Path) -> bool {
         let Some(folded) = fold(path) else {
@@ -264,13 +341,26 @@ impl Patterns {
     }
 
     /// Tells whether a location met while resolving a path is denied. A directory
-    /// passed through is matched against the denied directories only: the name
-    /// rules are for files, and a link is judged like the file it stands for.
+    /// passed through, or a link that stands for one, is matched against the denied
+    /// directories only: the name rules are for files. A link in the last place is
+    /// judged like the file it stands for, by its own name; where it leads is judged
+    /// when the resolution gets there.
     pub(super) fn denies_hop(&self, path: &Path, hop: Hop) -> bool {
         match hop {
             Hop::Directory => fold(path).is_none_or(|folded| self.in_denied_dir(&folded)),
             Hop::Link | Hop::End => self.denies(path),
         }
+    }
+
+    /// Tells whether a directory lies at or below a denied location, as given or with
+    /// the links of its existing part resolved.
+    pub(super) fn covers(&self, dir: &Path) -> bool {
+        let mut known = HashMap::new();
+        [Some(dir.to_path_buf()), resolve_existing(dir, &mut known)]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| fold(&path))
+            .any(|folded| self.in_denied_dir(&folded))
     }
 
     fn in_denied_dir(&self, folded: &str) -> bool {
@@ -296,9 +386,14 @@ pub(super) fn same_location(left: &Path, right: &Path) -> bool {
     fold(left).is_some_and(|left| Some(left) == fold(right))
 }
 
-/// Checks the form of a context path.
+/// Checks the form of a context path. The file system root is refused: every
+/// location below it would cover the whole system.
 fn checked(path: &Path) -> Result<PathBuf, SafeFsError> {
-    normalize(path).map_err(|_| SafeFsError::InvalidContext)
+    let path = normalize(path).map_err(|_| SafeFsError::InvalidContext)?;
+    if path.file_name().is_none() {
+        return Err(SafeFsError::InvalidContext);
+    }
+    Ok(path)
 }
 
 /// Checks a list of context paths, which must not be empty.
@@ -309,15 +404,22 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
     paths.iter().map(|path| checked(path)).collect()
 }
 
-/// Brings a UTF-8 path to the one form used for matching: decomposed, lower-cased,
+/// Brings a UTF-8 path to the one form used for matching: decomposed, case folded,
 /// then composed again (NFC), with one kind of separator; `None` for any other path.
 /// ASCII text is the same in every normalization form, so it is only lower-cased.
-fn fold(path: &Path) -> Option<String> {
+///
+/// Case folding goes through upper case and back, so letters with several lower-case
+/// forms meet: the long s and `s`, `ß` and `ss`, the final and the medial sigma. This
+/// matches the full Unicode case folding that case-insensitive file systems use, but
+/// for a few letters it folds more: the dotless `ı` meets `i`, which only makes the
+/// list stricter.
+pub(super) fn fold(path: &Path) -> Option<String> {
     let text = path.to_str()?;
     let folded = if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
-        let lower = text.nfd().collect::<String>().to_lowercase();
+        let upper = text.nfd().collect::<String>().to_uppercase();
+        let lower = upper.to_lowercase().replace(FINAL_SIGMA, MEDIAL_SIGMA);
         lower.nfc().collect()
     };
     // Windows accepts `/` as well; other systems have one separator only.
@@ -497,6 +599,7 @@ mod tests {
             root.join("projects").join("-home-user-app").join("a.jsonl"),
             home.join("work").join("state").join("run.json"),
             home.join("work").join("index.db"),
+            data.join("cache").join("index.db"),
             home.join(".sshx").join("notes"),
             home.join("monkey"),
         ];
@@ -623,11 +726,35 @@ mod tests {
             home.join("certs").join("SERVER.KEY"),
             // The Kelvin sign lower-cases to a plain `k`.
             home.join("certs").join("server.\u{212a}ey"),
+            // The long s folds to `s`, `ß` to `ss`.
+            home.join(".\u{17f}sh").join("config"),
+            home.join(".\u{17f}\u{17f}h").join("config"),
+            home.join(".pa\u{df}word-store").join("mail.gpg"),
             home.join(".SSH").join("id_rsa"),
             fixture.root().join("State").join("run.json"),
             fixture.data().join("INDEX.DB"),
         ];
         assert_all(&deny, &spellings, true);
+    }
+
+    #[test]
+    fn folds_the_final_and_the_medial_sigma_alike() {
+        let fixture = Home::new();
+        let base = fixture.home.parent().expect("parent");
+        // A home in capitals; lower-casing turns its last sigma into a final one.
+        let capitals = base.join("\u{39f}\u{394}\u{3a5}\u{3a3}\u{3a3}\u{395}\u{391}\u{3a3}");
+        let context = DenyContext {
+            home: capitals.clone(),
+            claude_config_dirs: vec![capitals.join(".claude")],
+            ..fixture.context()
+        };
+        let deny = build(&context);
+        for last in ['\u{3c2}', '\u{3c3}'] {
+            let home = base.join(format!(
+                "\u{3bf}\u{3b4}\u{3c5}\u{3c3}\u{3c3}\u{3b5}\u{3b1}{last}"
+            ));
+            assert!(deny.denies(&home.join(".ssh").join("config")), "{last}");
+        }
     }
 
     #[test]
@@ -675,6 +802,27 @@ mod tests {
         // Directories that do not exist yet are covered below the resolved root.
         assert!(deny.denies(&dotfiles.join("jobs").join("job.json")));
         assert!(deny.denies(&dotfiles.join("daemon").join("pid")));
+    }
+
+    #[test]
+    fn resolves_the_locations_again_for_every_question() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        let store = fixture.home.join("dotfiles").join("kube");
+        fs::create_dir_all(&store).expect("directory");
+        let config = store.join("config");
+        assert!(!deny.denies(&config));
+        symlink(&store, fixture.home.join(".kube")).expect("symbolic link");
+        assert!(deny.denies(&config));
+    }
+
+    #[test]
+    fn a_location_linked_to_the_system_root_denies_everything() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        symlink("/", fixture.home.join(".docker")).expect("symbolic link");
+        let transcript = fixture.root().join("projects").join("p").join("a.jsonl");
+        assert!(deny.denies(&transcript));
     }
 
     #[test]
@@ -749,6 +897,22 @@ mod tests {
             },
             DenyContext {
                 anthropic_config_dir: Some(relative),
+                ..fixture.context()
+            },
+            DenyContext {
+                home: PathBuf::from("/"),
+                ..fixture.context()
+            },
+            DenyContext {
+                home: PathBuf::from("/."),
+                ..fixture.context()
+            },
+            DenyContext {
+                anthropic_config_dir: Some(PathBuf::from("/")),
+                ..fixture.context()
+            },
+            DenyContext {
+                data_dirs: vec![PathBuf::from("/")],
                 ..fixture.context()
             },
         ];

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -22,6 +22,9 @@ const SECRET: &[u8] = b"secret-canary-6d1e";
 const SESSION: &str = "a.jsonl";
 /// Long enough for a blocked open to show up as a failure instead of a hung test.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// New files created to get a freed inode number back. ext4 and XFS hand it to one of
+/// the first new files; btrfs and tmpfs do not reuse numbers that soon.
+const REUSE_ATTEMPTS: usize = 2000;
 
 /// A home directory with a Claude configuration root, secrets and a data directory.
 struct Tree {
@@ -121,6 +124,20 @@ fn read_all(file: &File) -> Vec<u8> {
     let mut content = Vec::new();
     (&*file).read_to_end(&mut content).expect("readable");
     content
+}
+
+/// Creates transcripts until one gets the given inode number. `None` where the file
+/// system does not hand it out again soon, or keeps no birth time to tell the new file
+/// from the old one.
+fn transcript_reusing(tree: &Tree, inode: u64) -> Option<PathBuf> {
+    let probe = fs::metadata(tree.in_project(SESSION)).expect("transcript");
+    probe.created().ok()?;
+    (0..REUSE_ATTEMPTS).find_map(|index| {
+        let path = tree.in_project(&format!("new-{index}.jsonl"));
+        tree.write(&path, CONTENT);
+        let reused = fs::metadata(&path).expect("new file").ino() == inode;
+        reused.then_some(path)
+    })
 }
 
 fn make_fifo(path: &Path) {
@@ -237,6 +254,22 @@ fn refuses_roots_that_are_relative_or_contain_parent_components() {
     for (root, expected) in roots {
         let result = SafeFs::new(&[tree.root.clone(), root], tree.deny());
         tree.assert_refused(result, expected);
+    }
+}
+
+#[test]
+fn refuses_roots_that_a_denied_location_covers() {
+    let tree = Tree::new();
+    let inside = tree.home.join(".kube").join("claude");
+    fs::create_dir_all(inside.join("projects")).expect("directory");
+    let result = SafeFs::new(std::slice::from_ref(&inside), tree.deny());
+    tree.assert_refused(result, SafeFsError::InvalidContext);
+    for target in [tree.home.clone(), tree.root.join("projects")] {
+        let docker = tree.home.join(".docker");
+        symlink(&target, &docker).expect("symbolic link");
+        let result = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny());
+        tree.assert_refused(result, SafeFsError::InvalidContext);
+        fs::remove_file(&docker).expect("remove the link");
     }
 }
 
@@ -432,6 +465,86 @@ fn applies_file_name_rules_to_files_only() {
 }
 
 #[test]
+fn opens_transcripts_below_links_named_like_denied_files() {
+    let tree = Tree::new();
+    let base = tree.home.parent().expect("parent");
+    // A linked home or project directory may carry a name the deny list reserves for
+    // files; only the file at the end is judged by its name.
+    for name in ["id_bob", "work.pem", "history.jsonl", ".npmrc"] {
+        let store = base.join(format!("store-{name}"));
+        let project = store.join(".claude").join("projects").join("p");
+        fs::create_dir_all(&project).expect("directory");
+        tree.write(&project.join(SESSION), CONTENT);
+        let home = base.join(name);
+        symlink(&store, &home).expect("symbolic link");
+        let root = home.join(".claude");
+        let context = DenyContext {
+            home: home.clone(),
+            claude_config_dirs: vec![root.clone()],
+            ..tree.context()
+        };
+        let deny = DenyList::new(&context).expect("valid context");
+        let gate = SafeFs::new(std::slice::from_ref(&root), deny).expect("valid root");
+        let path = root.join("projects").join("p").join(SESSION);
+        assert!(gate.open(&path).is_ok(), "{name}");
+    }
+    let elsewhere = tree.home.join("outside").join("proj");
+    fs::create_dir_all(&elsewhere).expect("directory");
+    tree.write(&elsewhere.join(SESSION), CONTENT);
+    let linked = tree.root.join("projects").join("id_proj");
+    symlink(&elsewhere, &linked).expect("symbolic link");
+    assert!(tree.gate().open(&linked.join(SESSION)).is_ok());
+}
+
+#[test]
+fn refuses_to_pass_through_a_file_as_if_it_were_a_directory() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let key_dir = tree.project.join("k");
+    fs::create_dir_all(&key_dir).expect("directory");
+    tree.write(&key_dir.join("notes.txt"), SECRET);
+    let targets = [
+        format!("{SESSION}/.."),
+        format!("{SESSION}/."),
+        format!("{SESSION}/"),
+        format!("k/notes.txt/../../{SESSION}"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        let link = tree.link(&format!("through-{index}.jsonl"), Path::new(target));
+        tree.assert_refused(
+            gate.open(&link),
+            SafeFsError::Io(std::io::ErrorKind::NotADirectory),
+        );
+    }
+}
+
+#[test]
+fn bounds_the_steps_of_one_resolution() {
+    // Each link target spends about `PATH_MAX` bytes on steps that go nowhere.
+    const FILLER_REPEATS: usize = 800;
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let dir = tree.project.join("m");
+    fs::create_dir_all(dir.join("x")).expect("directory");
+    let filler = "x/../".repeat(FILLER_REPEATS);
+    let chain = |links: usize| {
+        let prefix = format!("c{links}-");
+        for index in (0..links).rev() {
+            let next = if index + 1 == links {
+                format!("../{SESSION}")
+            } else {
+                format!("{prefix}{}.jsonl", index + 1)
+            };
+            let target = format!("{filler}{next}");
+            symlink(&target, dir.join(format!("{prefix}{index}.jsonl"))).expect("link");
+        }
+        dir.join(format!("{prefix}0.jsonl"))
+    };
+    assert!(gate.open(&chain(2)).is_ok());
+    tree.assert_refused(gate.open(&chain(3)), SafeFsError::PathTooLong);
+}
+
+#[test]
 fn refuses_files_that_are_not_regular() {
     let tree = Tree::new();
     let gate = tree.gate();
@@ -539,9 +652,154 @@ fn refuses_chains_that_pass_through_a_denied_location() {
     let relative = Path::new("../../../.aws/profiles/work");
     let link = tree.link("relative.jsonl", relative);
     tree.assert_refused(gate.open(&link), SafeFsError::Denied);
-    // The stored files themselves are not on the deny list.
-    let direct = tree.link("direct.jsonl", &store.join("file-0"));
-    assert!(gate.open(&direct).is_ok());
+}
+
+/// Links a stored copy into place the way a dotfile manager does.
+fn stow(tree: &Tree, stored: &Path, linked: &Path) {
+    for dir in [stored, linked] {
+        fs::create_dir_all(dir.parent().expect("parent")).expect("directory");
+    }
+    tree.write(stored, SECRET);
+    symlink(stored, linked).expect("symbolic link");
+}
+
+#[test]
+fn refuses_the_stored_copy_of_a_secret_linked_into_a_denied_directory() {
+    let tree = Tree::new();
+    let store = tree.home.join("dotfiles");
+    let nix = tree
+        .home
+        .parent()
+        .expect("parent")
+        .join("nix")
+        .join("store");
+    let stored = [
+        (
+            store.join("aws").join("credentials"),
+            tree.home.join(".aws").join("credentials"),
+        ),
+        (
+            store.join("ssh").join("config"),
+            tree.home.join(".ssh").join("config"),
+        ),
+        (
+            store.join("gh").join("hosts.yml"),
+            tree.home.join(".config").join("gh").join("hosts.yml"),
+        ),
+        (
+            store.join("claude-state").join("run3.json"),
+            tree.root.join("state").join("run3.json"),
+        ),
+        (
+            nix.join("abcd-ssh-known-hosts"),
+            tree.home.join(".ssh").join("known_hosts"),
+        ),
+    ];
+    for (stored, linked) in &stored {
+        stow(&tree, stored, linked);
+    }
+    let gate = tree.gate();
+    for (index, (stored, _)) in stored.iter().enumerate() {
+        let link = tree.link(&format!("stored-{index}.jsonl"), stored);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn refuses_the_stored_copy_linked_after_the_gate_was_built_once_observed() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let stored = tree
+        .home
+        .join("dotfiles")
+        .join("claude-state")
+        .join("run4.json");
+    stow(&tree, &stored, &tree.root.join("state").join("run4.json"));
+    gate.observe_denied_files();
+    let link = tree.link("stored.jsonl", &stored);
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+}
+
+#[test]
+fn refuses_files_not_named_like_transcripts() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    for name in ["notes.bin", ".hidden.jsonl", "a.jsonl.bak"] {
+        let path = tree.in_project(name);
+        tree.write(&path, CONTENT);
+        tree.assert_refused(gate.open(&path), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn refuses_links_that_give_another_file_a_transcript_name() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let targets = [
+        tree.home.join("dotfiles").join("aws").join("credentials"),
+        tree.home.join("dotfiles").join("ssh").join("config"),
+        tree.home.join(".claude.json"),
+        tree.root
+            .join("backups")
+            .join(".claude.json.backup.1700000000"),
+        tree.home.join("outside").join("notes.md"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        tree.write(target, SECRET);
+        let link = tree.link(&format!("renamed-{index}.jsonl"), target);
+        tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let session = "2f0c8a8e-1b7d-4c55-9b39-0d6f2c9b8a11.jsonl";
+    let store = tree.home.join("dotfiles").join("claude").join("projects");
+    let nix = tree
+        .home
+        .parent()
+        .expect("parent")
+        .join("nix")
+        .join("store");
+    // A single file, a whole project directory, and a home-manager file tree.
+    let file = store.join("-home-user-app").join(session);
+    let project = store.join("-home-user-lib");
+    let managed = nix
+        .join("abcd-home-manager-files")
+        .join(".claude")
+        .join("projects")
+        .join("-home-user-web");
+    for path in [&file, &project.join(session), &managed.join(session)] {
+        fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        tree.write(path, CONTENT);
+    }
+    let projects = tree.root.join("projects");
+    symlink(&project, projects.join("-home-user-lib")).expect("symbolic link");
+    symlink(&managed, projects.join("-home-user-web")).expect("symbolic link");
+    let requested = [
+        tree.link(session, &file),
+        projects.join("-home-user-lib").join(session),
+        projects.join("-home-user-web").join(session),
+    ];
+    for path in &requested {
+        let opened = gate.open(path).expect("a linked transcript is read");
+        assert!(opened.via_symlink());
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
+}
+
+#[test]
+fn refuses_a_hard_link_to_a_key_whose_original_name_is_gone() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let key = tree.home.join(".ssh").join("id_ed25519");
+    let alias = tree.in_project("key.jsonl");
+    fs::hard_link(&key, &alias).expect("hard link");
+    fs::remove_file(&key).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
 }
 
 #[test]
@@ -689,17 +947,81 @@ fn recognises_a_credential_file_replaced_after_startup() {
 }
 
 #[test]
+fn opens_a_new_transcript_that_reuses_the_inode_of_a_replaced_credential_file() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let credentials = tree.root.join(".credentials.json");
+    let old = fs::metadata(&credentials).expect("credentials").ino();
+    // A token refresh writes a new file over the old one and frees its inode.
+    let fresh = tree.root.join("fresh.tmp");
+    tree.write(&fresh, SECRET);
+    fs::rename(&fresh, &credentials).expect("replace");
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    if let Some(reused) = transcript_reusing(&tree, old) {
+        let opened = gate
+            .open(&reused)
+            .expect("a new file, not the old credentials");
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
+}
+
+#[test]
+fn opens_a_new_transcript_that_reuses_the_inode_of_a_removed_credential_file() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let credentials = tree.root.join(".credentials.json");
+    let old = fs::metadata(&credentials).expect("credentials").ino();
+    // Logging out removes the credential file.
+    fs::remove_file(&credentials).expect("log out");
+    if let Some(reused) = transcript_reusing(&tree, old) {
+        let opened = gate
+            .open(&reused)
+            .expect("a new file, not the old credentials");
+        assert_eq!(read_all(opened.file()), CONTENT);
+    }
+}
+
+#[test]
 fn recognises_credential_files_reported_by_a_watcher() {
     let tree = Tree::new();
     let credentials = tree.root.join(".credentials.json");
     fs::remove_file(&credentials).expect("no credentials at startup");
     let gate = tree.gate();
     tree.write(&credentials, SECRET);
-    gate.observe_credentials();
+    gate.observe_denied_files();
     let alias = tree.in_project("copy.jsonl");
     fs::hard_link(&credentials, &alias).expect("hard link");
     fs::remove_file(&credentials).expect("remove the original name");
     tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn recognises_a_credential_file_kept_elsewhere_through_its_link() {
+    let tree = Tree::new();
+    let credentials = tree.root.join(".credentials.json");
+    fs::remove_file(&credentials).expect("remove the plain file");
+    let stored = tree.home.join("dotfiles").join("claude-credentials");
+    fs::create_dir_all(stored.parent().expect("parent")).expect("directory");
+    tree.write(&stored, SECRET);
+    symlink(&stored, &credentials).expect("symbolic link");
+    let gate = tree.gate();
+    let alias = tree.in_project("copy.jsonl");
+    fs::hard_link(&stored, &alias).expect("hard link");
+    fs::remove_file(&stored).expect("remove the stored name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+#[test]
+fn compares_the_real_path_without_regard_to_letter_case() {
+    // A case-insensitive file system may report the real path in another spelling
+    // than the one the resolution looked up.
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let path = tree.in_project(SESSION);
+    let mut walked = walk_with(&gate, &path);
+    let handle = gate.open_handle(&walked).expect("regular transcript");
+    walked.path = tree.project.join(SESSION.to_uppercase());
+    assert!(read_handle(&path, &walked, &handle).is_ok());
 }
 
 #[test]

@@ -11,11 +11,38 @@
 
 pub(crate) use imp::{facts, is_symlink_loop, open_handle, real_path, reopen_for_reading};
 
-/// Device and inode number of a file.
+use std::time::SystemTime;
+
+/// Device and inode number of a file, with its birth time where the file system
+/// records one. File systems hand a freed inode number to the next new file; the birth
+/// time tells the two apart, while a hard link shares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileId {
     device: u64,
     inode: u64,
+    born: Option<SystemTime>,
+}
+
+impl FileId {
+    /// Device and inode number: what a hard link shares.
+    pub(crate) const fn number(self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
+
+    /// Birth time, when the file system reports one.
+    pub(crate) const fn born(self) -> Option<SystemTime> {
+        self.born
+    }
+
+    /// An identity made up for a test.
+    #[cfg(test)]
+    pub(crate) const fn made_up(device: u64, inode: u64, born: Option<SystemTime>) -> Self {
+        Self {
+            device,
+            inode,
+            born,
+        }
+    }
 }
 
 /// What the gate needs to know about an opened file besides its type and size.
@@ -35,12 +62,14 @@ mod imp {
 
     pub(crate) use platform::{open_handle, real_path, reopen_for_reading};
 
-    /// Identity and link count of a file.
+    /// Identity and link count of a file. Linux reports the birth time through
+    /// `statx`; a file system without one leaves it out.
     pub(crate) fn facts(meta: &Metadata) -> io::Result<FileFacts> {
         Ok(FileFacts {
             id: FileId {
                 device: meta.dev(),
                 inode: meta.ino(),
+                born: meta.created().ok(),
             },
             links: meta.nlink(),
         })

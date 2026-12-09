@@ -6,22 +6,32 @@
 //! against the deny list. A secret reached through a link that sits in a denied
 //! directory is refused even when its real path lies elsewhere, as with dotfile
 //! managers that link single files.
+//!
+//! A link with more steps after it stands for a directory and is judged like one; a
+//! link in the last place stands for the file. Like the kernel, the resolution does
+//! not pass through a file as if it were a directory.
 
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
-use std::path::{Component, Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf, is_separator};
 
-use super::{SafeFsError, from_io};
+use super::{MAX_PATH_BYTES, SafeFsError, from_io};
 
 /// Most links followed in one resolution, as in the Linux kernel.
 const MAX_LINKS: usize = 40;
+/// Most steps (components and `..`) taken in one resolution, links included: twice
+/// the most components a path of `PATH_MAX` bytes can have. It bounds the work a
+/// hostile tree of links can cause.
+const MAX_STEPS: usize = MAX_PATH_BYTES;
 
 /// What a location is on the way to the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hop {
-    /// A directory passed through.
+    /// A directory passed through, or a link with more steps after it, which stands
+    /// for a directory.
     Directory,
-    /// A symbolic link, read and followed by hand.
+    /// A link in the last place, which stands for the file; read and followed by hand.
     Link,
     /// The location the resolution ends at.
     End,
@@ -39,6 +49,8 @@ pub(super) struct Walked {
 enum Step {
     Parent,
     Name(OsString),
+    /// The step before must reach a directory: a link target ended in `/` or `/.`.
+    Directory,
 }
 
 /// Resolves an absolute path. `denied` is asked about every location before the
@@ -52,10 +64,19 @@ pub(super) fn walk(
     let mut steps = Vec::new();
     push_steps(&mut steps, path);
     let mut links = 0;
+    let mut taken = 0;
     while let Some(step) = steps.pop() {
-        let Step::Name(name) = step else {
-            current.pop();
-            continue;
+        taken += 1;
+        if taken > MAX_STEPS {
+            return Err(SafeFsError::PathTooLong);
+        }
+        let name = match step {
+            Step::Name(name) => name,
+            Step::Parent => {
+                current.pop();
+                continue;
+            }
+            Step::Directory => continue,
         };
         let next = current.join(name);
         if next.to_str().is_none() {
@@ -66,7 +87,10 @@ pub(super) fn walk(
         if denied(&next, hop) {
             return Err(SafeFsError::Denied);
         }
-        if hop != Hop::Link {
+        if !meta.file_type().is_symlink() {
+            if hop == Hop::Directory && !meta.is_dir() {
+                return Err(SafeFsError::Io(io::ErrorKind::NotADirectory));
+            }
             current = next;
             continue;
         }
@@ -90,13 +114,15 @@ pub(super) fn walk(
     })
 }
 
+/// What a location stands for: with more steps after it, a directory, whether it is
+/// one or a link to one.
 fn hop_of(meta: &Metadata, last: bool) -> Hop {
-    if meta.file_type().is_symlink() {
-        Hop::Link
-    } else if last {
-        Hop::End
-    } else {
+    if !last {
         Hop::Directory
+    } else if meta.file_type().is_symlink() {
+        Hop::Link
+    } else {
+        Hop::End
     }
 }
 
@@ -109,6 +135,9 @@ fn root_of(path: &Path) -> PathBuf {
 
 /// Queues the components of a path so that the first one is taken next.
 fn push_steps(steps: &mut Vec<Step>, path: &Path) {
+    if ends_as_directory(path) {
+        steps.push(Step::Directory);
+    }
     for component in path.components().rev() {
         match component {
             Component::Normal(name) => steps.push(Step::Name(name.to_os_string())),
@@ -116,4 +145,16 @@ fn push_steps(steps: &mut Vec<Step>, path: &Path) {
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
+}
+
+/// Tells whether a path asks for a directory at its end: it ends in a separator or in
+/// a `.` component, both of which `components()` drops.
+fn ends_as_directory(path: &Path) -> bool {
+    let ends_in_separator = |bytes: &[u8]| {
+        bytes
+            .last()
+            .is_some_and(|last| is_separator(char::from(*last)))
+    };
+    let bytes = path.as_os_str().as_encoded_bytes();
+    ends_in_separator(bytes) || bytes.strip_suffix(b".").is_some_and(ends_in_separator)
 }
