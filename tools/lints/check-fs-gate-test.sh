@@ -486,6 +486,22 @@ fn main() { let _ = std::fs::read("x"); }
 RS
     expect "program-named-$name-in-the-bin-directory" "$FAIL" "$dir"
 done
+# `bin/testutil/main.rs` is a file of the `testutil` module for a test declaration,
+# but Cargo builds it as the program `testutil`.
+dir=$(new_case program-in-a-testutil-directory-of-the-bin-directory)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod bin {
+    mod testutil;
+}
+RS
+put "$dir/bin/testutil/mod.rs" <<'RS'
+mod main;
+RS
+put "$dir/bin/testutil/main.rs" <<'RS'
+fn main() { let _ = std::fs::read("x"); }
+RS
+expect program-in-a-testutil-directory-of-the-bin-directory "$FAIL" "$dir"
 # A program in a directory of its own keeps its test file next to `main.rs`; Cargo
 # does not build that file as a program.
 dir=$(new_case test-file-of-a-program-in-its-own-directory)
