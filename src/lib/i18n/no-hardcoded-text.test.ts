@@ -31,6 +31,10 @@ import {
  *     local functions (arguments and return values) and every binding of a name in the same
  *     file (declarations, assignments, `{#each}` items, `{@const}`, destructuring defaults,
  *     enums), and from a caught error to every value thrown in the file;
+ *  1b. always, as the text of an error, when a shown value reads `.message` of anything or turns a
+ *     caught error (`catch`, `{:catch}`, the callback of `.catch()` or the rejection callback of
+ *     `.then()`) into text, wherever the error was thrown: an error reaches the screen only
+ *     through a dictionary key;
  *  2. otherwise, unless `text-exemptions.ts` covers it: by one of its value classes (the
  *     string alone), or by its position (code attributes, name arguments of the listed calls,
  *     messages of built-in errors, `Intl` constructor arguments).
@@ -191,6 +195,14 @@ const STRING_GLOBAL = 'String'
 const RAW_METHOD = 'raw'
 const RUNE_PREFIX = '$'
 const CSS_CONTENT = 'content'
+const ERROR_MESSAGE_PROPERTY = 'message'
+/** Reported, once per file, for an error whose own text is shown. */
+const ERROR_TEXT = '<text of an error>'
+/** Promise methods that pass a rejection to a callback, by the position of that callback. */
+const REJECTION_CALLBACKS: ReadonlyMap<string, number> = new Map([
+  ['catch', 0],
+  ['then', 1],
+])
 const TEMPLATE_PLACEHOLDER = '${…}'
 const SCRIPT_END = '</script'
 const REPLACEMENT_CHARACTER = '\uFFFD'
@@ -241,6 +253,7 @@ class Finder {
   readonly #flagged = new WeakSet<object>()
   readonly #visitedAsCode = new WeakSet<object>()
   readonly #visitedAsShown = new WeakSet<object>()
+  #errorTextShown = false
 
   constructor(readonly facts: FileFacts) {}
 
@@ -293,6 +306,10 @@ class Finder {
     }
   }
 
+  isCaughtError(name: string): boolean {
+    return (this.facts.bindings.get(name) ?? []).some((binding) => binding.kind === 'thrown')
+  }
+
   isDictionary(callee: unknown): boolean {
     if (!isType(callee, 'Identifier')) return false
     const bindings = this.facts.bindings.get(String(callee.name)) ?? []
@@ -307,6 +324,12 @@ class Finder {
     if (typeof text !== 'string' || !test(text) || (node !== undefined && this.#flagged.has(node))) return
     if (node !== undefined) this.#flagged.add(node)
     this.found.push(text.trim())
+  }
+
+  flagErrorText(): void {
+    if (this.#errorTextShown) return
+    this.#errorTextShown = true
+    this.found.push(ERROR_TEXT)
   }
 }
 
@@ -364,11 +387,18 @@ const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   ],
   ['LogicalExpression', (node, f) => f.shown([node.left, node.right])],
   ['BinaryExpression', (node, f) => (node.operator === '+' ? f.shown([node.left, node.right]) : f.code(node))],
-  ['Identifier', (node, f) => f.resolve(String(node.name))],
+  [
+    'Identifier',
+    (node, f) => {
+      if (f.isCaughtError(String(node.name))) f.flagErrorText()
+      f.resolve(String(node.name))
+    },
+  ],
   [
     'MemberExpression',
     (node, f) => {
       if (COUNT_PROPERTIES.has(propertyName(node))) return f.code(node)
+      if (propertyName(node) === ERROR_MESSAGE_PROPERTY) f.flagErrorText()
       f.shown(node.object)
       if (node.computed === true) f.code(node.property)
     },
@@ -727,6 +757,8 @@ function collectBinding(node: Node, facts: FileFacts, bind: (name: string, bindi
       return patternNames(node.value).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
     case 'EachBlock':
       return patternNames(node.context).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
+    case 'CallExpression':
+      return rejectionParameters(node).forEach((name) => bind(name, { kind: 'thrown' }))
     case 'ThrowStatement':
       facts.thrown.push(node.argument)
       return
@@ -749,6 +781,14 @@ function collectDeclarator(node: Node, facts: FileFacts, bind: (name: string, bi
     bind(name, { kind: 'value', node: init })
     if (fallback !== undefined) bind(name, { kind: 'value', node: fallback })
   }
+}
+
+/** Names a `.catch()` or `.then()` callback gives to the rejection it receives. */
+function rejectionParameters(call: Node): string[] {
+  const at = isType(call.callee, 'MemberExpression') ? REJECTION_CALLBACKS.get(propertyName(call.callee)) : undefined
+  const callback = at === undefined ? undefined : (call.arguments as unknown[])[at]
+  if (!isNode(callback) || !FUNCTION_NODES.has(String(callback.type))) return []
+  return patternNames((callback.params as unknown[])[0]).map(([name]) => name)
 }
 
 function walk(value: unknown, visit: (node: Node) => void, seen = new WeakSet<object>()): void {
@@ -910,6 +950,31 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['a trimmed template', '<p>{`loading`.trim()}</p>'],
   ['a local function result', `<script>function label() { return 'loading' }</script><p>{label()}</p>`],
   ['prose in a script object', `<script>const DATA = { title: 'Session list' }</script>`],
+  // The text of an error, wherever it was thrown.
+  [
+    'an error message caught by a promise callback',
+    `<script lang="ts">let msg = $state(''); async function load() { throw new Error('Session could not be loaded') }
+      load().catch((e) => { msg = e.message })</script><p>{msg}</p>`,
+  ],
+  [
+    'an error message from another module',
+    `<script lang="ts">import { loadSessions } from './sessions'</script>{#await loadSessions()}{:catch e}<p>{e.message}</p>{/await}`,
+  ],
+  [
+    'a rejected promise shown in a catch block',
+    `<script lang="ts">const p = Promise.reject(new Error('Index is not ready'))</script>{#await p}{:catch e}<p>{e.message}</p>{/await}`,
+  ],
+  [
+    'an error of an imported function thrown in a then callback',
+    `<script lang="ts">import { failRoute } from './router.svelte'; const checked = Promise.resolve().then(() => failRoute())</script>
+      {#await checked}{:catch e}<p>{e.message}</p>{/await}`,
+  ],
+  ['a caught error shown as it is', `{#await p}{:catch e}<p>{e}</p>{/await}`],
+  ['a caught error turned into a string', `<script>let m = ''; try { run() } catch (e) { m = String(e) }</script><p>{m}</p>`],
+  ['a caught error in a template', '<script>let m = \'\'; try { run() } catch (e) { m = `${e}` }</script><p>{m}</p>'],
+  ['a caught error turned into text by a method', `{#await p}{:catch e}<p>{e.toString()}</p>{/await}`],
+  ['a rejection callback of then', `<script>let m = ''; p.then(() => {}, (e) => { m = String(e) })</script><p>{m}</p>`],
+  ['the message of an error event', `<script>let m = ''; addEventListener('error', (event) => { m = event.message })</script><p>{m}</p>`],
 ]
 
 /** Forms of an earlier review that only some of the forms above restate in other words. */
@@ -958,6 +1023,11 @@ describe('literal text detection', () => {
     ['the value of a checkbox', '<input type="checkbox" value="Yes" />'],
     ['a shown value that only identifiers reach', `<script>const ids = ['a-b', 'c']</script><p>{ids.length}</p>`],
     ['a promise of a command', `{#await invokeCommand('list_projects') then v}<p>{v}</p>{/await}`],
+    [
+      'an error shown through a dictionary key',
+      `<script>import { t } from './i18n/messages'</script>{#await p}{:catch e}<p>{t(errorKey(e))}</p>{/await}`,
+    ],
+    ['an error read but not shown', `<script>let failed = $state(false); p.catch((e) => { failed = e.message.length > 0 })</script><p>{failed}</p>`],
   ])('ignores %s', (_case, source) => {
     expect(findInComponent(source)).toEqual([])
   })
@@ -970,7 +1040,12 @@ describe('literal text detection', () => {
     const source = `<script>let m = $state(''); try { a() } catch (e) { m = e.message }
       function a() { throw new TypeError('Not here') }
       function b() { throw new RangeError('Too far') }</script><p>{m}</p>`
-    expect(findInComponent(source)).toEqual(['Not here', 'Too far'])
+    expect(findInComponent(source)).toEqual([ERROR_TEXT, 'Not here', 'Too far'])
+  })
+
+  it('reports the text of an error once, wherever it was thrown', () => {
+    const source = `{#await load()}{:catch e}<p>{e.message}</p><p title={String(e)}></p>{/await}`
+    expect(findInComponent(source)).toEqual([ERROR_TEXT])
   })
 })
 

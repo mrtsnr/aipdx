@@ -160,12 +160,12 @@ export const NAME_ARGUMENT_CALLS: NameList = {
   ],
 }
 
-/** Built-in error constructors; their message reaches no screen unless the test sees it shown. */
+/** Built-in error constructors; every shown error text is flagged, so their message stays code. */
 export const ERROR_CONSTRUCTORS: NameList = {
   id: 'error-constructors',
   reason:
-    'The message of a built-in error is for developers. Where a caught error is shown in the same ' +
-    'file, every thrown value there counts as shown text.',
+    'The message of a built-in error is for developers. Showing the text of any error (its ' +
+    '`.message`, or a caught error turned into text) is flagged wherever the error was thrown.',
   names: [
     'AggregateError', 'DOMException', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError',
     'TypeError', 'URIError',
