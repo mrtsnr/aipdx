@@ -1,11 +1,18 @@
-//! Schema of the index database: the versioned DDL scripts and the SQLite version
-//! they need.
+//! Schema of the index database: the versioned DDL scripts, the SQLite version they
+//! need and the stored text format of tool input.
 //!
 //! Every schema version is one SQL script in this directory. The migration framework
 //! in [`crate::index::migrate`] applies the scripts in order and records the version
 //! reached in the `meta` table under [`META_SCHEMA_VERSION_KEY`].
 
 use std::fmt;
+
+mod tool_use;
+
+pub use tool_use::{
+    EDIT_FIELD_LIMIT, FIELD_SEPARATOR, FlattenedToolInput, NAME_SEPARATOR, TOOL_INPUT_FIELDS,
+    TOOL_INPUT_LIMIT, flatten_tool_input,
+};
 
 /// One step of the schema history: the script that turns the previous version into
 /// `version`.
