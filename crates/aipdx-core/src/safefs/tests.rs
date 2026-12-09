@@ -864,7 +864,11 @@ fn refuses_side_files_and_links_named_like_them_even_to_a_transcript() {
         let plain = dir.join(name);
         tree.write(&plain, CONTENT);
         tree.assert_refused(gate.open(&plain), SafeFsError::NotAllowed);
-        let linked = tree.link(name, &notes);
+        // Each link gets a directory of its own: two of the names differ only in letter
+        // case, and a file system that ignores case would take them for one name.
+        let links = format!("link-{index}");
+        fs::create_dir_all(tree.in_project(&links)).expect("directory");
+        let linked = tree.link(&format!("{links}/{name}"), &notes);
         tree.assert_refused(gate.open(&linked), SafeFsError::NotAllowed);
     }
     let renamed = tree.link("x.json", &notes);
