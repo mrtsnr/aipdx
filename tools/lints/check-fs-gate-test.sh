@@ -270,6 +270,31 @@ sql_case attach-a-database-from-a-negation "$FAIL" "ATTACH NOT 0 AS x"
 sql_case attach-a-database-across-lines "$FAIL" "ATTACH
     'a.db'
 AS x"
+
+# SQL in a file that a source file takes in, next to that source file.
+dir=$(new_case attach-a-database-in-an-included-file)
+put "$dir/lib.rs" <<'RS'
+pub mod schema;
+RS
+put "$dir/schema/mod.rs" <<'RS'
+pub const SCHEMA: &str = include_str!("v1.sql");
+RS
+put "$dir/schema/v1.sql" <<'SQL'
+CREATE TABLE t (x INTEGER);
+ATTACH 'other.db' AS other;
+SQL
+expect attach-a-database-in-an-included-file "$FAIL" "$dir"
+dir=$(new_case copy-a-database-from-included-bytes)
+put "$dir/lib.rs" <<'RS'
+pub const SCRIPT: &[u8] = include_bytes!("copy.txt");
+RS
+put "$dir/copy.txt" <<'SQL'
+VACUUM /* the whole file */ INTO 'copy.db';
+SQL
+expect copy-a-database-from-included-bytes "$FAIL" "$dir"
+lib_case include-a-file-that-is-not-there "$FAIL" <<'RS'
+pub const SCHEMA: &str = include_str!("missing.sql");
+RS
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
 RS
@@ -771,9 +796,15 @@ pub fn external(asm: u8, linked: bool) -> &'static str {
     "extern \"C\" { } and allow(unsafe_code) in a string"
 }
 RS
-lib_case include-a-file-next-to-the-source "$PASS" <<'RS'
+dir=$(new_case include-a-file-next-to-the-source)
+put "$dir/lib.rs" <<'RS'
 pub const SCHEMA: &str = include_str!("v1.sql");
 RS
+put "$dir/v1.sql" <<'SQL'
+-- Attachments of a message, kept as rows; reattach them as needed.
+CREATE TABLE attachments (id INTEGER PRIMARY KEY, name TEXT);
+SQL
+expect include-a-file-next-to-the-source "$PASS" "$dir"
 lib_case anonymous-database-import "$PASS" <<'RS'
 use rusqlite as _;
 pub fn f() { let _ = rusqlite::Connection::open_in_memory(); }

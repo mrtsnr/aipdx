@@ -36,7 +36,9 @@
 #   [schema] INTO`, the schema bare or quoted in any of the four SQL ways), which
 #   opens a file from SQL; comments count as white space, `ATTACH` needs none before
 #   any character that cannot go on a name, and the escapes of the string are
-#   resolved first. Plain text that says "attach" and later "as" fails too;
+#   resolved first. Plain text that says "attach" and later "as" fails too. The
+#   rule also reads the file that `include_str!` or `include_bytes!` takes in, as it
+#   is, and a file it cannot read fails it;
 # - a build script, a `build.rs` next to the manifest or a `build` key of the package,
 #   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
@@ -481,12 +483,34 @@ sub check_file {
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {
         my $offset = $-[0];
         my $rest = substr($code, $offset);
-        next if $rest =~ /\Ainclude_(?:str|bytes)\s*!\s*\(\s*"S(\d+)"\s*\)/ && $strings[$1] =~ $PLAIN_NAME;
+        my $name = $rest =~ /\Ainclude_(?:str|bytes)\s*!\s*\(\s*"S(\d+)"\s*\)/ ? $strings[$1] : "";
+        if ($name =~ $PLAIN_NAME) {
+            check_included($path =~ s{[^/]*\z}{}r . $name, sub { $at->($offset, $_[0]) });
+            next;
+        }
         $at->($offset, "including anything but a plain file name next to the source");
     }
     while ($code =~ /"S(\d+)"/g) {
         $at->($-[0], "attaching a database opens a file") if string_text($strings[$1]) =~ $ATTACH_SQL;
     }
+}
+
+# Checks the text that a source file takes in with `include_str!` or `include_bytes!`
+# as SQL, as it is, for it may be run as SQL; a file the check cannot read fails at the
+# include.
+sub check_included {
+    my ($file, $at_include) = @_;
+    my $in;
+    if (!-f $file || !open($in, "<:raw", $file)) {
+        $at_include->("the check cannot read the included file, so it cannot check it");
+        return;
+    }
+    my $text = do { local $/; <$in> };
+    close($in);
+    return if $text !~ $ATTACH_SQL;
+    my $start = $-[0];
+    my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
+    report($file, $line, "attaching a database opens a file", (split /\n/, substr($text, $start))[0] // "");
 }
 
 # The text of a string literal with its escapes resolved, as SQL receives it: an
