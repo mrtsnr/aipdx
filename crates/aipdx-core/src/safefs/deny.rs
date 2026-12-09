@@ -359,17 +359,20 @@ impl DenyList {
     /// Tells whether the file is a credential file or a file of a denied directory
     /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
+        // One lock at a time: concurrent opens and scans cannot wait on each other.
+        if self.credentials().contains(id) {
+            return true;
+        }
         let targets = self.targets();
-        self.credentials().contains(id)
-            || targets.stores.contains(id)
-            || targets.changing.contains(id)
+        targets.stores.contains(id) || targets.changing.contains(id)
     }
 
     /// Tells whether a credential file or a file of a secret store was ever left out
     /// of its identity set for want of room. A hard link to that file would not be
     /// recognised, so the gate refuses every file from then on.
     pub(super) fn identities_overflowed(&self) -> bool {
-        self.credentials().overflowed() || self.targets().stores.overflowed()
+        let credentials = self.credentials().overflowed();
+        credentials || self.targets().stores.overflowed()
     }
 
     /// Records a credential file identity as if a scan had found it.
@@ -388,9 +391,10 @@ impl DenyList {
     /// directories.
     #[cfg(test)]
     pub(super) fn identity_limits(&self) -> [usize; 3] {
+        let credentials = self.credentials().limit();
         let targets = self.targets();
         [
-            self.credentials().limit(),
+            credentials,
             targets.stores.limit(),
             targets.changing.limit(),
         ]
