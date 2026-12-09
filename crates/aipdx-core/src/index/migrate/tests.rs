@@ -759,22 +759,35 @@ fn new_file(path: &Path, wal: bool) -> Connection {
 const LATER_STEP_SQL: &str = "CREATE TABLE extra (x INTEGER);";
 
 /// Another process has started a migration and holds the write lock when this one
-/// migrates. The busy handler of the migrating connection lets the other process
-/// commit first, so the order of events is fixed. On a new database the wait comes
-/// at the first write (setting auto-vacuum), on an existing one at `BEGIN`.
+/// migrates; see [`migrate_after_another_process_commits`].
 fn migrate_while_another_process_migrates(
     wal: bool,
     existing: bool,
 ) -> Result<MigrationOutcome, SchemaError> {
+    if existing {
+        let steps = with_step(LATER_STEP_SQL);
+        return migrate_after_another_process_commits(wal, true, &steps, LATER_STEP_SQL);
+    }
+    migrate_after_another_process_commits(wal, false, MIGRATIONS, MIGRATIONS[0].sql)
+}
+
+/// Another process holds the write lock of a new database (of a current one when
+/// `existing`) and has run `work` when this one runs `steps`. The busy handler of the
+/// migrating connection lets the other process record the last version of `steps`
+/// and commit first, so the order of events is fixed. On a new database the wait
+/// comes at the first write (setting auto-vacuum), on an existing one at `BEGIN`.
+fn migrate_after_another_process_commits(
+    wal: bool,
+    existing: bool,
+    steps: &[Migration],
+    work: &str,
+) -> Result<MigrationOutcome, SchemaError> {
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("index.db");
     let mut holder = new_file(&path, wal);
-    let (steps, work) = if existing {
+    if existing {
         migrate(&mut holder).expect("current database");
-        (with_step(LATER_STEP_SQL), LATER_STEP_SQL)
-    } else {
-        (MIGRATIONS.to_vec(), MIGRATIONS[0].sql)
-    };
+    }
     let version = steps.last().expect("steps").version.to_string();
     holder
         .execute_batch("BEGIN IMMEDIATE;")
@@ -802,7 +815,7 @@ fn migrate_while_another_process_migrates(
         })
     }))
     .expect("busy handler");
-    let result = run(&mut conn, &steps);
+    let result = run(&mut conn, steps);
     assert!(
         finished.load(Ordering::SeqCst),
         "the migration waited for the lock"
@@ -829,6 +842,64 @@ fn a_migration_that_waited_for_the_lock_finds_the_work_done() {
             );
         }
     }
+}
+
+#[test]
+fn a_migration_that_waited_for_the_lock_checks_the_objects_it_finds() {
+    // The other process records the current version but creates only `meta`.
+    let meta_only = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;";
+    for wal in [false, true] {
+        assert_eq!(
+            migrate_after_another_process_commits(wal, false, MIGRATIONS, meta_only),
+            Err(SchemaError::UnknownDatabase),
+            "WAL {wal}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_auto_vacuum_setup_creates_nothing() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("index.db");
+    // In WAL mode the setting needs a `VACUUM`, which waits for the write lock.
+    let mut conn = Connection::open(&path).expect("open");
+    let journal: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("wal");
+    assert_eq!(journal, "wal");
+    let holder = Connection::open(&path).expect("open again");
+    holder
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("write lock");
+    let mut holder = Some(holder);
+    let waited = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&waited);
+    // The first wait fails, and the lock is free for anything that would come after.
+    conn.busy_handler(Some(move |_attempt| {
+        if let Some(other) = holder.take() {
+            other.execute_batch("ROLLBACK;").expect("release");
+            flag.store(true, Ordering::SeqCst);
+        }
+        false
+    }))
+    .expect("busy handler");
+    let result = migrate(&mut conn);
+    assert!(
+        waited.load(Ordering::SeqCst),
+        "the setup waited for the lock"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SchemaError::Database(DatabaseFailure {
+                code: Some(ErrorCode::DatabaseBusy),
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(object_count(&conn), 0);
+    assert_eq!(schema_version(&conn), Ok(0));
 }
 
 /// Bounded so that the test stays quick; each round is a fresh file.
