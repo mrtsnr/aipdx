@@ -202,13 +202,7 @@ fn with_step(sql: &'static str) -> Vec<Migration> {
 
 /// Runs `steps`; a database at their last version has the tables of this build.
 fn run(conn: &mut Connection, steps: &[Migration]) -> Result<MigrationOutcome, SchemaError> {
-    super::run(
-        conn,
-        Target {
-            steps,
-            tables: CURRENT.tables,
-        },
-    )
+    super::run(conn, Target { steps, ..CURRENT })
 }
 
 #[test]
@@ -783,6 +777,40 @@ fn every_error_text_is_fixed() {
         ]
     );
     assert!(std::error::Error::source(&errors[0]).is_none());
+}
+
+#[test]
+fn migrating_checks_the_sqlite_version_first() {
+    let linked = super::check_sqlite_version(&memory()).expect("supported SQLite");
+    let newer = crate::index::schema::SqliteVersion {
+        major: linked.major + 1,
+        minor: 0,
+        patch: 0,
+    };
+    let mut conn = memory();
+    let result = super::run(
+        &mut conn,
+        Target {
+            min_sqlite: newer,
+            ..CURRENT
+        },
+    );
+    assert_eq!(
+        result,
+        Err(SchemaError::SqliteTooOld {
+            found: Some(linked)
+        })
+    );
+    assert_eq!(object_count(&conn), 0, "nothing is created");
+    let exact = Target {
+        min_sqlite: linked,
+        ..CURRENT
+    };
+    assert!(
+        super::run(&mut conn, exact)
+            .expect("the linked release")
+            .changed()
+    );
 }
 
 #[test]

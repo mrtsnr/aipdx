@@ -111,12 +111,15 @@ pub(crate) struct Target<'a> {
     pub(crate) steps: &'a [Migration],
     /// Tables that a database at the last version has.
     pub(crate) tables: &'a [&'a str],
+    /// Oldest SQLite release that runs the steps.
+    pub(crate) min_sqlite: SqliteVersion,
 }
 
 /// The schema of this build.
 pub(crate) const CURRENT: Target<'static> = Target {
     steps: MIGRATIONS,
     tables: &TABLES,
+    min_sqlite: MIN_SQLITE_VERSION,
 };
 
 /// Checks the SQLite library and brings the database to the current schema version.
@@ -126,11 +129,7 @@ pub fn migrate(conn: &mut Connection) -> Result<MigrationOutcome, SchemaError> {
 
 /// Checks that the linked SQLite library can run the schema and returns its version.
 pub fn check_sqlite_version(conn: &Connection) -> Result<SqliteVersion, SchemaError> {
-    let text: String = conn.query_row(SQLITE_VERSION_SQL, [], |row| row.get(0))?;
-    match SqliteVersion::parse(&text) {
-        Some(version) if version.is_supported() => Ok(version),
-        found => Err(SchemaError::SqliteTooOld { found }),
-    }
+    require_sqlite(conn, MIN_SQLITE_VERSION)
 }
 
 /// Reads the schema version of the database without changing it; 0 means a new,
@@ -165,7 +164,7 @@ pub(crate) fn run(
     conn: &mut Connection,
     target: Target<'_>,
 ) -> Result<MigrationOutcome, SchemaError> {
-    check_sqlite_version(conn)?;
+    require_sqlite(conn, target.min_sqlite)?;
     let latest = target.steps.last().map_or(0, |step| step.version);
     let current = known_version(schema_version(conn)?, latest)?;
     if current == latest {
@@ -227,6 +226,15 @@ fn set_auto_vacuum(conn: &Connection) -> Result<(), SchemaError> {
         conn.execute_batch(VACUUM_SQL)?;
     }
     Ok(())
+}
+
+/// Refuses a SQLite library older than `min`.
+fn require_sqlite(conn: &Connection, min: SqliteVersion) -> Result<SqliteVersion, SchemaError> {
+    let text: String = conn.query_row(SQLITE_VERSION_SQL, [], |row| row.get(0))?;
+    match SqliteVersion::parse(&text) {
+        Some(version) if version >= min => Ok(version),
+        found => Err(SchemaError::SqliteTooOld { found }),
+    }
 }
 
 /// Refuses a database that lacks one of `tables`.
