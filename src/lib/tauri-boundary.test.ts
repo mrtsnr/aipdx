@@ -314,6 +314,11 @@ function reachableValues(value: unknown, seen = new Set<unknown>()): unknown[] {
   return [value, ...children.flatMap((child) => reachableValues(child, seen))]
 }
 
+/** Every value an export holds, and every value it returns or throws when called with no arguments. */
+async function handedOut(exports: Record<string, unknown>): Promise<unknown[]> {
+  return reachableValues([...Object.values(exports), ...(await callResults(exports))])
+}
+
 /** What each exported function returns, once settled, or throws when called with no arguments. */
 async function callResults(exports: Record<string, unknown>): Promise<unknown[]> {
   const results: unknown[] = []
@@ -489,16 +494,18 @@ describe('IPC module surface', () => {
     const ipc: Record<string, unknown> = await import('./ipc')
     expect(Object.keys(ipc).sort()).toEqual([...BOUNDARY_VALUES].sort())
     const tauri = new Set<unknown>([invokeSentinel, windowSentinel, windowSentinel.theme, windowSentinel.onThemeChanged])
-    const reachable = reachableValues([...Object.values(ipc), ...(await callResults(ipc))])
-    expect(reachable.filter((value) => tauri.has(value))).toEqual([])
+    expect((await handedOut(ipc)).filter((value) => tauri.has(value))).toEqual([])
   })
 
-  it('finds a Tauri value hung deep, on a prototype or handed out by a call', async () => {
+  it('finds a Tauri value hung deep, on a prototype, as a getter or handed out by a call', async () => {
     class Holder {}
     Object.defineProperty(Holder.prototype, 'hidden', { value: invokeSentinel })
     const deep = { transport: { inner: { invokeSentinel } } }
+    const lazy = Object.defineProperty({}, 'transport', { get: invokeSentinel })
     expect(reachableValues(Holder)).toContain(invokeSentinel)
     expect(reachableValues(deep)).toContain(invokeSentinel)
+    expect(reachableValues(lazy)).toContain(invokeSentinel)
+    expect(await handedOut({ give: () => invokeSentinel })).toContain(invokeSentinel)
     expect(await callResults({ give: () => invokeSentinel, rejects: async () => Promise.reject(windowSentinel) })).toEqual([
       invokeSentinel,
       windowSentinel,

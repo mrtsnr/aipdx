@@ -1700,6 +1700,7 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['map keys spread into a list', `<script>const M = new Map([['loading', 1]])</script>{#each [...M.keys()] as k}<p>{k}</p>{/each}`],
   ['keys of pairs made into an object', `<p>{Object.keys(Object.fromEntries([['loading', 1]])).join()}</p>`],
   ['keys of an object spread into another', `<script>const A = { close: 1 }</script><p>{Object.keys({ ...A }).join()}</p>`],
+  ['keys of an object in a rune', `<p>{Object.keys($state({ 'Last week': 1 })).join()}</p>`],
   ['an object written out as JSON', `<p>{JSON.stringify({ state: 1 })}</p>`],
   [
     'object keys sorted before they are shown',
@@ -2076,6 +2077,11 @@ describe('exemptions', () => {
     const finder = scan(probe)
     expect(finder.found).toEqual([])
     expect([...finder.used]).toContain(rule)
+  })
+
+  it('counts a rule as used only when it keeps out a string that would be flagged', () => {
+    expect([...scan(['a code token in a code attribute', '<div class="pane"></div>']).used]).toEqual([])
+    expect([...scan(['words in a code attribute', '<div class="pane main"></div>']).used]).toEqual(['code-attributes:class'])
   })
 
   it('lists only rules that a source file or a probe needs', () => {
