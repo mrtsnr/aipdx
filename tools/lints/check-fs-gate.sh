@@ -24,7 +24,9 @@
 #   `rusqlite` item (`as _` names nothing and stays allowed) and a type alias of
 #   `Connection`;
 # - a string with SQL that attaches a database (`ATTACH ... AS`) or copies one into
-#   a file (`VACUUM INTO`), which opens a file from SQL;
+#   a file (`VACUUM [schema] INTO`), which opens a file from SQL; comments count as
+#   white space, `ATTACH` needs none before a quote or a parenthesis, and the escapes
+#   of the string are resolved first;
 # - a build script, a `build.rs` next to the manifest or a `build` key of the package,
 #   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
@@ -126,10 +128,16 @@ my $BRACKETS = qr/(\[(?:[^\[\]]++|(?-1))*\])/;
 my $NEUTRAL_ATTRIBUTE = qr/\A(?:(?:allow|expect|warn|deny|forbid)\(|doc[=(])/;
 # Files that may be exempt as test code: `tests.rs` and the `testutil` module.
 my $EXEMPTABLE = qr{(?:\A|/)(?:tests|testutil)\.rs\z|(?:\A|/)testutil/};
+# What separates SQL words: white space and comments, `/* ... */` and `-- ...`.
+my $SQL_SPACE = qr{(?:\s|(?s:/\*.*?\*/)|--[^\n]*(?:\n|\z))};
 # SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, whose
-# expression is a literal, a parameter, a call, a concatenation or a bare name, and
-# `VACUUM INTO`. Plain text that merely says "attach" does not match.
-my $ATTACH_SQL = qr/\battach\s+(?:database\b|[^\s\w]|x'|\w+\s*(?:\(|\|\||as\b))|\bvacuum\s+into\b/i;
+# expression is a literal, a parameter, a call, a concatenation or a bare name, also
+# right after `ATTACH` without a space, and `VACUUM [<schema>] INTO`. Plain text that
+# merely says "attach" does not match.
+my $ATTACH_SQL = qr{
+    \battach(?:$SQL_SPACE+(?:database\b|[^\s\w]|x'|\w+$SQL_SPACE*(?:\(|\|\||as\b))|['"(?])
+    |\bvacuum\b$SQL_SPACE*(?:(?:\w+|"[^"]*"|\[[^\]]*\]|`[^`]*`)$SQL_SPACE*)?(?<!\w)into\b
+}xi;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
 # Compiler arguments that turn code on: a `cfg` flag, an argument file, a crate
@@ -436,8 +444,19 @@ sub check_file {
         $at->($offset, "including anything but a plain file name next to the source");
     }
     while ($code =~ /"S(\d+)"/g) {
-        $at->($-[0], "attaching a database opens a file") if $strings[$1] =~ $ATTACH_SQL;
+        $at->($-[0], "attaching a database opens a file") if string_text($strings[$1]) =~ $ATTACH_SQL;
     }
+}
+
+# The text of a string literal with its escapes resolved, as SQL receives it: an
+# escaped line break, quote, tab or code point separates or quotes SQL words too.
+sub string_text {
+    my ($content) = @_;
+    my %simple = (n => "\n", r => "\r", t => "\t", 0 => "\0", "\\" => "\\", "'" => "'", '"' => '"');
+    $content =~ s{\\(?:\n\s*|([nrt0\\'"])|x([0-9A-Fa-f]{2})|u\{([0-9A-Fa-f_]+)\})}{
+        defined $1 ? $simple{$1} : defined $2 ? chr(hex $2) : defined $3 ? chr(hex($3 =~ tr/_//dr)) : ""
+    }ge;
+    return $content;
 }
 
 # Replaces comments by spaces and each string literal by `"S<n>"`, its content kept

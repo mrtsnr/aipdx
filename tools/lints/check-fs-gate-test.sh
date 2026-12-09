@@ -165,6 +165,32 @@ done
 lib_case copy-a-database-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM INTO 'copy.db'";
 RS
+# SQLite needs no white space after `ATTACH` and takes comments for white space.
+lib_case attach-a-database-in-parentheses "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH('a.db') AS x";
+RS
+lib_case attach-a-database-after-a-block-comment "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH/**/'a.db' AS x";
+RS
+lib_case attach-a-database-without-spaces "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH'a.db'AS x";
+RS
+lib_case attach-a-database-after-a-line-comment "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH--note
+'a.db' AS x";
+RS
+lib_case attach-a-database-after-an-escaped-line-break "$FAIL" <<'RS'
+pub const SQL: &str = "ATTACH--note\n'a.db' AS x";
+RS
+lib_case copy-a-database-of-a-schema-into-a-file "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM main INTO 'copy.db'";
+RS
+lib_case copy-a-database-into-a-file-after-a-comment "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM/**/INTO 'copy.db'";
+RS
+lib_case copy-a-database-of-a-quoted-schema-into-a-file "$FAIL" <<'RS'
+pub const SQL: &str = "VACUUM\"main\"INTO'copy.db'";
+RS
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
 RS
@@ -626,6 +652,8 @@ RS
 lib_case messages-that-say-attach "$PASS" <<'RS'
 pub const HINT: &str = "Attach the log file to the issue";
 pub const NOTE: &str = "attachments are kept; attach them again later";
+pub const ASK: &str = "Please attach, then send";
+pub const ITEM: &str = "a vacuum cleaner";
 RS
 lib_case raw-string-that-holds-a-quote "$PASS" <<'RS'
 pub const NOTE: &str = r#"say "fs" and "process::Command" here"#;
