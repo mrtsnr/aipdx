@@ -28,7 +28,7 @@ Requirements:
   - Arch Linux: `webkit2gtk-4.1 dbus base-devel`
 - For other systems, see the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
-Commands (the same as the `package.json` scripts and the steps in `.github/workflows/ci.yml`):
+Commands:
 
 ```sh
 pnpm install --frozen-lockfile
