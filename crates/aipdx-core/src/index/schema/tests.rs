@@ -1021,6 +1021,21 @@ fn a_version_takes_exactly_its_ascii_characters() {
             "{version:?}"
         );
     }
+    // A version is text: the bytes of a valid one as a BLOB are refused, and a number
+    // becomes text through the type of the column.
+    let insert = "INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code, \
+                  version) VALUES (1, ?1, 'data', 1, 1, 'invalid_json', ?2)";
+    let blob = conn.execute(insert, params![1000, b"2.1".to_vec()]);
+    assert_eq!(constraint(blob), CHECK);
+    conn.execute(insert, params![1001, 21]).expect("number");
+    let stored: String = conn
+        .query_row(
+            "SELECT typeof(version) FROM parse_errors WHERE byte_offset = 1001",
+            [],
+            |row| row.get(0),
+        )
+        .expect("row");
+    assert_eq!(stored, "text");
 }
 
 /// `(table, column, every value the CHECK allows, one value it refuses, an insert
