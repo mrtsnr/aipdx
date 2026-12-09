@@ -56,7 +56,8 @@ pub struct ParseIssue {
     pub category: IssueCategory,
     /// One-based line number in the transcript file.
     pub line: u64,
-    /// One-based column within the line, as reported by the parser.
+    /// One-based column within the line, as reported by the parser; 0 means that the
+    /// parser reported no position, as for a read failure ([`IssueCategory::Io`]).
     pub column: u64,
     /// Stable code of the failure.
     pub code: IssueCode,
@@ -96,6 +97,8 @@ impl fmt::Display for ParseIssue {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use serde::Deserialize;
 
     use super::{IssueCategory, IssueCode, ParseIssue};
@@ -107,6 +110,15 @@ mod tests {
     struct Counter {
         #[serde(rename = "n")]
         _n: u64,
+    }
+
+    /// A reader whose every read fails with an error that quotes the canary.
+    struct FailingReader;
+
+    impl io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other(CANARY))
+        }
     }
 
     fn json_error(input: &str) -> serde_json::Error {
@@ -157,6 +169,22 @@ mod tests {
         let issue = ParseIssue::from_json_error(&json_error("{\"n\":     true}"), LINE);
         assert_eq!(issue.column, COLUMN);
         assert_eq!(issue.line, LINE);
+    }
+
+    #[test]
+    fn reports_a_read_failure_without_a_position() {
+        // A read failure carries no position: the parser reports column 0.
+        const NO_POSITION: u64 = 0;
+        let error = serde_json::from_reader::<_, Counter>(FailingReader).expect_err("read fails");
+        assert!(error.to_string().contains(CANARY));
+        let issue = ParseIssue::from_json_error(&error, LINE);
+        assert_eq!(issue.category, IssueCategory::Io);
+        assert_eq!(issue.code, IssueCode::ReadFailed);
+        assert_eq!(issue.line, LINE);
+        assert_eq!(issue.column, NO_POSITION);
+        for output in all_outputs(&issue) {
+            assert!(!output.contains(CANARY), "leaked: {output}");
+        }
     }
 
     #[test]
