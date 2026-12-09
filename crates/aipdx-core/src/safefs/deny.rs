@@ -15,7 +15,10 @@
 //! whenever the gate is asked to observe them again: the real paths that links there
 //! lead to are denied as well, and the identities of the files found are recorded, so
 //! the stored copy of a secret that a dotfile manager links into a denied directory is
-//! refused by path and under any hard link.
+//! refused by path and under any hard link. The identities found in the key and token
+//! stores are kept for good, like those of the credential files: once one does not fit,
+//! the gate refuses every file. Browser profiles and the state directories of Claude
+//! change all the time; the identities found there are kept only while there is room.
 
 use std::collections::HashMap;
 use std::fs;
@@ -25,8 +28,8 @@ use std::time::Instant;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::identity::Identities;
-use super::scan;
+use super::identity::{Identities, WhenFull};
+use super::scan::{self, MAX_SCAN_ENTRIES};
 use super::source::SourceKind;
 use super::sys::{self, FileId};
 use super::walk::Hop;
@@ -135,9 +138,31 @@ const CREDENTIALS_FILE: &str = ".credentials.json";
 /// Most credential file identities kept: one per replacement of the file, which
 /// happens when a token is refreshed.
 const MAX_CREDENTIAL_IDENTITIES: usize = 4096;
-/// Most identities of files in denied directories kept: room for one full scan of
-/// every location.
-const MAX_TARGET_IDENTITIES: usize = 1 << 15;
+/// Full scans of the secret stores whose files their identity set has room for:
+/// files that are gone stay in it, so a store that changes now and then fills it
+/// slowly.
+const STORE_SCANS_KEPT: usize = 16;
+/// Bounds of the identity sets.
+const LIMITS: Limits = Limits {
+    credentials: MAX_CREDENTIAL_IDENTITIES,
+    per_store: MAX_SCAN_ENTRIES * STORE_SCANS_KEPT,
+    per_changing_dir: MAX_SCAN_ENTRIES,
+};
+
+/// Bounds of the identity sets of a deny list. Each scan looks at most at
+/// [`MAX_SCAN_ENTRIES`] files below one location.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// Credential file identities. The set keeps every one; past the limit the gate
+    /// refuses every file.
+    pub(super) credentials: usize,
+    /// Identities per secret store (key and token stores, identity profiles). The set
+    /// keeps every one; past the limit the gate refuses every file.
+    pub(super) per_store: usize,
+    /// Identities per directory that changes all the time (browser profiles, Claude
+    /// state); past the limit the identities seen longest ago go.
+    pub(super) per_changing_dir: usize,
+}
 
 /// Locations the deny list is built from. The caller resolves them from the
 /// environment, so the list itself stays free of global state. Every path must be
@@ -156,9 +181,16 @@ pub struct DenyContext {
 
 /// The deny list of the file-opening gate. Build it once at startup.
 pub struct DenyList {
-    locations: Vec<PathBuf>,
+    /// Key and token stores and identity profiles: their files change seldom, and the
+    /// identity of every file found there is kept.
+    stores: Vec<PathBuf>,
+    /// Browser profiles and the secret directories of the configuration roots: their
+    /// files change all the time, so the path rule protects them and their identities
+    /// are kept only while there is room.
+    changing_dirs: Vec<PathBuf>,
     data_dirs: Vec<PathBuf>,
     config_dirs: Vec<PathBuf>,
+    limits: Limits,
     credentials: Mutex<Identities>,
     targets: Mutex<Targets>,
 }
@@ -168,8 +200,10 @@ struct Targets {
     /// Real paths that links in denied directories lead to, as of the last scan, in
     /// the matching form.
     paths: Vec<String>,
-    /// Identities of the files found by every scan so far.
-    ids: Identities,
+    /// Identities of the files found in the secret stores by every scan so far.
+    stores: Identities,
+    /// Identities of the files found in the changing directories lately.
+    changing: Identities,
 }
 
 /// The deny list with its locations resolved at one moment, in the matching form.
@@ -190,6 +224,11 @@ impl DenyList {
     /// configuration root or no data directory is given: a list built from such a
     /// context would miss locations or deny everything.
     pub fn new(context: &DenyContext) -> Result<Self, SafeFsError> {
+        Self::with_limits(context, LIMITS)
+    }
+
+    /// [`Self::new`] with the given bounds of the identity sets.
+    pub(super) fn with_limits(context: &DenyContext, limits: Limits) -> Result<Self, SafeFsError> {
         let home = checked(&context.home)?;
         let anthropic = match &context.anthropic_config_dir {
             Some(dir) if !dir.as_os_str().is_empty() => checked(dir)?,
@@ -197,18 +236,21 @@ impl DenyList {
         };
         let config_dirs = checked_all(&context.claude_config_dirs)?;
         let data_dirs = checked_all(&context.data_dirs)?;
-        let mut locations: Vec<PathBuf> = SYSTEM_DIRS.iter().map(PathBuf::from).collect();
-        let home_locations = [HOME_KEY_STORES, HOME_TOKEN_STORES, HOME_BROWSER_PROFILES];
-        locations.extend(home_locations.concat().iter().map(|dir| home.join(dir)));
-        locations.push(anthropic);
+        let in_home = |dirs: &[&str]| dirs.iter().map(|dir| home.join(dir)).collect::<Vec<_>>();
+        let mut stores = in_home(&[HOME_KEY_STORES, HOME_TOKEN_STORES].concat());
+        stores.push(anthropic);
+        let stores_limit = stores.len() * limits.per_store;
         let mut list = Self {
-            locations,
+            stores,
+            changing_dirs: in_home(HOME_BROWSER_PROFILES),
             data_dirs,
             config_dirs: Vec::new(),
-            credentials: Mutex::new(Identities::new(MAX_CREDENTIAL_IDENTITIES)),
+            limits,
+            credentials: Mutex::new(Identities::new(limits.credentials, WhenFull::Overflow)),
             targets: Mutex::new(Targets {
                 paths: Vec::new(),
-                ids: Identities::new(MAX_TARGET_IDENTITIES),
+                stores: Identities::new(stores_limit, WhenFull::Overflow),
+                changing: Identities::new(0, WhenFull::DropOldest),
             }),
         };
         list.add_config_dirs(&config_dirs);
@@ -234,10 +276,12 @@ impl DenyList {
             if !self.config_dirs.contains(root) {
                 self.config_dirs.push(root.clone());
                 let dirs = CONFIG_SECRET_DIRS.iter().map(|dir| root.join(dir));
-                self.locations.extend(dirs);
+                self.changing_dirs.extend(dirs);
                 added = true;
             }
         }
+        let changing_limit = self.changing_dirs.len() * self.limits.per_changing_dir;
+        self.targets().changing.set_limit(changing_limit);
         if added {
             self.observe_denied_files();
         } else {
@@ -266,19 +310,17 @@ impl DenyList {
             roots.iter().any(|root| root.starts_with(path))
                 || sources.iter().any(|dir| path.starts_with(dir))
         };
-        let locations: Vec<&Path> = self
-            .locations
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|location| !SYSTEM_DIRS.iter().any(|dir| Path::new(dir) == *location))
-            .collect();
-        let found = scan::scan(&locations, keep_out);
-        let mut paths: Vec<String> = found.targets.iter().filter_map(|path| fold(path)).collect();
+        let stores = scan::scan(&as_paths(&self.stores), keep_out);
+        let changing = scan::scan(&as_paths(&self.changing_dirs), keep_out);
+        let found = stores.targets.iter().chain(&changing.targets);
+        let mut paths: Vec<String> = found.filter_map(|path| fold(path)).collect();
         paths.sort_unstable();
         paths.dedup();
+        let now = Instant::now();
         let mut targets = self.targets();
         targets.paths = paths;
-        targets.ids.record(found.ids, Instant::now());
+        targets.stores.record(stores.ids, now);
+        targets.changing.record(changing.ids, now);
         drop(targets);
         self.observe_credentials();
     }
@@ -302,20 +344,50 @@ impl DenyList {
     /// Resolves every location now; the link targets of the last scan join them.
     pub(super) fn resolve(&self) -> Patterns {
         let mut known = HashMap::new();
-        let mut dirs = with_resolved(&self.locations, &mut known);
+        let system = SYSTEM_DIRS.iter().map(Path::new);
+        let locations = system.chain(self.scanned().map(PathBuf::as_path));
+        let mut dirs = with_resolved(locations, &mut known);
         dirs.extend(self.targets().paths.iter().cloned());
         dirs.sort_unstable();
         dirs.dedup();
         Patterns {
             dirs,
-            data_dirs: with_resolved(&self.data_dirs, &mut known),
+            data_dirs: with_resolved(self.data_dirs.iter().map(PathBuf::as_path), &mut known),
         }
     }
 
     /// Tells whether the file is a credential file or a file of a denied directory
     /// recorded so far.
     pub(crate) fn denies_identity(&self, id: FileId) -> bool {
-        self.credentials().contains(id) || self.targets().ids.contains(id)
+        let targets = self.targets();
+        self.credentials().contains(id)
+            || targets.stores.contains(id)
+            || targets.changing.contains(id)
+    }
+
+    /// Tells whether a credential file or a file of a secret store was ever left out
+    /// of its identity set for want of room. A hard link to that file would not be
+    /// recognised, so the gate refuses every file from then on.
+    pub(super) fn identities_overflowed(&self) -> bool {
+        self.credentials().overflowed() || self.targets().stores.overflowed()
+    }
+
+    /// Most identities each set keeps: credential files, secret stores, changing
+    /// directories.
+    #[cfg(test)]
+    pub(super) fn identity_limits(&self) -> [usize; 3] {
+        let targets = self.targets();
+        [
+            self.credentials().limit(),
+            targets.stores.limit(),
+            targets.changing.limit(),
+        ]
+    }
+
+    /// The denied directories that are scanned: every location but the system
+    /// directories, whose entries describe the running system, not stored secrets.
+    fn scanned(&self) -> impl Iterator<Item = &PathBuf> {
+        self.stores.iter().chain(&self.changing_dirs)
     }
 
     /// The recorded credential identities. A panic elsewhere cannot leave the set half
@@ -371,6 +443,11 @@ impl Patterns {
     fn in_denied_dir(&self, folded: &str) -> bool {
         self.dirs.iter().any(|dir| is_within(folded, dir))
     }
+}
+
+/// Borrows each path of a list.
+fn as_paths(paths: &[PathBuf]) -> Vec<&Path> {
+    paths.iter().map(PathBuf::as_path).collect()
 }
 
 /// Tells whether a folded file name is denied wherever it is.
@@ -444,10 +521,13 @@ fn is_within(path: &str, dir: &str) -> bool {
 
 /// Folds each location as given and with the links of its longest existing part
 /// resolved; the part that does not exist yet is appended as written.
-fn with_resolved(paths: &[PathBuf], known: &mut HashMap<PathBuf, Resolved>) -> Vec<String> {
+fn with_resolved<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    known: &mut HashMap<PathBuf, Resolved>,
+) -> Vec<String> {
     let mut folded: Vec<String> = paths
-        .iter()
-        .flat_map(|path| [Some(path.clone()), resolve_existing(path, known)])
+        .into_iter()
+        .flat_map(|path| [Some(path.to_path_buf()), resolve_existing(path, known)])
         .flatten()
         .filter_map(|path| fold(&path))
         .collect();
@@ -525,8 +605,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        DenyContext, DenyList, SECRET_NAME_PREFIXES, SECRET_NAME_SUFFIXES, SECRET_NAMES,
-        SSH_KEY_PREFIX, SafeFsError, fold,
+        CONFIG_SECRET_DIRS, DenyContext, DenyList, HOME_BROWSER_PROFILES, HOME_KEY_STORES,
+        HOME_TOKEN_STORES, MAX_SCAN_ENTRIES, SECRET_NAME_PREFIXES, SECRET_NAME_SUFFIXES,
+        SECRET_NAMES, SSH_KEY_PREFIX, SYSTEM_DIRS, SafeFsError, fold,
     };
 
     /// A home directory with a Claude configuration root and a data directory.
@@ -929,5 +1010,38 @@ mod tests {
                 Some(SafeFsError::InvalidContext)
             );
         }
+    }
+
+    #[test]
+    fn keeps_room_for_what_the_scans_can_find() {
+        // One identity per token refresh, and sixteen full scans of every secret store.
+        const CREDENTIAL_REPLACEMENTS: usize = 4096;
+        const STORE_SCANS: usize = 16;
+        let fixture = Home::new();
+        let mut deny = fixture.deny();
+        let stores = HOME_KEY_STORES.len() + HOME_TOKEN_STORES.len() + 1;
+        let changing = HOME_BROWSER_PROFILES.len() + CONFIG_SECRET_DIRS.len();
+        let expected = [
+            CREDENTIAL_REPLACEMENTS,
+            stores * MAX_SCAN_ENTRIES * STORE_SCANS,
+            changing * MAX_SCAN_ENTRIES,
+        ];
+        assert_eq!(deny.identity_limits(), expected);
+        // Each new configuration root brings secret directories to scan.
+        deny.add_config_dirs(&[fixture.home.join(".config").join("claude")]);
+        let [_, _, changing_limit] = deny.identity_limits();
+        let more = CONFIG_SECRET_DIRS.len() * MAX_SCAN_ENTRIES;
+        assert_eq!(changing_limit, expected[2] + more);
+    }
+
+    #[test]
+    fn scans_no_system_directory() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        for location in deny.scanned() {
+            let system = SYSTEM_DIRS.iter().any(|dir| location.starts_with(dir));
+            assert!(!system, "{location:?}");
+        }
+        assert!(deny.denies(Path::new("/proc/self/environ")));
     }
 }

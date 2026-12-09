@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
+use super::deny::Limits;
 use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
     DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, SafeFs,
@@ -1012,6 +1013,103 @@ fn refuses_a_hard_link_to_a_key_whose_original_name_is_gone() {
     fs::hard_link(&key, &alias).expect("hard link");
     fs::remove_file(&key).expect("remove the original name");
     tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+}
+
+/// Room enough in an identity set for every file of a test.
+const ROOMY: usize = 1 << 10;
+
+/// A gate whose identity sets have the given bounds.
+fn gate_with_limits(tree: &Tree, limits: Limits) -> SafeFs {
+    let deny = DenyList::with_limits(&tree.context(), limits).expect("valid context");
+    SafeFs::new(std::slice::from_ref(&tree.root), deny).expect("valid root")
+}
+
+#[test]
+fn refuses_every_file_once_more_credential_files_were_replaced_than_it_can_keep() {
+    const KEPT: usize = 3;
+    let tree = Tree::new();
+    let limits = Limits {
+        credentials: KEPT,
+        per_store: ROOMY,
+        per_changing_dir: ROOMY,
+    };
+    let gate = gate_with_limits(&tree, limits);
+    let credentials = tree.root.join(".credentials.json");
+    let first = tree.in_project("first.jsonl");
+    fs::hard_link(&credentials, &first).expect("hard link");
+    // Every replaced file stays alive under another name, so that no inode number is
+    // handed out again, as on file systems that do not reuse freed numbers soon.
+    let kept = tree.home.join("outside");
+    let replace = |index: usize| {
+        if index > 0 {
+            let old = kept.join(format!("old-{index}"));
+            fs::hard_link(&credentials, old).expect("hard link");
+        }
+        let fresh = tree.root.join("fresh.tmp");
+        tree.write(&fresh, SECRET);
+        fs::rename(&fresh, &credentials).expect("replace");
+    };
+    for index in 0..KEPT - 1 {
+        replace(index);
+        assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    }
+    tree.assert_refused(gate.open(&first), SafeFsError::Denied);
+    replace(KEPT - 1);
+    let refused = SafeFsError::IdentityLimit;
+    tree.assert_refused(gate.open(&tree.in_project(SESSION)), refused);
+    tree.assert_refused(gate.open(&first), refused);
+}
+
+#[test]
+fn refuses_every_file_once_the_secret_stores_held_more_files_than_it_can_keep() {
+    let tree = Tree::new();
+    let limits = Limits {
+        credentials: ROOMY,
+        per_store: 1,
+        per_changing_dir: ROOMY,
+    };
+    let gate = gate_with_limits(&tree, limits);
+    let [_, room, _] = gate.deny.identity_limits();
+    let aws = tree.home.join(".aws");
+    fs::create_dir_all(&aws).expect("directory");
+    // The key in `.ssh` takes one place.
+    for index in 1..room {
+        tree.write(&aws.join(format!("profile-{index}")), SECRET);
+    }
+    gate.observe_denied_files();
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+    tree.write(&aws.join("one-more"), SECRET);
+    gate.observe_denied_files();
+    let result = gate.open(&tree.in_project(SESSION));
+    tree.assert_refused(result, SafeFsError::IdentityLimit);
+}
+
+#[test]
+fn keeps_the_identity_of_a_removed_key_however_often_browser_profiles_change() {
+    const ROUNDS: usize = 3;
+    let tree = Tree::new();
+    let limits = Limits {
+        credentials: ROOMY,
+        per_store: 1,
+        per_changing_dir: 1,
+    };
+    let gate = gate_with_limits(&tree, limits);
+    let key = tree.home.join(".ssh").join("id_ed25519");
+    let alias = tree.in_project("key.jsonl");
+    fs::hard_link(&key, &alias).expect("hard link");
+    fs::remove_file(&key).expect("remove the original name");
+    let [_, _, room] = gate.deny.identity_limits();
+    let cache = tree.home.join(".mozilla").join("cache");
+    for round in 0..ROUNDS {
+        fs::create_dir_all(&cache).expect("directory");
+        for index in 0..=room {
+            tree.write(&cache.join(format!("{round}-{index}")), b"c");
+        }
+        gate.observe_denied_files();
+        fs::remove_dir_all(&cache).expect("clear the cache");
+        tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+    }
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
 }
 
 #[test]
