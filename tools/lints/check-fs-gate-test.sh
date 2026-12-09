@@ -160,6 +160,45 @@ lib_case test-module-also-built-with-a-feature "$FAIL" <<'RS'
 #[cfg(any(test, feature = "extra"))]
 mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
 RS
+lib_case test-module-whose-attribute-a-macro-drops "$FAIL" <<'RS'
+macro_rules! keep { (#[$a:meta] mod $n:ident { $($b:tt)* }) => { pub mod $n { $($b)* } } }
+keep! {
+#[cfg(test)]
+mod evil { pub fn f() { let _ = std::fs::read("x"); } }
+}
+RS
+
+# A `tests.rs` file whose declaration only looks like a test module.
+tests_file_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs"
+    put "$dir/tests.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+    expect "$name" "$FAIL" "$dir"
+}
+tests_file_case tests-file-declared-under-cfg-test-in-a-comment <<'RS'
+/*
+#[cfg(test)]
+mod tests;
+*/
+pub mod tests;
+RS
+tests_file_case tests-file-declared-under-cfg-test-in-a-string <<'RS'
+pub const NOTE: &str = "
+#[cfg(test)]
+mod tests;
+";
+pub mod tests;
+RS
+tests_file_case tests-file-whose-attribute-a-macro-drops <<'RS'
+macro_rules! keep { (#[$a:meta] mod $n:ident;) => { pub mod $n; } }
+keep! {
+#[cfg(test)]
+mod tests;
+}
+RS
 
 dir=$(new_case tests-file-without-cfg-test)
 put "$dir/lib.rs" <<'RS'
@@ -243,6 +282,16 @@ mod tests {
 #[cfg(all(test, unix))]
 mod unix_tests {
     fn helper() { if true { let _ = std::fs::read_dir("."); } }
+}
+RS
+lib_case test-module-inside-an-inline-module "$PASS" <<'RS'
+pub mod platform {
+    pub fn f() {}
+
+    #[cfg(test)]
+    mod tests {
+        fn reads() { let _ = std::fs::read("x"); }
+    }
 }
 RS
 
