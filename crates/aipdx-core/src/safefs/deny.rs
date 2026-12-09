@@ -12,9 +12,8 @@
 //! could otherwise lead the gate to any of them.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use unicode_normalization::UnicodeNormalization;
@@ -148,10 +147,10 @@ pub struct DenyList {
     identities: Mutex<HashSet<FileId>>,
 }
 
-/// The deny list with its locations resolved at one moment.
+/// The deny list with its locations resolved at one moment, in the matching form.
 pub(super) struct Patterns {
-    dirs: Vec<PathBuf>,
-    data_dirs: Vec<PathBuf>,
+    dirs: Vec<String>,
+    data_dirs: Vec<String>,
 }
 
 impl DenyList {
@@ -223,9 +222,10 @@ impl DenyList {
 
     /// Resolves every location now.
     pub(super) fn resolve(&self) -> Patterns {
+        let mut known = HashMap::new();
         Patterns {
-            dirs: with_resolved(&self.locations),
-            data_dirs: with_resolved(&self.data_dirs),
+            dirs: with_resolved(&self.locations, &mut known),
+            data_dirs: with_resolved(&self.data_dirs, &mut known),
         }
     }
 
@@ -256,16 +256,11 @@ impl Patterns {
         let Some(folded) = fold(path) else {
             return true;
         };
-        let name = folded
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or_default();
+        let (parent, name) = folded.rsplit_once(is_separator).unwrap_or_default();
         denies_name(name)
             || self.in_denied_dir(&folded)
             || (name.starts_with(INDEX_FILE_PREFIX)
-                && folded
-                    .parent()
-                    .is_some_and(|parent| self.data_dirs.iter().any(|dir| dir == parent)))
+                && self.data_dirs.iter().any(|dir| dir == parent))
     }
 
     /// Tells whether a location met while resolving a path is denied. A directory
@@ -278,8 +273,8 @@ impl Patterns {
         }
     }
 
-    fn in_denied_dir(&self, folded: &Path) -> bool {
-        self.dirs.iter().any(|dir| folded.starts_with(dir))
+    fn in_denied_dir(&self, folded: &str) -> bool {
+        self.dirs.iter().any(|dir| is_within(folded, dir))
     }
 }
 
@@ -315,21 +310,36 @@ fn checked_all(paths: &[PathBuf]) -> Result<Vec<PathBuf>, SafeFsError> {
 }
 
 /// Brings a UTF-8 path to the one form used for matching: decomposed, lower-cased,
-/// then composed again (NFC); `None` for any other path.
-fn fold(path: &Path) -> Option<PathBuf> {
-    path.to_str().map(|text| {
+/// then composed again (NFC), with one kind of separator; `None` for any other path.
+/// ASCII text is the same in every normalization form, so it is only lower-cased.
+fn fold(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let folded = if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
         let lower = text.nfd().collect::<String>().to_lowercase();
-        PathBuf::from(lower.nfc().collect::<String>())
+        lower.nfc().collect()
+    };
+    // Windows accepts `/` as well; other systems have one separator only.
+    if cfg!(windows) {
+        return Some(folded.replace(is_separator, MAIN_SEPARATOR_STR));
+    }
+    Some(folded)
+}
+
+/// Tells whether a folded path is a folded directory or lies below it.
+fn is_within(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(is_separator) || dir.ends_with(is_separator)
     })
 }
 
 /// Folds each location as given and with the links of its longest existing part
 /// resolved; the part that does not exist yet is appended as written.
-fn with_resolved(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut resolved = HashMap::new();
-    let mut folded: Vec<PathBuf> = paths
+fn with_resolved(paths: &[PathBuf], known: &mut HashMap<PathBuf, Resolved>) -> Vec<String> {
+    let mut folded: Vec<String> = paths
         .iter()
-        .flat_map(|path| [Some(path.clone()), resolve_existing(path, &mut resolved)])
+        .flat_map(|path| [Some(path.clone()), resolve_existing(path, known)])
         .flatten()
         .filter_map(|path| fold(&path))
         .collect();
@@ -338,27 +348,64 @@ fn with_resolved(paths: &[PathBuf]) -> Vec<PathBuf> {
     folded
 }
 
+/// A prefix of a location with its links resolved.
+#[derive(Clone)]
+struct Resolved {
+    path: PathBuf,
+    exists: bool,
+}
+
 /// Resolves the links of the longest existing part of an absolute path, one
 /// component at a time; `known` keeps the prefixes resolved so far, so locations that
-/// share a parent cost one lookup for it.
-fn resolve_existing(path: &Path, known: &mut HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
-    if let Some(real) = known.get(path) {
-        return Some(real.clone());
+/// share a parent cost one lookup for it, and nothing below a missing prefix is
+/// looked up.
+fn resolve_existing(path: &Path, known: &mut HashMap<PathBuf, Resolved>) -> Option<PathBuf> {
+    resolve_prefix(path, known).map(|resolved| resolved.path)
+}
+
+fn resolve_prefix(path: &Path, known: &mut HashMap<PathBuf, Resolved>) -> Option<Resolved> {
+    if let Some(resolved) = known.get(path) {
+        return Some(resolved.clone());
     }
-    let real = match (path.parent(), path.file_name()) {
+    let resolved = match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => {
-            let joined = resolve_existing(parent, known)?.join(name);
-            match fs::symlink_metadata(&joined) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    fs::canonicalize(&joined).unwrap_or(joined)
-                }
-                _ => joined,
-            }
+            let parent = resolve_prefix(parent, known)?;
+            resolve_child(parent.path.join(name), parent.exists)
         }
-        _ => fs::canonicalize(path).ok()?,
+        _ => Resolved {
+            path: fs::canonicalize(path).ok()?,
+            exists: true,
+        },
     };
-    known.insert(path.to_path_buf(), real.clone());
-    Some(real)
+    known.insert(path.to_path_buf(), resolved.clone());
+    Some(resolved)
+}
+
+/// Resolves one component below an already resolved parent.
+fn resolve_child(joined: PathBuf, parent_exists: bool) -> Resolved {
+    if !parent_exists {
+        return Resolved {
+            path: joined,
+            exists: false,
+        };
+    }
+    match fs::symlink_metadata(&joined) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(&joined) {
+            Ok(path) => Resolved { path, exists: true },
+            Err(_) => Resolved {
+                path: joined,
+                exists: false,
+            },
+        },
+        Ok(_) => Resolved {
+            path: joined,
+            exists: true,
+        },
+        Err(_) => Resolved {
+            path: joined,
+            exists: false,
+        },
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -562,7 +609,7 @@ mod tests {
             .chain(SECRET_NAME_SUFFIXES)
             .chain([&SSH_KEY_PREFIX]);
         for name in names {
-            assert_eq!(fold(Path::new(name)).as_deref(), Some(Path::new(name)));
+            assert_eq!(fold(Path::new(name)).as_deref(), Some(*name));
         }
     }
 
