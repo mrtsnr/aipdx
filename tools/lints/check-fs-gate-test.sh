@@ -190,6 +190,25 @@ lib_case unsafe-code-allowed-through-a-macro "$FAIL" <<'RS'
 macro_rules! lint { ($level:meta) => { #[$level] pub fn f() {} } }
 lint!(allow(unsafe_code));
 RS
+# Functions of dependencies that write or read a file at a path.
+lib_case export-type-bindings "$FAIL" <<'RS'
+pub fn f(cfg: &ts_rs::Config) { let _ = crate::Info::export_all(cfg); }
+RS
+lib_case export-type-bindings-through-the-trait "$FAIL" <<'RS'
+pub fn f(cfg: &ts_rs::Config) { let _ = <crate::Info as ts_rs::TS>::export(cfg); }
+RS
+lib_case export-function-taken-as-a-value "$FAIL" <<'RS'
+pub fn f() -> fn(&ts_rs::Config) -> Result<(), ts_rs::ExportError> { crate::Info::export_all }
+RS
+lib_case back-up-a-database-into-a-file "$FAIL" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.backup(rusqlite::MAIN_DB, "copy.db", None); }
+RS
+lib_case restore-a-database-with-type-arguments "$FAIL" <<'RS'
+pub fn f(c: &mut rusqlite::Connection) { let _ = c.restore::<_, _, fn(_)>(rusqlite::MAIN_DB, "a.db", None); }
+RS
+lib_case load-a-database-extension "$FAIL" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = rusqlite::Connection::load_extension_enable(c); }
+RS
 lib_case list-a-directory-through-path "$FAIL" <<'RS'
 pub fn f(p: &std::path::Path) { let _ = p.read_dir(); }
 RS
@@ -794,6 +813,16 @@ lib_case unsafe-code-banned-and-foreign-words-elsewhere "$PASS" <<'RS'
 pub fn external(asm: u8, linked: bool) -> &'static str {
     let _ = (asm, linked);
     "extern \"C\" { } and allow(unsafe_code) in a string"
+}
+RS
+lib_case module-and-attribute-named-like-a-file-function "$PASS" <<'RS'
+pub mod export;
+use crate::export::{self as report, Report};
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "gen/"))]
+pub struct Info { pub backup: bool }
+pub fn f(info: &Info, cfg: &ts_rs::Config) -> (Report, bool, String) {
+    let text = <Info as ts_rs::TS>::export_to_string(cfg).unwrap_or_default();
+    (crate::export::Report::default(), info.backup && report::restored(), text)
 }
 RS
 dir=$(new_case include-a-file-next-to-the-source)

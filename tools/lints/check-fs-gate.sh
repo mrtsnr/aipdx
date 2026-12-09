@@ -6,7 +6,8 @@
 # core crate this check forbids, under any name, everything that can open, list or
 # resolve a file or run a program, except where the allow list permits it (the
 # file-opening gate may use the file system module, the system call crates, foreign
-# code and the listing and resolving calls; every other rule holds there too):
+# code, the file functions of dependencies and the listing and resolving calls; every
+# other rule holds there too):
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
@@ -25,6 +26,12 @@
 #   `link_section`, which can replace a system function the gate calls, and the lint
 #   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)`, so that no
 #   `allow`, `expect` or `warn` lifts the ban on unsafe code of the crate root;
+# - the functions of dependencies that write or read a file at a path, named after
+#   `::`, also as a value, or called as a method, also with type arguments: `export`,
+#   `export_all`, `export_all_into` and `export_to` of ts-rs, `backup`, `restore` and
+#   `load_extension...` of rusqlite; a module of the same name stays allowed inside a
+#   path (`crate::export::Item`), though not at its end (`use crate::export;`), and a
+#   field of the same name stays allowed;
 # - listing a directory or resolving a link through `Path` (`read_dir`, `read_link`,
 #   `canonicalize`); `Path::metadata` and `Path::exists` stay allowed, they cannot
 #   read a file;
@@ -92,8 +99,14 @@
 #   directory and a `.cargo/config.toml` in any directory above the repository root,
 #   which cargo reads up to the file system root while this check stops at the
 #   repository. `--cfg test` there builds every exempt test module into the library,
-#   so CI must build with none of them set. The same holds for `rustflags` in a
-#   profile of the workspace manifest, which only a nightly cargo reads.
+#   so CI must build with none of them set, and `-A unsafe_code` or `--cap-lints`
+#   there lifts the ban on unsafe code. The same holds for `rustflags` in a profile of
+#   the workspace manifest, which only a nightly cargo reads;
+# - foreign code, unsafe code and file functions in code that a macro of another crate
+#   generates, such as the test that the ts-rs derive adds for `#[ts(export)]`, which
+#   writes the bindings in test builds with the `ts` feature;
+# - a file function of a dependency under any other name, or behind a function of
+#   another crate: a new dependency, or a new feature of one, must be read for them.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -166,6 +179,15 @@ my $ATTACH_SQL = qr{
     \battach(?![\w\$]).*?\bas\b
     |\bvacuum(?![\w\$])$SQL_SPACE*(?:(?:$SQL_NAME)$SQL_SPACE*)?(?<![\w\$])into\b
 }xis;
+# A function of a dependency that writes or reads a file at a path: the binding export
+# of ts-rs and the backup, restore and extension loading of rusqlite. After `::` it
+# counts unless a path goes on (`crate::export::Item` is a module), so a function
+# taken as a value counts too; after `.` only as a method call, not as a field.
+my $FILE_FUNCTION = qr/(?:export(?:_all|_all_into|_to)?|backup|restore|load_extension\w*)\b/;
+my $DEPENDENCY_FILE_CALL = qr/
+    ::\s*$FILE_FUNCTION(?!\s*::\s*[\w\{*])
+    |\.\s*$FILE_FUNCTION\s*(?:\(|::\s*<)
+/x;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
 # Compiler arguments that turn code on: a `cfg` flag, an argument file, a crate
@@ -451,6 +473,7 @@ sub check_file {
         [qr/\bextern\b(?!\s*crate\b)/, "a foreign function can open a file around the gate"],
         [qr/\b(?:global_|naked_)?asm\s*!/, "assembly can make system calls that open files"],
         [qr/\b(?:no_mangle|export_name|link_section)\b/, "an exported symbol can replace a system function"],
+        [$DEPENDENCY_FILE_CALL, "a function of a dependency reads or writes a file"],
     );
     push @rules, @file_system_rules if $kind ne "gate";
     my @database_rules = (
