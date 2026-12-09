@@ -76,10 +76,12 @@
 # - sockets, which are not files: clippy's disallowed types and methods forbid them in
 #   every crate;
 # - build flags and compilers given outside the files above: the environment variables
-#   named above, `--config` on the command line and the configuration in the cargo
-#   home directory. `--cfg test` there builds every exempt test module into the
-#   library, so CI must build with none of them set. The same holds for `rustflags`
-#   in a profile of the workspace manifest, which only a nightly cargo reads.
+#   named above, `--config` on the command line, the configuration in the cargo home
+#   directory and a `.cargo/config.toml` in any directory above the repository root,
+#   which cargo reads up to the file system root while this check stops at the
+#   repository. `--cfg test` there builds every exempt test module into the library,
+#   so CI must build with none of them set. The same holds for `rustflags` in a
+#   profile of the workspace manifest, which only a nightly cargo reads.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
