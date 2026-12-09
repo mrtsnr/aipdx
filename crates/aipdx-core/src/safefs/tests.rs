@@ -927,6 +927,32 @@ fn links_from_denied_directories_to_the_home_or_the_transcripts_deny_nothing() {
 }
 
 #[test]
+fn links_from_denied_directories_into_a_linked_transcript_directory_deny_nothing() {
+    let tree = Tree::new();
+    let store = tree.home.join("store").join("projects");
+    fs::create_dir_all(store.parent().expect("parent")).expect("directory");
+    fs::rename(tree.root.join("projects"), &store).expect("move");
+    symlink(&store, tree.root.join("projects")).expect("symbolic link");
+    let gate = tree.gate();
+    let aws = tree.home.join(".aws");
+    fs::create_dir_all(&aws).expect("directory");
+    let stored = store.join("-home-user-app").join(SESSION);
+    symlink(&stored, aws.join("session")).expect("symbolic link");
+    gate.observe_denied_files();
+    assert_eq!(
+        read_all(gate.open(&tree.in_project(SESSION)).expect("opens").file()),
+        CONTENT
+    );
+    let other = tree.in_project("b.jsonl");
+    tree.write(&other, CONTENT);
+    symlink(&store, aws.join("all")).expect("symbolic link");
+    gate.observe_denied_files();
+    assert!(gate.open(&other).is_ok());
+    let rebuilt = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny());
+    assert!(rebuilt.expect("valid root").open(&other).is_ok());
+}
+
+#[test]
 fn refuses_a_hard_link_to_a_key_whose_original_name_is_gone() {
     let tree = Tree::new();
     let gate = tree.gate();

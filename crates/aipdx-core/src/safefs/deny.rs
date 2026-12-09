@@ -247,7 +247,8 @@ impl DenyList {
 
     /// Scans the denied directories, links followed, and records the credential files.
     /// Links that lead to a configuration root, to a directory above one or into the
-    /// source directories of one are skipped: denying them would deny the sources.
+    /// source directories of one are skipped: denying them would deny the sources. A
+    /// source directory counts at its real path too, as when it is a link to a store.
     pub(super) fn observe_denied_files(&self) {
         let roots: Vec<PathBuf> = self
             .config_dirs
@@ -255,11 +256,15 @@ impl DenyList {
             .flat_map(|root| [Some(root.clone()), fs::canonicalize(root).ok()])
             .flatten()
             .collect();
+        let sources: Vec<PathBuf> = roots
+            .iter()
+            .flat_map(|root| SourceKind::ALL.iter().map(|kind| root.join(kind.dir())))
+            .flat_map(|dir| [fs::canonicalize(&dir).ok(), Some(dir)])
+            .flatten()
+            .collect();
         let keep_out = |path: &Path| {
-            roots.iter().any(|root| {
-                let mut sources = SourceKind::ALL.iter().map(|kind| root.join(kind.dir()));
-                root.starts_with(path) || sources.any(|dir| path.starts_with(dir))
-            })
+            roots.iter().any(|root| root.starts_with(path))
+                || sources.iter().any(|dir| path.starts_with(dir))
         };
         let locations: Vec<&Path> = self
             .locations
