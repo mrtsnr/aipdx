@@ -134,7 +134,19 @@ pub fn check_sqlite_version(conn: &Connection) -> Result<SqliteVersion, SchemaEr
 
 /// Reads the schema version of the database without changing it; 0 means a new,
 /// empty database. Fails for a database that is not an index database.
+///
+/// The reads share one read transaction (the caller's, when it has one open): read
+/// one by one, a migration that another connection commits in between could make a
+/// new database look like the database of another program.
 pub fn schema_version(conn: &Connection) -> Result<u32, SchemaError> {
+    if conn.is_autocommit() {
+        let snapshot = conn.unchecked_transaction()?;
+        return read_schema_version(&snapshot);
+    }
+    read_schema_version(conn)
+}
+
+fn read_schema_version(conn: &Connection) -> Result<u32, SchemaError> {
     if !has_table(conn, META_TABLE)? {
         let objects: i64 = conn.query_row(COUNT_OBJECTS_SQL, [], |row| row.get(0))?;
         return if objects == 0 {
@@ -166,9 +178,8 @@ pub(crate) fn run(
 ) -> Result<MigrationOutcome, SchemaError> {
     require_sqlite(conn, target.min_sqlite)?;
     let latest = target.steps.last().map_or(0, |step| step.version);
-    let current = known_version(schema_version(conn)?, latest)?;
+    let current = current_version(conn, target, latest)?;
     if current == latest {
-        require_tables(conn, target.tables)?;
         return Ok(MigrationOutcome {
             from: current,
             to: latest,
@@ -226,6 +237,21 @@ fn set_auto_vacuum(conn: &Connection) -> Result<(), SchemaError> {
         conn.execute_batch(VACUUM_SQL)?;
     }
     Ok(())
+}
+
+/// Reads the version and, for a database at the last version, checks its tables, all
+/// in one read transaction that takes no write lock.
+fn current_version(
+    conn: &mut Connection,
+    target: Target<'_>,
+    latest: u32,
+) -> Result<u32, SchemaError> {
+    let snapshot = conn.transaction()?;
+    let version = known_version(schema_version(&snapshot)?, latest)?;
+    if version == latest {
+        require_tables(&snapshot, target.tables)?;
+    }
+    Ok(version)
 }
 
 /// Refuses a SQLite library older than `min`.
