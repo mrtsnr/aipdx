@@ -161,12 +161,15 @@ describe('highlight limit', () => {
     expect((await render(ts(3), { lines: 99, length: codeOf(3).length - 1 })).oversizedCode).toBe(1)
   })
 
-  it('sums the code of all blocks in one render', async () => {
+  it.each([
+    ['lines', { lines: 4, length: Number.MAX_SAFE_INTEGER }],
+    ['length', { lines: Number.MAX_SAFE_INTEGER, length: 2 * codeOf(2).length }],
+  ])('sums the %s of all blocks in one render', async (_name, limit) => {
     const calls: string[] = []
-    const one = codeOf(2)
+    const two = codeOf(2).trimEnd()
     const output = await createMarkdownRenderer(recordingHighlighter(new Set(['lazy-a']), calls))(
-      fence('lazy-a', one.trimEnd()) + fence('lazy-a', one.trimEnd()) + fence('lazy-a', 'x'),
-      { lines: 4, length: 2 * one.length },
+      fence('lazy-a', two) + fence('lazy-a', two) + fence('lazy-a', 'x'),
+      limit,
     )
     expect(calls).toEqual(['highlight lazy-a', 'highlight lazy-a'])
     expect(output.oversizedCode).toBe(1)
@@ -184,9 +187,14 @@ describe('highlight limit', () => {
   })
 
   it('does not report a language missing for a block past the limit', async () => {
-    const output = await render(fence('zig', 'const x: u8 = 1;'), { lines: 0, length: 0 })
-    expect(output.missingLanguages).toEqual([])
+    const calls: string[] = []
+    const output = await createMarkdownRenderer(recordingHighlighter(new Set(), calls))(
+      fence('lazy-a', 'x') + fence('lazy-b', 'y'),
+      { lines: 1, length: Number.MAX_SAFE_INTEGER },
+    )
+    expect(output.missingLanguages).toEqual(['lazy-a'])
     expect(output.oversizedCode).toBe(1)
+    expect(calls).toEqual([])
   })
 
   it('counts only code a grammar could highlight', async () => {
