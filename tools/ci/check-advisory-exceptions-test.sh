@@ -3,7 +3,8 @@
 # osv-scanner.toml and deny.toml: every way to accept an advisory past the rules
 # must fail the check with its own message, and a valid pair must pass it. Each
 # case runs a copy of the check in a directory of its own, written to a temporary
-# directory and removed at the end, with today fixed through ADVISORY_CHECK_TODAY.
+# directory and removed at the end, with today fixed through ADVISORY_CHECK_TODAY;
+# the one case that reads today from the clock gets it from a stand-in `date`.
 # A stand-in `cargo` that prints nothing answers the check's `cargo tree` calls,
 # so the crates the check lists as lock-file-only count as not built; that part
 # of the check is not tested here.
@@ -25,6 +26,8 @@ readonly FIRST_DAY_TOO_FAR=2026-11-29
 # The advisory that the deny.toml of every case ignores, and one it does not.
 readonly ADVISORY=RUSTSEC-2000-0001
 readonly OTHER_ADVISORY=RUSTSEC-2000-0002
+# An advisory ID that contains ADVISORY without being it.
+readonly LONGER_ADVISORY=${ADVISORY}1
 
 if (($# > 0)); then
     echo "$USAGE" >&2
@@ -38,6 +41,17 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/bin"
 printf '#!/bin/sh\nexit 0\n' >"$work/bin/cargo"
 chmod +x "$work/bin/cargo"
+# A stand-in `date` for a time zone a day ahead of UTC: it prints TODAY when asked
+# for UTC (-u) and TOMORROW otherwise, whatever the format asked for.
+mkdir "$work/clock"
+cat >"$work/clock/date" <<SH
+#!/bin/sh
+for arg; do [ "\$arg" = -u ] && { echo $TODAY; exit 0; }; done
+echo $TOMORROW
+SH
+chmod +x "$work/clock/date"
+# The PATH of every case, unless the variable search_path replaces it.
+readonly SEARCH_PATH=$work/bin:$PATH
 failures=0
 
 # Creates the directory of a case with a copy of the check and a deny.toml that
@@ -46,8 +60,13 @@ new_case() {
     local dir=$work/$1
     mkdir -p "$dir/tools/ci"
     cp -- "$CHECK" "$dir/tools/ci/"
-    printf '[advisories]\nignore = [{ id = "%s", reason = "test" }]\n' "$ADVISORY" >"$dir/deny.toml"
+    put_deny "$dir" "$ADVISORY"
     printf '%s\n' "$dir"
+}
+
+# Writes a deny.toml that ignores the given advisory to a case directory.
+put_deny() {
+    printf '[advisories]\nignore = [{ id = "%s", reason = "test" }]\n' "$2" >"$1/deny.toml"
 }
 
 # Reports a case that did not behave as expected, with the output of the check.
@@ -64,7 +83,7 @@ report() {
 expect() {
     local name=$1 wanted=$2 text=$3 today=$4 status=0 errors wanted_errors=0 missing=''
     shift 4
-    ADVISORY_CHECK_TODAY=$today PATH="$work/bin:$PATH" \
+    ADVISORY_CHECK_TODAY=$today PATH=${search_path:-$SEARCH_PATH} \
         "$work/$name/tools/ci/check-advisory-exceptions.sh" "$@" >/dev/null 2>"$work/$name.err" ||
         status=$?
     errors=$(grep -c '^error: ' "$work/$name.err" || true)
@@ -273,6 +292,26 @@ id = "$OTHER_ADVISORY"
 effectiveUntil = $TOMORROW
 reason = "test"
 TOML
+# deny.toml ignores only an advisory whose ID contains ADVISORY: IDs match whole.
+case_dir=$(new_case id-inside-a-longer-deny-id)
+put_deny "$case_dir" "$LONGER_ADVISORY"
+put_osv "$case_dir" <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+TOML
+expect id-inside-a-longer-deny-id "$FAIL" "$ADVISORY is neither ignored in deny.toml" "$TODAY"
+
+# Today read from the clock: the check must take the day in UTC. The entry expires
+# on the day after today in UTC, which is today where the stand-in date runs.
+put_osv "$(new_case today-from-the-clock-in-utc)" <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+TOML
+search_path=$work/clock:$SEARCH_PATH expect today-from-the-clock-in-utc "$PASS" "" ""
 
 # Usage errors.
 put_osv "$(new_case too-many-arguments)" <<'TOML'
