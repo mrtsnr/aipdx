@@ -1,5 +1,6 @@
 import { svelte } from '@sveltejs/vite-plugin-svelte'
-import { defineConfig } from 'vite'
+import { svelteTesting } from '@testing-library/svelte/vite'
+import { defineConfig } from 'vitest/config'
 
 // Tauri expects the dev server on a fixed port; fail instead of picking another one.
 const DEV_SERVER_PORT = 1420
@@ -20,8 +21,15 @@ const WATCH_IGNORED = [
   '**/flatpak/**',
 ]
 
+// Unit and component tests live next to the code they cover.
+const TEST_FILES = ['src/**/*.test.ts']
+
+// Vitest blanks CSS imports, raw ones included; the token and literal text tests read stylesheets.
+const TEST_CSS = [/\/src\/.+\.css(\?|$)/]
+
 export default defineConfig({
-  plugins: [svelte()],
+  // svelteTesting only acts under Vitest: browser build of Svelte and DOM cleanup after each test.
+  plugins: [svelte(), svelteTesting()],
   clearScreen: false,
   envPrefix: ['VITE_', 'TAURI_ENV_'],
   server: {
@@ -40,5 +48,11 @@ export default defineConfig({
       process.env.TAURI_ENV_PLATFORM === WINDOWS_PLATFORM
         ? WEBVIEW2_BUILD_TARGET
         : WEBKIT_BUILD_TARGET,
+  },
+  test: {
+    environment: 'jsdom',
+    include: TEST_FILES,
+    restoreMocks: true,
+    css: { include: TEST_CSS },
   },
 })

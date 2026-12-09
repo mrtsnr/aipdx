@@ -1,0 +1,173 @@
+/**
+ * The only way the UI talks to the Rust side, and the only error path of the UI.
+ * This is the one module that imports `@tauri-apps/api`: commands go through `invokeCommand`,
+ * and the window theme, which the Tauri window API reads over IPC, goes through the functions
+ * below. A test keeps every other module off the Tauri packages.
+ * There is no fallback transport: outside the app window every command fails.
+ */
+
+import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+
+/**
+ * Backend commands, as named in the command surface of the architecture. A command added on
+ * the Rust side adds its name here and its function to this module; generated bindings can
+ * replace this list later.
+ */
+export type CommandName =
+  | 'index_status'
+  | 'list_projects'
+  | 'list_sessions'
+  | 'get_session'
+  | 'get_record_body'
+  | 'search'
+  | 'get_activity'
+  | 'get_usage'
+  | 'list_setting_sources'
+  | 'get_effective_settings'
+  | 'read_source'
+  | 'get_prefs'
+  | 'set_prefs'
+  | 'pick_root_dir'
+  | 'rebuild_index'
+  | 'purge_gone'
+  | 'copy_resume_command'
+  | 'list_parse_issues'
+  | 'export_csv'
+  | 'import_price_table'
+  | 'reveal_in_file_manager'
+  | 'open_external'
+  | 'reveal_value'
+  | 'export_archive'
+  | 'restore_backup'
+  | 'reset_index'
+  | 'smoke_info'
+
+/** The colour scheme of the app window as the desktop reports it. */
+export type WindowTheme = 'light' | 'dark'
+
+/** Kind given to failures whose payload does not carry a usable kind. */
+export const UNKNOWN_ERROR_KIND = 'unknown'
+
+/**
+ * Every error code the UI may report. Codes are fixed names, never built from runtime
+ * values, so a report cannot carry user content. A new failure adds its code here.
+ */
+export const ERROR_CODES = ['theme.window_unavailable'] as const
+
+/** Every part of the UI that reports errors. A new reporting module adds its name here. */
+export const ERROR_COMPONENTS = ['theme'] as const
+
+export type ErrorCode = (typeof ERROR_CODES)[number]
+export type ErrorComponent = (typeof ERROR_COMPONENTS)[number]
+
+/** Stored in place of a report field that is not on its list, so free text never gets stored. */
+export const UNKNOWN_REPORT_FIELD = 'unknown'
+
+const MAX_STORED_REPORTS = 100
+
+// Error kinds are identifiers; anything else may hold user content.
+const IDENTIFIER = /^[A-Za-z0-9_.:-]{1,64}$/
+
+const KNOWN_CODES: ReadonlySet<string> = new Set(ERROR_CODES)
+const KNOWN_COMPONENTS: ReadonlySet<string> = new Set(ERROR_COMPONENTS)
+
+/** A failed command. Keeps the command name and the error kind; the backend message is dropped. */
+export class IpcError extends Error {
+  readonly command: CommandName
+  readonly kind: string
+
+  constructor(command: CommandName, kind: string) {
+    super(`${command}: ${kind}`)
+    this.name = 'IpcError'
+    this.command = command
+    this.kind = kind
+  }
+}
+
+/** What the UI may record about an error: which error and where, never its text. */
+export interface ErrorReport {
+  readonly code: ErrorCode
+  readonly component: ErrorComponent
+}
+
+/** A recorded report; a field that was not on its list reads `unknown`. */
+export interface StoredErrorReport {
+  readonly code: ErrorCode | typeof UNKNOWN_REPORT_FIELD
+  readonly component: ErrorComponent | typeof UNKNOWN_REPORT_FIELD
+}
+
+const UNKNOWN_REPORT: StoredErrorReport = Object.freeze({
+  code: UNKNOWN_REPORT_FIELD,
+  component: UNKNOWN_REPORT_FIELD,
+})
+
+const reports: StoredErrorReport[] = []
+
+/** Runs a backend command; a rejection becomes an `IpcError` carrying only its kind. */
+export async function invokeCommand<T>(command: CommandName, args?: InvokeArgs): Promise<T> {
+  try {
+    return await invoke<T>(command, args)
+  } catch (error) {
+    throw new IpcError(command, errorKind(error))
+  }
+}
+
+/** The current window theme; `null` when the platform does not report one. Rejects outside the app. */
+export async function windowTheme(): Promise<WindowTheme | null> {
+  return getCurrentWindow().theme()
+}
+
+/** Calls `handler` on every window theme change; resolves to the function that stops it. */
+export async function onWindowThemeChanged(handler: (theme: WindowTheme) => void): Promise<() => void> {
+  return getCurrentWindow().onThemeChanged(({ payload }) => handler(payload))
+}
+
+/**
+ * Records an error by code and component. Other properties of the argument are ignored,
+ * and a malformed argument is recorded as unknown instead of throwing.
+ * Kept in memory until the backend has a command to receive reports.
+ */
+export function reportError(report: ErrorReport): void {
+  reports.push(readReport(report))
+  if (reports.length > MAX_STORED_REPORTS) reports.shift()
+}
+
+/** The most recent reports, oldest first. The records are frozen. */
+export function reportedErrors(): readonly StoredErrorReport[] {
+  return [...reports]
+}
+
+// A getter or proxy that throws yields the unknown kind, so its error cannot escape.
+function errorKind(error: unknown): string {
+  if (typeof error !== 'object' || error === null) return UNKNOWN_ERROR_KIND
+  try {
+    if (!Object.hasOwn(error, 'kind')) return UNKNOWN_ERROR_KIND
+    const { kind } = error as { readonly kind: unknown }
+    return typeof kind === 'string' && IDENTIFIER.test(kind) ? kind : UNKNOWN_ERROR_KIND
+  } catch {
+    return UNKNOWN_ERROR_KIND
+  }
+}
+
+// Reads each field once. A missing argument, or a getter or proxy that throws, yields an unknown
+// report instead of an error that could carry text.
+function readReport(report: unknown): StoredErrorReport {
+  try {
+    const { code, component } = report as { readonly code: unknown; readonly component: unknown }
+    return Object.freeze({
+      code: isErrorCode(code) ? code : UNKNOWN_REPORT_FIELD,
+      component: isErrorComponent(component) ? component : UNKNOWN_REPORT_FIELD,
+    })
+  } catch {
+    return UNKNOWN_REPORT
+  }
+}
+
+function isErrorCode(value: unknown): value is ErrorCode {
+  return typeof value === 'string' && KNOWN_CODES.has(value)
+}
+
+function isErrorComponent(value: unknown): value is ErrorComponent {
+  return typeof value === 'string' && KNOWN_COMPONENTS.has(value)
+}
