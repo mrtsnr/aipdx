@@ -404,6 +404,67 @@ lib.path = "other/lib.rs"
 [package]
 name = "p"
 TOML
+manifest_case library-path-under-a-quoted-key <<'TOML'
+[package]
+name = "p"
+[lib]
+"path" = "other/lib.rs"
+TOML
+manifest_case library-path-under-a-literal-key <<'TOML'
+[package]
+name = "p"
+[lib]
+'path' = "other/lib.rs"
+TOML
+manifest_case library-path-under-an-escaped-key <<'TOML'
+[package]
+name = "p"
+[lib]
+"path" = "other/lib.rs"
+TOML
+manifest_case library-path-as-a-dotted-quoted-key <<'TOML'
+lib."path" = "other/lib.rs"
+[package]
+name = "p"
+TOML
+manifest_case library-path-in-an-inline-table <<'TOML'
+lib = { name = "p", path = "other/lib.rs" }
+[package]
+name = "p"
+TOML
+manifest_case binary-path-in-an-array-of-inline-tables <<'TOML'
+bin = [
+    { name = "b", path = "other/lib.rs" },
+]
+[package]
+name = "p"
+TOML
+manifest_case library-path-under-a-spaced-header <<'TOML'
+[package]
+name = "p"
+[ lib ]
+path = "other/lib.rs"
+TOML
+manifest_case build-script-key <<'TOML'
+[package]
+name = "p"
+build = "gen.rs"
+TOML
+manifest_case build-script-under-a-quoted-key <<'TOML'
+[package]
+name = "p"
+"build" = "gen.rs"
+TOML
+manifest_case build-script-as-a-dotted-key <<'TOML'
+package.name = "p"
+package.build = "gen.rs"
+TOML
+manifest_case manifest-the-check-cannot-read <<'TOML'
+[package]
+name = "p
+[lib]
+path = "other/lib.rs"
+TOML
 
 dir=$(new_case linked-directory)
 mkdir -p "$work/elsewhere"
@@ -547,8 +608,40 @@ path = "../far"
 
 [dev-dependencies]
 helper = { path = "../helper" } # a [lib] path = "x" in a comment
+
+[ target . "cfg(windows)" . build-dependencies . tool ]
+path = "../tool"
 TOML
 expect dependency-paths-in-the-manifest "$PASS" "$dir"
+
+dir=$(new_case manifest-that-only-mentions-paths)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/../Cargo.toml" <<'TOML'
+[package]
+name = "p"
+version.workspace = true # build = "gen.rs" in a comment
+description = """
+[lib]
+path = "other/lib.rs"
+"""
+readme = 'README.md'
+
+[lib]
+crate-type = ["rlib"] # path = "other/lib.rs" in a comment
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[features]
+extra = ["dep:serde"]
+
+[[bench]]
+name = "speed"
+harness = false
+TOML
+expect manifest-that-only-mentions-paths "$PASS" "$dir"
 
 dir=$(new_case tests-file-under-cfg-test)
 put "$dir/lib.rs" <<'RS'

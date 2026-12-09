@@ -25,10 +25,13 @@
 #   `Connection`;
 # - a string with SQL that attaches a database (`ATTACH ... AS`) or copies one into
 #   a file (`VACUUM INTO`), which opens a file from SQL;
-# - a build script, which runs at build time and can read any file into the crate;
+# - a build script, a `build.rs` next to the manifest or a `build` key of the package,
+#   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
 #   `[[example]]`, `[[test]]` and `[[bench]]` have: it moves a target's source out of
-#   the directory this check reads;
+#   the directory this check reads. The manifest is read as TOML, so quoted, escaped
+#   and dotted keys and inline tables count too, and a manifest the check cannot read
+#   fails it;
 # - a symbolic link below the source directory, which would hide files from it.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
@@ -184,21 +187,147 @@ sub kind_of {
 # Checks the manifest of the crate for a build script and for target paths.
 sub check_manifest {
     my $crate = "$dir/..";
-    report("$crate/build.rs", 0, "a build script can read any file into the crate", "") if -e "$crate/build.rs";
-    open(my $manifest, "<", "$crate/Cargo.toml") or return;
-    my $table = "";
-    while (my $line = <$manifest>) {
-        (my $bare = $line) =~ s/#.*//s;
-        if ($bare =~ /\A\s*\[\[?\s*(.*?)\s*\]\]?\s*\z/) {
-            $table = $1;
-            next;
+    my $build = "a build script can read any file into the crate";
+    report("$crate/build.rs", 0, $build, "") if -e "$crate/build.rs";
+    my $manifest = "$crate/Cargo.toml";
+    return if !-e $manifest;
+    for my $entry (toml_entries($manifest)) {
+        my ($key, $line) = @$entry;
+        my $shown = join ".", @$key;
+        if ($key->[0] eq "package" && @$key > 1 && $key->[1] eq "build") {
+            report($manifest, $line, $build, $shown);
+        } elsif ($key->[-1] eq "path" && !dependency_path(@$key)) {
+            report($manifest, $line, "a target path moves source files out of reach of this check", $shown);
         }
-        report("$crate/Cargo.toml", $., "a build script can read any file into the crate", $line)
-            if $bare =~ /\A\s*build\s*=/;
-        report("$crate/Cargo.toml", $., "a target path moves source files out of reach of this check", $line)
-            if $bare =~ /\bpath\s*=/ && $table !~ /(?:\A|\.)(?:dev-|build-)?dependencies(?:\.|\z)/;
     }
-    close($manifest);
+}
+
+# Tells whether a key is the path of a dependency: `dependencies.<name>.path`, also
+# of the development and build dependencies and below `target.<platform>`.
+sub dependency_path {
+    my @key = @_;
+    splice(@key, 0, 2) if @key == 5 && $key[0] eq "target";
+    return @key == 3 && $key[0] =~ /\A(?:(?:dev|build)[-_])?dependencies\z/;
+}
+
+# Reads a TOML file into its keys: one entry per key that holds a value, with the
+# parts of the key (table and key, quotes and escapes resolved), its line and the
+# strings of its value. The keys of an inline table count as keys of their own. Text
+# that cannot be read fails the check: what it hides cannot be checked.
+sub toml_entries {
+    my ($file) = @_;
+    open(my $in, "<:encoding(UTF-8)", $file) or usage_error("cannot read $file: $!");
+    my $text = do { local $/; <$in> };
+    close($in);
+    my (@entries, @table);
+    my $read = eval {
+        pos($text) = 0;
+        while (1) {
+            toml_space(\$text, 1);
+            last if pos($text) >= length $text;
+            my $line = toml_line(\$text);
+            if ($text =~ /\G\[(\[?)/gc) {
+                my $close = $1 ? "]]" : "]";
+                @table = toml_key(\$text);
+                $text =~ /\G[ \t]*\Q$close\E/gc or die "`$close` expected\n";
+            } else {
+                my @key = toml_key(\$text);
+                $text =~ /\G[ \t]*=/gc or die "`=` expected\n";
+                toml_value(\$text, [@table, @key], $line, \@entries);
+            }
+            toml_space(\$text, 0);
+            $text =~ /\G(?:\r?\n|\z)/gc or die "end of line expected\n";
+        }
+        1;
+    };
+    if (!$read) {
+        report($file, toml_line(\$text), "the check cannot read this TOML, so it cannot check it", $@ =~ s/\n\z//r);
+        return;
+    }
+    return @entries;
+}
+
+# Skips blanks and comments, and line breaks when allowed.
+sub toml_space {
+    my ($text, $breaks) = @_;
+    if ($breaks) {
+        $$text =~ /\G(?:[ \t]+|\#[^\n]*|\r?\n)*/gc;
+    } else {
+        $$text =~ /\G(?:[ \t]+|\#[^\n]*)*/gc;
+    }
+}
+
+sub toml_line {
+    my ($text) = @_;
+    return 1 + (substr($$text, 0, pos($$text) // 0) =~ tr/\n//);
+}
+
+# Reads a key, dotted or not, into its parts.
+sub toml_key {
+    my ($text) = @_;
+    my @parts;
+    do {
+        $$text =~ /\G[ \t]*/gc;
+        if ($$text =~ /\G"((?:[^"\\\n]|\\.)*)"/gc) {
+            push @parts, toml_unescape($1);
+        } elsif ($$text =~ /\G'([^'\n]*)'/gc) {
+            push @parts, $1;
+        } elsif ($$text =~ /\G([A-Za-z0-9_-]+)/gc) {
+            push @parts, $1;
+        } else {
+            die "a key expected\n";
+        }
+        $$text =~ /\G[ \t]*/gc;
+    } while ($$text =~ /\G\./gc);
+    return @parts;
+}
+
+# Reads a value of a key and records its entry; returns the strings it holds.
+sub toml_value {
+    my ($text, $key, $line, $entries) = @_;
+    my @strings;
+    $$text =~ /\G[ \t]*/gc;
+    if ($$text =~ /\G"""((?:[^"\\]|\\.|"(?!""))*)"""("{0,2})/gcs) {
+        push @strings, toml_unescape("$1$2");
+    } elsif ($$text =~ /\G'''((?:[^']|'(?!''))*)'''('{0,2})/gc) {
+        push @strings, "$1$2";
+    } elsif ($$text =~ /\G"((?:[^"\\\n]|\\.)*)"/gc) {
+        push @strings, toml_unescape($1);
+    } elsif ($$text =~ /\G'([^'\n]*)'/gc) {
+        push @strings, $1;
+    } elsif ($$text =~ /\G\[/gc) {
+        while (1) {
+            toml_space($text, 1);
+            last if $$text =~ /\G\]/gc;
+            push @strings, toml_value($text, $key, $line, $entries);
+            toml_space($text, 1);
+            $$text =~ /\G,/gc or $$text =~ /\G\]/gc ? last : die "`,` or `]` expected\n";
+        }
+    } elsif ($$text =~ /\G\{/gc) {
+        while (1) {
+            toml_space($text, 1);
+            last if $$text =~ /\G\}/gc;
+            my @inner = toml_key($text);
+            $$text =~ /\G[ \t]*=/gc or die "`=` expected\n";
+            push @strings, toml_value($text, [@$key, @inner], toml_line($text), $entries);
+            toml_space($text, 1);
+            $$text =~ /\G,/gc or $$text =~ /\G\}/gc ? last : die "`,` or `}` expected\n";
+        }
+    } elsif ($$text !~ /\G[^\s,\]\}\#"']+/gc) {
+        die "a value expected\n";
+    }
+    push @$entries, [$key, $line, \@strings];
+    return @strings;
+}
+
+# Resolves the escapes of a basic string.
+sub toml_unescape {
+    my ($string) = @_;
+    my %simple = (b => "\b", t => "\t", n => "\n", f => "\f", r => "\r", e => "\e");
+    $string =~ s{\\(?:([ \t]*\r?\n\s*)|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))}{
+        defined $1 ? "" : defined($2 // $3 // $4) ? chr hex($2 // $3 // $4) : $simple{$5} // $5
+    }gse;
+    return $string;
 }
 
 sub check_file {
