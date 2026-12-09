@@ -301,6 +301,46 @@ fn refuses_links_whose_target_is_denied() {
 }
 
 #[test]
+fn refuses_links_named_like_denied_files() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let store = tree.home.join("dotfiles");
+    fs::create_dir_all(&store).expect("directory");
+    // A dotfile manager links single files; the stored files have plain names.
+    let linked = [
+        (
+            tree.home.join("certs").join("server.pem"),
+            store.join("server-cert"),
+        ),
+        (
+            tree.home.join("keys").join("id_deploy"),
+            store.join("deploy"),
+        ),
+    ];
+    for (index, (name, stored)) in linked.iter().enumerate() {
+        tree.write(stored, SECRET);
+        fs::create_dir_all(name.parent().expect("parent")).expect("directory");
+        symlink(stored, name).expect("symbolic link");
+        let link = tree.link(&format!("named-{index}.jsonl"), name);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn refuses_paths_that_pass_through_a_denied_directory() {
+    let tree = Tree::new();
+    // Nothing inside a denied directory is looked at, not even on the way back out.
+    let through = tree
+        .home
+        .join(".ssh")
+        .join("..")
+        .join("outside")
+        .join("notes.jsonl");
+    let link = tree.link("through.jsonl", &through);
+    tree.assert_refused(tree.gate().open(&link), SafeFsError::Denied);
+}
+
+#[test]
 fn refuses_links_to_credential_and_history_files() {
     let tree = Tree::new();
     let gate = tree.gate();
