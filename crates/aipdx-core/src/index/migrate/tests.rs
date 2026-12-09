@@ -533,6 +533,11 @@ fn a_unique_index_with_another_definition_is_refused_untouched() {
         "CREATE UNIQUE INDEX files_live ON files(rel_path, source_id) WHERE status <> 'superseded';",
         "CREATE UNIQUE INDEX files_live ON files(source_id, rel_path);",
         "CREATE UNIQUE INDEX files_live ON sessions(session_uuid) WHERE agent_id = '';",
+        // The same columns and flags on another table, which gained columns of the
+        // same names.
+        "ALTER TABLE sessions ADD COLUMN source_id INTEGER; \
+         ALTER TABLE sessions ADD COLUMN rel_path TEXT; \
+         CREATE UNIQUE INDEX files_live ON sessions(source_id, rel_path) WHERE source_id > 0;",
     ];
     let mut sql: Vec<String> = cases.iter().map(|case| format!("{live}{case}")).collect();
     sql.push(
