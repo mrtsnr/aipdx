@@ -333,6 +333,13 @@ describe('Tauri boundary', () => {
     }
   })
 
+  it.each([
+    ['a Vite alias', `export default defineConfig({ resolve: { alias: { $lib: '/src/lib' } } })`],
+    ['TypeScript paths', '{ "compilerOptions": { "paths": { "$lib/*": ["./src/lib/*"] } } }'],
+  ])('reads %s as a path alias', (_case, text) => {
+    expect(ALIAS.test(text)).toBe(true)
+  })
+
   it('declares no path alias that could rename a package', () => {
     expect(Object.keys(configs)).toEqual(expect.arrayContaining(['/vite.config.ts', '/tsconfig.app.json']))
     const aliasing = Object.entries(configs).filter(([path, text]) => path !== PACKAGE_MANIFEST && ALIAS.test(text))

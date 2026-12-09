@@ -1206,6 +1206,8 @@ const SHOWN_FORMS: readonly Probe[] = [
   ['a literal action argument', `<script lang="ts">function tip(node: HTMLElement, text: string) { node.title = text }</script><button use:tip={'copy'}></button>`],
   ['the text of a new option', `<script lang="ts">let sel: HTMLSelectElement; sel.add(new Option('dark'))</script>`],
   ['a CSS list marker', '<ul><li></li></ul><style>li { list-style-type: "Step "; }</style>'],
+  ['a one-word aria description', '<button aria-description="settings"></button>'],
+  ['a t from a messages module that is not the dictionary', `<script>import { t } from './smoke/messages'</script><p>{t('Close dialog')}</p>`],
 ]
 
 /** Forms of an earlier review that only some of the forms above restate in other words. */
