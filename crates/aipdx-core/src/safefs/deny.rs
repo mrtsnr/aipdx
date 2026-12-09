@@ -158,7 +158,6 @@ pub struct DenyList {
     locations: Vec<PathBuf>,
     data_dirs: Vec<PathBuf>,
     config_dirs: Vec<PathBuf>,
-    patterns: Patterns,
     credentials: Mutex<Identities>,
     targets: Mutex<Targets>,
 }
@@ -186,8 +185,9 @@ impl DenyList {
     ///
     /// # Errors
     /// [`SafeFsError::InvalidContext`] when a path of the context is relative,
-    /// contains `..` or is not UTF-8, or when no configuration root or no data
-    /// directory is given: a list built from such a context would miss locations.
+    /// contains `..`, is not UTF-8 or is the file system root, or when no
+    /// configuration root or no data directory is given: a list built from such a
+    /// context would miss locations or deny everything.
     pub fn new(context: &DenyContext) -> Result<Self, SafeFsError> {
         let home = checked(&context.home)?;
         let anthropic = match &context.anthropic_config_dir {
@@ -204,7 +204,6 @@ impl DenyList {
             locations,
             data_dirs,
             config_dirs: Vec::new(),
-            patterns: Patterns::empty(),
             credentials: Mutex::new(Identities::new(MAX_CREDENTIAL_IDENTITIES)),
             targets: Mutex::new(Targets {
                 paths: Vec::new(),
@@ -215,11 +214,14 @@ impl DenyList {
         Ok(list)
     }
 
-    /// Tells whether the path is denied, with the locations as resolved when the list
-    /// was built. A path that is not valid UTF-8 cannot be compared without regard to
-    /// case and is denied.
+    /// Tells whether the path is denied by its path alone, with the locations resolved
+    /// now: the same decision the gate takes for each location on the way to a file.
+    /// Each call resolves the locations, which costs about as much as an open; the
+    /// gate also checks file identities and source names, which a path alone cannot
+    /// tell. A path that is not valid UTF-8 cannot be compared without regard to case
+    /// and is denied.
     pub fn denies(&self, path: &Path) -> bool {
-        self.patterns.denies(path)
+        self.resolve().denies(path)
     }
 
     /// Adds configuration roots, such as the roots the gate reads transcripts from,
@@ -240,7 +242,6 @@ impl DenyList {
         } else {
             self.observe_credentials();
         }
-        self.patterns = self.resolve();
     }
 
     /// Scans the denied directories, links followed, and records the credential files.
@@ -322,13 +323,6 @@ impl DenyList {
 }
 
 impl Patterns {
-    const fn empty() -> Self {
-        Self {
-            dirs: Vec::new(),
-            data_dirs: Vec::new(),
-        }
-    }
-
     /// Tells whether the path is denied. See [`DenyList::denies`].
     pub(super) fn denies(&self, path: &Path) -> bool {
         let Some(folded) = fold(path) else {
@@ -351,6 +345,17 @@ impl Patterns {
             Hop::Directory => fold(path).is_none_or(|folded| self.in_denied_dir(&folded)),
             Hop::Link | Hop::End => self.denies(path),
         }
+    }
+
+    /// Tells whether a directory lies at or below a denied location, as given or with
+    /// the links of its existing part resolved.
+    pub(super) fn covers(&self, dir: &Path) -> bool {
+        let mut known = HashMap::new();
+        [Some(dir.to_path_buf()), resolve_existing(dir, &mut known)]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| fold(&path))
+            .any(|folded| self.in_denied_dir(&folded))
     }
 
     fn in_denied_dir(&self, folded: &str) -> bool {
@@ -376,9 +381,14 @@ pub(super) fn same_location(left: &Path, right: &Path) -> bool {
     fold(left).is_some_and(|left| Some(left) == fold(right))
 }
 
-/// Checks the form of a context path.
+/// Checks the form of a context path. The file system root is refused: every
+/// location below it would cover the whole system.
 fn checked(path: &Path) -> Result<PathBuf, SafeFsError> {
-    normalize(path).map_err(|_| SafeFsError::InvalidContext)
+    let path = normalize(path).map_err(|_| SafeFsError::InvalidContext)?;
+    if path.file_name().is_none() {
+        return Err(SafeFsError::InvalidContext);
+    }
+    Ok(path)
 }
 
 /// Checks a list of context paths, which must not be empty.
@@ -758,6 +768,27 @@ mod tests {
     }
 
     #[test]
+    fn resolves_the_locations_again_for_every_question() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        let store = fixture.home.join("dotfiles").join("kube");
+        fs::create_dir_all(&store).expect("directory");
+        let config = store.join("config");
+        assert!(!deny.denies(&config));
+        symlink(&store, fixture.home.join(".kube")).expect("symbolic link");
+        assert!(deny.denies(&config));
+    }
+
+    #[test]
+    fn a_location_linked_to_the_system_root_denies_everything() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        symlink("/", fixture.home.join(".docker")).expect("symbolic link");
+        let transcript = fixture.root().join("projects").join("p").join("a.jsonl");
+        assert!(deny.denies(&transcript));
+    }
+
+    #[test]
     fn custom_anthropic_directory_replaces_the_default() {
         let fixture = Home::new();
         let custom = fixture.home.join("profiles");
@@ -829,6 +860,22 @@ mod tests {
             },
             DenyContext {
                 anthropic_config_dir: Some(relative),
+                ..fixture.context()
+            },
+            DenyContext {
+                home: PathBuf::from("/"),
+                ..fixture.context()
+            },
+            DenyContext {
+                home: PathBuf::from("/."),
+                ..fixture.context()
+            },
+            DenyContext {
+                anthropic_config_dir: Some(PathBuf::from("/")),
+                ..fixture.context()
+            },
+            DenyContext {
+                data_dirs: vec![PathBuf::from("/")],
                 ..fixture.context()
             },
         ];

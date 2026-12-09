@@ -258,6 +258,22 @@ fn refuses_roots_that_are_relative_or_contain_parent_components() {
 }
 
 #[test]
+fn refuses_roots_that_a_denied_location_covers() {
+    let tree = Tree::new();
+    let inside = tree.home.join(".kube").join("claude");
+    fs::create_dir_all(inside.join("projects")).expect("directory");
+    let result = SafeFs::new(std::slice::from_ref(&inside), tree.deny());
+    tree.assert_refused(result, SafeFsError::InvalidContext);
+    for target in [tree.home.clone(), tree.root.join("projects")] {
+        let docker = tree.home.join(".docker");
+        symlink(&target, &docker).expect("symbolic link");
+        let result = SafeFs::new(std::slice::from_ref(&tree.root), tree.deny());
+        tree.assert_refused(result, SafeFsError::InvalidContext);
+        fs::remove_file(&docker).expect("remove the link");
+    }
+}
+
+#[test]
 fn keeps_the_linux_limits_on_names_and_paths() {
     // `NAME_MAX` and `PATH_MAX` of Linux.
     const NAME_MAX: usize = 255;

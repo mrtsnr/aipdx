@@ -163,19 +163,31 @@ pub struct SafeFs {
 
 impl SafeFs {
     /// Creates the gate for the given configuration roots; each kind of source is read
-    /// from its directory of them ([`SourceKind::dir`]). Each root must be an absolute path without `..`.
-    /// The roots are added to the configuration roots of the deny list, so their
-    /// secret directories are denied even when the deny list context missed them.
+    /// from its directory of them ([`SourceKind::dir`]). Each root must be an absolute
+    /// path without `..`. The roots are added to the configuration roots of the deny
+    /// list, so their secret directories are denied even when the deny list context
+    /// missed them.
     ///
     /// # Errors
     /// [`SafeFsError::InvalidPath`] (or another path form error) for a root that is
-    /// relative, contains `..`, is too long or is not UTF-8.
+    /// relative, contains `..`, is too long or is not UTF-8;
+    /// [`SafeFsError::InvalidContext`] for a root that a denied location covers, as
+    /// when a denied directory is a link to the home directory: every file would be
+    /// refused.
     pub fn new(roots: &[PathBuf], mut deny: DenyList) -> Result<Self, SafeFsError> {
         let roots: Vec<PathBuf> = roots
             .iter()
             .map(|root| normalize(root))
             .collect::<Result<_, _>>()?;
         deny.add_config_dirs(&roots);
+        let patterns = deny.resolve();
+        let mut source_dirs = roots.iter().flat_map(|root| {
+            let dirs = SourceKind::ALL.iter().map(|kind| root.join(kind.dir()));
+            std::iter::once(root.clone()).chain(dirs)
+        });
+        if source_dirs.any(|dir| patterns.covers(&dir)) {
+            return Err(SafeFsError::InvalidContext);
+        }
         Ok(Self {
             roots,
             deny,

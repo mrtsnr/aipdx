@@ -28,6 +28,9 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
+    /// Every kind.
+    pub(super) const ALL: &[Self] = &[Self::Transcript];
+
     /// The directory of a configuration root that holds files of this kind.
     pub const fn dir(self) -> &'static str {
         match self {
