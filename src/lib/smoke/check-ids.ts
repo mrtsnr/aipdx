@@ -34,6 +34,7 @@ export const CHECK_IDS = [
   'worker-websocket',
   'worker-eventsource',
   'worker-import',
+  'worker-nested-worker',
   'inline-script',
   'inline-handler',
   'eval',

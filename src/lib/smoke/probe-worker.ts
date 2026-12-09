@@ -1,29 +1,36 @@
 /**
  * Probe worker of the smoke page. It is served like the Markdown worker, so it runs under the
  * policy the app adds to worker responses, and it checks two things there:
- *  - a `probe` request first checks that the policy is in force (the app's own file is refused),
- *    then makes every network attempt from inside the worker and answers with the outcomes;
+ *  - a `probe` request makes every planned attempt from inside the worker, against addresses that
+ *    only the policy can refuse, and answers with the outcomes;
  *  - it speaks the Markdown worker protocol but never finishes a render, so a Markdown client
  *    driving it has to terminate it at the block budget and start a fresh one.
  */
+import { LOADED, SHARED_RUNNERS, untilEvent, type AttemptRunner } from './attempts'
+import { isProbeRequest, type ProbeResult } from './probe-protocol'
 import {
-  policyRefusesOwnFiles,
-  runAttempt,
-  SHARED_ATTEMPT_KINDS,
-  SHARED_RUNNERS,
-  WORKER_TARGETS,
-  type ViolationSource,
-} from './attempts'
-import { isProbeRequest, type ProbeResult, type WorkerAttemptOutcome } from './probe-protocol'
+  targetAddress,
+  UNSUPPORTED,
+  WORKER_ATTEMPTS,
+  type WorkerAttemptKind,
+  type WorkerAttemptOutcome,
+} from './worker-attempts'
 import type { WorkerMessage } from '../markdown/protocol'
 
-interface ProbeScope extends ViolationSource {
+interface ProbeScope {
   postMessage(message: WorkerMessage | ProbeResult): void
   addEventListener(type: 'message', listener: (event: MessageEvent<unknown>) => void): void
-  addEventListener(type: 'securitypolicyviolation', listener: (event: SecurityPolicyViolationEvent) => void): void
 }
 
 const scope: ProbeScope = globalThis
+
+/** Longest time a request other than a probe keeps the worker busy. */
+const HANG_LIMIT_MS = 60_000
+
+const RUNNERS: Readonly<Record<WorkerAttemptKind, AttemptRunner>> = {
+  ...SHARED_RUNNERS,
+  worker: startNestedWorker,
+}
 
 scope.addEventListener('message', (event) => {
   if (isProbeRequest(event.data)) {
@@ -36,18 +43,43 @@ scope.addEventListener('message', (event) => {
 scope.postMessage({ type: 'ready', highlighting: true })
 
 async function probeNetwork(): Promise<void> {
-  const policyInForce = await policyRefusesOwnFiles()
   const outcomes: WorkerAttemptOutcome[] = []
-  for (const kind of SHARED_ATTEMPT_KINDS) {
-    const url = WORKER_TARGETS[kind]
-    outcomes.push({ kind, url, ...(await runAttempt(scope, url, SHARED_RUNNERS[kind])) })
+  for (const attempt of WORKER_ATTEMPTS) {
+    const address = targetAddress(attempt)
+    const [failed, ending] = await RUNNERS[attempt.kind](address.url)
+    address.release()
+    outcomes.push({ ...attempt, failed, ending })
   }
-  scope.postMessage({ type: 'probe-result', policyInForce, outcomes })
+  scope.postMessage({ type: 'probe-result', outcomes })
 }
 
-// Blocks the worker until it is terminated, as a render that never ends would.
+/** A worker started from this worker; it loaded when its first message arrives. */
+function startNestedWorker(url: string): Promise<readonly [boolean, string]> {
+  return untilEvent((done) => {
+    if (typeof Worker !== 'function') {
+      done(true, UNSUPPORTED)
+      return
+    }
+    const nested = new Worker(url)
+    nested.addEventListener('message', () => {
+      nested.terminate()
+      done(false, LOADED)
+    })
+    nested.addEventListener('error', (event) => {
+      nested.terminate()
+      done(true, event.type)
+    })
+  })
+}
+
+/**
+ * Blocks the worker as a render that never ends would, until it is terminated. The loop still
+ * gives up after `HANG_LIMIT_MS`, far past the block budget, so a client that failed to terminate
+ * it does not leave a core spinning for good; it never answers either way.
+ */
 function hangLikeAPathologicalBlock(): void {
-  for (;;) {
-    // Busy on purpose; only terminate() ends this loop.
+  const giveUpAt = performance.now() + HANG_LIMIT_MS
+  while (performance.now() < giveUpAt) {
+    // Busy on purpose.
   }
 }

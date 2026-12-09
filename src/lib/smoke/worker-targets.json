@@ -1,0 +1,8 @@
+{
+  "_comment": "Inputs of the smoke page's probe worker: what its local addresses serve, and the error name a refused connection gets. Probe data, never shown as interface text.",
+  "text": "aipdx-smoke",
+  "eventStream": "data: aipdx-smoke\n\n",
+  "module": "export default 1",
+  "nestedWorker": "postMessage('aipdx-smoke')",
+  "refusedConnectionError": "SecurityError"
+}

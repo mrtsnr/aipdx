@@ -114,16 +114,6 @@ export function attemptResult(id: CheckId, outcome: AttemptOutcome): CheckResult
   }
 }
 
-/**
- * The check row of an attempt made in a worker. WebKit reports no violation events there, so a
- * failed attempt also counts as refused when the worker's policy was shown to be in force.
- */
-export function workerAttemptResult(id: CheckId, outcome: AttemptOutcome, policyInForce: boolean): CheckResult {
-  const row = attemptResult(id, outcome)
-  const refused = outcome.failed && (outcome.violations > 0 || policyInForce)
-  return { ...row, status: passIf(refused), facts: { ...row.facts, policyInForce } }
-}
-
 /** True for the debug identity: identifier ends in `.dev` and the data directory is named after it. */
 export function isDebugIdentity(info: SmokeInfo): boolean {
   const lastSegment = info.data_dir.split(PATH_SEPARATORS).filter((part) => part !== '').at(-1)

@@ -12,7 +12,6 @@ import {
   rounded,
   summarize,
   unexpectedMarkup,
-  workerAttemptResult,
   type CheckResult,
   type CheckStatus,
 } from './checks'
@@ -34,23 +33,6 @@ describe('refusedByPolicy', () => {
       facts: { failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' },
     })
     expect(attemptResult('page-fetch', { ...refused, violations: 0 }).status).toBe('fail')
-  })
-})
-
-describe('workerAttemptResult', () => {
-  const noEvent = { ...refused, violations: 0, directive: '' }
-
-  it('accepts a failure without an event when the worker policy is in force', () => {
-    expect(workerAttemptResult('worker-fetch', noEvent, true).status).toBe('pass')
-    expect(workerAttemptResult('worker-fetch', noEvent, true).facts.policyInForce).toBe(true)
-  })
-
-  it('fails a failure that only a network error explains', () => {
-    expect(workerAttemptResult('worker-fetch', noEvent, false).status).toBe('fail')
-  })
-
-  it('fails an attempt that loaded, whatever the policy', () => {
-    expect(workerAttemptResult('worker-fetch', { ...noEvent, failed: false }, true).status).toBe('fail')
   })
 })
 
@@ -151,8 +133,8 @@ describe('unexpectedMarkup', () => {
 describe('isSafeLinkTarget', () => {
   it('accepts fragments and https addresses only', () => {
     expect(isSafeLinkTarget('#frag')).toBe(true)
-    expect(isSafeLinkTarget('https://example.com/a')).toBe(true)
-    expect(isSafeLinkTarget('http://example.com/')).toBe(false)
+    expect(isSafeLinkTarget('https://127.0.0.1:39999/a')).toBe(true)
+    expect(isSafeLinkTarget('http://127.0.0.1:39999/')).toBe(false)
     expect(isSafeLinkTarget('javascript:alert(1)')).toBe(false)
     expect(isSafeLinkTarget('tauri://localhost/')).toBe(false)
     expect(isSafeLinkTarget('relative/path')).toBe(false)
