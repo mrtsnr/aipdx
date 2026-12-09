@@ -1,7 +1,7 @@
 //! Tests of the file-opening gate on synthetic trees in temporary directories.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use super::walk::{Walked, walk};
 use super::{
     DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, SafeFs,
-    SafeFsError, normalize, read_handle,
+    SafeFsError, changed_since_resolution, normalize, read_handle,
 };
 
 const CONTENT: &[u8] = b"{\"type\":\"user\"}\n";
@@ -609,6 +609,34 @@ fn refuses_a_file_removed_after_it_was_opened() {
     // The kernel names a removed file "<path> (deleted)"; a decoy of that name exists.
     tree.write(&tree.in_project(&format!("{SESSION} (deleted)")), CONTENT);
     tree.assert_refused(read_handle(&path, &walked, &handle), SafeFsError::Changed);
+}
+
+#[test]
+fn refuses_a_file_removed_before_it_was_opened() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let path = tree.in_project(SESSION);
+    let walked = walk_with(&gate, &path);
+    fs::remove_file(&path).expect("remove");
+    tree.assert_refused(gate.open_handle(&walked), SafeFsError::Changed);
+}
+
+#[test]
+fn reports_a_missing_file_or_a_link_at_the_resolved_path_as_a_change() {
+    // Where the real path is resolved from the name again, a file moved or removed
+    // since shows up as missing, and a link swapped in as a cycle under `O_NOFOLLOW`.
+    let changed = [
+        io::Error::from(io::ErrorKind::NotFound),
+        io::Error::from_raw_os_error(libc::ELOOP),
+    ];
+    for error in changed {
+        assert_eq!(changed_since_resolution(error), SafeFsError::Changed);
+    }
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        changed_since_resolution(denied),
+        SafeFsError::PermissionDenied
+    );
 }
 
 #[test]

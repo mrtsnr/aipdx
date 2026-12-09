@@ -277,10 +277,11 @@ impl SafeFs {
 
     /// Opens the end of a resolution without following links and checks that the
     /// handle is the file the resolution found, and that it may be read.
+    /// Where the platform reports no file identity, nothing is opened at all.
     fn open_handle(&self, walked: &Walked) -> Result<Handle, SafeFsError> {
-        let file = sys::open_handle(&walked.path).map_err(from_io)?;
-        let meta = file.metadata().map_err(from_io)?;
         let expected = sys::facts(&walked.meta).map_err(from_io)?;
+        let file = sys::open_handle(&walked.path).map_err(changed_since_resolution)?;
+        let meta = file.metadata().map_err(from_io)?;
         if sys::facts(&meta).map_err(from_io)?.id != expected.id {
             return Err(SafeFsError::Changed);
         }
@@ -329,13 +330,15 @@ fn read_handle(
     handle: &Handle,
 ) -> Result<OpenedFile, SafeFsError> {
     let file = sys::reopen_for_reading(&handle.file).map_err(from_io)?;
-    let real_path = normalize(&sys::real_path(&file, &walked.path).map_err(from_io)?)?;
+    let real_path = sys::real_path(&file, &walked.path).map_err(changed_since_resolution)?;
+    let real_path = normalize(&real_path)?;
     if !deny::same_location(&real_path, &walked.path) {
         return Err(SafeFsError::Changed);
     }
     // Without a handle-based lookup the real path was resolved from the name again.
     if cfg!(not(target_os = "linux")) {
-        let named = sys::facts(&fs::metadata(&real_path).map_err(from_io)?).map_err(from_io)?;
+        let named = fs::metadata(&real_path).map_err(changed_since_resolution)?;
+        let named = sys::facts(&named).map_err(from_io)?;
         if named.id != handle.facts.id {
             return Err(SafeFsError::Changed);
         }
@@ -368,6 +371,16 @@ fn normalize(path: &Path) -> Result<PathBuf, SafeFsError> {
         }
     }
     Ok(normalized)
+}
+
+/// Maps an error met at the real path the resolution found. That path held the file
+/// and no link, so a file that is gone, or a link that the platform refuses to open
+/// without following (a cycle error under `O_NOFOLLOW`), means the path changed.
+fn changed_since_resolution(error: io::Error) -> SafeFsError {
+    match from_io(error) {
+        SafeFsError::NotFound | SafeFsError::SymlinkLoop => SafeFsError::Changed,
+        other => other,
+    }
 }
 
 fn from_io(error: io::Error) -> SafeFsError {

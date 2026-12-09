@@ -17,6 +17,10 @@ use std::time::SystemTime;
 /// records one. File systems hand a freed inode number to the next new file; the birth
 /// time tells the two apart, while a hard link shares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only Unix reports file identities so far")
+)]
 pub(crate) struct FileId {
     device: u64,
     inode: u64,
@@ -47,6 +51,10 @@ impl FileId {
 
 /// What the gate needs to know about an opened file besides its type and size.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only Unix reports file identities so far")
+)]
 pub(crate) struct FileFacts {
     pub(crate) id: FileId,
     pub(crate) links: u64,
@@ -184,6 +192,7 @@ mod imp {
     }
 }
 
+/// Without file identities the gate refuses every file before it opens one.
 #[cfg(not(unix))]
 mod imp {
     use std::fs::{File, Metadata, OpenOptions};
