@@ -9,6 +9,7 @@ import {
   NAME_LISTS,
   VALUE_CLASSES,
   VALUE_HIDDEN_INPUT_TYPES,
+  type NameList,
 } from './text-exemptions'
 
 /*
@@ -43,7 +44,9 @@ import {
  *     through a dictionary key;
  *  2. otherwise, unless `text-exemptions.ts` covers it: by one of its value classes (the
  *     string alone), or by its position (code attributes, name arguments of the listed calls,
- *     messages of built-in errors, `Intl` constructor arguments).
+ *     messages of built-in errors, `Intl` constructor arguments). Every rule there must keep a
+ *     string of a source file or of a probe in EXEMPTION_USES out of the findings; a rule that
+ *     nothing needs fails.
  *
  * Never a suspect, by the grammar: module specifiers, type annotations and literal types,
  * property keys, operands of `===`, `!==`, `==`, `!=`, `in`, `instanceof` and `case` labels,
@@ -303,6 +306,8 @@ const isNode = (value: unknown): value is Node => typeof value === 'object' && v
 const isType = (value: unknown, type: string): value is Node => isNode(value) && value.type === type
 const hasLetter: TextTest = (text) => LETTER.test(text)
 const isTextInCode: TextTest = (text) => hasLetter(text) && !VALUE_CLASSES.some((rule) => rule.matches(text))
+/** The name of one entry of an exemption list, as the usage check counts it. */
+const ruleId = (list: NameList, name: string): string => `${list.id}:${name}`
 const isStringLiteral = (value: unknown): value is Node => isType(value, 'Literal') && typeof value.value === 'string'
 const isFixedString = (value: unknown): boolean =>
   isStringLiteral(value) || (isType(value, 'TemplateLiteral') && (value.expressions as unknown[]).length === 0)
@@ -311,6 +316,8 @@ const lastWord = (name: string): string => name.split(WORD_BOUNDARY).at(-1)?.toL
 /** Walks a Svelte or ESTree AST and collects the user-facing text it finds. */
 class Finder {
   readonly found: string[] = []
+  /** Exemption rules that kept a string of this file out of `found`. */
+  readonly used = new Set<string>()
   readonly #flagged = new WeakSet<object>()
   readonly #visitedAsCode = new WeakSet<object>()
   readonly #visitedAsShown = new WeakSet<object>()
@@ -345,18 +352,29 @@ class Finder {
     this.code(value)
   }
 
-  /** Visits a value whose literal parts are exempt by position; nested code is still visited. */
-  exempt(value: unknown): void {
-    if (Array.isArray(value)) return value.forEach((item) => this.exempt(item))
-    if (isStringLiteral(value)) return
-    if (isType(value, 'TemplateLiteral')) return this.code(value.expressions)
-    if (isType(value, 'ArrayExpression')) return (value.elements as unknown[]).forEach((item) => this.exempt(item))
+  /**
+   * Visits a value whose literal parts are exempt by position; nested code is still visited.
+   * `rule` names the exemption rule that grants the position, when it is not the grammar.
+   */
+  exempt(value: unknown, rule?: string): void {
+    if (Array.isArray(value)) return value.forEach((item) => this.exempt(item, rule))
+    if (isStringLiteral(value)) return this.use(rule, value.value)
+    if (isType(value, 'TemplateLiteral')) {
+      this.use(rule, templateText(value))
+      return this.code(value.expressions)
+    }
+    if (isType(value, 'ArrayExpression')) return (value.elements as unknown[]).forEach((item) => this.exempt(item, rule))
     if (!isType(value, 'ObjectExpression')) return this.code(value)
     for (const property of value.properties as unknown[]) {
       if (!isType(property, 'Property')) this.code(property)
       else if (property.computed === true) this.code([property.key, property.value])
-      else this.exempt(property.value)
+      else this.exempt(property.value, rule)
     }
+  }
+
+  /** Counts `rule` as used when the string it exempts would be flagged as code. */
+  use(rule: string | undefined, text: unknown): void {
+    if (rule !== undefined && typeof text === 'string' && isTextInCode(text)) this.used.add(rule)
   }
 
   /** Everything a name in this file can hold, followed as shown text. */
@@ -379,6 +397,14 @@ class Finder {
 
   children(node: Node): void {
     Object.entries(node).forEach(([key, child]) => key !== 'metadata' && this.code(child))
+  }
+
+  /** Flags a string in code unless a value class covers it; that class then counts as used. */
+  flagCode(node: object | undefined, text: unknown): void {
+    if (typeof text !== 'string' || !hasLetter(text)) return
+    const rule = VALUE_CLASSES.find((candidate) => candidate.matches(text))
+    if (rule === undefined) this.flag(node, text, hasLetter)
+    else this.used.add(rule.id)
   }
 
   flag(node: object | undefined, text: unknown, test: TextTest): void {
@@ -405,7 +431,7 @@ const CODE_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   ['StyleDirective', () => {}],
   ['UseDirective', (node, f) => (isFixedString(node.expression) ? f.shown(node.expression) : f.code(node.expression))],
   ['Declaration', visitDeclaration],
-  ['Literal', (node, f) => f.flag(node, node.value, isTextInCode)],
+  ['Literal', (node, f) => f.flagCode(node, node.value)],
   ['TemplateLiteral', visitTemplate],
   ['ImportDeclaration', () => {}],
   ['ExportAllDeclaration', () => {}],
@@ -502,7 +528,8 @@ function visitAttribute(node: Node, element: Node | undefined, f: Finder): void 
   const name = String(node.name).toLowerCase()
   const isValue = name === VALUE_ATTRIBUTE_NAME && element?.type === REGULAR_ELEMENT
   const isShownValue = isValue && isTextValue(element)
-  if (CODE_ATTRIBUTE_NAMES.has(name) || (isValue && !isShownValue)) return
+  if (CODE_ATTRIBUTE_NAMES.has(name)) return useAttribute(node, ruleId(CODE_ATTRIBUTES, name), f)
+  if (isValue && !isShownValue) return useAttribute(node, hiddenValueRule(element), f)
   const isText =
     TEXT_ATTRIBUTES.has(name) ||
     f.facts.shownAttributes.has(name) ||
@@ -511,7 +538,8 @@ function visitAttribute(node: Node, element: Node | undefined, f: Finder): void 
   const parts: unknown[] = Array.isArray(node.value) ? node.value : [node.value]
   for (const part of parts) {
     if (!isNode(part)) continue
-    if (part.type === 'Text') f.flag(part, part.data, isText ? hasLetter : isTextInCode)
+    if (part.type === 'Text' && isText) f.flag(part, part.data, hasLetter)
+    else if (part.type === 'Text') f.flagCode(part, part.data)
     else if (isText) f.shown(part.expression)
     else f.code(part.expression)
   }
@@ -525,14 +553,27 @@ function visitBind(node: Node, element: Node, f: Finder): void {
   else f.code(node.expression)
 }
 
+// An attribute exempt by its position is not visited; the strings it holds count its rule as used.
+function useAttribute(node: Node, rule: string | undefined, f: Finder): void {
+  walk(node.value, (part) => {
+    if (part.type === 'Text') f.use(rule, part.data)
+    else if (isStringLiteral(part)) f.use(rule, part.value)
+  })
+}
+
 // `value` is drawn only by text inputs and text areas; elsewhere it is a form value.
 function isTextValue(element: Node): boolean {
-  if (!TEXT_VALUE_ELEMENTS.has(String(element.name))) return false
+  return TEXT_VALUE_ELEMENTS.has(String(element.name)) && hiddenValueRule(element) === undefined
+}
+
+/** The rule that hides the value of an input of a listed type. */
+function hiddenValueRule(element: Node): string | undefined {
   const type = (element.attributes as unknown[]).find(
     (attribute) => isType(attribute, 'Attribute') && String(attribute.name).toLowerCase() === TYPE_ATTRIBUTE,
   )
   const parts = isNode(type) && Array.isArray(type.value) ? (type.value as Node[]) : []
-  return !(parts.length === 1 && parts[0].type === 'Text' && VALUE_HIDDEN_TYPES.has(String(parts[0].data).toLowerCase()))
+  const name = parts.length === 1 && parts[0].type === 'Text' ? String(parts[0].data).toLowerCase() : ''
+  return VALUE_HIDDEN_TYPES.has(name) ? ruleId(VALUE_HIDDEN_INPUT_TYPES, name) : undefined
 }
 
 function visitRender(node: Node, f: Finder): void {
@@ -548,7 +589,7 @@ function visitDeclaration(node: Node, f: Finder): void {
 }
 
 function visitTemplate(node: Node, f: Finder): void {
-  f.flag(node, templateText(node), isTextInCode)
+  f.flagCode(node, templateText(node))
   // A literal written into a template is there only to become part of the text.
   for (const expression of node.expressions as unknown[]) {
     if (isFixedString(expression)) f.shown(expression)
@@ -607,9 +648,9 @@ function visitCall(node: Node, f: Finder): void {
     f.code(args[0])
     return args.slice(1).forEach((source) => assignedObject(source, TEXT_PROPERTIES, f))
   }
-  const namesOnly =
-    NAME_ARGUMENT_CALL_NAMES.has(name) || (isType(callee, 'Identifier') && ERROR_CONSTRUCTOR_NAMES.has(name))
-  if (namesOnly) return args.forEach((arg) => f.exempt(arg))
+  if (NAME_ARGUMENT_CALL_NAMES.has(name)) return f.exempt(args, ruleId(NAME_ARGUMENT_CALLS, name))
+  const rule = exemptConstructorRule(callee)
+  if (rule !== undefined) return f.exempt(args, rule)
   f.code(args)
 }
 
@@ -636,7 +677,8 @@ function visitPropertySetter(args: readonly unknown[], setter: 'value' | 'descri
 function visitNew(node: Node, f: Finder): void {
   f.code(node.callee)
   const args = node.arguments as unknown[]
-  if (isExemptConstructor(node.callee)) return args.forEach((arg) => f.exempt(arg))
+  const rule = exemptConstructorRule(node.callee)
+  if (rule !== undefined) return f.exempt(args, rule)
   if (!isType(node.callee, 'Identifier') || node.callee.name !== OPTION_CONSTRUCTOR) return f.code(args)
   f.shown(args[0])
   f.code(args.slice(1))
@@ -817,8 +859,13 @@ function literalSum(node: unknown): boolean {
   return isFixedString(node)
 }
 
-function isExemptConstructor(callee: unknown): boolean {
-  return (isType(callee, 'Identifier') && ERROR_CONSTRUCTOR_NAMES.has(String(callee.name))) || isLocaleConstructor(callee)
+/** The rule of a built-in error or `Intl` constructor, whose arguments are not text. */
+function exemptConstructorRule(callee: unknown): string | undefined {
+  if (isType(callee, 'Identifier') && ERROR_CONSTRUCTOR_NAMES.has(String(callee.name))) {
+    return ruleId(ERROR_CONSTRUCTORS, String(callee.name))
+  }
+  if (!isLocaleConstructor(callee)) return undefined
+  return ruleId(LOCALE_NAMESPACE, qualifiedName((callee as Node).object))
 }
 
 function isLocaleConstructor(callee: unknown): boolean {
@@ -994,24 +1041,28 @@ function walk(value: unknown, visit: (node: Node) => void, seen = new WeakSet<ob
   Object.entries(value).forEach(([key, child]) => key !== 'metadata' && walk(child, visit, seen))
 }
 
-/** User-facing text in a Svelte component: markup, scripts and styles. */
-function findInComponent(source: string): string[] {
+/** Scans a Svelte component: markup, scripts and styles. */
+function scanComponent(source: string): Finder {
   const root = parse(source, { modern: true }) as unknown as Node
   const finder = new Finder(collectFacts(root))
   finder.code(root)
-  return finder.found
+  return finder
 }
 
-/** User-facing text in a TypeScript or JavaScript module, parsed through the Svelte script parser. */
-function findInModule(source: string): string[] {
+/** Scans a TypeScript or JavaScript module through the Svelte script parser. */
+function scanModule(source: string): Finder {
   if (source.includes(SCRIPT_END)) throw new Error('a module that contains a closing script tag cannot be scanned')
-  return findInComponent(`<script lang="ts" module>${source}</script>`)
+  return scanComponent(`<script lang="ts" module>${source}</script>`)
 }
 
-/** User-facing text in a stylesheet. */
-function findInStylesheet(source: string): string[] {
-  return findInComponent(`<style>${source}</style>`)
+function scanStylesheet(source: string): Finder {
+  return scanComponent(`<style>${source}</style>`)
 }
+
+/** User-facing text in a Svelte component, a module or a stylesheet. */
+const findInComponent = (source: string): string[] => scanComponent(source).found
+const findInModule = (source: string): string[] => scanModule(source).found
+const findInStylesheet = (source: string): string[] => scanStylesheet(source).found
 
 /** Strings in a data file that would count as text in code: every key and string of a JSON file, or the whole text. */
 function findInData(path: string, source: string): string[] {
@@ -1047,8 +1098,9 @@ const scanned = <T>(files: Record<string, T>): Array<[string, T]> =>
 /** Forms that must be flagged: [name, source, kind]. Kind `m` is a module, `s` a stylesheet. */
 type Probe = readonly [string, string, ('c' | 'm' | 's')?]
 
-const find = ([, source, kind]: Probe): string[] =>
-  kind === 'm' ? findInModule(source) : kind === 's' ? findInStylesheet(source) : findInComponent(source)
+const scan = ([, source, kind]: Probe): Finder =>
+  kind === 'm' ? scanModule(source) : kind === 's' ? scanStylesheet(source) : scanComponent(source)
+const find = (probe: Probe): string[] => scan(probe).found
 
 const SHOWN_FORMS: readonly Probe[] = [
   ['a text node', '<p>Loading sessions</p>'],
@@ -1220,6 +1272,37 @@ const EARLIER_FORMS: readonly Probe[] = [
   ['an array join', `<p>{['No', 'sessions'].join(' ')}</p>`],
   ['a title template', '<p title={`${n} sessions`}></p>'],
   ['a script textContent', `<script>let el; el.textContent = 'Loading'</script>`],
+]
+
+/** One probe per exemption rule: the rule is what keeps it clean. [rule, source, kind] */
+const EXEMPTION_USES: readonly Probe[] = [
+  ['code-token', `export const EVENT = 'keydown'`, 'm'],
+  ['compound-identifier', `export const KIND = 'IpcError'`, 'm'],
+  ['key-name', `export const ESCAPE_KEY = 'Escape'`, 'm'],
+  ['key-chord', `export const PALETTE_KEY = 'Control+K'`, 'm'],
+  ['media-query', `export const DARK_QUERY = '(prefers-color-scheme: dark)'`, 'm'],
+  ['css-selector', `export const LINKS = 'a[href^="#"], a[href^="https:"]'`, 'm'],
+  ['code-attributes:aria-controls', '<button aria-controls="menu list"></button>'],
+  ['code-attributes:aria-describedby', '<input aria-describedby="hint error" />'],
+  ['code-attributes:aria-labelledby', '<section aria-labelledby="title intro"></section>'],
+  ['code-attributes:class', `<div class="pane main"></div><p class={ok ? 'is open' : 'Closed'}></p>`],
+  ['code-attributes:data-testid', '<div data-testid="Session row"></div>'],
+  ['code-attributes:id', '<div id="Main"></div>'],
+  ['code-attributes:rel', '<a rel="noopener noreferrer" href="#/x"></a>'],
+  ['code-attributes:style', '<p style="color: red"></p>'],
+  ['value-hidden-input-types:checkbox', '<input type="checkbox" value="Yes" />'],
+  ['value-hidden-input-types:radio', '<input type="radio" value="System" />'],
+  ['name-argument-calls:closest', `el.closest('table tr')`, 'm'],
+  ['name-argument-calls:endsWith', `if (s.endsWith(' not found')) {}`, 'm'],
+  ['name-argument-calls:includes', `if (s.includes('not allowed')) {}`, 'm'],
+  ['name-argument-calls:matches', `el.matches('li a')`, 'm'],
+  ['name-argument-calls:querySelector', `document.querySelector('pre code')`, 'm'],
+  ['name-argument-calls:querySelectorAll', `document.querySelectorAll('pre code')`, 'm'],
+  ['name-argument-calls:startsWith', 'if (s.startsWith(`${name} not allowed. `)) {}', 'm'],
+  ['error-constructors:Error', `throw new Error('Not here')`, 'm'],
+  ['error-constructors:RangeError', `throw new RangeError('Too far')`, 'm'],
+  ['error-constructors:TypeError', `throw new TypeError('Not here')`, 'm'],
+  ['locale-namespace:Intl', `export const ZONE = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Istanbul' })`, 'm'],
 ]
 
 describe('literal text detection', () => {
@@ -1407,21 +1490,13 @@ describe('exemptions', () => {
       valueClasses: ['code-token', 'compound-identifier', 'key-name', 'key-chord', 'media-query', 'css-selector'],
       lists: {
         'code-attributes': [
-          'accept', 'aria-controls', 'aria-describedby', 'aria-details', 'aria-errormessage', 'aria-flowto',
-          'aria-keyshortcuts', 'aria-labelledby', 'aria-owns', 'aria-relevant', 'charset', 'class', 'd',
-          'data-testid', 'for', 'headers', 'href', 'id', 'lang', 'media', 'pattern', 'points', 'rel', 'sizes',
-          'src', 'srcset', 'style', 'transform', 'viewbox',
+          'aria-controls', 'aria-describedby', 'aria-labelledby', 'class', 'data-testid', 'id', 'rel', 'style',
         ],
-        'value-hidden-input-types': ['checkbox', 'hidden', 'radio'],
+        'value-hidden-input-types': ['checkbox', 'radio'],
         'name-argument-calls': [
-          'addEventListener', 'closest', 'createElement', 'createElementNS', 'endsWith', 'getAttribute',
-          'getElementById', 'getPropertyValue', 'hasAttribute', 'includes', 'matchMedia', 'matches',
-          'querySelector', 'querySelectorAll', 'removeAttribute', 'removeEventListener', 'startsWith', 'supports',
+          'closest', 'endsWith', 'includes', 'matches', 'querySelector', 'querySelectorAll', 'startsWith',
         ],
-        'error-constructors': [
-          'AggregateError', 'DOMException', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError',
-          'TypeError', 'URIError',
-        ],
+        'error-constructors': ['Error', 'RangeError', 'TypeError'],
         'locale-namespace': ['Intl'],
       },
       files: [
@@ -1433,6 +1508,27 @@ describe('exemptions', () => {
       ],
     })
     expect([...NAME_LISTS, ...FILE_EXEMPTIONS].every(({ reason }) => reason.length > 0)).toBe(true)
+  })
+
+  it.each(EXEMPTION_USES.map((probe) => [probe[0], probe] as const))('%s is what keeps its probe clean', (rule, probe) => {
+    const finder = scan(probe)
+    expect(finder.found).toEqual([])
+    expect([...finder.used]).toContain(rule)
+  })
+
+  it('lists only rules that a source file or a probe needs', () => {
+    const rules = [
+      ...VALUE_CLASSES.map(({ id }) => id),
+      ...NAME_LISTS.flatMap((list) => list.names.map((name) => ruleId(list, name))),
+    ]
+    const finders = [
+      ...scanned(components).map(([, source]) => scanComponent(source)),
+      ...scanned(modules).map(([, source]) => scanModule(source)),
+      ...scanned(stylesheets).map(([, source]) => scanStylesheet(source)),
+      ...EXEMPTION_USES.map(scan),
+    ]
+    const used = new Set(finders.flatMap((finder) => [...finder.used]))
+    expect(rules.filter((rule) => !used.has(rule))).toEqual([])
   })
 
   it('lists only files that exist', () => {

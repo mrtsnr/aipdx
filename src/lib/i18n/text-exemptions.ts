@@ -2,7 +2,9 @@
  * Every rule that lets a literal string in the sources stay out of the dictionary, with its
  * reason. Test-only: the literal text test (`no-hardcoded-text.test.ts`) reads it, no app code
  * imports it, and the test pins this inventory, so a new rule or a longer list fails that test
- * until the inventory there is updated in the same change.
+ * until the inventory there is updated in the same change. A rule stays only while a source file
+ * or a probe in the test needs it: the test fails on a rule that keeps no string out of its
+ * findings.
  *
  * Besides the rules below, the grammar itself puts some strings out of reach: module specifiers,
  * type annotations and literal types, property keys, operands of comparisons and `case` labels,
@@ -131,33 +133,21 @@ export const VALUE_CLASSES: readonly ValueClass[] = [
 export const CODE_ATTRIBUTES: NameList = {
   id: 'code-attributes',
   reason: 'The value is read by the engine or by code, never shown or read out.',
-  names: [
-    'accept', 'aria-controls', 'aria-describedby', 'aria-details', 'aria-errormessage', 'aria-flowto',
-    'aria-keyshortcuts', 'aria-labelledby', 'aria-owns', 'aria-relevant', 'charset', 'class', 'd',
-    'data-testid', 'for', 'headers', 'href', 'id', 'lang', 'media', 'pattern', 'points', 'rel',
-    'sizes', 'src', 'srcset', 'style', 'transform', 'viewbox',
-  ],
+  names: ['aria-controls', 'aria-describedby', 'aria-labelledby', 'class', 'data-testid', 'id', 'rel', 'style'],
 }
 
 /** Input types whose `value` is not shown as text; `value` elsewhere than input or textarea is never shown. */
 export const VALUE_HIDDEN_INPUT_TYPES: NameList = {
   id: 'value-hidden-input-types',
   reason: 'The value of these inputs is submitted or compared, never drawn.',
-  names: ['checkbox', 'hidden', 'radio'],
+  names: ['checkbox', 'radio'],
 }
 
-/** Calls whose literal arguments are names: selectors, queries, event and attribute names, matches. */
+/** Calls whose literal arguments are selectors, or strings matched against another string. */
 export const NAME_ARGUMENT_CALLS: NameList = {
   id: 'name-argument-calls',
-  reason:
-    'Each argument names an element, attribute, event, selector or media query, or is matched ' +
-    'against a string; none is drawn.',
-  names: [
-    'addEventListener', 'closest', 'createElement', 'createElementNS', 'endsWith', 'getAttribute',
-    'getElementById', 'getPropertyValue', 'hasAttribute', 'includes', 'matchMedia',
-    'matches', 'querySelector', 'querySelectorAll', 'removeAttribute', 'removeEventListener',
-    'startsWith', 'supports',
-  ],
+  reason: 'Each argument is a CSS selector, or a string matched against another string; none is drawn.',
+  names: ['closest', 'endsWith', 'includes', 'matches', 'querySelector', 'querySelectorAll', 'startsWith'],
 }
 
 /** Built-in error constructors; every shown error text is flagged, so their message stays code. */
@@ -166,10 +156,7 @@ export const ERROR_CONSTRUCTORS: NameList = {
   reason:
     'The message of a built-in error is for developers. Showing the text of any error (its ' +
     '`.message`, or a caught error turned into text) is flagged wherever the error was thrown.',
-  names: [
-    'AggregateError', 'DOMException', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError',
-    'TypeError', 'URIError',
-  ],
+  names: ['Error', 'RangeError', 'TypeError'],
 }
 
 /** Namespace whose constructors take a locale and options, never text. */
