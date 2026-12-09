@@ -18,9 +18,11 @@ import { describe, expect, it, vi } from 'vitest'
  *  - touch `ipc` on a global object or as an undeclared global, or name an address on the IPC
  *    custom protocol;
  *  - index a global object (`window`, `globalThis`, `self`) with a key that is not a literal.
- * The IPC module itself may import the Tauri packages only, and exports a fixed list of names,
- * none of which hands out a Tauri function. Allowed hits elsewhere are listed by file, rule and
- * count.
+ * The IPC module itself may import the Tauri packages only, and exports a fixed list of names.
+ * At run time, against stand-ins for the Tauri packages, no Tauri function or object is reachable
+ * from its exports through own properties (enumerable or not, at any depth, class prototypes
+ * among them), nor returned or thrown by an exported function called with no arguments. Allowed
+ * hits elsewhere are listed by file, rule and count.
  *
  * No dependency outside `@tauri-apps/` may have Tauri in its name, and APP_PACKAGES lists only
  * packages the app depends on.
@@ -298,6 +300,32 @@ function exportedNames(root: Node): { values: string[]; types: string[]; from: s
   return exported
 }
 
+/** Every value reachable from `value` through own properties, enumerable or not, at any depth. */
+function reachableValues(value: unknown, seen = new Set<unknown>()): unknown[] {
+  if (seen.has(value)) return []
+  seen.add(value)
+  if (!isNode(value) && typeof value !== 'function') return [value]
+  const children = Reflect.ownKeys(value as object).flatMap((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    return [descriptor?.value, descriptor?.get, descriptor?.set]
+  })
+  return [value, ...children.flatMap((child) => reachableValues(child, seen))]
+}
+
+/** What each exported function returns, once settled, or throws when called with no arguments. */
+async function callResults(exports: Record<string, unknown>): Promise<unknown[]> {
+  const results: unknown[] = []
+  for (const value of Object.values(exports)) {
+    if (typeof value !== 'function') continue
+    try {
+      results.push(await (value as () => unknown)())
+    } catch (error) {
+      results.push(error)
+    }
+  }
+  return results
+}
+
 // Glob options have to be written out: Vite reads them before the module runs.
 const allFiles = Object.keys(import.meta.glob('/src/**/*'))
 const sources = import.meta.glob<string>(
@@ -451,9 +479,19 @@ describe('IPC module surface', () => {
     const ipc: Record<string, unknown> = await import('./ipc')
     expect(Object.keys(ipc).sort()).toEqual([...BOUNDARY_VALUES].sort())
     const tauri = new Set<unknown>([invokeSentinel, windowSentinel, windowSentinel.theme, windowSentinel.onThemeChanged])
-    const reachable = Object.values(ipc).flatMap((value) =>
-      isNode(value) || typeof value === 'function' ? [value, ...Object.values(value)] : [value],
-    )
+    const reachable = reachableValues([...Object.values(ipc), ...(await callResults(ipc))])
     expect(reachable.filter((value) => tauri.has(value))).toEqual([])
+  })
+
+  it('finds a Tauri value hung deep, on a prototype or handed out by a call', async () => {
+    class Holder {}
+    Object.defineProperty(Holder.prototype, 'hidden', { value: invokeSentinel })
+    const deep = { transport: { inner: { invokeSentinel } } }
+    expect(reachableValues(Holder)).toContain(invokeSentinel)
+    expect(reachableValues(deep)).toContain(invokeSentinel)
+    expect(await callResults({ give: () => invokeSentinel, rejects: async () => Promise.reject(windowSentinel) })).toEqual([
+      invokeSentinel,
+      windowSentinel,
+    ])
   })
 })
