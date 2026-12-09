@@ -104,6 +104,9 @@ pub const TOOL_INPUT_LIMIT: usize = 4 * 1024;
 /// [`KNOWN_TOOLS`], the input object included: a top-level string has one.
 pub const NESTING_LIMIT: usize = 8;
 
+/// Objects and arrays around a top-level field of the input: the input object.
+const INPUT_DEPTH: usize = 1;
+
 /// Separator between the fields.
 pub const FIELD_SEPARATOR: &str = "\n";
 
@@ -151,7 +154,7 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> Flattene
             }
         }
     } else {
-        push_object_strings(&mut text, fields, 1);
+        push_object_strings(&mut text, fields, INPUT_DEPTH);
     }
     let (text, truncated) = text.finish();
     FlattenedToolInput {
