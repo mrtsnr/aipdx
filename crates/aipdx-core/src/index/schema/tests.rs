@@ -947,6 +947,48 @@ fn parse_errors_take_only_codes_and_a_version() {
     }
 }
 
+/// Most bytes of a format version in `parse_errors`.
+const VERSION_BYTES: usize = 64;
+
+/// The ASCII characters that a format version may hold.
+fn is_version_character(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-')
+}
+
+#[test]
+fn a_version_takes_exactly_its_ascii_characters() {
+    let conn = migrated();
+    let source = insert_source(&conn);
+    insert_file(&conn, source, "a.jsonl", "main", "ok").expect("file");
+    for byte in 0..=0x7f_u8 {
+        let version = format!("2{}1", char::from(byte));
+        let result = insert_parse_error(&conn, ("data", "invalid_json", Some(&version)));
+        if is_version_character(byte) {
+            result.unwrap_or_else(|error| panic!("{byte:#04x}: {error}"));
+        } else {
+            assert_eq!(constraint(result), CHECK, "{byte:#04x}");
+        }
+    }
+    let longest = "9".repeat(VERSION_BYTES);
+    insert_parse_error(&conn, ("data", "invalid_json", Some(&longest))).expect("64 bytes");
+    // GLOB and length() stop at a NUL byte; the text behind it must not get in.
+    for version in [
+        "\0".to_owned(),
+        "2.1\0message: invalid type: string \"secret\"".to_owned(),
+        format!("{longest}\0"),
+        "\u{e9}".to_owned(),
+    ] {
+        assert_eq!(
+            constraint(insert_parse_error(
+                &conn,
+                ("data", "invalid_json", Some(&version))
+            )),
+            CHECK,
+            "{version:?}"
+        );
+    }
+}
+
 /// `(table, column, every value the CHECK allows, one value it refuses, an insert
 /// that takes the value as ?1)`. The inserts need the rows of [`block_fixture`].
 type CheckedSet = (

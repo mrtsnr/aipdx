@@ -54,7 +54,9 @@ CREATE INDEX files_path ON files(source_id, rel_path);
 CREATE INDEX files_session ON files(session_id) WHERE session_id IS NOT NULL;
 
 -- Lines that could not be parsed, without any of their text: only the position,
--- the class of the failure and the format version seen before the line.
+-- the class of the failure and the format version seen before the line. A version is
+-- 1 to 64 ASCII letters, digits, '.', '+' and '-'. GLOB and length() stop at a NUL
+-- byte and would let any text behind it in, so a NUL byte is refused on its own.
 CREATE TABLE parse_errors (
   file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   byte_offset INTEGER NOT NULL,
@@ -64,6 +66,7 @@ CREATE TABLE parse_errors (
   code        TEXT NOT NULL
               CHECK (code IN ('read_failed', 'invalid_json', 'unexpected_value', 'truncated_line')),
   version     TEXT CHECK (version IS NULL OR (length(version) BETWEEN 1 AND 64
+                                              AND instr(version, char(0)) = 0
                                               AND version NOT GLOB '*[^0-9A-Za-z.+-]*')),
   PRIMARY KEY (file_id, byte_offset)
 ) WITHOUT ROWID;
