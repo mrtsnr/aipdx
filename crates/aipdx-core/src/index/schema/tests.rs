@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, ErrorCode, params};
 
 use super::{
-    LIVE_FILE_BY_PATH, LIVE_FILE_CONDITION, LIVE_FILE_CONFLICT_TARGET, MIGRATIONS,
-    MIN_SQLITE_VERSION, SCHEMA_VERSION, SqliteVersion, TABLES,
+    INDEXES, LIVE_FILE_BY_PATH, LIVE_FILE_CONDITION, LIVE_FILE_CONFLICT_TARGET, MIGRATIONS,
+    MIN_SQLITE_VERSION, ObjectKind, SCHEMA_OBJECTS, SCHEMA_VERSION, SqliteVersion, TABLES,
+    TRIGGERS, VIEWS,
 };
 use crate::index::migrate::migrate;
 use crate::issue::{IssueCategory, IssueCode};
@@ -439,6 +440,8 @@ fn creates_exactly_the_listed_tables_and_indexes() {
         .map(|index| index.0.to_owned())
         .collect();
     assert_eq!(indexes, expected);
+    let listed: BTreeSet<String> = INDEXES.iter().map(|&name| name.to_owned()).collect();
+    assert_eq!(listed, expected);
 
     for kind in ["view", "trigger"] {
         let objects = strings(
@@ -448,6 +451,34 @@ fn creates_exactly_the_listed_tables_and_indexes() {
         );
         assert!(objects.is_empty(), "unexpected {kind}: {objects:?}");
     }
+    assert!(VIEWS.is_empty() && TRIGGERS.is_empty());
+}
+
+#[test]
+fn every_listed_object_has_its_kind_in_the_created_schema() {
+    let conn = migrated();
+    let kinds = [
+        (ObjectKind::Table, "table"),
+        (ObjectKind::Index, "index"),
+        (ObjectKind::View, "view"),
+        (ObjectKind::Trigger, "trigger"),
+    ];
+    for (kind, text) in kinds {
+        assert_eq!(kind.as_str(), text);
+    }
+    let mut listed = 0;
+    for (kind, names) in SCHEMA_OBJECTS {
+        for name in names {
+            let found = strings(
+                &conn,
+                "SELECT type FROM sqlite_master WHERE name = ?1",
+                name,
+            );
+            assert_eq!(found, [kind.as_str()], "{name}");
+            listed += 1;
+        }
+    }
+    assert_eq!(listed, TABLES.len() + INDEXES.len());
 }
 
 #[test]

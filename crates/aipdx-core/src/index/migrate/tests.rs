@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use super::{
     CURRENT, DatabaseFailure, MigrationOutcome, SchemaError, Target, migrate, schema_version,
 };
-use crate::index::schema::{MIGRATIONS, Migration, SCHEMA_VERSION};
+use crate::index::schema::{MIGRATIONS, Migration, SCHEMA_VERSION, TABLES};
 
 const CANARY: &str = "canary-3d8b-transcript";
 /// `PRAGMA auto_vacuum` value of incremental mode (0 none, 1 full, 2 incremental).
@@ -205,7 +205,7 @@ fn with_step(sql: &'static str) -> Vec<Migration> {
     steps
 }
 
-/// Runs `steps`; a database at their last version has the tables of this build.
+/// Runs `steps`; a database at their last version has the objects of this build.
 fn run(conn: &mut Connection, steps: &[Migration]) -> Result<MigrationOutcome, SchemaError> {
     super::run(conn, Target { steps, ..CURRENT })
 }
@@ -430,6 +430,69 @@ fn a_current_database_without_all_its_tables_is_refused_untouched() {
             "{sql}"
         );
         assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+}
+
+#[test]
+fn a_current_database_without_all_its_indexes_is_refused_untouched() {
+    let cases = [
+        // Without it a path can have two live rows.
+        "DROP INDEX files_live;",
+        "DROP INDEX content_blocks_doc;",
+        "DROP INDEX files_live; DROP INDEX content_blocks_doc;",
+        "DROP INDEX messages_api_msg;",
+    ];
+    for sql in cases {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(sql).expect("drop indexes");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+}
+
+#[test]
+fn a_database_with_only_the_names_of_the_tables_is_refused_untouched() {
+    let mut conn = memory();
+    let mut sql = String::from(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+         INSERT INTO meta VALUES ('schema_version', '1');",
+    );
+    for table in TABLES.iter().filter(|&&table| table != "meta") {
+        sql.push_str(&format!("CREATE TABLE {table} (x);"));
+    }
+    conn.execute_batch(&sql)
+        .expect("tables with the names only");
+    let before = snapshot(&conn);
+    assert_eq!(migrate(&mut conn), Err(SchemaError::UnknownDatabase));
+    assert_eq!(snapshot(&conn), before);
+}
+
+#[test]
+fn an_object_of_another_kind_cannot_stand_in_for_one_of_the_schema() {
+    let cases = [
+        // A view with the columns of the table.
+        "DROP TABLE models; CREATE VIEW models AS SELECT 1 AS id, 'm' AS raw_name;",
+        "DROP INDEX files_not_ok; CREATE TABLE files_not_ok (status TEXT);",
+        "DROP INDEX files_not_ok; CREATE VIEW files_not_ok AS SELECT status FROM files;",
+    ];
+    for sql in cases {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(sql).expect("stand-in object");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+        assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION), "{sql}");
     }
 }
 

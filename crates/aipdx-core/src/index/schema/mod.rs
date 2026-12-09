@@ -66,6 +66,77 @@ pub const TABLES: [&str; 9] = [
     "content_blocks",
 ];
 
+/// Named indexes of the current schema. `files_live` keeps one live row per path and
+/// `content_blocks_doc` one block per search document id; without them a database
+/// takes rows that the schema refuses.
+pub const INDEXES: [&str; 18] = [
+    "files_live",
+    "files_not_ok",
+    "files_path",
+    "files_session",
+    "sessions_recent",
+    "sessions_project_recent",
+    "sessions_parent",
+    "sessions_file",
+    "sessions_project",
+    "sessions_copy_of",
+    "messages_session_order",
+    "messages_usage_key",
+    "messages_uuid",
+    "messages_api_msg",
+    "content_blocks_doc",
+    "content_blocks_pending",
+    "content_blocks_tool",
+    "content_blocks_dup",
+];
+
+/// Views of the current schema.
+pub const VIEWS: [&str; 0] = [];
+
+/// Triggers of the current schema.
+pub const TRIGGERS: [&str; 0] = [];
+
+/// Kind of a schema object, as the `type` column of `sqlite_master` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    /// A table, `WITHOUT ROWID` and virtual tables included.
+    Table,
+    /// An index created by name; the automatic indexes of `UNIQUE` and `PRIMARY KEY`
+    /// constraints are not listed.
+    Index,
+    /// A view.
+    View,
+    /// A trigger.
+    Trigger,
+}
+
+impl ObjectKind {
+    /// The `sqlite_master.type` value of the kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Index => "index",
+            Self::View => "view",
+            Self::Trigger => "trigger",
+        }
+    }
+}
+
+/// Named objects of one kind.
+pub type ObjectGroup = (ObjectKind, &'static [&'static str]);
+
+/// Every named object of the current schema, by kind. A database at the current
+/// version that lacks one of them, or has an object of another kind under its name,
+/// is not an index database. Only names and kinds are compared, so a changed column or
+/// `CHECK` goes unnoticed: comparing the stored schema text would tie the check to
+/// the way each SQLite release writes and rewrites that text.
+pub const SCHEMA_OBJECTS: [ObjectGroup; 4] = [
+    (ObjectKind::Table, &TABLES),
+    (ObjectKind::Index, &INDEXES),
+    (ObjectKind::View, &VIEWS),
+    (ObjectKind::Trigger, &TRIGGERS),
+];
+
 /// Writes the condition of the live rows of `files`, so that the constants below
 /// can be put together at compile time.
 macro_rules! live_file_condition {

@@ -4,9 +4,10 @@
 //! without any table is new (version 0). [`migrate`] runs every missing step of
 //! [`MIGRATIONS`] in one `BEGIN IMMEDIATE` transaction and writes the version after
 //! each step, so a failure leaves the database exactly as it was; a database that is
-//! already current is only read. A database with a
-//! newer version, with tables but no version, with an unreadable version, or at the
-//! current version but without all of its tables is refused without any change.
+//! already current is only read. A database with a newer version, with tables but
+//! no version, with an unreadable version, or at the current version but without
+//! every named object of [`SCHEMA_OBJECTS`] in its kind is refused without any
+//! change.
 //!
 //! The steps run with foreign key enforcement off, as the SQLite procedure for
 //! rebuilding a table requires: with enforcement on, dropping the old table deletes
@@ -26,7 +27,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use super::schema::{
     AUTO_VACUUM_INCREMENTAL, META_SCHEMA_VERSION_KEY, META_TABLE, MIGRATIONS, MIN_SQLITE_VERSION,
-    Migration, SqliteVersion, TABLES, parse_number,
+    Migration, ObjectGroup, ObjectKind, SCHEMA_OBJECTS, SqliteVersion, parse_number,
 };
 
 const AUTO_VACUUM_PRAGMA: &str = "auto_vacuum";
@@ -36,8 +37,7 @@ const READ_AUTO_VACUUM_SQL: &str = "PRAGMA auto_vacuum";
 const VACUUM_SQL: &str = "VACUUM";
 const SQLITE_VERSION_SQL: &str = "SELECT sqlite_version()";
 const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM sqlite_master";
-const COUNT_TABLE_SQL: &str =
-    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+const COUNT_OBJECT_SQL: &str = "SELECT count(*) FROM sqlite_master WHERE type = ?1 AND name = ?2";
 const COUNT_META_COLUMNS_SQL: &str =
     "SELECT count(*) FROM pragma_table_info(?1) WHERE name IN ('key', 'value')";
 /// Both columns of the `meta` table.
@@ -64,7 +64,8 @@ pub enum SchemaError {
         supported: u32,
     },
     /// The database is not an index database: it has tables but no readable `meta`
-    /// table or no schema version, or it lacks a table of its schema version.
+    /// table or no schema version, or it lacks a table, an index, a view or a
+    /// trigger of its schema version or has one under the name of another kind.
     UnknownDatabase,
     /// The recorded schema version is not a positive whole number.
     InvalidVersion,
@@ -109,8 +110,8 @@ impl MigrationOutcome {
 pub(crate) struct Target<'a> {
     /// Every step in order, versions consecutive from 1.
     pub(crate) steps: &'a [Migration],
-    /// Tables that a database at the last version has.
-    pub(crate) tables: &'a [&'a str],
+    /// Named objects that a database at the last version has.
+    pub(crate) objects: &'a [ObjectGroup],
     /// Oldest SQLite release that runs the steps.
     pub(crate) min_sqlite: SqliteVersion,
 }
@@ -118,7 +119,7 @@ pub(crate) struct Target<'a> {
 /// The schema of this build.
 pub(crate) const CURRENT: Target<'static> = Target {
     steps: MIGRATIONS,
-    tables: &TABLES,
+    objects: &SCHEMA_OBJECTS,
     min_sqlite: MIN_SQLITE_VERSION,
 };
 
@@ -147,7 +148,7 @@ pub fn schema_version(conn: &Connection) -> Result<u32, SchemaError> {
 }
 
 fn read_schema_version(conn: &Connection) -> Result<u32, SchemaError> {
-    if !has_table(conn, META_TABLE)? {
+    if !has_object(conn, ObjectKind::Table, META_TABLE)? {
         let objects: i64 = conn.query_row(COUNT_OBJECTS_SQL, [], |row| row.get(0))?;
         return if objects == 0 {
             Ok(0)
@@ -206,7 +207,7 @@ fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOut
     // Read again under the write lock: another process may have migrated meanwhile.
     let from = known_version(schema_version(&tx)?, latest)?;
     if from == latest {
-        require_tables(&tx, target.tables)?;
+        require_objects(&tx, target.objects)?;
         return Ok(MigrationOutcome { from, to: latest });
     }
     for step in target.steps.iter().filter(|step| step.version > from) {
@@ -239,7 +240,7 @@ fn set_auto_vacuum(conn: &Connection) -> Result<(), SchemaError> {
     Ok(())
 }
 
-/// Reads the version and, for a database at the last version, checks its tables, all
+/// Reads the version and, for a database at the last version, checks its objects, all
 /// in one read transaction that takes no write lock.
 fn current_version(
     conn: &mut Connection,
@@ -249,7 +250,7 @@ fn current_version(
     let snapshot = conn.transaction()?;
     let version = known_version(schema_version(&snapshot)?, latest)?;
     if version == latest {
-        require_tables(&snapshot, target.tables)?;
+        require_objects(&snapshot, target.objects)?;
     }
     Ok(version)
 }
@@ -263,18 +264,21 @@ fn require_sqlite(conn: &Connection, min: SqliteVersion) -> Result<SqliteVersion
     }
 }
 
-/// Refuses a database that lacks one of `tables`.
-fn require_tables(conn: &Connection, tables: &[&str]) -> Result<(), SchemaError> {
-    for &table in tables {
-        if !has_table(conn, table)? {
-            return Err(SchemaError::UnknownDatabase);
+/// Refuses a database that lacks one of `objects` in its kind: an object of another
+/// kind under the name (a view named like a table) does not count.
+fn require_objects(conn: &Connection, objects: &[ObjectGroup]) -> Result<(), SchemaError> {
+    for &(kind, names) in objects {
+        for &name in names {
+            if !has_object(conn, kind, name)? {
+                return Err(SchemaError::UnknownDatabase);
+            }
         }
     }
     Ok(())
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool, SchemaError> {
-    let found: i64 = conn.query_row(COUNT_TABLE_SQL, [table], |row| row.get(0))?;
+fn has_object(conn: &Connection, kind: ObjectKind, name: &str) -> Result<bool, SchemaError> {
+    let found: i64 = conn.query_row(COUNT_OBJECT_SQL, (kind.as_str(), name), |row| row.get(0))?;
     Ok(found != 0)
 }
 
