@@ -4,7 +4,9 @@
 # clippy forbids `File::open`, `File::open_buffered` and `std::fs::read` in every
 # workspace crate; the desktop crate needs the rest of the file system API. In the
 # core crate this check forbids, under any name, everything that can open, list or
-# resolve a file or run a program, except where the allow list permits it:
+# resolve a file or run a program, except where the allow list permits it (the
+# file-opening gate may use the file system module, the system call crates and the
+# listing and resolving calls; every other rule holds there too):
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
@@ -74,7 +76,7 @@ $dir =~ s{/+\z}{};
 
 # What an allow list entry permits.
 my %KINDS = (
-    gate     => "everything: the file-opening gate itself",
+    gate     => "the file system rules: the file-opening gate itself",
     database => "opening the database file",
 );
 # A plain file name next to the source, the only thing `include_str!` may name.
@@ -98,10 +100,8 @@ find({ no_chdir => 1, wanted => sub {
 
 for my $path (sort @files) {
     (my $relative = $path) =~ s{\A\Q$dir\E/}{};
-    my $kind = kind_of($relative);
-    next if defined $kind && $kind eq "gate";
     next if test_only($relative);
-    check_file($path, $kind // "");
+    check_file($path, kind_of($relative) // "");
 }
 exit $status;
 
@@ -183,13 +183,17 @@ sub check_file {
         report($path, $line, $reason, $lines[$line - 1] // "");
     };
     my @rules = (
-        [qr/(?<![\w\$])fs(?!\w)/, "the file system module, under any name"],
         [qr/::\s*process\b|\bprocess\s*::/, "running a program"],
         [qr/\$\s*\w+\s*::|::\s*\$/, "a path taken from a macro variable can name any module"],
-        [qr/\b(?:libc|nix|rustix)\b/, "system calls that open or read files"],
         [qr/\bextern\s+crate\b/, "a renamed crate hides from this check"],
+    );
+    # What only the file-opening gate may do.
+    my @file_system_rules = (
+        [qr/(?<![\w\$])fs(?!\w)/, "the file system module, under any name"],
+        [qr/\b(?:libc|nix|rustix)\b/, "system calls that open or read files"],
         [qr/\b(?:read_dir|read_link|canonicalize)\b/, "listing a directory or resolving a link"],
     );
+    push @rules, @file_system_rules if $kind ne "gate";
     my @database_rules = (
         [qr/\bConnection\s*>?\s*::\s*open(?!_in_memory\b)\w*/, "a database connection opens a file"],
         [qr/\btype\s+\w+[^;=]*=[^;]*\bConnection\b/, "an alias of the database connection hides from this check"],

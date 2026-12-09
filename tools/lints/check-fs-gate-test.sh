@@ -276,6 +276,33 @@ TXT
 expect database-entry-allows-only-the-database "$FAIL" "$dir" \
     "$work/database-entry-allows-only-the-database/allow.txt"
 
+# The gate entry lifts the file system rules only.
+gate_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs" <<'RS'
+pub mod safefs;
+RS
+    put "$dir/safefs/mod.rs" <<'RS'
+pub mod helper;
+RS
+    put "$dir/safefs/helper.rs"
+    expect "$name" "$FAIL" "$dir" "$work/gate-allow.txt"
+}
+put "$work/gate-allow.txt" <<'TXT'
+safefs/ gate
+TXT
+gate_case program-run-by-the-gate <<'RS'
+pub fn f() { let _ = std::fs::read("x"); let _ = std::process::Command::new("sh"); }
+RS
+gate_case module-path-attribute-in-the-gate <<'RS'
+#[path = "/etc/evil.rs"]
+mod evil;
+RS
+gate_case code-included-by-the-gate <<'RS'
+include!("evil.inc");
+RS
+
 # Ordinary code: each one must pass.
 lib_case plain-code "$PASS" <<'RS'
 use std::io::Read;
@@ -362,7 +389,11 @@ expect tests-file-under-cfg-test "$PASS" "$dir"
 
 dir=$(new_case the-gate-itself)
 put "$dir/safefs/mod.rs" <<'RS'
-pub fn f() { let _ = std::fs::read("x"); }
+use std::fs::{self, OpenOptions};
+pub fn f(p: &std::path::Path) {
+    let _ = fs::read_link(p);
+    let _ = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p);
+}
 RS
 expect the-gate-itself "$PASS" "$dir"
 
