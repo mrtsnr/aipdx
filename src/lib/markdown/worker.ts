@@ -61,7 +61,7 @@ async function answer(pipeline: Promise<Pipeline>, request: WorkerRequest): Prom
   const { render, highlighter } = await pipeline
   try {
     if (request.type === 'render') {
-      scope.postMessage({ type: 'result', id: request.id, ...render(request.markdown) })
+      scope.postMessage({ type: 'result', id: request.id, ...render(request.markdown, request.highlightLimit) })
     } else {
       const ready = (await highlighter?.prepareLanguage(request.language)) ?? false
       scope.postMessage({ type: 'prepared', id: request.id, ready })
