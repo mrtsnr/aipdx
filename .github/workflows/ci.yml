@@ -412,10 +412,13 @@ jobs:
 
       # Sends only package names and versions to the OSV database, at run time: a
       # newly published advisory can fail a pull request that did not change
-      # dependencies. Any reported advisory fails the job, and so does a missing lock
-      # file.
+      # dependencies. Any reported advisory not accepted in osv-scanner.toml fails
+      # the job, and so does a missing lock file or configuration file. Accepted
+      # advisories expire on their effectiveUntil date.
       - name: Scan the npm and Cargo lock files
-        run: osv-scanner scan source --lockfile pnpm-lock.yaml --lockfile Cargo.lock
+        run: |
+          osv-scanner scan source --config osv-scanner.toml \
+            --lockfile pnpm-lock.yaml --lockfile Cargo.lock
 
   ci-result:
     name: CI result
