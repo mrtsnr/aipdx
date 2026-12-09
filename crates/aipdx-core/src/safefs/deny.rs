@@ -342,8 +342,10 @@ impl Patterns {
     }
 
     /// Tells whether a location met while resolving a path is denied. A directory
-    /// passed through is matched against the denied directories only: the name
-    /// rules are for files, and a link is judged like the file it stands for.
+    /// passed through, or a link that stands for one, is matched against the denied
+    /// directories only: the name rules are for files. A link in the last place is
+    /// judged like the file it stands for, by its own name; where it leads is judged
+    /// when the resolution gets there.
     pub(super) fn denies_hop(&self, path: &Path, hop: Hop) -> bool {
         match hop {
             Hop::Directory => fold(path).is_none_or(|folded| self.in_denied_dir(&folded)),

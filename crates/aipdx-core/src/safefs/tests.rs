@@ -449,6 +449,86 @@ fn applies_file_name_rules_to_files_only() {
 }
 
 #[test]
+fn opens_transcripts_below_links_named_like_denied_files() {
+    let tree = Tree::new();
+    let base = tree.home.parent().expect("parent");
+    // A linked home or project directory may carry a name the deny list reserves for
+    // files; only the file at the end is judged by its name.
+    for name in ["id_bob", "work.pem", "history.jsonl", ".npmrc"] {
+        let store = base.join(format!("store-{name}"));
+        let project = store.join(".claude").join("projects").join("p");
+        fs::create_dir_all(&project).expect("directory");
+        tree.write(&project.join(SESSION), CONTENT);
+        let home = base.join(name);
+        symlink(&store, &home).expect("symbolic link");
+        let root = home.join(".claude");
+        let context = DenyContext {
+            home: home.clone(),
+            claude_config_dirs: vec![root.clone()],
+            ..tree.context()
+        };
+        let deny = DenyList::new(&context).expect("valid context");
+        let gate = SafeFs::new(std::slice::from_ref(&root), deny).expect("valid root");
+        let path = root.join("projects").join("p").join(SESSION);
+        assert!(gate.open(&path).is_ok(), "{name}");
+    }
+    let elsewhere = tree.home.join("outside").join("proj");
+    fs::create_dir_all(&elsewhere).expect("directory");
+    tree.write(&elsewhere.join(SESSION), CONTENT);
+    let linked = tree.root.join("projects").join("id_proj");
+    symlink(&elsewhere, &linked).expect("symbolic link");
+    assert!(tree.gate().open(&linked.join(SESSION)).is_ok());
+}
+
+#[test]
+fn refuses_to_pass_through_a_file_as_if_it_were_a_directory() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let key_dir = tree.project.join("k");
+    fs::create_dir_all(&key_dir).expect("directory");
+    tree.write(&key_dir.join("notes.txt"), SECRET);
+    let targets = [
+        format!("{SESSION}/.."),
+        format!("{SESSION}/."),
+        format!("{SESSION}/"),
+        format!("k/notes.txt/../../{SESSION}"),
+    ];
+    for (index, target) in targets.iter().enumerate() {
+        let link = tree.link(&format!("through-{index}.jsonl"), Path::new(target));
+        tree.assert_refused(
+            gate.open(&link),
+            SafeFsError::Io(std::io::ErrorKind::NotADirectory),
+        );
+    }
+}
+
+#[test]
+fn bounds_the_steps_of_one_resolution() {
+    // Each link target spends about `PATH_MAX` bytes on steps that go nowhere.
+    const FILLER_REPEATS: usize = 800;
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let dir = tree.project.join("m");
+    fs::create_dir_all(dir.join("x")).expect("directory");
+    let filler = "x/../".repeat(FILLER_REPEATS);
+    let chain = |links: usize| {
+        let prefix = format!("c{links}-");
+        for index in (0..links).rev() {
+            let next = if index + 1 == links {
+                format!("../{SESSION}")
+            } else {
+                format!("{prefix}{}.jsonl", index + 1)
+            };
+            let target = format!("{filler}{next}");
+            symlink(&target, dir.join(format!("{prefix}{index}.jsonl"))).expect("link");
+        }
+        dir.join(format!("{prefix}0.jsonl"))
+    };
+    assert!(gate.open(&chain(2)).is_ok());
+    tree.assert_refused(gate.open(&chain(3)), SafeFsError::PathTooLong);
+}
+
+#[test]
 fn refuses_files_that_are_not_regular() {
     let tree = Tree::new();
     let gate = tree.gate();
