@@ -1532,6 +1532,9 @@ describe('literal text detection in stylesheets', () => {
     ['a counter style prefix', '@counter-style steps { system: numeric; symbols: "0" "1"; prefix: "Step "; }', 'Step'],
     ['a counter style suffix', '@counter-style steps { system: cyclic; symbols: "*"; suffix: " done"; }', 'done'],
     ['counter style symbols', '@counter-style marks { system: cyclic; symbols: "yes" "no"; }', 'yes'],
+    ['counter style additive symbols', '@counter-style roman { system: additive; additive-symbols: 10 "ten", 1 "one"; }', 'ten'],
+    ['a counter style negative sign', '@counter-style signed { system: numeric; symbols: "0" "1"; negative: "minus "; }', 'minus'],
+    ['a counter style padding symbol', '@counter-style padded { system: numeric; symbols: "0" "1"; pad: 3 "zero"; }', 'zero'],
   ])('flags %s', (_case, source, text) => {
     expect(findInStylesheet(source)).toContain(text)
   })
