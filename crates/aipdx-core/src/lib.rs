@@ -3,6 +3,9 @@
 //! The crate has no Tauri or async runtime dependency, so it builds and tests
 //! without WebKit. The desktop adapter and the command-line tools sit on top of it.
 
+// Terminal output can carry transcript text, so the core never prints, not even in
+// tests; `#[allow]` cannot lift a forbidden lint.
+#![forbid(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 // No unsafe code on Linux, so no `extern` declaration of a system function either.
 // The macOS and Windows parts of the file opening gate will need system calls that
 // the standard library does not wrap; there unsafe code is an error that only a
