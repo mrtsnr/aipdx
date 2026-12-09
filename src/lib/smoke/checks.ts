@@ -27,6 +27,24 @@ export interface Summary {
   readonly info: number
 }
 
+/** One block in a language the worker had not prepared: its first render, the preparation, the render again. */
+export interface CatchUpTimes {
+  readonly firstMs: number
+  /** The first render came back plain and named the language as missing. */
+  readonly firstPlain: boolean
+  readonly prepared: boolean
+  readonly prepareMs: number
+  readonly againMs: number
+  readonly againHighlighted: boolean
+}
+
+export interface MarkdownBudgets {
+  /** Time one render of a block may take. */
+  readonly blockMs: number
+  /** Time preparing one grammar may take. */
+  readonly languageMs: number
+}
+
 /** Lowest frame rate the virtual list has to hold while it scrolls. */
 export const MIN_SCROLL_FPS = 55
 
@@ -40,6 +58,36 @@ const DISPLAY_SCALE = 10
 
 export function passIf(condition: boolean): CheckStatus {
   return condition ? 'pass' : 'fail'
+}
+
+/**
+ * The flow for a language not prepared yet: the block first comes back plain within the block
+ * budget, the language prepares within its own budget, and the block then renders highlighted
+ * within the block budget.
+ */
+export function caughtUpWithinBudgets(times: CatchUpTimes, budgets: MarkdownBudgets): boolean {
+  return (
+    times.firstPlain &&
+    times.firstMs < budgets.blockMs &&
+    times.prepared &&
+    times.prepareMs < budgets.languageMs &&
+    times.againHighlighted &&
+    times.againMs < budgets.blockMs
+  )
+}
+
+/**
+ * True when nothing of a cancelled render arrived after the cancel (`cancelledAt` deliveries had
+ * been seen by then) and the last delivery belongs to the content that replaced it.
+ */
+export function cancelHeld(deliveries: readonly string[], cancelledAt: number, staleTag: string, freshTag: string): boolean {
+  const afterCancel = deliveries.slice(cancelledAt)
+  return afterCancel.every((tag) => !tag.startsWith(staleTag)) && (afterCancel.at(-1)?.startsWith(freshTag) ?? false)
+}
+
+/** True when a block past the budget restarted the worker at most once per allowed overrun. */
+export function restartsBounded(workerStarts: number, maxOverruns: number): boolean {
+  return workerStarts >= 1 && workerStarts <= 1 + maxOverruns
 }
 
 /** Refused by the policy: the attempt failed and the engine reported a violation for its host. */
