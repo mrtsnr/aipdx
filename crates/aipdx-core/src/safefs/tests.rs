@@ -781,6 +781,79 @@ fn refuses_links_named_like_transcripts_to_files_whose_real_name_ends_in_json() 
     tree.assert_refused(gate.open(&side), SafeFsError::NotAllowed);
 }
 
+/// Names of the side files of the transcript directory, which are not transcripts.
+const SIDE_FILES: [&str; 6] = [
+    "MEMORY.md",
+    "memory.md",
+    "auto-mode-classifier-error.txt",
+    "private.jsonl.superseded-anything.txt",
+    "a.jsonl.superseded-1700000000",
+    "custom-title.json",
+];
+
+#[test]
+fn refuses_links_named_like_transcripts_to_side_files() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    for (index, name) in SIDE_FILES.iter().enumerate() {
+        let target = tree.home.join("notes").join(name);
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        tree.write(&target, SECRET);
+        let link = tree.link(&format!("side-{index}.jsonl"), &target);
+        tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
+    }
+}
+
+#[test]
+fn refuses_side_files_and_links_named_like_them_even_to_a_transcript() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let notes = tree.home.join("outside").join("notes.jsonl");
+    for (index, name) in SIDE_FILES.iter().enumerate() {
+        let dir = tree.project.join(format!("side-{index}"));
+        fs::create_dir_all(&dir).expect("directory");
+        let plain = dir.join(name);
+        tree.write(&plain, CONTENT);
+        tree.assert_refused(gate.open(&plain), SafeFsError::NotAllowed);
+        let linked = tree.link(name, &notes);
+        tree.assert_refused(gate.open(&linked), SafeFsError::NotAllowed);
+    }
+    let renamed = tree.link("x.json", &notes);
+    tree.assert_refused(gate.open(&renamed), SafeFsError::NotAllowed);
+}
+
+#[test]
+fn refuses_other_names_without_looking_at_the_file_system() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    // The answer must not tell whether a file of another name exists.
+    for name in ["missing.json", "missing.txt", "MEMORY.md", "gone/x.json"] {
+        tree.assert_refused(gate.open(&tree.in_project(name)), SafeFsError::NotAllowed);
+    }
+    let locked = tree.project.join("locked");
+    fs::create_dir(&locked).expect("directory");
+    tree.write(&locked.join("x.json"), CONTENT);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let result = gate.open(&locked.join("x.json"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("chmod back");
+    tree.assert_refused(result, SafeFsError::NotAllowed);
+    let fifo = tree.in_project("fifo.json");
+    make_fifo(&fifo);
+    let result = open_with_timeout(move || gate.open(&fifo).map(|_| ()));
+    tree.assert_refused(result, SafeFsError::NotAllowed);
+}
+
+#[test]
+fn refuses_the_stored_copy_of_a_side_file_linked_after_the_gate_was_built() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let stored = tree.home.join("dotfiles").join("gh").join("MEMORY.md");
+    let linked = tree.home.join(".config").join("gh").join("MEMORY.md");
+    stow(&tree, &stored, &linked);
+    let link = tree.link("memory.jsonl", &stored);
+    tree.assert_refused(gate.open(&link), SafeFsError::NotAllowed);
+}
+
 #[test]
 fn opens_links_named_like_transcripts_to_files_whose_real_name_ends_in_jsonl() {
     let tree = Tree::new();
