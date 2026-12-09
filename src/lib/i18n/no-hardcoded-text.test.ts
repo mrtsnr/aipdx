@@ -1,39 +1,53 @@
 import { parse } from 'svelte/compiler'
 import { describe, expect, it } from 'vitest'
+import {
+  CODE_ATTRIBUTES,
+  ERROR_CONSTRUCTORS,
+  FILE_EXEMPTIONS,
+  LOCALE_NAMESPACE,
+  NAME_ARGUMENT_CALLS,
+  NAME_LISTS,
+  VALUE_CLASSES,
+  VALUE_HIDDEN_INPUT_TYPES,
+} from './text-exemptions'
 
 /*
  * Fails on user-facing text written anywhere but the dictionary (`src/lib/i18n/messages.ts`).
  *
- * Scanned: every `.svelte` file under `src/` (markup, scripts and styles), every other `.ts` file
- * under `src/` except tests, and every `.css` file under `src/`.
+ * Scanned: every file under `src/` except tests (`*.test.ts`), type declarations (`*.d.ts`) and
+ * the files listed in `text-exemptions.ts`. Components (`.svelte`: markup, scripts, styles) and
+ * modules (`.ts`, `.js`, `.mjs`, `.cjs`, `.mts`, `.cts`) are parsed; stylesheets are read for
+ * generated content; data files (`.json`, `.txt`) are read as strings. Any other file type fails.
  *
- * Flagged as user-facing text:
- *  1. Markup text: a text node with a letter.
- *  2. Shown values: inside an output tag (`{…}`, `{@html …}`), the value of a TEXT_ATTRIBUTES
- *     attribute, a value assigned to a TEXT_PROPERTIES property, or the value passed to
- *     `setAttribute` with a text attribute, any string with a letter that can become the shown
- *     value: the literal itself, either branch of `?:`, either side of `??`, `||`, `&&` and `+`,
- *     and the text of a template literal.
- *  3. Styles: a quoted string with a letter in a CSS `content` declaration.
- *  4. Prose anywhere else, in code and in other attribute values: a string with a letter that holds
- *     whitespace or whose first letter is upper case.
+ * Every string literal, template literal and text node with a letter is a suspect. It is flagged
+ *  1. always, when it is shown: markup text; an output tag (`{…}`, `{@html …}`, `{@render …}`
+ *     arguments); a text attribute (TEXT_ATTRIBUTES, a `data-` attribute named like text, an
+ *     attribute a stylesheet shows with `attr()`, `value` of a text input); a value assigned to a
+ *     shown DOM property, a `dataset` entry named like text, or `Object.assign`ed under such a
+ *     key; an argument of a call that draws text (TEXT_CALLS, `setAttribute` of a text attribute,
+ *     `console`); a thrown string; a literal interpolated into a template or added to another
+ *     literal. A shown value is followed through `?:`, `??`, `||`, `+`, templates, arrays,
+ *     objects, member access, `String()`, runes, string methods and formatters (TEXT_METHODS),
+ *     local functions (arguments and return values) and every binding of a name in the same
+ *     file (declarations, assignments, `{#each}` items, `{@const}`, destructuring defaults,
+ *     enums), and from a caught error to every value thrown in the file;
+ *  2. otherwise, unless `text-exemptions.ts` covers it: by one of its value classes (the
+ *     string alone), or by its position (code attributes, name arguments of the listed calls,
+ *     messages of built-in errors, `Intl` constructor arguments).
  *
- * Not user-facing, so ignored:
- *  a. The whole value of a CODE_ATTRIBUTES attribute (class lists, ids, links, relations).
- *  b. Code positions: module specifiers, property keys, TypeScript types, operands of `===`, `!==`,
- *     `==`, `!=`, `in` and `instanceof`, `case` labels, the key passed to `t()` or `plural()`,
- *     the modifier name passed to `getModifierState()`,
- *     the message of `new …Error()`, the name an error class gives itself (`this.name = …`), and
- *     directives such as 'use strict'.
- *  c. Under rule 4, a string without whitespace whose first letter is lower case: identifiers,
- *     dictionary keys, route segments, event names, class names, test ids, state names.
+ * Never a suspect, by the grammar: module specifiers, type annotations and literal types,
+ * property keys, operands of `===`, `!==`, `==`, `!=`, `in`, `instanceof` and `case` labels,
+ * directives such as 'use strict', and the key passed to `t()`/`plural()` from the dictionary
+ * (imported from `i18n/messages` or taken from `createTranslator()`).
  *
- * Known gaps: a single lower-case word under rule 4 (`<X heading="close">`, `const L = 'close'`),
- * text put together at runtime from parts that are not literals, and files outside `src/`.
+ * Known gaps: text assembled at run time from values that are not literals; a single lower-case
+ * word that reaches the screen only through another file (an import, a component prop) or
+ * through a function parameter; a value class that happens to fit a word (`Enter`, `Tab`).
  */
 
 /** Attributes whose value is shown to or read out to the user. */
 const TEXT_ATTRIBUTES: ReadonlySet<string> = new Set([
+  'abbr',
   'alt',
   'aria-braillelabel',
   'aria-brailleroledescription',
@@ -45,38 +59,6 @@ const TEXT_ATTRIBUTES: ReadonlySet<string> = new Set([
   'label',
   'placeholder',
   'title',
-])
-
-/** Attributes whose value is never shown: lists of tokens, references, addresses and styles. */
-const CODE_ATTRIBUTES: ReadonlySet<string> = new Set([
-  'accept',
-  'aria-controls',
-  'aria-describedby',
-  'aria-details',
-  'aria-errormessage',
-  'aria-flowto',
-  'aria-labelledby',
-  'aria-owns',
-  'aria-relevant',
-  'charset',
-  'class',
-  'd',
-  'data-testid',
-  'for',
-  'headers',
-  'href',
-  'id',
-  'lang',
-  'media',
-  'pattern',
-  'points',
-  'rel',
-  'sizes',
-  'src',
-  'srcset',
-  'style',
-  'transform',
-  'viewbox',
 ])
 
 /** DOM properties whose value is shown to or read out to the user. */
@@ -98,8 +80,76 @@ const TEXT_PROPERTIES: ReadonlySet<string> = new Set([
   'title',
 ])
 
-/** Calls whose first argument is a name, never text: message keys and keyboard modifier names. */
-const NAME_ARGUMENT_CALLS: ReadonlySet<string> = new Set(['t', 'plural', 'getModifierState'])
+/** Last words of `data-` attributes and `dataset` entries that hold text for a tooltip or label. */
+const TEXT_DATA_WORDS: ReadonlySet<string> = new Set([
+  'caption',
+  'description',
+  'hint',
+  'label',
+  'message',
+  'placeholder',
+  'text',
+  'title',
+  'tooltip',
+])
+
+/** Calls that draw their string arguments, from the given argument on. */
+const TEXT_CALLS: ReadonlyMap<string, number> = new Map([
+  ['after', 0],
+  ['alert', 0],
+  ['append', 0],
+  ['before', 0],
+  ['confirm', 0],
+  ['createTextNode', 0],
+  ['insertAdjacentHTML', 1],
+  ['insertAdjacentText', 1],
+  ['prepend', 0],
+  ['prompt', 0],
+  ['replaceChildren', 0],
+  ['replaceWith', 0],
+  ['write', 0],
+  ['writeln', 0],
+])
+
+/** Calls that set an attribute, by the position of the attribute name. */
+const SET_ATTRIBUTE_CALLS: ReadonlyMap<string, number> = new Map([
+  ['setAttribute', 0],
+  ['setAttributeNS', 1],
+])
+
+/** Methods whose result is text made of the receiver and the arguments. */
+const TEXT_METHODS: ReadonlySet<string> = new Set([
+  'at',
+  'concat',
+  'format',
+  'join',
+  'normalize',
+  'padEnd',
+  'padStart',
+  'repeat',
+  'replace',
+  'replaceAll',
+  'slice',
+  'substring',
+  'toLocaleLowerCase',
+  'toLocaleUpperCase',
+  'toLowerCase',
+  'toString',
+  'toUpperCase',
+  'trim',
+  'trimEnd',
+  'trimStart',
+])
+
+/** Properties that read a count, never the text of their object. */
+const COUNT_PROPERTIES: ReadonlySet<string> = new Set(['length', 'size'])
+
+/** Calls and runes whose value is their argument. */
+const PASS_THROUGH_CALLS: ReadonlySet<string> = new Set(['$derived', '$state', 'String'])
+
+const DICTIONARY_FUNCTIONS: ReadonlySet<string> = new Set(['t', 'plural'])
+const TRANSLATOR_FACTORY = 'createTranslator'
+const DICTIONARY_MODULE = /(?:^|\/)i18n\/messages$/u
 
 const COMPARISON_OPERATORS: ReadonlySet<string> = new Set(['===', '!==', '==', '!=', 'in', 'instanceof'])
 
@@ -114,18 +164,45 @@ const EXPRESSION_WRAPPERS: ReadonlySet<string> = new Set([
   'TSTypeAssertion',
 ])
 
+const FUNCTION_NODES: ReadonlySet<string> = new Set([
+  'ArrowFunctionExpression',
+  'FunctionDeclaration',
+  'FunctionExpression',
+])
+
+const CODE_ATTRIBUTE_NAMES: ReadonlySet<string> = new Set(CODE_ATTRIBUTES.names)
+const VALUE_HIDDEN_TYPES: ReadonlySet<string> = new Set(VALUE_HIDDEN_INPUT_TYPES.names)
+const NAME_ARGUMENT_CALL_NAMES: ReadonlySet<string> = new Set(NAME_ARGUMENT_CALLS.names)
+const ERROR_CONSTRUCTOR_NAMES: ReadonlySet<string> = new Set(ERROR_CONSTRUCTORS.names)
+const LOCALE_NAMESPACES: ReadonlySet<string> = new Set(LOCALE_NAMESPACE.names)
+const EXEMPT_FILES: ReadonlySet<string> = new Set(FILE_EXEMPTIONS.map(({ path }) => path))
+
 const TYPE_NODE_PREFIX = 'TS'
-const ERROR_CLASS_SUFFIX = 'Error'
-const SET_ATTRIBUTE = 'setAttribute'
-const NAME_PROPERTY = 'name'
+const REGULAR_ELEMENT = 'RegularElement'
+const TEXT_VALUE_ELEMENTS: ReadonlySet<string> = new Set(['input', 'textarea'])
+const VALUE_ATTRIBUTE = 'value'
+const TYPE_ATTRIBUTE = 'type'
+const DATA_ATTRIBUTE_PREFIX = 'data-'
+const DATASET_PROPERTY = 'dataset'
+const CONSOLE_OBJECT = 'console'
+const OBJECT_GLOBAL = 'Object'
+const ASSIGN_METHOD = 'assign'
+const STRING_GLOBAL = 'String'
+const RAW_METHOD = 'raw'
+const RUNE_PREFIX = '$'
 const CSS_CONTENT = 'content'
 const TEMPLATE_PLACEHOLDER = '${…}'
 const SCRIPT_END = '</script'
+const REPLACEMENT_CHARACTER = '\uFFFD'
+const HEX_RADIX = 16
+const MAX_CODE_POINT = 0x10ffff
 
 const LETTER = /\p{L}/u
-const PROSE = /\s|^\P{L}*\p{Lu}/u
+const WORD_BOUNDARY = /-|(?<=\p{Ll})(?=\p{Lu})/u
 const CSS_STRING = /(["'])((?:\\.|(?!\1)[^\\])*)\1/gu
-const CSS_ESCAPE = /\\[0-9a-f]{1,6}\s?/giu
+const CSS_HEX_ESCAPE = /\\([0-9a-f]{1,6})\s?/giu
+const CSS_CHARACTER_ESCAPE = /\\(.)/gu
+const CSS_ATTR = /attr\(\s*([\w-]+)/gu
 
 interface Node {
   readonly type?: unknown
@@ -135,82 +212,119 @@ interface Node {
 type TextTest = (text: string) => boolean
 type Visitor = (node: Node, finder: Finder) => void
 
+/** Where a name in a file gets its value from. */
+type Binding =
+  | { readonly kind: 'value'; readonly node: unknown }
+  | { readonly kind: 'thrown' }
+  | { readonly kind: 'dictionary' }
+
+/** What the scan knows about one file before it looks for text. */
+interface FileFacts {
+  readonly bindings: Map<string, Binding[]>
+  readonly thrown: unknown[]
+  readonly translators: Set<string>
+  readonly shownAttributes: Set<string>
+}
+
 const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null
+const isType = (value: unknown, type: string): value is Node => isNode(value) && value.type === type
 const hasLetter: TextTest = (text) => LETTER.test(text)
-const isProse: TextTest = (text) => hasLetter(text) && PROSE.test(text)
-const isStringLiteral = (value: unknown): boolean =>
-  isNode(value) && value.type === 'Literal' && typeof value.value === 'string'
+const isTextInCode: TextTest = (text) => hasLetter(text) && !VALUE_CLASSES.some((rule) => rule.matches(text))
+const isStringLiteral = (value: unknown): value is Node => isType(value, 'Literal') && typeof value.value === 'string'
+const isFixedString = (value: unknown): boolean =>
+  isStringLiteral(value) || (isType(value, 'TemplateLiteral') && (value.expressions as unknown[]).length === 0)
+const lastWord = (name: string): string => name.split(WORD_BOUNDARY).at(-1)?.toLowerCase() ?? ''
 
 /** Walks a Svelte or ESTree AST and collects the user-facing text it finds. */
 class Finder {
   readonly found: string[] = []
-  readonly #seen = new WeakSet<object>()
+  readonly #flagged = new WeakSet<object>()
+  readonly #visitedAsCode = new WeakSet<object>()
+  readonly #visitedAsShown = new WeakSet<object>()
+
+  constructor(readonly facts: FileFacts) {}
 
   /** Visits any node: markup, script or style. */
   code(value: unknown): void {
     if (Array.isArray(value)) return value.forEach((item) => this.code(item))
-    if (!isNode(value) || this.#seen.has(value)) return
-    this.#seen.add(value)
+    if (!isNode(value) || this.#visitedAsCode.has(value)) return
+    this.#visitedAsCode.add(value)
     const type = typeof value.type === 'string' ? value.type : ''
-    const visit = VISITORS.get(type)
+    const visit = CODE_VISITORS.get(type)
     if (visit !== undefined) return visit(value, this)
     if (EXPRESSION_WRAPPERS.has(type)) return this.code(value.expression)
+    if (typeof value.name === 'string' && Array.isArray(value.attributes)) return visitElement(value, this)
     if (type.startsWith(TYPE_NODE_PREFIX)) return
     this.children(value)
   }
 
   /** Visits an expression whose value is shown to the user. */
   shown(value: unknown): void {
-    if (!isNode(value)) return
-    switch (value.type) {
-      case 'Literal':
-        return this.flagIf(value.value, hasLetter)
-      case 'TemplateLiteral':
-        this.flagIf(templateText(value), hasLetter)
-        return (value.expressions as unknown[]).forEach((expression) => this.shown(expression))
-      case 'ConditionalExpression':
-        this.code(value.test)
-        this.shown(value.consequent)
-        return this.shown(value.alternate)
-      case 'LogicalExpression':
-        this.shown(value.left)
-        return this.shown(value.right)
-      default:
-        return this.#shownOther(value)
+    if (Array.isArray(value)) return value.forEach((item) => this.shown(item))
+    if (!isNode(value) || this.#visitedAsShown.has(value)) return
+    this.#visitedAsShown.add(value)
+    const type = typeof value.type === 'string' ? value.type : ''
+    const visit = SHOWN_VISITORS.get(type)
+    if (visit !== undefined) return visit(value, this)
+    if (EXPRESSION_WRAPPERS.has(type)) return this.shown(value.expression)
+    if (FUNCTION_NODES.has(type)) return shownFunction(value, this)
+    this.code(value)
+  }
+
+  /** Visits a value whose literal parts are exempt by position; nested code is still visited. */
+  exempt(value: unknown): void {
+    if (Array.isArray(value)) return value.forEach((item) => this.exempt(item))
+    if (isStringLiteral(value)) return
+    if (isType(value, 'TemplateLiteral')) return this.code(value.expressions)
+    if (isType(value, 'ArrayExpression')) return (value.elements as unknown[]).forEach((item) => this.exempt(item))
+    if (!isType(value, 'ObjectExpression')) return this.code(value)
+    for (const property of value.properties as unknown[]) {
+      if (!isType(property, 'Property')) this.code(property)
+      else if (property.computed === true) this.code([property.key, property.value])
+      else this.exempt(property.value)
     }
+  }
+
+  /** Everything a name in this file can hold, followed as shown text. */
+  resolve(name: string): void {
+    for (const binding of this.facts.bindings.get(name) ?? []) {
+      if (binding.kind === 'value') this.shown(binding.node)
+      else if (binding.kind === 'thrown') this.shown(this.facts.thrown)
+    }
+  }
+
+  isDictionary(callee: unknown): boolean {
+    if (!isType(callee, 'Identifier')) return false
+    const bindings = this.facts.bindings.get(String(callee.name)) ?? []
+    return bindings.length > 0 && bindings.every((binding) => binding.kind === 'dictionary')
   }
 
   children(node: Node): void {
     Object.entries(node).forEach(([key, child]) => key !== 'metadata' && this.code(child))
   }
 
-  flagIf(text: unknown, test: TextTest): void {
-    if (typeof text === 'string' && test(text)) this.found.push(text.trim())
-  }
-
-  #shownOther(value: Node): void {
-    if (value.type === 'BinaryExpression' && value.operator === '+') {
-      this.shown(value.left)
-      return this.shown(value.right)
-    }
-    if (typeof value.type === 'string' && EXPRESSION_WRAPPERS.has(value.type)) return this.shown(value.expression)
-    this.code(value)
+  flag(node: object | undefined, text: unknown, test: TextTest): void {
+    if (typeof text !== 'string' || !test(text) || (node !== undefined && this.#flagged.has(node))) return
+    if (node !== undefined) this.#flagged.add(node)
+    this.found.push(text.trim())
   }
 }
 
-const VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
-  ['Text', (node, f) => f.flagIf(node.data, hasLetter)],
+const CODE_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
+  ['Text', (node, f) => f.flag(node, node.data, hasLetter)],
   ['Comment', () => {}],
   ['ExpressionTag', (node, f) => f.shown(node.expression)],
   ['HtmlTag', (node, f) => f.shown(node.expression)],
-  ['Attribute', visitAttribute],
+  ['RenderTag', visitRender],
+  ['Attribute', (node, f) => visitAttribute(node, undefined, f)],
+  ['SpreadAttribute', (node, f) => assignedObject(node.expression, TEXT_ATTRIBUTES, f)],
   ['StyleDirective', () => {}],
   ['Declaration', visitDeclaration],
-  ['Literal', (node, f) => f.flagIf(node.value, isProse)],
+  ['Literal', (node, f) => f.flag(node, node.value, isTextInCode)],
   ['TemplateLiteral', visitTemplate],
   ['ImportDeclaration', () => {}],
   ['ExportAllDeclaration', () => {}],
-  ['ImportExpression', () => {}],
+  ['ImportExpression', (node, f) => f.exempt(node.source)],
   ['ExportNamedDeclaration', (node, f) => f.code(node.declaration)],
   ['Property', visitKeyed],
   ['PropertyDefinition', visitKeyed],
@@ -222,33 +336,114 @@ const VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
   ['NewExpression', visitNew],
   ['AssignmentExpression', visitAssignment],
   ['ExpressionStatement', visitStatement],
+  ['ThrowStatement', (node, f) => (isFixedString(node.argument) ? f.shown(node.argument) : f.code(node.argument))],
+  ['TSEnumDeclaration', (node, f) => f.code(node.members)],
+  ['TSEnumMember', (node, f) => f.code(node.initializer)],
+  ['TSModuleDeclaration', (node, f) => f.code(node.body)],
+  ['TSModuleBlock', (node, f) => f.code(node.body)],
+  ['TSParameterProperty', (node, f) => f.code(node.parameter)],
+  ['TSExportAssignment', (node, f) => f.code(node.expression)],
 ])
 
-function visitAttribute(node: Node, f: Finder): void {
+const SHOWN_VISITORS: ReadonlyMap<string, Visitor> = new Map<string, Visitor>([
+  ['Literal', (node, f) => f.flag(node, node.value, hasLetter)],
+  [
+    'TemplateLiteral',
+    (node, f) => {
+      f.flag(node, templateText(node), hasLetter)
+      f.shown(node.expressions)
+    },
+  ],
+  ['TaggedTemplateExpression', (node, f) => (isStringRaw(node.tag) ? f.shown(node.quasi) : f.code(node))],
+  [
+    'ConditionalExpression',
+    (node, f) => {
+      f.code(node.test)
+      f.shown([node.consequent, node.alternate])
+    },
+  ],
+  ['LogicalExpression', (node, f) => f.shown([node.left, node.right])],
+  ['BinaryExpression', (node, f) => (node.operator === '+' ? f.shown([node.left, node.right]) : f.code(node))],
+  ['Identifier', (node, f) => f.resolve(String(node.name))],
+  [
+    'MemberExpression',
+    (node, f) => {
+      if (COUNT_PROPERTIES.has(propertyName(node))) return f.code(node)
+      f.shown(node.object)
+      if (node.computed === true) f.code(node.property)
+    },
+  ],
+  ['ArrayExpression', (node, f) => f.shown(node.elements)],
+  ['SpreadElement', (node, f) => f.shown(node.argument)],
+  ['ObjectExpression', (node, f) => (node.properties as unknown[]).forEach((property) => shownProperty(property, f))],
+  ['CallExpression', visitShownCall],
+  ['NewExpression', (node, f) => (isLocaleConstructor(node.callee) ? visitNew(node, f) : f.shown(node.arguments))],
+  ['AwaitExpression', (node, f) => f.shown(node.argument)],
+  ['SequenceExpression', (node, f) => f.shown((node.expressions as unknown[]).at(-1))],
+  ['AssignmentExpression', (node, f) => f.shown(node.right)],
+  ['TSEnumDeclaration', (node, f) => (node.members as Node[]).forEach((member) => f.shown(member.initializer))],
+])
+
+function visitElement(node: Node, f: Finder): void {
+  for (const attribute of node.attributes as unknown[]) {
+    if (isType(attribute, 'Attribute')) visitAttribute(attribute, node, f)
+    else f.code(attribute)
+  }
+  Object.entries(node).forEach(([key, child]) => key !== 'attributes' && key !== 'metadata' && f.code(child))
+}
+
+function visitAttribute(node: Node, element: Node | undefined, f: Finder): void {
   const name = String(node.name).toLowerCase()
-  if (CODE_ATTRIBUTES.has(name)) return
-  const isText = TEXT_ATTRIBUTES.has(name)
+  const isValue = name === VALUE_ATTRIBUTE && element?.type === REGULAR_ELEMENT
+  const isShownValue = isValue && isTextValue(element)
+  if (CODE_ATTRIBUTE_NAMES.has(name) || (isValue && !isShownValue)) return
+  const isText =
+    TEXT_ATTRIBUTES.has(name) ||
+    f.facts.shownAttributes.has(name) ||
+    (name.startsWith(DATA_ATTRIBUTE_PREFIX) && TEXT_DATA_WORDS.has(lastWord(name))) ||
+    isShownValue
   const parts: unknown[] = Array.isArray(node.value) ? node.value : [node.value]
   for (const part of parts) {
     if (!isNode(part)) continue
-    if (part.type === 'Text') f.flagIf(part.data, isText ? hasLetter : isProse)
+    if (part.type === 'Text') f.flag(part, part.data, isText ? hasLetter : isTextInCode)
     else if (isText) f.shown(part.expression)
     else f.code(part.expression)
   }
 }
 
+// `value` is drawn only by text inputs and text areas; elsewhere it is a form value.
+function isTextValue(element: Node): boolean {
+  if (!TEXT_VALUE_ELEMENTS.has(String(element.name))) return false
+  const type = (element.attributes as unknown[]).find(
+    (attribute) => isType(attribute, 'Attribute') && String(attribute.name).toLowerCase() === TYPE_ATTRIBUTE,
+  )
+  const parts = isNode(type) && Array.isArray(type.value) ? (type.value as Node[]) : []
+  return !(parts.length === 1 && parts[0].type === 'Text' && VALUE_HIDDEN_TYPES.has(String(parts[0].data).toLowerCase()))
+}
+
+function visitRender(node: Node, f: Finder): void {
+  const call = isType(node.expression, 'ChainExpression') ? node.expression.expression : node.expression
+  if (!isType(call, 'CallExpression')) return f.code(call)
+  f.code(call.callee)
+  f.shown(call.arguments)
+}
+
 function visitDeclaration(node: Node, f: Finder): void {
   if (node.property !== CSS_CONTENT || typeof node.value !== 'string') return
-  for (const [, , text] of node.value.matchAll(CSS_STRING)) f.flagIf(text.replace(CSS_ESCAPE, ''), hasLetter)
+  for (const [, , text] of node.value.matchAll(CSS_STRING)) f.flag(undefined, decodeCssEscapes(text), hasLetter)
 }
 
 function visitTemplate(node: Node, f: Finder): void {
-  f.flagIf(templateText(node), isProse)
-  f.code(node.expressions)
+  f.flag(node, templateText(node), isTextInCode)
+  // A literal written into a template is there only to become part of the text.
+  for (const expression of node.expressions as unknown[]) {
+    if (isFixedString(expression)) f.shown(expression)
+    else f.code(expression)
+  }
 }
 
 function visitCase(node: Node, f: Finder): void {
-  codeUnlessLiteral(node.test, f)
+  f.exempt(node.test)
   f.code(node.consequent)
 }
 
@@ -264,57 +459,202 @@ function visitKeyed(node: Node, f: Finder): void {
 
 function visitMember(node: Node, f: Finder): void {
   f.code(node.object)
-  if (node.computed === true) codeUnlessLiteral(node.property, f)
+  if (node.computed === true) f.exempt(node.property)
 }
 
 function visitBinary(node: Node, f: Finder): void {
-  if (typeof node.operator !== 'string' || !COMPARISON_OPERATORS.has(node.operator)) return f.children(node)
-  codeUnlessLiteral(node.left, f)
-  codeUnlessLiteral(node.right, f)
+  const operator = String(node.operator)
+  if (COMPARISON_OPERATORS.has(operator)) return f.exempt([node.left, node.right])
+  // Two literals added together only ever make text.
+  if (operator === '+' && literalSum(node)) return f.shown(node)
+  f.children(node)
 }
 
 function visitCall(node: Node, f: Finder): void {
-  const callee = calleeName(node.callee)
-  const [first, second, ...rest] = node.arguments as unknown[]
-  f.code(node.callee)
-  if (NAME_ARGUMENT_CALLS.has(callee)) codeUnlessLiteral(first, f)
-  else f.code(first)
-  if (callee === SET_ATTRIBUTE && isTextAttributeName(first)) f.shown(second)
-  else f.code(second)
-  f.code(rest)
+  const { callee } = node
+  const args = node.arguments as unknown[]
+  const name = calleeName(callee)
+  f.code(callee)
+  if (f.isDictionary(callee)) {
+    f.exempt(args[0])
+    return f.shown(args.slice(1))
+  }
+  if (isMethodOf(callee, CONSOLE_OBJECT)) return f.shown(args)
+  const textFrom = TEXT_CALLS.get(name)
+  if (textFrom !== undefined) {
+    args.slice(0, textFrom).forEach((arg) => f.exempt(arg))
+    return f.shown(args.slice(textFrom))
+  }
+  const attributeAt = SET_ATTRIBUTE_CALLS.get(name)
+  if (attributeAt !== undefined) return visitSetAttribute(args, attributeAt, f)
+  if (isMethodOf(callee, OBJECT_GLOBAL) && name === ASSIGN_METHOD) {
+    f.code(args[0])
+    return args.slice(1).forEach((source) => assignedObject(source, TEXT_PROPERTIES, f))
+  }
+  const namesOnly =
+    NAME_ARGUMENT_CALL_NAMES.has(name) || (isType(callee, 'Identifier') && ERROR_CONSTRUCTOR_NAMES.has(name))
+  if (namesOnly) return args.forEach((arg) => f.exempt(arg))
+  f.code(args)
+}
+
+function visitSetAttribute(args: readonly unknown[], attributeAt: number, f: Finder): void {
+  const attribute = args[attributeAt]
+  args.slice(0, attributeAt + 1).forEach((arg) => f.exempt(arg))
+  const isText = isStringLiteral(attribute) && TEXT_ATTRIBUTES.has(String(attribute.value).toLowerCase())
+  if (isText) f.shown(args[attributeAt + 1])
+  else f.code(args[attributeAt + 1])
+  f.code(args.slice(attributeAt + 2))
 }
 
 function visitNew(node: Node, f: Finder): void {
   f.code(node.callee)
   const args = node.arguments as unknown[]
-  if (calleeName(node.callee).endsWith(ERROR_CLASS_SUFFIX)) args.forEach((arg) => codeUnlessLiteral(arg, f))
+  if (isExemptConstructor(node.callee)) args.forEach((arg) => f.exempt(arg))
   else f.code(args)
 }
 
 function visitAssignment(node: Node, f: Finder): void {
   f.code(node.left)
-  const target = isNode(node.left) && node.left.type === 'MemberExpression' ? node.left : undefined
-  const property = target === undefined || target.computed === true ? '' : calleeName(target)
-  if (TEXT_PROPERTIES.has(property)) return f.shown(node.right)
-  const onThis = isNode(target?.object) && target.object.type === 'ThisExpression'
-  if (property === NAME_PROPERTY && onThis) return codeUnlessLiteral(node.right, f)
-  f.code(node.right)
+  const target = node.left
+  const shown =
+    isType(target, 'MemberExpression') &&
+    (TEXT_PROPERTIES.has(propertyName(target)) ||
+      (isType(target.object, 'MemberExpression') &&
+        propertyName(target.object) === DATASET_PROPERTY &&
+        TEXT_DATA_WORDS.has(lastWord(propertyName(target)))))
+  if (shown) f.shown(node.right)
+  else f.code(node.right)
 }
 
-function codeUnlessLiteral(value: unknown, f: Finder): void {
-  if (!isStringLiteral(value)) f.code(value)
+function visitShownCall(node: Node, f: Finder): void {
+  const { callee } = node
+  const args = node.arguments as unknown[]
+  if (f.isDictionary(callee)) {
+    f.exempt(args[0])
+    return f.shown(args.slice(1))
+  }
+  if (isPassThrough(callee)) return f.shown(args)
+  if (isType(callee, 'Identifier') && f.facts.bindings.has(String(callee.name))) {
+    const name = String(callee.name)
+    f.resolve(name)
+    const passed = returnedParameters(f.facts.bindings.get(name) ?? [])
+    return args.forEach((arg, index) => (passed.has(index) ? f.shown(arg) : f.code(arg)))
+  }
+  if (isType(callee, 'MemberExpression') && TEXT_METHODS.has(propertyName(callee))) {
+    f.shown(callee.object)
+    return f.shown(args)
+  }
+  visitCall(node, f)
+}
+
+// A function whose call is shown: each value it returns is shown.
+function shownFunction(node: Node, f: Finder): void {
+  if (!isType(node.body, 'BlockStatement')) f.shown(node.body)
+  else returnedValues(node.body).forEach((value) => f.shown(value))
+  f.code(node)
+}
+
+/** Positions of the parameters a local function may return as they are, so its arguments show. */
+function returnedParameters(bindings: readonly Binding[]): Set<number> {
+  const positions = new Set<number>()
+  for (const binding of bindings) {
+    const fn = binding.kind === 'value' ? binding.node : undefined
+    if (!isNode(fn) || !FUNCTION_NODES.has(String(fn.type))) continue
+    const params = (fn.params as unknown[]).map((param) => (isType(param, 'Identifier') ? String(param.name) : ''))
+    const returned = isType(fn.body, 'BlockStatement') ? returnedValues(fn.body) : [fn.body]
+    for (const name of returned.flatMap(returnedNames)) if (params.includes(name)) positions.add(params.indexOf(name))
+  }
+  return positions
+}
+
+/** Names a returned expression can evaluate to as they are, through `?:`, `??`, `||` and wrappers. */
+function returnedNames(value: unknown): string[] {
+  if (isType(value, 'Identifier')) return [String(value.name)]
+  if (isType(value, 'ConditionalExpression')) return [value.consequent, value.alternate].flatMap(returnedNames)
+  if (isType(value, 'LogicalExpression')) return [value.left, value.right].flatMap(returnedNames)
+  if (isNode(value) && EXPRESSION_WRAPPERS.has(String(value.type))) return returnedNames(value.expression)
+  return []
+}
+
+function shownProperty(property: unknown, f: Finder): void {
+  if (!isType(property, 'Property')) return f.shown(property)
+  if (property.computed === true) f.code(property.key)
+  f.shown(property.value)
+}
+
+/** An object whose properties are copied onto an element: values under a text key are shown. */
+function assignedObject(value: unknown, textKeys: ReadonlySet<string>, f: Finder): void {
+  if (!isType(value, 'ObjectExpression')) return f.code(value)
+  for (const property of value.properties as unknown[]) {
+    if (isType(property, 'Property') && textKeys.has(keyName(property))) shownProperty(property, f)
+    else f.code(property)
+  }
+}
+
+function returnedValues(body: unknown): unknown[] {
+  const values: unknown[] = []
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) return value.forEach(visit)
+    if (!isNode(value) || FUNCTION_NODES.has(String(value.type))) return
+    if (value.type === 'ReturnStatement') values.push(value.argument)
+    Object.entries(value).forEach(([key, child]) => key !== 'metadata' && visit(child))
+  }
+  visit(body)
+  return values
+}
+
+function literalSum(node: unknown): boolean {
+  if (isType(node, 'BinaryExpression') && node.operator === '+') return literalSum(node.left) && literalSum(node.right)
+  return isFixedString(node)
+}
+
+function isExemptConstructor(callee: unknown): boolean {
+  return (isType(callee, 'Identifier') && ERROR_CONSTRUCTOR_NAMES.has(String(callee.name))) || isLocaleConstructor(callee)
+}
+
+function isLocaleConstructor(callee: unknown): boolean {
+  return (
+    isType(callee, 'MemberExpression') &&
+    isType(callee.object, 'Identifier') &&
+    LOCALE_NAMESPACES.has(String(callee.object.name))
+  )
+}
+
+function isPassThrough(callee: unknown): boolean {
+  if (isType(callee, 'Identifier')) return PASS_THROUGH_CALLS.has(String(callee.name))
+  return (
+    isType(callee, 'MemberExpression') &&
+    isType(callee.object, 'Identifier') &&
+    String(callee.object.name).startsWith(RUNE_PREFIX)
+  )
+}
+
+function isStringRaw(tag: unknown): boolean {
+  return isMethodOf(tag, STRING_GLOBAL) && calleeName(tag) === RAW_METHOD
+}
+
+function isMethodOf(callee: unknown, object: string): boolean {
+  return isType(callee, 'MemberExpression') && isType(callee.object, 'Identifier') && callee.object.name === object
 }
 
 /** The called name: `f` for `f()` and `obj.f()`. */
 function calleeName(callee: unknown): string {
   if (!isNode(callee)) return ''
   if (callee.type === 'Identifier') return String(callee.name)
-  if (callee.type === 'MemberExpression' && isNode(callee.property)) return calleeName(callee.property)
+  if (callee.type === 'MemberExpression') return propertyName(callee)
   return ''
 }
 
-function isTextAttributeName(value: unknown): boolean {
-  return isNode(value) && typeof value.value === 'string' && TEXT_ATTRIBUTES.has(value.value.toLowerCase())
+/** The property a member expression reads: `b` for `a.b` and `a['b']`, empty when computed. */
+function propertyName(member: Node): string {
+  if (member.computed !== true) return isType(member.property, 'Identifier') ? String(member.property.name) : ''
+  return isStringLiteral(member.property) ? String(member.property.value) : ''
+}
+
+function keyName(property: Node): string {
+  if (property.computed === true) return ''
+  if (isType(property.key, 'Identifier')) return String(property.key.name)
+  return isStringLiteral(property.key) ? String(property.key.value) : ''
 }
 
 /** The literal text of a template literal, with a placeholder for each embedded expression. */
@@ -323,14 +663,111 @@ function templateText(node: Node): string {
   return quasis.map((quasi) => quasi.value.cooked ?? '').join(TEMPLATE_PLACEHOLDER)
 }
 
+function decodeCssEscapes(text: string): string {
+  return text
+    .replace(CSS_HEX_ESCAPE, (_escape, hex: string) => {
+      const codePoint = Number.parseInt(hex, HEX_RADIX)
+      return codePoint > 0 && codePoint <= MAX_CODE_POINT ? String.fromCodePoint(codePoint) : REPLACEMENT_CHARACTER
+    })
+    .replace(CSS_CHARACTER_ESCAPE, '$1')
+}
+
+/** Names bound by a declaration pattern, each with the default value it may take. */
+function patternNames(pattern: unknown, fallback?: unknown): Array<readonly [string, unknown]> {
+  if (isType(pattern, 'Identifier')) return [[String(pattern.name), fallback]]
+  if (isType(pattern, 'AssignmentPattern')) return patternNames(pattern.left, pattern.right)
+  if (isType(pattern, 'RestElement')) return patternNames(pattern.argument)
+  if (isType(pattern, 'ArrayPattern')) return (pattern.elements as unknown[]).flatMap((item) => patternNames(item))
+  if (isType(pattern, 'ObjectPattern')) {
+    return (pattern.properties as Node[]).flatMap((property) =>
+      patternNames(property.type === 'Property' ? property.value : property),
+    )
+  }
+  return []
+}
+
+/** Bindings, thrown values and attributes shown by the stylesheet, for one parsed file. */
+function collectFacts(root: Node): FileFacts {
+  const facts: FileFacts = { bindings: new Map(), thrown: [], translators: new Set(), shownAttributes: new Set() }
+  const bind = (name: string, binding: Binding): void => {
+    facts.bindings.set(name, [...(facts.bindings.get(name) ?? []), binding])
+  }
+  walk(root, (node) => collectImport(node, facts, bind))
+  walk(root, (node) => collectBinding(node, facts, bind))
+  return facts
+}
+
+function collectImport(node: Node, facts: FileFacts, bind: (name: string, binding: Binding) => void): void {
+  if (node.type !== 'ImportDeclaration' || !isStringLiteral(node.source)) return
+  const fromDictionary = DICTIONARY_MODULE.test(String(node.source.value))
+  for (const specifier of node.specifiers as Node[]) {
+    const imported = isType(specifier.imported, 'Identifier') ? String(specifier.imported.name) : ''
+    const local = String((specifier.local as Node).name)
+    if (fromDictionary && DICTIONARY_FUNCTIONS.has(imported)) bind(local, { kind: 'dictionary' })
+    if (fromDictionary && imported === TRANSLATOR_FACTORY) facts.translators.add(local)
+  }
+}
+
+function collectBinding(node: Node, facts: FileFacts, bind: (name: string, binding: Binding) => void): void {
+  switch (node.type) {
+    case 'VariableDeclarator':
+      return collectDeclarator(node, facts, bind)
+    case 'AssignmentExpression':
+      if (isType(node.left, 'Identifier')) bind(String(node.left.name), { kind: 'value', node: node.right })
+      return
+    case 'FunctionDeclaration':
+    case 'ClassDeclaration':
+    case 'TSEnumDeclaration':
+      if (isType(node.id, 'Identifier')) bind(String(node.id.name), { kind: 'value', node })
+      return
+    case 'CatchClause':
+      return patternNames(node.param).forEach(([name]) => bind(name, { kind: 'thrown' }))
+    case 'AwaitBlock':
+      patternNames(node.error).forEach(([name]) => bind(name, { kind: 'thrown' }))
+      return patternNames(node.value).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
+    case 'EachBlock':
+      return patternNames(node.context).forEach(([name]) => bind(name, { kind: 'value', node: node.expression }))
+    case 'ThrowStatement':
+      facts.thrown.push(node.argument)
+      return
+    case 'Declaration':
+      if (node.property === CSS_CONTENT && typeof node.value === 'string') {
+        for (const [, name] of node.value.matchAll(CSS_ATTR)) facts.shownAttributes.add(name.toLowerCase())
+      }
+  }
+}
+
+function collectDeclarator(node: Node, facts: FileFacts, bind: (name: string, binding: Binding) => void): void {
+  const { init } = node
+  const fromTranslator =
+    isType(init, 'CallExpression') && isType(init.callee, 'Identifier') && facts.translators.has(String(init.callee.name))
+  for (const [name, fallback] of patternNames(node.id)) {
+    if (fromTranslator && DICTIONARY_FUNCTIONS.has(name)) {
+      bind(name, { kind: 'dictionary' })
+      continue
+    }
+    bind(name, { kind: 'value', node: init })
+    if (fallback !== undefined) bind(name, { kind: 'value', node: fallback })
+  }
+}
+
+function walk(value: unknown, visit: (node: Node) => void, seen = new WeakSet<object>()): void {
+  if (Array.isArray(value)) return value.forEach((item) => walk(item, visit, seen))
+  if (!isNode(value) || seen.has(value)) return
+  seen.add(value)
+  visit(value)
+  Object.entries(value).forEach(([key, child]) => key !== 'metadata' && walk(child, visit, seen))
+}
+
 /** User-facing text in a Svelte component: markup, scripts and styles. */
 function findInComponent(source: string): string[] {
-  const finder = new Finder()
-  finder.code(parse(source, { modern: true }))
+  const root = parse(source, { modern: true }) as unknown as Node
+  const finder = new Finder(collectFacts(root))
+  finder.code(root)
   return finder.found
 }
 
-/** User-facing text in a TypeScript module, parsed through the Svelte script parser. */
+/** User-facing text in a TypeScript or JavaScript module, parsed through the Svelte script parser. */
 function findInModule(source: string): string[] {
   if (source.includes(SCRIPT_END)) throw new Error('a module that contains a closing script tag cannot be scanned')
   return findInComponent(`<script lang="ts" module>${source}</script>`)
@@ -341,59 +778,167 @@ function findInStylesheet(source: string): string[] {
   return findInComponent(`<style>${source}</style>`)
 }
 
+/** Strings in a data file that would count as text in code: every string of a JSON file, or the whole text. */
+function findInData(path: string, source: string): string[] {
+  const strings: string[] = []
+  const visit = (value: unknown): void => {
+    if (typeof value === 'string') strings.push(value)
+    else if (typeof value === 'object' && value !== null) Object.values(value).forEach(visit)
+  }
+  visit(path.endsWith('.json') ? JSON.parse(source) : source)
+  return strings.filter(isTextInCode)
+}
+
 // Glob options have to be written out: Vite reads them before the module runs.
+const allFiles = Object.keys(import.meta.glob('/src/**/*'))
 const components = import.meta.glob<string>('/src/**/*.svelte', { query: '?raw', import: 'default', eager: true })
 const modules = import.meta.glob<string>(
-  ['/src/**/*.ts', '!/src/**/*.test.ts', '!/src/**/*.d.ts', '!/src/lib/i18n/messages.ts'],
+  ['/src/**/*.{ts,mts,cts,js,mjs,cjs}', '!/src/**/*.test.ts', '!/src/**/*.d.ts'],
   { query: '?raw', import: 'default', eager: true },
 )
 const stylesheets = import.meta.glob<string>('/src/**/*.css', { query: '?raw', import: 'default', eager: true })
+const dataFiles = import.meta.glob<string>(['/src/**/*.json', '/src/**/*.txt'], {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+})
+const TEST_FILE = /\.test\.ts$|\.d\.ts$/u
 
-describe('literal text detection in components', () => {
-  it.each([
-    ['a text node', '<p>Loading sessions</p>'],
-    ['a visible attribute', '<input placeholder="Search" />'],
-    ['an aria label', '<button aria-label="Close">x</button>'],
-    ['a role description', '<span aria-roledescription="badge"></span>'],
-    ['a title attribute', '<button title="Copy id"></button>'],
-    ['an alt text', '<img alt="Logo" src="/a.png" />'],
-    ['a string expression', `<p>{'Loading'}</p>`],
-    ['a lower-case string expression', `<p>{'loading'}</p>`],
-    ['a template literal', '<p>{`Loading`}</p>'],
-    ['a template literal around a value', '<p>{`${n} items`}</p>'],
-    ['a template literal in a title', '<p title={`${n} sessions`}></p>'],
-    ['a literal in an attribute expression', `<button aria-label={'Close'}></button>`],
-    ['text inside a block', '{#if ok}<span>Done</span>{/if}'],
-    ['text in an else branch', '{#each items as item}<p>{item}</p>{:else}<p>No sessions</p>{/each}'],
-    ['text inside a snippet', '{#snippet row()}<td>Name</td>{/snippet}'],
-    ['a number with a unit', '<p>{n} items</p>'],
-    ['a document title', '<svelte:head><title>AIPDX</title></svelte:head>'],
-    ['a conditional', `<p>{ok ? 'ready' : 'loading'}</p>`],
-    ['a default value', `<p>{name ?? 'Untitled'}</p>`],
-    ['a concatenation', `<p>{n + ' items'}</p>`],
-    ['a conditional attribute', `<button aria-label={ok ? 'Open' : 'Close'}></button>`],
-    ['a script constant', `<script>const LABEL = 'Close'</script><p>{LABEL}</p>`],
-    ['a script assignment to textContent', `<script>let el; el.textContent = 'loading'</script>`],
-    ['a script setAttribute with a text attribute', `<script>el.setAttribute('aria-label', 'close')</script>`],
-    ['an input value', '<input type="submit" value="Send" />'],
-    ['a component prop', '<Dialog heading="Delete everything" />'],
-    ['a render argument', `{@render row('Name')}`],
-    ['a const tag', `{#if ok}{@const label = 'Name'}<p>{label}</p>{/if}`],
-    ['a spread object', `<button {...{ title: 'Close' }}></button>`],
-    ['an attachment argument', `<button {@attach tip('Copy')}></button>`],
-    ['a data attribute', '<button data-tooltip="Copy id"></button>'],
-    ['a meta content', '<svelte:head><meta name="description" content="History viewer" /></svelte:head>'],
-    ['a call argument', `<p>{String('Loading')}</p>`],
-    ['an array of words', `<p>{['No', 'sessions'].join(' ')}</p>`],
-    ['an html tag', `{@html '<b>Bold</b>'}`],
-    ['CSS generated content', '<p></p><style>p::after { content: "Loading"; }</style>'],
-  ])('flags %s', (_case, source) => {
-    expect(findInComponent(source)).not.toEqual([])
+const scanned = <T>(files: Record<string, T>): Array<[string, T]> =>
+  Object.entries(files).filter(([path]) => !EXEMPT_FILES.has(path))
+
+/** Forms that must be flagged: [name, source, kind]. Kind `m` is a module, `s` a stylesheet. */
+type Probe = readonly [string, string, ('c' | 'm' | 's')?]
+
+const find = ([, source, kind]: Probe): string[] =>
+  kind === 'm' ? findInModule(source) : kind === 's' ? findInStylesheet(source) : findInComponent(source)
+
+const SHOWN_FORMS: readonly Probe[] = [
+  ['a text node', '<p>Loading sessions</p>'],
+  ['a visible attribute', '<input placeholder="Search" />'],
+  ['an aria label', '<button aria-label="Close">x</button>'],
+  ['a role description', '<span aria-roledescription="badge"></span>'],
+  ['a title attribute', '<button title="Copy id"></button>'],
+  ['an alt text', '<img alt="Logo" src="/a.png" />'],
+  ['a string expression', `<p>{'Loading'}</p>`],
+  ['a lower-case string expression', `<p>{'loading'}</p>`],
+  ['a template literal', '<p>{`Loading`}</p>'],
+  ['a template literal around a value', '<p>{`${n} items`}</p>'],
+  ['a template literal in a title', '<p title={`${n} sessions`}></p>'],
+  ['a literal in an attribute expression', `<button aria-label={'Close'}></button>`],
+  ['text inside a block', '{#if ok}<span>Done</span>{/if}'],
+  ['text in an else branch', '{#each items as item}<p>{item}</p>{:else}<p>No sessions</p>{/each}'],
+  ['text inside a snippet', '{#snippet row()}<td>Name</td>{/snippet}'],
+  ['a number with a unit', '<p>{n} items</p>'],
+  ['a document title', '<svelte:head><title>AIPDX</title></svelte:head>'],
+  ['a conditional', `<p>{ok ? 'ready' : 'loading'}</p>`],
+  ['a default value', `<p>{name ?? 'Untitled'}</p>`],
+  ['a concatenation', `<p>{n + ' items'}</p>`],
+  ['a conditional attribute', `<button aria-label={ok ? 'Open' : 'Close'}></button>`],
+  ['a script constant', `<script>const LABEL = 'Close'</script><p>{LABEL}</p>`],
+  ['a module constant', `export const PROBE_LABEL = 'Close'`, 'm'],
+  ['a script assignment to textContent', `<script>let el; el.textContent = 'loading'</script>`],
+  ['a script setAttribute with a text attribute', `<script>el.setAttribute('aria-label', 'close')</script>`],
+  ['an input value', '<input type="submit" value="Send" />'],
+  ['a component prop', '<Dialog heading="Delete everything" />'],
+  ['a render argument', `{@render row('Name')}`],
+  ['a const tag', `{#if ok}{@const label = 'Name'}<p>{label}</p>{/if}`],
+  ['a spread object', `<button {...{ title: 'Close' }}></button>`],
+  ['an attachment argument', `<button {@attach tip('Copy')}></button>`],
+  ['a data attribute', '<button data-tooltip="Copy id"></button>'],
+  ['a meta content', '<svelte:head><meta name="description" content="History viewer" /></svelte:head>'],
+  ['a call argument', `<p>{String('Loading')}</p>`],
+  ['an array of words', `<p>{['No', 'sessions'].join(' ')}</p>`],
+  ['an html tag', `{@html '<b>Bold</b>'}`],
+  ['CSS generated content', '<p></p><style>p::after { content: "Loading"; }</style>'],
+  // Forms found by an independent review after the first hardening.
+  ['lower-case words joined', `<p>{['no', 'sessions'].join(' ')}</p>`],
+  ['a raw template', '<p>{String.raw`loading`}</p>'],
+  ['a raw template with spaces', '<p>{String.raw`Loading sessions`}</p>'],
+  ['two literals added in a constant', `<script>const L = 'no' + 'sessions'</script><p>{L}</p>`],
+  ['two literals added in an unused constant', `<script>const L = 'no' + 'sessions'</script>`],
+  ['an object value shown by key', `<script>const LABELS = { close: 'close' }</script><button aria-label={LABELS.close}></button>`],
+  ['a member of an object literal', `<p>{({ a: 'loading' }).a}</p>`],
+  ['list format arguments', `<p>{new Intl.ListFormat('en').format(['apples', 'pears'])}</p>`],
+  ['a literal in a template', "<script>const suffix = `${'kB'}`</script><p>{suffix}</p>"],
+  ['a unit literal in an unused template', "<script>const suffix = `${'kB'}`</script>"],
+  ['an abbreviation', '<th abbr="total"></th>'],
+  ['an SVG title', '<svg><title>close</title></svg>'],
+  ['option text and label', '<select><option>dark mode</option><option label="light"></option></select>'],
+  ['a conditional alt text', `<img alt={ok ? 'logo' : ''} />`],
+  ['a spread placeholder', `<input {...{ placeholder: 'search' }} />`],
+  [
+    'a caught error message',
+    `<script>let msg = $state(''); try { x() } catch (e) { msg = e.message }; function x() { throw new Error('Session not found') }</script><p>{msg}</p>`,
+  ],
+  ['a thrown string', `<script>function x() { throw 'Session not found' }</script>`],
+  ['console output', `<script>console.error('failed')</script>`],
+  ['console output with spaces', `<script>console.log('rendering failed')</script>`],
+  ['an enum value', `<script lang="ts">enum Label { Close = 'Close dialog' }</script><p>{Label.Close}</p>`],
+  ['an enum value in a module', `enum Label { Close = 'close' }\nexport const shown = () => { document.title = Label.Close }`, 'm'],
+  ['a namespace constant', `export namespace L { export const close = 'Close dialog' }`, 'm'],
+  ['a parameter property default', `export class A { constructor(readonly label = 'Close dialog') {} }`, 'm'],
+  ['a local function named t', `<script lang="ts">const t = (s: string) => s</script><p>{t('Close dialog')}</p>`],
+  ['a lower-case argument of a local t', `<script lang="ts">const t = (s: string) => s</script><p>{t('close')}</p>`],
+  [
+    'a custom error class argument',
+    `<script lang="ts">class ToastError { constructor(public text: string) {} }; const n = new ToastError('Saved successfully')</script><p>{n.text}</p>`,
+  ],
+  ['a computed textContent', `<script>let el; el['textContent'] = 'loading'</script>`],
+  ['an assigned object', `<script>let el; Object.assign(el, { textContent: 'loading' })</script>`],
+  ['a text node', `<script>document.body.append(document.createTextNode('loading'))</script>`],
+  ['setAttributeNS', `<script>let el; el.setAttributeNS(null, 'aria-label', 'close')</script>`],
+  ['an appended string', `<script>let el; el.append('loading')</script>`],
+  ['a button input value', '<input type="button" value="send" />'],
+  ['dialogs', `<script>if (confirm('delete?')) alert('done')</script>`],
+  ['escaped CSS content', 'p::after { content: "\\43\\6c\\6f\\73\\65"; }', 's'],
+  ['an attribute shown by CSS', '<p data-label="close"></p><style>p::after { content: attr(data-label); }</style>'],
+  ['any attribute shown by CSS', '<p data-name="close"></p><style>p::after { content: attr(data-name); }</style>'],
+  ['each items', `{#each ['open', 'closed'] as s}<p>{s}</p>{/each}`],
+  ['an html constant', `<script>const H = '<b>bold</b>'</script>{@html H}`],
+  ['a template constant', '<script>const L = `loading`</script><p>{L}</p>'],
+  ['a derived rune', `<script>let s = $derived('loading')</script><p>{s}</p>`],
+  ['a dataset tooltip', `<script>let el; el.dataset.tooltip = 'copy'</script>`],
+  ['a constant cast as const', `export const label = 'Loading sessions' as const`, 'm'],
+  ['a default parameter', `export function f(label = 'Close dialog') { return label }`, 'm'],
+  ['a prop default', `<script>let { heading = 'Untitled' } = $props()</script><h1>{heading}</h1>`],
+  ['an error fallback', `{#await p}{:catch e}<p>{e.message ?? 'failed'}</p>{/await}`],
+  ['an escaped string', '<button>{"\\u0043lose"}</button>'],
+  ['an indexed array', "<p>{[`Loading`, 'x'][0]}</p>"],
+  ['an upper-cased literal', `<p>{'loading'.toUpperCase()}</p>`],
+  ['an aria description', '<button aria-description="opens settings"></button>'],
+  ['a trimmed template', '<p>{`loading`.trim()}</p>'],
+  ['a local function result', `<script>function label() { return 'loading' }</script><p>{label()}</p>`],
+  ['prose in a script object', `<script>const DATA = { title: 'Session list' }</script>`],
+]
+
+/** Forms of an earlier review that only some of the forms above restate in other words. */
+const EARLIER_FORMS: readonly Probe[] = [
+  ['a template literal', '<p>{`Loading`}</p>'],
+  ['a script constant', `<script>const LABEL = 'Close'</script><p>{LABEL}</p>`],
+  ['a constant imported from a module', `export const PROBE_LABEL = 'Close'`, 'm'],
+  ['a call argument', `<p>{String('Loading')}</p>`],
+  ['an @render argument', `{@render row('Name')}`],
+  ['an array join', `<p>{['No', 'sessions'].join(' ')}</p>`],
+  ['a title template', '<p title={`${n} sessions`}></p>'],
+  ['a script textContent', `<script>let el; el.textContent = 'Loading'</script>`],
+]
+
+describe('literal text detection', () => {
+  it.each([...SHOWN_FORMS, ...EARLIER_FORMS].map((probe) => [probe[0], probe] as const))('flags %s', (_name, probe) => {
+    expect(find(probe)).not.toEqual([])
   })
 
   it.each([
-    ['dictionary lookups', `<script>import { t } from './m'</script><p>{t('route.days')}</p>`],
-    ['a lookup chosen by a condition', `<p>{t(ok ? 'route.days' : 'route.usage')}</p>`],
+    ['dictionary lookups', `<script>import { t } from './i18n/messages'</script><p>{t('route.days')}</p>`],
+    [
+      'a translator from the dictionary',
+      `<script>import { createTranslator } from '../lib/i18n/messages'; const { t } = createTranslator(en, 'en')</script><p>{t('smoke.title')}</p>`,
+    ],
+    [
+      'a lookup chosen by a condition',
+      `<script>import { t } from './i18n/messages'</script><p>{t(ok ? 'route.days' : 'route.usage')}</p>`,
+    ],
     ['attributes that are not shown', '<div class="pane main" id="Main" data-state="open" role="tree"></div>'],
     ['test ids', '<div data-testid="Session row"></div>'],
     ['links and relations', '<a href="#/session/abc?msg=x" rel="noopener noreferrer">{t(KEY)}</a>'],
@@ -408,12 +953,24 @@ describe('literal text detection in components', () => {
       '<p></p><style>p::after { content: "→"; color: red } p { content: "\\201C"; }</style>',
     ],
     ['style directives', '<p style:font-family="Noto Sans"></p>'],
+    ['the value of an option', '<select><option value="Dark">{t(KEY)}</option></select>'],
+    ['a key shortcut attribute', '<div aria-keyshortcuts="Control+K"></div>'],
+    ['the value of a checkbox', '<input type="checkbox" value="Yes" />'],
+    ['a shown value that only identifiers reach', `<script>const ids = ['a-b', 'c']</script><p>{ids.length}</p>`],
+    ['a promise of a command', `{#await invokeCommand('list_projects') then v}<p>{v}</p>{/await}`],
   ])('ignores %s', (_case, source) => {
     expect(findInComponent(source)).toEqual([])
   })
 
   it('reports a template literal by its text', () => {
     expect(findInComponent('<p>{`${n} items`}</p>')).toEqual(['${…} items'])
+  })
+
+  it('reports every part of a caught error that the file shows', () => {
+    const source = `<script>let m = $state(''); try { a() } catch (e) { m = e.message }
+      function a() { throw new TypeError('Not here') }
+      function b() { throw new RangeError('Too far') }</script><p>{m}</p>`
+    expect(findInComponent(source)).toEqual(['Not here', 'Too far'])
   })
 })
 
@@ -423,6 +980,9 @@ describe('literal text detection in modules', () => {
     ['a sentence in a lower-case constant', `const message = 'no sessions yet'`],
     ['an assignment to a shown property', `document.title = 'aipdx'`],
     ['a conditional label', `export const label = (ok: boolean) => (ok ? 'Ready' : 'Wait')`],
+    ['a message of an error class that is not built in', `throw new ToastError('Saved successfully')`],
+    ['a word that only looks like a key name', `export const HOME = 'Home'`],
+    ['an exported enum', `export enum Label { Close = 'Close dialog' }`],
   ])('flags %s', (_case, source) => {
     expect(findInModule(source)).not.toEqual([])
   })
@@ -432,6 +992,8 @@ describe('literal text detection in modules', () => {
     ['type unions and interfaces', `type Theme = 'Light' | 'Dark'\ninterface X { readonly kind: 'Some kind' }`],
     ['identifiers and keys', `const PAGES = ['days', 'projects'] as const\nconst map = { 'Route Days': 'route.days' }`],
     ['comparisons and case labels', `if (e.key === 'Escape') {}\nswitch (n.type) { case 'TemplateLiteral': break }`],
+    ['a template compared with a string', 'if (message === `Command ${name} not found`) {}'],
+    ['a prefix matched with startsWith', 'if (message.startsWith(`${name} not allowed. `)) {}'],
     ['a keyboard modifier name', `const altGraph = e.getModifierState('AltGraph')`],
     [
       'error class names and messages',
@@ -439,8 +1001,34 @@ describe('literal text detection in modules', () => {
     ],
     ['a directive', `'use strict'`],
     ['addresses and selectors', `const PATH = '#/session/'\nconst QUERY = '(prefers-color-scheme:dark)'`],
+    ['a selector query', `document.querySelectorAll('pre code')`],
+    ['a dynamic import', `const load = () => import('./routes/Some Page.svelte')`],
   ])('ignores %s', (_case, source) => {
     expect(findInModule(source)).toEqual([])
+  })
+})
+
+describe('code constants a later change will plausibly write', () => {
+  it.each([
+    ['a key name', `export const ESCAPE_KEY = 'Escape'`],
+    ['a media query', `export const DARK_QUERY = '(prefers-color-scheme: dark)'`],
+    ['an event name', `addEventListener('DOMContentLoaded', () => {})`],
+    ['a time zone option', `export const ZONE = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Istanbul' })`],
+    ['a key chord', `export const PALETTE_KEY = 'Control+K'`],
+    ['key names in a map', `export const KEYS = new Map([['ArrowDown', 1], ['Enter', 2]])`],
+    ['a selector list', `export const LINKS = 'a[href^="#"], a[href^="https:"]'`],
+  ])('ignores %s', (_case, source) => {
+    expect(findInModule(source)).toEqual([])
+  })
+
+  // No rule covers these: a font name and plain tag names read as prose, and the app sends no
+  // HTTP. Use the value in place (`querySelector`, CSS) or add a rule with its reason.
+  it.each([
+    ['a font name', `export const MONO_FONT = 'JetBrains Mono Variable'`, 'JetBrains Mono Variable'],
+    ['tag names without a sigil', `export const CODE_SPANS = 'pre code'`, 'pre code'],
+    ['an HTTP header name', `export const HEADER = 'Content-Type'`, 'Content-Type'],
+  ])('flags %s that no rule recognises', (_case, source, text) => {
+    expect(findInModule(source)).toEqual([text])
   })
 })
 
@@ -452,24 +1040,95 @@ describe('literal text detection in stylesheets', () => {
   })
 })
 
+describe('exemptions', () => {
+  // Strings that read as interface text; no value class may cover any of them.
+  const UI_TEXT = [
+    'Close', 'Close dialog', 'Loading', 'Loading sessions', 'No sessions', 'Saved successfully', 'Page not found',
+    'Search', 'Delete everything', 'Untitled', 'OK', 'AIPDX', 'Copy id', 'Session not found', '(opens a dialog)',
+    'Yes/No', 'Open settings', 'History viewer', 'Home', 'Delete', 'Days', 'Ready', 'Shift+Click',
+    'Control+Close', 'pre code', 'see .settings for more', 'Note: (see below)',
+  ]
+
+  it.each(VALUE_CLASSES.map((rule) => [rule.id, rule] as const))('%s covers its examples only', (_id, rule) => {
+    expect(rule.reason.length).toBeGreaterThan(0)
+    expect(rule.examples.filter((example) => !rule.matches(example))).toEqual([])
+    expect(UI_TEXT.filter((text) => rule.matches(text))).toEqual([])
+  })
+
+  it('keeps the inventory a change has to name', () => {
+    expect({
+      valueClasses: VALUE_CLASSES.map(({ id }) => id),
+      lists: Object.fromEntries(NAME_LISTS.map(({ id, names }) => [id, [...names].sort()])),
+      files: FILE_EXEMPTIONS.map(({ path }) => path),
+    }).toEqual({
+      valueClasses: ['code-token', 'compound-identifier', 'key-name', 'key-chord', 'media-query', 'css-selector'],
+      lists: {
+        'code-attributes': [
+          'accept', 'aria-controls', 'aria-describedby', 'aria-details', 'aria-errormessage', 'aria-flowto',
+          'aria-keyshortcuts', 'aria-labelledby', 'aria-owns', 'aria-relevant', 'charset', 'class', 'd',
+          'data-testid', 'for', 'headers', 'href', 'id', 'lang', 'media', 'pattern', 'points', 'rel', 'sizes',
+          'src', 'srcset', 'style', 'transform', 'viewbox',
+        ],
+        'value-hidden-input-types': ['checkbox', 'hidden', 'radio'],
+        'name-argument-calls': [
+          'addEventListener', 'closest', 'createElement', 'createElementNS', 'endsWith', 'getAttribute',
+          'getElementById', 'getPropertyValue', 'hasAttribute', 'includes', 'matchMedia', 'matches',
+          'querySelector', 'querySelectorAll', 'removeAttribute', 'removeEventListener', 'startsWith', 'supports',
+        ],
+        'error-constructors': [
+          'AggregateError', 'DOMException', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError',
+          'TypeError', 'URIError',
+        ],
+        'locale-namespace': ['Intl'],
+      },
+      files: [
+        '/src/lib/i18n/messages.ts',
+        '/src/lib/i18n/text-exemptions.ts',
+        '/src/lib/smoke/samples.json',
+        '/src/lib/smoke/worker-targets.json',
+        '/src/lib/markdown/prepare-sample.txt',
+      ],
+    })
+    expect([...NAME_LISTS, ...FILE_EXEMPTIONS].every(({ reason }) => reason.length > 0)).toBe(true)
+  })
+
+  it('lists only files that exist', () => {
+    expect(FILE_EXEMPTIONS.map(({ path }) => path).filter((path) => !allFiles.includes(path))).toEqual([])
+  })
+
+  it('is read by no source file', () => {
+    const readers = scanned({ ...components, ...modules }).filter(([, source]) => source.includes('text-exemptions'))
+    expect(readers.map(([path]) => path)).toEqual([])
+  })
+})
+
 describe('source files', () => {
   it('finds the files to check', () => {
     expect(Object.keys(components)).toContain('/src/App.svelte')
     expect(Object.keys(modules)).toEqual(expect.arrayContaining(['/src/main.ts', '/src/lib/ipc.ts']))
-    expect(Object.keys(modules)).not.toContain('/src/lib/i18n/messages.ts')
+    expect(scanned(modules).map(([path]) => path)).not.toContain('/src/lib/i18n/messages.ts')
     expect(Object.keys(stylesheets)).toContain('/src/lib/theme/tokens.css')
     expect(Object.values(stylesheets).every((source) => source.length > 0)).toBe(true)
   })
 
-  it.each(Object.entries(components))('%s has no literal UI text', (_path, source) => {
+  it('reads every file under src', () => {
+    const read = new Set([components, modules, stylesheets, dataFiles].flatMap((files) => Object.keys(files)))
+    expect(allFiles.filter((path) => !read.has(path) && !TEST_FILE.test(path))).toEqual([])
+  })
+
+  it.each(scanned(components))('%s has no literal UI text', (_path, source) => {
     expect(findInComponent(source)).toEqual([])
   })
 
-  it.each(Object.entries(modules))('%s has no literal UI text', (_path, source) => {
+  it.each(scanned(modules))('%s has no literal UI text', (_path, source) => {
     expect(findInModule(source)).toEqual([])
   })
 
-  it.each(Object.entries(stylesheets))('%s has no literal UI text', (_path, source) => {
+  it.each(scanned(stylesheets))('%s has no literal UI text', (_path, source) => {
     expect(findInStylesheet(source)).toEqual([])
+  })
+
+  it.each(scanned(dataFiles))('%s has no literal UI text', (path, source) => {
+    expect(findInData(path, source)).toEqual([])
   })
 })
