@@ -216,9 +216,9 @@ fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOut
 }
 
 /// Turns on incremental auto-vacuum in a database without tables. The setting takes
-/// effect only before the first table exists and not inside a transaction; a
-/// database that is already in WAL mode ignores it until it is rebuilt, which is
-/// instant while it is empty.
+/// effect only before the first table exists, and a database that is already in WAL
+/// mode ignores it until it is rebuilt, which is instant while it is empty. It runs
+/// before the migration transaction so that the rebuild can happen.
 fn set_auto_vacuum(conn: &Connection) -> Result<(), SchemaError> {
     conn.pragma_update(None, AUTO_VACUUM_PRAGMA, AUTO_VACUUM_INCREMENTAL)?;
     let mode: i64 = conn.query_row(READ_AUTO_VACUUM_SQL, [], |row| row.get(0))?;
