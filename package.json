@@ -20,7 +20,7 @@
     "@tsconfig/svelte": "^5.0.8",
     "@types/node": "^24.19.2",
     "axe-core": "^4.14.1",
-    "jsdom": "^29.1.1",
+    "jsdom": "^31.0.1",
     "svelte": "^5.57.2",
     "svelte-check": "^4.7.9",
     "typescript": "~6.0.3",
