@@ -57,11 +57,20 @@ const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM main.sqlite_master";
 // every comparison of a name uses `NOCASE`, which folds ASCII letters only as well.
 const COUNT_OBJECT_SQL: &str =
     "SELECT count(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2 COLLATE NOCASE";
-const LIST_OBJECTS_SQL: &str = "SELECT type, name FROM main.sqlite_master";
-/// Start of the names that SQLite keeps for its own objects (`sqlite_sequence`, the
-/// `sqlite_stat` tables of `ANALYZE`, the automatic indexes of constraints). SQLite
-/// refuses to create such a name in any letter case, so they are not schema objects.
-const INTERNAL_NAME_PREFIX: &str = "sqlite_";
+/// Every object with whether it has no SQL text: SQLite keeps none for the automatic
+/// index of a `UNIQUE` or `PRIMARY KEY` constraint.
+const LIST_OBJECTS_SQL: &str = "SELECT type, name, sql IS NULL FROM main.sqlite_master";
+/// Tables that SQLite creates on its own: the counters of `AUTOINCREMENT` and the
+/// statistics of `ANALYZE`. Other names that start with `sqlite_` are not left out:
+/// SQLite refuses them in a statement, but a file can hold one (written while
+/// `writable_schema` was on), and SQLite loads it like any other object.
+const SQLITE_TABLES: [&str; 5] = [
+    "sqlite_sequence",
+    "sqlite_stat1",
+    "sqlite_stat2",
+    "sqlite_stat3",
+    "sqlite_stat4",
+];
 const INDEX_FLAGS_SQL: &str = "SELECT \"unique\", partial FROM pragma_index_list(?1, 'main') \
      WHERE name = ?2 COLLATE NOCASE";
 const INDEX_COLUMNS_SQL: &str = "SELECT name FROM pragma_index_info(?1, 'main') ORDER BY seqno";
@@ -358,8 +367,9 @@ fn require_schema(conn: &Connection, target: Target<'_>) -> Result<(), SchemaErr
 
 /// Refuses a database whose named objects are not exactly `objects`: one of them is
 /// missing, an object of another kind stands under its name (a view named like a
-/// table), or a table, index, view or trigger is not listed. SQLite's own objects
-/// are left out.
+/// table), or a table, index, view or trigger is not listed. The tables and indexes
+/// that SQLite creates on its own are left out; any other object counts, whatever
+/// its name.
 fn require_objects(conn: &Connection, objects: &[ObjectGroup]) -> Result<(), SchemaError> {
     let found = named_objects(conn)?;
     let listed = |kind: &str, name: &str| {
@@ -408,24 +418,31 @@ fn require_unique_index(conn: &Connection, index: &UniqueIndex) -> Result<(), Sc
     }
 }
 
-/// The `(type, name)` of every object of the main database except SQLite's own.
+/// The `(type, name)` of every object of the main database except those that SQLite
+/// creates on its own.
 fn named_objects(conn: &Connection) -> Result<Vec<(String, String)>, SchemaError> {
     let mut stmt = conn.prepare(LIST_OBJECTS_SQL)?;
-    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     let mut found = Vec::new();
     for row in rows {
-        let (kind, name): (String, String) = row?;
-        if !is_internal(&name) {
+        let (kind, name, without_sql): (String, String, bool) = row?;
+        if !is_sqlite_object(&kind, &name, without_sql) {
             found.push((kind, name));
         }
     }
     Ok(found)
 }
 
-/// Whether SQLite keeps the name for an object of its own.
-fn is_internal(name: &str) -> bool {
-    name.get(..INTERNAL_NAME_PREFIX.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(INTERNAL_NAME_PREFIX))
+/// Whether SQLite created the object on its own: one of [`SQLITE_TABLES`] or the
+/// automatic index of a constraint, which has no SQL text.
+fn is_sqlite_object(kind: &str, name: &str, without_sql: bool) -> bool {
+    if kind == ObjectKind::Index.as_str() {
+        return without_sql;
+    }
+    kind == ObjectKind::Table.as_str()
+        && SQLITE_TABLES
+            .iter()
+            .any(|table| table.eq_ignore_ascii_case(name))
 }
 
 fn has_object(conn: &Connection, kind: ObjectKind, name: &str) -> Result<bool, SchemaError> {

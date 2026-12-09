@@ -575,6 +575,9 @@ fn sqlite_objects_of_maintenance_keep_a_database_current() {
         "PRAGMA optimize;",
         "VACUUM;",
         "PRAGMA incremental_vacuum;",
+        // The counter table of `AUTOINCREMENT` stays after its table is gone.
+        "CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT); \
+         INSERT INTO counted DEFAULT VALUES; DROP TABLE counted;",
     ] {
         conn.execute_batch(sql).expect("maintenance");
         assert_eq!(migrate(&mut conn), current, "{sql}");
@@ -587,9 +590,48 @@ fn sqlite_objects_of_maintenance_keep_a_database_current() {
         )
         .expect("count");
     assert!(stats > 0, "ANALYZE left its tables");
+    assert_eq!(objects_named(&conn, "sqlite_sequence"), 1);
     drop(conn);
     let mut fresh = Connection::open(&path).expect("reopen");
     assert_eq!(migrate(&mut fresh), current);
+}
+
+/// Objects under names that SQLite keeps for its own objects.
+const RESERVED_NAME_OBJECTS: [&str; 5] = [
+    // Would empty `files` behind the back of every writer.
+    "CREATE TRIGGER sqlite_cleanup AFTER INSERT ON sessions BEGIN DELETE FROM files; END;",
+    "CREATE VIEW sqlite_recent AS SELECT id FROM sessions;",
+    "CREATE INDEX sqlite_models ON models (raw_name);",
+    "CREATE TABLE sqlite_notes (body TEXT);",
+    "CREATE TRIGGER SQLITE_STAT1 AFTER INSERT ON models BEGIN DELETE FROM sources; END;",
+];
+
+#[test]
+fn objects_under_names_that_sqlite_keeps_are_refused_untouched() {
+    for sql in RESERVED_NAME_OBJECTS {
+        let dir = TempDir::new().expect("temporary directory");
+        let path = dir.path().join("index.db");
+        let mut conn = Connection::open(&path).expect("open");
+        migrate(&mut conn).expect("migration");
+        // A statement cannot create the name, but a file written while the schema
+        // was writable can hold it.
+        assert!(conn.execute_batch(sql).is_err(), "{sql}");
+        conn.execute_batch("PRAGMA writable_schema = ON;")
+            .expect("writable schema");
+        conn.execute_batch(sql)
+            .expect("object under a reserved name");
+        conn.execute_batch("PRAGMA writable_schema = OFF;")
+            .expect("protected schema");
+        drop(conn);
+        let mut fresh = Connection::open(&path).expect("reopen");
+        let before = snapshot(&fresh);
+        assert_eq!(
+            migrate(&mut fresh),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&fresh), before, "{sql}");
+    }
 }
 
 /// Temporary objects named like objects of the schema: tables, a view and an index,
