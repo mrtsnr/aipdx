@@ -4,10 +4,10 @@
 # - Push to main: every job.
 # - Manual run: the jobs named by the `jobs` input: `all`, `linux` (everything but
 #   the macOS and Windows tests) or `core-tests` (only those).
-# - Pull request: the secret scan always; the lint, test and build jobs unless every
-#   changed file is documentation (Markdown files at the top level, docs/ and
-#   LICENSE). The macOS and Windows tests never run on pull requests while the
-#   repository is private (runner minutes). When the changed files cannot be
+# - Pull request: the secret scan always; the lint, test, build and dependency scan
+#   jobs unless every changed file is documentation (Markdown files at the top level,
+#   docs/ and LICENSE). The macOS and Windows tests never run on pull requests while
+#   the repository is private (runner minutes). When the changed files cannot be
 #   listed, every Linux job runs.
 #
 # The pull request checkout must be the merge commit with its first parent, the
@@ -21,7 +21,7 @@ set -euo pipefail
 
 readonly USAGE="usage: $0 (with EVENT_NAME, REF, DISPATCH_JOBS and GITHUB_OUTPUT set)"
 readonly MAIN_REF=refs/heads/main
-readonly JOBS=(lint_test distro_build core_tests gitleaks)
+readonly JOBS=(lint_test distro_build core_tests gitleaks osv_scanner)
 
 if (($# > 0)) || [[ -z ${EVENT_NAME:-} || -z ${GITHUB_OUTPUT:-} ]]; then
     echo "$USAGE" >&2
@@ -77,7 +77,7 @@ case $EVENT_NAME in
     workflow_dispatch)
         case ${DISPATCH_JOBS:-} in
             all) select_jobs "${JOBS[@]}" ;;
-            linux) select_jobs lint_test distro_build gitleaks ;;
+            linux) select_jobs lint_test distro_build gitleaks osv_scanner ;;
             core-tests) select_jobs core_tests ;;
             *)
                 echo "error: unknown jobs input '${DISPATCH_JOBS:-}'" >&2
@@ -87,10 +87,10 @@ case $EVENT_NAME in
         ;;
     pull_request)
         if documentation_only; then
-            echo "documentation-only change: lint, test and build jobs skipped"
+            echo "documentation-only change: lint, test, build and dependency scan jobs skipped"
             select_jobs gitleaks
         else
-            select_jobs lint_test distro_build gitleaks
+            select_jobs lint_test distro_build gitleaks osv_scanner
         fi
         ;;
     *)

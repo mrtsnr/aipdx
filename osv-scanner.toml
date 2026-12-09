@@ -1,0 +1,25 @@
+# Advisories the dependency scan accepts. Every entry expires: after its
+# effectiveUntil date the scan fails again and the entry must be reviewed. A new
+# entry needs the same reason as an ignore entry in deny.toml, or proof that the
+# crate is in Cargo.lock only and not built for any target; the check
+# tools/ci/check-advisory-exceptions.sh enforces both.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+effectiveUntil = 2027-03-09
+reason = "zvariant: unmaintained only, merged into zbus 6; ashpd 0.13, tauri-plugin-opener and tauri-plugin-single-instance still require zbus 5; accepted in deny.toml as well"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+effectiveUntil = 2027-03-09
+reason = "zbus_names: unmaintained only, merged into zbus 6; ashpd 0.13, tauri-plugin-opener and tauri-plugin-single-instance still require zbus 5; accepted in deny.toml as well"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+effectiveUntil = 2027-03-09
+reason = "zvariant_derive: unmaintained only, merged into zbus 6; ashpd 0.13, tauri-plugin-opener and tauri-plugin-single-instance still require zbus 5; accepted in deny.toml as well"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-03-09
+reason = "chrono: unmaintained; present in Cargo.lock only, not built for any target"
