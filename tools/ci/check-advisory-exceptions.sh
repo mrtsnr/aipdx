@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Checks the advisories that osv-scanner.toml tells the dependency scan to accept.
 #
+# - IgnoredVulns is the only key in osv-scanner.toml. The scanner reads others
+#   too, PackageOverrides among them, which drops whole packages from the scan
+#   and needs no expiry date; a file that sets any of them fails the check, even
+#   with an empty value, so nothing narrows the scan past the rules below.
 # - Every entry has a `reason` and an `effectiveUntil` date, so each exception
 #   expires (`ignoreUntil`, its deprecated name, does not count).
 # - Every advisory is either ignored in deny.toml as well, for the reason given
@@ -16,6 +20,8 @@
 set -euo pipefail
 
 readonly USAGE="usage: $0"
+# The one key of osv-scanner.toml that the check reads and allows.
+readonly ALLOWED_KEY=IgnoredVulns
 # Advisories accepted because their crate is in Cargo.lock only: advisory ID, crate.
 declare -rA LOCK_ONLY=([RUSTSEC-2026-0543]=chrono)
 # Reads a TOML file and prints it as JSON; dates become strings.
@@ -43,9 +49,15 @@ fail() {
 osv=$(python3 -I -c "$TOML_TO_JSON" "$ROOT/osv-scanner.toml")
 deny=$(python3 -I -c "$TOML_TO_JSON" "$ROOT/deny.toml")
 deny_ids=$(jq -r '.advisories.ignore // [] | .[] | .id? // .' <<< "$deny")
+other_keys=$(jq -r --arg allowed "$ALLOWED_KEY" \
+    'keys_unsorted[] | select(. != $allowed)' <<< "$osv")
 # One line per entry; the unit separator keeps empty fields, which a tab would merge.
 entries=$(jq -r '.IgnoredVulns // [] | .[]
     | [.id // "(entry without id)", .effectiveUntil // "", .reason // ""] | join("\u001f")' <<< "$osv")
+
+while IFS= read -r key; do
+    fail "osv-scanner.toml sets $key; only $ALLOWED_KEY may be set, so this check sees it all"
+done < <([[ -z $other_keys ]] || printf '%s\n' "$other_keys")
 
 while IFS=$'\x1f' read -r id until reason; do
     [[ -n $until ]] || fail "$id has no effectiveUntil date in osv-scanner.toml"
