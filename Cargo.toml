@@ -32,6 +32,8 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "o
 # need unsafe code, which the core crate does not allow on Linux.
 libc = "0.2.191"
 serde_json = "1.0.157"
+# Unicode normalization (NFC) of paths before they are matched against the deny list.
+unicode-normalization = "0.1.26"
 # A workspace entry does not limit it to tests; today only [dev-dependencies] use it.
 tempfile = "3.27.0"
 
