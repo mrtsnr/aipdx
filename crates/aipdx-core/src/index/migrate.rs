@@ -15,7 +15,10 @@
 //! the rows of every child table through their `ON DELETE` actions. SQLite ignores
 //! `PRAGMA foreign_keys` inside a transaction, so the setting is turned off before
 //! the transaction starts and the previous value comes back after it ends, on
-//! success and on failure alike. Before the commit every foreign key is checked.
+//! success and on failure alike. Before the commit every foreign key is checked, and
+//! the database must have exactly the objects of the schema again: a result that
+//! differs is rolled back as [`SchemaError::UnknownDatabase`], whatever led the steps
+//! astray.
 //!
 //! Every statement of the framework names the `main` database, and a connection with
 //! a temporary object named like an object of the schema is refused before anything
@@ -258,8 +261,8 @@ pub(crate) fn run(
     Ok(outcome)
 }
 
-/// Runs the missing steps in one `BEGIN IMMEDIATE` transaction; any error rolls the
-/// transaction back.
+/// Runs the missing steps in one `BEGIN IMMEDIATE` transaction and checks the result
+/// before the commit; any error rolls the transaction back.
 fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOutcome, SchemaError> {
     let latest = target.steps.last().map_or(0, |step| step.version);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -276,6 +279,7 @@ fn apply_steps(conn: &mut Connection, target: Target<'_>) -> Result<MigrationOut
             (META_SCHEMA_VERSION_KEY, step.version.to_string()),
         )?;
     }
+    require_schema(&tx, target)?;
     // Enforcement is off during the steps, so this is where a step that leaves rows
     // pointing to missing rows fails. It reads every row that has a foreign key.
     let dangling: i64 = tx.query_row(COUNT_FOREIGN_KEY_ERRORS_SQL, [], |row| row.get(0))?;

@@ -804,6 +804,45 @@ fn a_working_later_step_is_applied_once() {
 }
 
 #[test]
+fn a_step_whose_result_differs_from_the_schema_is_rolled_back() {
+    for sql in [
+        "CREATE TABLE extra (x INTEGER);",
+        "DROP INDEX messages_uuid;",
+        "DROP INDEX files_live; \
+         CREATE INDEX files_live ON files(source_id, rel_path) WHERE status <> 'superseded';",
+    ] {
+        let dir = TempDir::new().expect("temporary directory");
+        let path = dir.path().join("index.db");
+        let mut conn = Connection::open(&path).expect("open");
+        migrate(&mut conn).expect("migration");
+        let before = snapshot(&conn);
+        assert_eq!(
+            run(&mut conn, &with_step(sql)),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        drop(conn);
+        let mut fresh = Connection::open(&path).expect("reopen");
+        assert_eq!(snapshot(&fresh), before, "{sql}");
+        assert!(!migrate(&mut fresh).expect("still current").changed());
+    }
+}
+
+#[test]
+fn a_new_database_whose_steps_miss_objects_stays_empty() {
+    // The only step creates `meta`; the database would be recorded as current
+    // without any other object of the schema.
+    let steps = [Migration {
+        version: SCHEMA_VERSION,
+        sql: "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
+    }];
+    let mut conn = memory();
+    assert_eq!(run(&mut conn, &steps), Err(SchemaError::UnknownDatabase));
+    assert_eq!(object_count(&conn), 0);
+    assert_eq!(schema_version(&conn), Ok(0));
+}
+
+#[test]
 fn a_step_that_leaves_dangling_rows_is_rolled_back() {
     let mut conn = memory();
     migrate(&mut conn).expect("migration");
