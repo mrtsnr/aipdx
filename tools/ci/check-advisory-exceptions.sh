@@ -9,8 +9,8 @@
 #   expires (`ignoreUntil`, its deprecated name, does not count). The date is a
 #   plain TOML date after today, in UTC, and at most MAX_DAYS_AHEAD days later:
 #   an expired exception fails the check, and no exception is set far ahead.
-# - Every advisory is either ignored in deny.toml as well, for the reason given
-#   there, or listed in LOCK_ONLY below with its crate.
+# - Every advisory is either ignored in deny.toml as well, under the same ID (the
+#   reasons may differ), or listed in LOCK_ONLY below with its crate.
 # - No crate in LOCK_ONLY is built: `cargo tree -i` prints nothing for it on any
 #   target, with all features and dev-dependencies. Once a crate is built, its
 #   exception must be reviewed.
