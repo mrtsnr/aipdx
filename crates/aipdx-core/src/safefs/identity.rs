@@ -111,7 +111,7 @@ impl Identities {
     }
 
     /// Most identities kept.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn limit(&self) -> usize {
         self.limit
     }

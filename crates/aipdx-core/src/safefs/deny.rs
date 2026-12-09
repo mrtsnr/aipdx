@@ -376,20 +376,20 @@ impl DenyList {
     }
 
     /// Records a credential file identity as if a scan had found it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn remember_credential(&self, id: FileId) {
         self.credentials().record([id], Instant::now());
     }
 
     /// Records the identity of a file of a secret store as if a scan had found it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn remember_store_file(&self, id: FileId) {
         self.targets().stores.record([id], Instant::now());
     }
 
     /// Most identities each set keeps: credential files, secret stores, changing
     /// directories.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn identity_limits(&self) -> [usize; 3] {
         let credentials = self.credentials().limit();
         let targets = self.targets();
