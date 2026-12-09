@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, ErrorCode};
 use tempfile::TempDir;
 
@@ -810,6 +811,44 @@ fn the_schema_version_is_read_from_the_main_database() {
             conn.execute_batch("DROP TABLE temp.meta;").expect("drop");
         }
     }
+}
+
+#[test]
+fn the_schema_version_is_read_in_one_read_transaction() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("index.db");
+    // In WAL mode another connection can commit while this one reads, and a read
+    // transaction keeps the state that it started with.
+    let mut reader = new_file(&path, true);
+    let mut other = Some(Connection::open(&path).expect("open again"));
+    let migrated = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&migrated);
+    let mut queries = 0;
+    // SQLite asks the authorizer about every statement while it prepares it. Before
+    // the second query, after the first one has read the empty database, the other
+    // connection creates the schema and commits.
+    reader
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Select) {
+                queries += 1;
+                if queries == 2
+                    && let Some(mut other) = other.take()
+                {
+                    migrate(&mut other).expect("the other connection migrates");
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Authorization::Allow
+        }))
+        .expect("authorizer");
+    // Read query by query, the database would have no `meta` table at the first read
+    // and tables at the second, which is how the database of another program looks.
+    assert_eq!(schema_version(&reader), Ok(0));
+    assert!(
+        migrated.load(Ordering::SeqCst),
+        "the other connection committed between the reads"
+    );
+    assert_eq!(schema_version(&reader), Ok(SCHEMA_VERSION));
 }
 
 #[test]
