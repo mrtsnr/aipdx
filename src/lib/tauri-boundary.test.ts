@@ -94,7 +94,8 @@ const TAURI_LIKE = /tauri/iu
 const PACKAGE_MANIFEST = '/package.json'
 const RELATIVE_SPECIFIER = /^\.{1,2}\//u
 const TAURI_NAME = /__TAURI|tauri-apps/iu
-const IPC_ADDRESS = /^ipc:|\/\/ipc\.localhost/iu
+// The URL parser drops leading spaces and control characters, so `' ipc://…'` is an IPC address too.
+const IPC_ADDRESS = /^[\s\0-\x1f]*ipc:|\/\/ipc\.localhost/iu
 const IPC_GLOBAL = 'ipc'
 const REQUIRE = 'require'
 const GLOBAL_OBJECTS: ReadonlySet<string> = new Set(['window', 'globalThis', 'self'])
@@ -442,6 +443,7 @@ describe('boundary rules', () => {
     ['a global behind a cast by a computed key', `const t = (globalThis as never)[key]`, 'computed-global'],
     ['an undeclared IPC global', `ipc.postMessage('x')`, 'ipc-global'],
     ['an IPC address', `fetch('ipc://localhost/index_status')`, 'ipc-address'],
+    ['an IPC address after a space', `fetch(' ipc://localhost/index_status')`, 'ipc-address'],
     ['an IPC address over HTTP', 'fetch(`http://ipc.localhost/${command}`)', 'ipc-address'],
   ])('flags %s', (_case, source, rule) => {
     expect(check(source)).toContain(rule)
