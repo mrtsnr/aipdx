@@ -270,10 +270,15 @@ impl DenyList {
     /// now: the same decision the gate takes for each location on the way to a file.
     /// Each call resolves the locations, which costs about as much as an open; the
     /// gate also checks file identities and source names, which a path alone cannot
-    /// tell. A path that is not valid UTF-8 cannot be compared without regard to case
-    /// and is denied.
+    /// tell. The path is checked and its `.` components and repeated separators are
+    /// dropped first, as the gate does with a requested path. A path the gate would
+    /// refuse for its form is denied: one that is relative, contains `..`, is too long
+    /// or is not valid UTF-8, which cannot be compared without regard to case.
     pub fn denies(&self, path: &Path) -> bool {
-        self.resolve().denies(path)
+        let Ok(path) = normalize(path) else {
+            return true;
+        };
+        self.resolve().denies(&path)
     }
 
     /// Adds configuration roots, such as the roots the gate reads transcripts from,
@@ -628,6 +633,7 @@ mod tests {
         HOME_TOKEN_STORES, MAX_SCAN_ENTRIES, SECRET_NAME_PREFIXES, SECRET_NAME_SUFFIXES,
         SECRET_NAMES, SSH_KEY_PREFIX, SYSTEM_DIRS, SafeFsError, fold,
     };
+    use crate::safefs::MAX_PATH_BYTES;
 
     /// A home directory with a Claude configuration root and a data directory.
     struct Home {
@@ -891,6 +897,51 @@ mod tests {
         let fixture = Home::new();
         let deny = fixture.deny();
         assert!(deny.denies(&fixture.home.join(OsStr::from_bytes(b"\xff.jsonl"))));
+    }
+
+    #[test]
+    fn judges_a_path_with_its_dot_components_and_repeated_separators_dropped() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        let home = fixture.home.to_str().expect("UTF-8 path");
+        let denied = [
+            format!("{home}/./.ssh/config"),
+            format!("{home}//.aws/credentials"),
+            format!("{home}/.ssh/./id_rsa.pub"),
+            format!("{home}/data/./index.db"),
+        ];
+        assert_all(&deny, &denied.map(PathBuf::from), true);
+        let allowed = format!("{home}/.claude/projects/./p//a.jsonl");
+        assert_all(&deny, &[PathBuf::from(allowed)], false);
+    }
+
+    #[test]
+    fn denies_a_path_the_gate_would_refuse_for_its_form() {
+        let fixture = Home::new();
+        let deny = fixture.deny();
+        let transcript = fixture.root().join("projects").join("p").join("a.jsonl");
+        assert!(!deny.denies(&transcript));
+        let back_in = fixture
+            .root()
+            .join("projects")
+            .join("..")
+            .join("projects")
+            .join("p")
+            .join("a.jsonl");
+        let deep = fixture.root().join("d/".repeat(MAX_PATH_BYTES / 2));
+        let refused = [
+            fixture
+                .home
+                .join("work")
+                .join("..")
+                .join(".ssh")
+                .join("config"),
+            back_in,
+            PathBuf::from("a.jsonl"),
+            PathBuf::from(".ssh").join("config"),
+            deep,
+        ];
+        assert_all(&deny, &refused, true);
     }
 
     #[test]
