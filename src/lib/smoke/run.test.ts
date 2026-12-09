@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { CHECK_IDS, type CheckId } from './check-ids'
 import type { CheckResult } from './checks'
-import { mergeRows, notRunRows, runStep, smokeSteps, type SmokeStep } from './run'
+import { MANUAL_CHECK_IDS, mergeRows, notRunRows, runStep, smokeSteps, type SmokeStep } from './run'
 import { smokeEn } from '../i18n/messages'
 
 const ENV = { scratch: document.createElement('div'), scroll: () => undefined }
@@ -16,8 +16,8 @@ function step(ids: readonly CheckId[], run: SmokeStep['run']): SmokeStep {
 }
 
 describe('the rows of the page', () => {
-  it('are declared by exactly one step each', () => {
-    const declared = smokeSteps(ENV).flatMap((entry) => entry.ids)
+  it('are declared by exactly one step each, or answered by a click', () => {
+    const declared = [...smokeSteps(ENV).flatMap((entry) => entry.ids), ...MANUAL_CHECK_IDS]
     expect([...declared].sort()).toEqual([...CHECK_IDS].sort())
   })
 

@@ -1,7 +1,7 @@
 /**
- * Runs every smoke check in a fixed order and publishes the table after each step. The checks
- * that may take the page away (a new window, leaving the origin) run last, so a failure there
- * cannot hide the other rows; a row they never answer stays not run.
+ * Runs every smoke check in a fixed order and publishes the table after each step. The check
+ * that may take the page away (leaving the origin) runs last, so a failure there cannot hide the
+ * other rows; a row nothing answers stays not run. The new window check waits for a real click.
  */
 import { reportedErrors } from '../ipc'
 import { errorName } from './attempts'
@@ -22,7 +22,6 @@ import {
   PAGE_NETWORK_IDS,
   pageNetworkChecks,
   scriptChecks,
-  windowOpenCheck,
 } from './page-probes'
 import { linkCheck, mxssCheck } from './sanitizer-probes'
 import { startProbeWorker, WORKER_NETWORK_IDS, workerNetworkChecks } from './worker-probes'
@@ -52,12 +51,18 @@ export interface SmokeStep {
   readonly run: () => Promise<StepRows> | StepRows
 }
 
+/**
+ * Rows that need a person, or a harness, to act: the window check needs a real click, so the page
+ * offers a button and fills the row from its click handler.
+ */
+export const MANUAL_CHECK_IDS: readonly CheckId[] = ['window-open']
+
 /** Every row of the page, none of them run yet. */
 export function notRunRows(): CheckResult[] {
   return CHECK_IDS.map((id) => ({ id, status: 'notRun', facts: {} }))
 }
 
-/** The steps of a run in their order; together they declare every row of the page once. */
+/** The steps of a run in their order; with the manual rows they declare every row of the page once. */
 export function smokeSteps(env: SmokeEnvironment): SmokeStep[] {
   let reportsBefore = 0
   return [
@@ -93,7 +98,6 @@ export function smokeSteps(env: SmokeEnvironment): SmokeStep[] {
     { name: 'sanitizer-links', ids: ['sanitizer-links'], run: () => linkCheck(env.scratch) },
     { name: 'virtual-list-fps', ids: ['virtual-list-fps'], run: () => scrollCheck(env.scroll) },
     { name: 'worker-budget-restart', ids: ['worker-budget-restart'], run: () => budgetRestartCheck(startProbeWorker) },
-    { name: 'window-open', ids: ['window-open'], run: windowOpenCheck },
     { name: 'cross-origin-navigation', ids: ['cross-origin-navigation'], run: navigationCheck },
   ]
 }

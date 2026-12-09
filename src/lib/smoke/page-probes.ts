@@ -19,10 +19,14 @@ import type { CheckId } from './check-ids'
 import { attemptResult, isDebugIdentity, passIf, scriptResult, type CheckResult, type CheckStatus } from './checks'
 import samples from './samples.json'
 
-/** Reserved domain for leaving the app: it can never resolve to a real host. */
-const OUTSIDE_URL = 'https://example.invalid/'
-/** Time a refused navigation or window gets to happen anyway before the page looks again. */
-const NAVIGATION_WAIT_MS = 1_000
+/**
+ * Address outside the app origin for the window and navigation checks: it never touches the
+ * network and, if allowed, loads at once.
+ */
+const OUTSIDE_URL = 'about:blank'
+const NEW_WINDOW_TARGET = '_blank'
+/** Time a refused navigation gets to happen anyway before the page looks again. */
+const NAVIGATION_HOLD_MS = 2_000
 const PROBE_FONT_FAMILY = 'aipdxSmokeProbe'
 const IPC_SCHEMES = ['ipc:', 'http://ipc.localhost']
 const RAN = 'ran'
@@ -188,23 +192,60 @@ export async function scriptChecks(): Promise<CheckResult[]> {
   ]
 }
 
-/** `window.open` to another origin must give no window. */
-export async function windowOpenCheck(): Promise<CheckResult> {
-  const opened = window.open(OUTSIDE_URL, '_blank')
-  await delay(NAVIGATION_WAIT_MS)
-  const refused = opened === null || opened.closed
-  return { id: 'window-open', status: passIf(refused), facts: { returnedWindow: opened !== null } }
+/**
+ * Opens a window from the click that called it and returns its row; null for a click the user
+ * did not make. Only a real click: without user activation WebKit's pop-up blocker refuses the
+ * window itself, before the app is asked, and the app's refusal would go unseen. The address is
+ * `about:blank`, which a window allowed by mistake opens at once without any network.
+ */
+export function windowOpenFromClick(event: MouseEvent): CheckResult | null {
+  if (!event.isTrusted) return null
+  const activation = navigator.userActivation?.isActive ?? null
+  const opened = window.open(OUTSIDE_URL, NEW_WINDOW_TARGET)
+  opened?.close()
+  return windowOpenResult({ activation, returnedWindow: opened !== null })
 }
 
 /**
- * Navigation to another origin must be cancelled. If it were not, this page would be gone and
- * its row would never be written, which a headless run reads as a failure.
+ * The row of the window check: PASS only when a click with user activation (where the engine
+ * reports it) asked for a window and got none.
+ */
+export function windowOpenResult(attempt: { readonly activation: boolean | null; readonly returnedWindow: boolean }): CheckResult {
+  const activated = attempt.activation !== false
+  return {
+    id: 'window-open',
+    status: passIf(activated && !attempt.returnedWindow),
+    facts: { trustedClick: true, userActivation: String(attempt.activation), returnedWindow: attempt.returnedWindow },
+  }
+}
+
+/**
+ * Navigation away from the app must be cancelled. The target, `about:blank`, loads at once and
+ * without any network if allowed, so an allowed navigation takes this page away within the hold
+ * time: then this row is never written, and a reader that finds another address, or a row still
+ * not run, reads a failure. The row also fails when the page saw `pagehide`.
  */
 export async function navigationCheck(): Promise<CheckResult> {
+  let pageHidden = false
+  const onPageHide = (): void => {
+    pageHidden = true
+  }
+  window.addEventListener('pagehide', onPageHide)
   const before = location.href
   location.assign(OUTSIDE_URL)
-  await delay(NAVIGATION_WAIT_MS)
-  return { id: 'cross-origin-navigation', status: passIf(location.href === before), facts: { stayed: location.href === before } }
+  await delay(NAVIGATION_HOLD_MS)
+  window.removeEventListener('pagehide', onPageHide)
+  return navigationResult(before, location.href, pageHidden)
+}
+
+/** The row of the navigation check: PASS when the address held and the page was never hidden. */
+export function navigationResult(before: string, after: string, pageHidden: boolean): CheckResult {
+  const stayed = after === before && !pageHidden
+  return {
+    id: 'cross-origin-navigation',
+    status: passIf(stayed),
+    facts: { stayed, pageHidden, target: OUTSIDE_URL, heldMs: NAVIGATION_HOLD_MS },
+  }
 }
 
 async function scriptCheck(

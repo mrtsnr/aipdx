@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { IpcError, smokeInfo } from '../ipc'
-import { cssSupportCheck, identityChecks, smokeInfoFailureStatus } from './page-probes'
+import {
+  cssSupportCheck,
+  identityChecks,
+  navigationResult,
+  smokeInfoFailureStatus,
+  windowOpenFromClick,
+  windowOpenResult,
+} from './page-probes'
 
 vi.mock('../ipc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../ipc')>()),
@@ -131,5 +138,58 @@ describe('cssSupportCheck', () => {
     supports.mockReturnValue(false)
     expect(cssSupportCheck().status).toBe('fail')
     vi.unstubAllGlobals()
+  })
+})
+
+describe('windowOpenResult', () => {
+  it('passes a click with user activation that got no window', () => {
+    expect(windowOpenResult({ activation: true, returnedWindow: false })).toEqual({
+      id: 'window-open',
+      status: 'pass',
+      facts: { trustedClick: true, userActivation: 'true', returnedWindow: false },
+    })
+    expect(windowOpenResult({ activation: null, returnedWindow: false }).status).toBe('pass')
+  })
+
+  it('fails a window that opened, and a click the engine says had no user activation', () => {
+    expect(windowOpenResult({ activation: true, returnedWindow: true }).status).toBe('fail')
+    expect(windowOpenResult({ activation: false, returnedWindow: false }).status).toBe('fail')
+  })
+})
+
+describe('windowOpenFromClick', () => {
+  const trustedClick = { isTrusted: true } as MouseEvent
+
+  it('ignores a click the user did not make and opens nothing', () => {
+    const open = vi.spyOn(window, 'open')
+    expect(windowOpenFromClick(new MouseEvent('click'))).toBeNull()
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it('asks for about:blank and closes a window it was given', () => {
+    const close = vi.fn()
+    const open = vi.spyOn(window, 'open').mockReturnValue({ close } as unknown as Window)
+    expect(windowOpenFromClick(trustedClick)?.status).toBe('fail')
+    expect(open).toHaveBeenCalledWith('about:blank', '_blank')
+    expect(close).toHaveBeenCalledOnce()
+    open.mockReturnValue(null)
+    expect(windowOpenFromClick(trustedClick)?.status).toBe('pass')
+  })
+})
+
+describe('navigationResult', () => {
+  const HERE = 'tauri://localhost/#/__smoke'
+
+  it('passes when the address held and the page was never hidden', () => {
+    expect(navigationResult(HERE, HERE, false)).toEqual({
+      id: 'cross-origin-navigation',
+      status: 'pass',
+      facts: { stayed: true, pageHidden: false, target: 'about:blank', heldMs: 2_000 },
+    })
+  })
+
+  it('fails when the address changed or the page was hidden', () => {
+    expect(navigationResult(HERE, 'about:blank', false).status).toBe('fail')
+    expect(navigationResult(HERE, HERE, true).status).toBe('fail')
   })
 })

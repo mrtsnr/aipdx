@@ -7,7 +7,8 @@
   import { VList, type VListHandle } from 'virtua/svelte'
   import { createTranslator, LOCALE, smokeEn, type SmokeMessageKey } from '../lib/i18n/messages'
   import { allPassed, summarize, type CheckResult, type CheckStatus, type Facts } from '../lib/smoke/checks'
-  import { LIST_ROW_COUNT, notRunRows, runSmokeChecks } from '../lib/smoke/run'
+  import { windowOpenFromClick } from '../lib/smoke/page-probes'
+  import { LIST_ROW_COUNT, mergeRows, notRunRows, runSmokeChecks } from '../lib/smoke/run'
   import { chordLabel, matchShortcut, SHORTCUTS } from '../lib/smoke/shortcuts'
 
   type KeyOutcome = 'waiting' | 'received' | 'conflict'
@@ -34,22 +35,32 @@
 
   const rows = Array.from({ length: LIST_ROW_COUNT }, (_, index) => index)
 
-  let results: readonly CheckResult[] = $state.raw(notRunRows())
-  let done = $state(false)
+  let stepRows: readonly CheckResult[] = $state.raw(notRunRows())
+  let manualRows: readonly CheckResult[] = $state.raw([])
+  let stepsDone = $state(false)
   let keys: ReadonlyMap<string, KeyOutcome> = $state.raw(new Map())
   let scratch: HTMLElement
   let list: VListHandle
 
+  const results = $derived(mergeRows(stepRows, manualRows))
   const summary = $derived(summarize(results))
   const verdict = $derived(allPassed(summary) ? 'clean' : 'incomplete')
+  // `waiting`: every step has answered, a row that needs a click has not.
+  const runState = $derived(!stepsDone ? 'running' : summary.notRun > 0 ? 'waiting' : 'done')
+  const done = $derived(runState !== 'running')
 
   $effect(() => {
     void runSmokeChecks({ scratch, scroll: (offset) => list.scrollTo(offset) }, (next) => {
-      results = next
+      stepRows = next
     }).then(() => {
-      done = true
+      stepsDone = true
     })
   })
+
+  function onOpenWindow(event: MouseEvent): void {
+    const row = windowOpenFromClick(event)
+    if (row !== null) manualRows = [...manualRows.filter((kept) => kept.id !== row.id), row]
+  }
 
   function label(id: string): string {
     const key = `smoke.check.${id}`
@@ -80,7 +91,7 @@
 
 <section
   class="smoke"
-  data-smoke-state={done ? 'done' : 'running'}
+  data-smoke-state={runState}
   data-pass={summary.pass}
   data-fail={summary.fail}
   data-unavailable={summary.unavailable}
@@ -96,6 +107,10 @@
       <strong>{t(verdict === 'clean' ? 'smoke.verdict.clean' : 'smoke.verdict.incomplete')}</strong>
     {/if}
   </p>
+
+  <h2>{t('smoke.manual.title')}</h2>
+  <p>{t('smoke.manual.hint')}</p>
+  <button type="button" data-smoke-action="window-open" onclick={onOpenWindow}>{t('smoke.manual.windowOpen')}</button>
 
   <table>
     <thead>
