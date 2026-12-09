@@ -25,32 +25,33 @@ fn flatten(input: Value) -> (String, bool) {
 /// One field read back from a stored text: name, value and whether it was cut.
 type Field = (String, String, bool);
 
-/// Reads a stored text back into its fields. Only the last line may lack the name
-/// separator: the whole-text limit cut it inside the name.
+/// Reads a stored text back into its fields. Every line is `name: value`, except an
+/// optional last line that holds only the marker.
 fn read_back(text: &str) -> Vec<Field> {
     if text.is_empty() {
         return Vec::new();
     }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let last = lines.len() - 1;
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&MARKER) {
+        lines.pop();
+    }
     lines
         .iter()
-        .enumerate()
-        .map(|(index, line)| match line.split_once(": ") {
-            Some((name, value)) => {
-                let (name, name_cut) = unescape(name);
-                assert!(!name_cut, "a cut name has no value: {line:?}");
-                let (value, cut) = unescape(value);
-                (name, value, cut)
-            }
-            None => {
-                assert_eq!(index, last, "only the last line may be cut short");
-                let (name, cut) = unescape(line);
-                assert!(cut, "a line without a value was cut: {line:?}");
-                (name, String::new(), true)
-            }
+        .map(|line| {
+            let (name, value) = line
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("a line without a name: {line:?}"));
+            let (name, name_cut) = unescape(name);
+            assert!(!name_cut, "a name is never cut: {line:?}");
+            let (value, cut) = unescape(value);
+            (name, value, cut)
         })
         .collect()
+}
+
+/// Whether the last line holds only the marker: the lines after it were left out.
+fn has_marker_line(text: &str) -> bool {
+    text.rsplit('\n').next() == Some(MARKER)
 }
 
 /// Undoes the escaping; tells whether the text ends with the marker. Panics on a
@@ -571,16 +572,146 @@ fn a_cut_splits_no_escape_sequence() {
     let fields = read_back(&text);
     assert_eq!(fields[0].1, "\u{1}".repeat((4092 - 9) / 5));
 
-    // The limit falls inside the next field's name.
+    // The limit falls inside the next field's name: that line is left out.
     let first = "z".repeat(4096 - "command: ".len() - "\ndescr".len() - MARKER.len());
     let (text, truncated) = flatten(json!({"command": first, "description": "d"}));
     assert!(truncated);
+    assert_eq!(text, format!("command: {first}\n{MARKER}"));
+    assert_eq!(read_back(&text), [field("command", &first)]);
+}
+
+/// A value long enough that its line never fits whole near the limit.
+const LONG_VALUE: &str = "vvvvvvvvvvvvvvvvvvvv";
+
+/// Flattens `{first_name: first, second_name: LONG_VALUE}` for `tool`, where the
+/// first name sorts first, and checks what every stored text keeps: `name: value`
+/// lines with a value, then at most one line with only the marker; within the
+/// limit; exactly one marker for the cut; the first field whole unless it was cut.
+/// Tells where the cut fell.
+fn cut_near_the_limit(tool: &str, first_name: &str, first: &str, second_name: &str) -> CutAt {
+    let (text, truncated) =
+        flatten_for(tool, json!({ first_name: first, second_name: LONG_VALUE }));
+    assert!(text.len() <= 4096, "{text:?}");
+    let fields = read_back(&text);
+    let marker_line = has_marker_line(&text);
+    let cuts = fields.iter().filter(|(_, _, cut)| *cut).count() + usize::from(marker_line);
+    assert_eq!((truncated, cuts), (true, 1), "{text:?}");
+    for (_, value, _) in &fields {
+        assert!(
+            !value.is_empty(),
+            "a cut never leaves an empty value: {text:?}"
+        );
+    }
+    let (name, value, cut) = &fields[0];
+    assert_eq!(name, first_name);
+    assert!(first.starts_with(value.as_str()));
+    if *cut {
+        assert_eq!(fields.len(), 1);
+        return CutAt::FirstValueCut;
+    }
+    assert_eq!(value, first);
+    if marker_line {
+        assert_eq!(fields.len(), 1);
+        return CutAt::LineLeftOut;
+    }
+    let (name, value, cut) = &fields[1];
+    assert_eq!(name, second_name);
+    assert!(*cut && LONG_VALUE.starts_with(value.as_str()));
+    CutAt::SecondValueCut
+}
+
+/// Where the whole-text limit cut a text of two fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CutAt {
+    FirstValueCut,
+    LineLeftOut,
+    SecondValueCut,
+}
+
+#[test]
+fn a_cut_before_a_value_leaves_its_line_out() {
+    // The second line starts at every position near the limit, so the cut falls in
+    // the first value, in the line feed, in the name, at the separator and in the
+    // second value. Names with two-byte characters, and names whose escaped form
+    // holds the marker's characters, are never cut either.
+    let cases = [
+        ("Bash", "command", "description"),
+        (OTHER_TOOL, "!", "\u{11f}\u{11f}\u{11f}\u{11f}\u{11f}"),
+        (OTHER_TOOL, "!", "\\\u{2026}\\\u{2026}"),
+    ];
+    for (tool, first_name, second_name) in cases {
+        let head = first_name.len() + ": ".len();
+        let mut seen = std::collections::BTreeSet::new();
+        // From the longest first value with which the long second line cannot fit.
+        for length in (4096 - head - LONG_VALUE.len() - 2)..=(4096 - head) {
+            let first = "f".repeat(length);
+            seen.insert(cut_near_the_limit(tool, first_name, &first, second_name));
+        }
+        assert_eq!(seen.len(), 3, "{second_name:?}: {seen:?}");
+    }
+}
+
+#[test]
+fn the_text_limit_counts_every_line() {
+    // Two fields that fill the limit exactly are kept whole, without a marker.
+    let command = "c".repeat(4096 - "command: ".len() - "\ndescription: d".len());
+    let (text, truncated) = flatten(json!({"command": command, "description": "d"}));
     assert_eq!(text.len(), 4096);
-    assert!(text.ends_with(&format!("\ndescr{MARKER}")));
+    assert!(!truncated && !has_marker_line(&text));
     assert_eq!(
-        read_back(&text)[1],
-        ("descr".to_owned(), String::new(), true)
+        read_back(&text),
+        [field("command", &command), field("description", "d")]
     );
+    // One byte more, and the value of the second field no longer fits.
+    let command = format!("{command}c");
+    let (text, truncated) = flatten(json!({"command": command, "description": "d"}));
+    assert!(truncated);
+    assert_eq!(text, format!("command: {command}\n{MARKER}"));
+}
+
+#[test]
+fn a_first_name_that_does_not_fit_leaves_only_the_marker() {
+    let input = json!({ "n".repeat(5000): "v", "z": "after" });
+    assert_eq!(flatten_for(OTHER_TOOL, input), (MARKER.to_owned(), true));
+}
+
+#[test]
+fn an_uncut_text_has_no_marker_line() {
+    for (tool, input) in [
+        ("Bash", json!({"command": "ls", "description": "list"})),
+        (OTHER_TOOL, json!({"a": {"b": ["x", "y"]}, "c": "z"})),
+    ] {
+        let (text, truncated) = flatten_for(tool, input);
+        assert!(!truncated && !text.is_empty());
+        assert!(
+            !has_marker_line(&text) && !text.contains(MARKER),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn no_name_reads_as_the_marker() {
+    // Escaping doubles every backslash, so a name made of the marker's characters
+    // stays a name, and only a line of the marker alone reads as one.
+    let input = json!({
+        "\\\u{2026}": "a",
+        "\u{2026}": "b",
+        "\\": "c",
+        "x\\\u{2026}": "d",
+    });
+    let (text, truncated) = flatten_for(OTHER_TOOL, input.clone());
+    assert!(!truncated);
+    assert_eq!(
+        text,
+        "\\\\: c\n\\\\\u{2026}: a\nx\\\\\u{2026}: d\n\u{2026}: b"
+    );
+    assert!(text.split('\n').all(|line| line != MARKER));
+    assert!(!has_marker_line(&text));
+    for (name, value, cut) in read_back(&text) {
+        assert_eq!(input[name.as_str()].as_str(), Some(value.as_str()));
+        assert!(!cut);
+    }
 }
 
 #[test]

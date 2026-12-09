@@ -2,9 +2,40 @@
 //!
 //! The index keeps a flattened copy of selected input fields instead of the JSON
 //! tree, and the transcript view and the search feeder both read that copy. Once the
-//! transcript file is gone the copy is all that is left, so the format is permanent:
+//! transcript file is gone the copy is all that is left, so the format is permanent.
 //!
-//! - One field per line, `name: value`, lines separated by a line feed.
+//! Every line is one field, `name: value`, and lines are separated by a line feed;
+//! the only other line is an optional last line that holds [`TRUNCATION_MARKER`]
+//! alone. Names and values are escaped: a backslash becomes `\\`, a line feed `\n`, a
+//! carriage return `\r`, a tab `\t`, any other control character and the Unicode line
+//! and paragraph separators `\u{…}` with the code point in lowercase hexadecimal, and
+//! in names a colon becomes `\u{3a}` as well. So a value never breaks its line, the
+//! first `": "` of a line ends the name, and a backslash of the text starts an escape
+//! sequence unless it starts the marker, which escaping never produces. Each field of
+//! [`EDIT_FIELDS`] keeps at most the first [`EDIT_FIELD_LIMIT`] bytes of its value
+//! (counted before escaping) and ends with the marker when cut. The whole text keeps
+//! at most [`TOOL_INPUT_LIMIT`] bytes, the marker included, and no cut splits a
+//! character or an escape sequence: a cut that falls inside a value keeps that value
+//! up to the cut and ends it with the marker, while a cut that falls before the first
+//! character of a value (inside a name, at the separator) leaves the whole line out,
+//! and the marker follows the last whole line on a line of its own. A value that is
+//! the marker alone, `key: \…`, means that something below `key` lay deeper than
+//! [`NESTING_LIMIT`]; no cut leaves an empty value. `truncated` is set whenever the
+//! text holds a marker. Examples (⏎ is a line feed):
+//!
+//! | Input | Stored text | `truncated` |
+//! |---|---|---|
+//! | `Bash` `{"command": "git status", "timeout": 5}` | `command: git status` | no |
+//! | `Bash` `{"command": "a\nb"}` | `command: a\nb` | no |
+//! | `mcp__x` `{"q": {"text": "x"}, "a": ["y", "z"]}` | `a: y⏎a: z⏎text: x` | no |
+//! | `Edit` `{"old_string": <1 500 bytes>}` | `old_string: <first 1 024 bytes>\…` | yes |
+//! | `mcp__x`, a string inside nine objects under `inner` | `inner: \…` | yes |
+//! | the whole-text limit inside the value of `command` | `command: <its start>\…` | yes |
+//! | the limit inside the name of the next field | `command: <whole value>⏎\…` | yes |
+//! | the limit inside the first name | `\…` | yes |
+//!
+//! The fields:
+//!
 //! - For a tool of [`KNOWN_TOOLS`], the fields of [`TOOL_INPUT_FIELDS`] that hold a
 //!   non-empty string, in that order, then the `old_string` and `new_string` of
 //!   each entry of an [`EDIT_LIST_FIELD`] list, in list order; nothing else.
@@ -14,18 +45,12 @@
 //!   in their order. A string is written under the key of the nearest object around
 //!   it, so `{"params": {"query": "x"}}` gives `query: x` and an array of strings
 //!   repeats its key. Numbers, booleans and nulls are left out. An object or array
-//!   deeper than the limit that holds a string is written as its key with an empty
-//!   value that is cut at once, `key: \…`, and nothing below it is kept.
-//! - Names and values are escaped: a backslash becomes `\\`, a line feed `\n`, a
-//!   carriage return `\r`, a tab `\t`; any other control character and the Unicode
-//!   line and paragraph separators become `\u{…}` with the code point in lowercase
-//!   hexadecimal. In names a colon becomes `\u{3a}` as well. A line therefore never
-//!   breaks inside a value, the first `": "` of a line ends the name, and the text
-//!   can be read back into the fields.
-//! - Each field of [`EDIT_FIELDS`] keeps at most the first [`EDIT_FIELD_LIMIT`] bytes
-//!   of its value and the whole text at most [`TOOL_INPUT_LIMIT`] bytes. Neither cut
-//!   splits a character or an escape sequence, and a cut ends with
-//!   [`TRUNCATION_MARKER`], which escaping never produces.
+//!   deeper than the limit that holds a string is written as its key with the marker
+//!   as its value, and nothing below it is kept.
+//!
+//! What stays ambiguous: a marker at the end of a value can follow the whole value
+//! when the line feed and the marker line no longer fit after it, and a key does not
+//! tell how deep its string lay.
 
 use serde_json::{Map, Value};
 
@@ -220,14 +245,21 @@ fn non_empty_string(value: Option<&Value>) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
-/// Text that grows in indivisible pieces (a character or an escape sequence) up to
-/// a byte limit. When a piece does not fit, the text goes back to the last piece
-/// after which the marker still fits and ends with the marker.
+/// Text of `name: value` lines that grows in indivisible pieces (a character or an
+/// escape sequence) up to a byte limit. When a piece does not fit, the text goes back
+/// to the last piece after which the marker still fits and ends with the marker. A
+/// piece of a value keeps its line; a piece before the first one of a value (in the
+/// name or the separator) does not: the text goes back to the start of that line,
+/// and the marker stands on a line of its own.
 struct BoundedText {
     text: String,
     limit: usize,
-    /// Length after the last piece that leaves room for the marker.
-    room_for_marker: usize,
+    /// Where the text ends if a later piece does not fit; the marker follows.
+    stop: usize,
+    /// Start of the line being written.
+    line_start: usize,
+    /// Whether a piece of the value of the line being written was taken.
+    in_value: bool,
     /// Length right after the last marker of a cut field.
     after_marker: Option<usize>,
     /// Whether a field was started, so the next one needs a separator.
@@ -240,7 +272,9 @@ impl BoundedText {
         Self {
             text: String::new(),
             limit,
-            room_for_marker: 0,
+            stop: 0,
+            line_start: 0,
+            in_value: false,
             after_marker: None,
             started: false,
             full: false,
@@ -256,7 +290,11 @@ impl BoundedText {
             }
             _ => (value, false),
         };
-        let pushed = self.push_name(name) && self.push_escaped(kept, false);
+        if !self.push_name(name) {
+            return false;
+        }
+        self.in_value = true;
+        let pushed = self.push_escaped(kept, false);
         if pushed && cut {
             return self.push_marker();
         }
@@ -266,17 +304,23 @@ impl BoundedText {
     /// Appends a `name: ` line whose value is cut at once: something below `name`
     /// was left out. Returns `false` once the text is full.
     fn push_omitted(&mut self, name: &str) -> bool {
-        self.push_name(name) && self.push_marker()
+        if !self.push_name(name) {
+            return false;
+        }
+        self.in_value = true;
+        self.push_marker()
     }
 
     /// Starts a line: the separator (except before the first field), the escaped
     /// name and the name separator.
     fn push_name(&mut self, name: &str) -> bool {
-        let first = !self.started;
+        if self.started && !self.push(FIELD_SEPARATOR) {
+            return false;
+        }
         self.started = true;
-        (first || self.push(FIELD_SEPARATOR))
-            && self.push_escaped(name, true)
-            && self.push(NAME_SEPARATOR)
+        self.line_start = self.text.len();
+        self.in_value = false;
+        self.push_escaped(name, true) && self.push(NAME_SEPARATOR)
     }
 
     fn push_escaped(&mut self, text: &str, in_name: bool) -> bool {
@@ -303,7 +347,8 @@ impl BoundedText {
         }
         self.text.push_str(piece);
         if end + TRUNCATION_MARKER.len() <= self.limit {
-            self.room_for_marker = end;
+            // After the line feed that ends a line this is the start of the next one.
+            self.stop = if self.in_value { end } else { self.line_start };
         }
         true
     }
@@ -311,8 +356,8 @@ impl BoundedText {
     /// The text and whether anything was cut.
     fn finish(mut self) -> (String, bool) {
         if self.full {
-            self.text.truncate(self.room_for_marker);
-            if self.after_marker != Some(self.text.len()) {
+            self.text.truncate(self.stop);
+            if self.after_marker != Some(self.stop) {
                 self.text.push_str(TRUNCATION_MARKER);
             }
         }
