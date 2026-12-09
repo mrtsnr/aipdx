@@ -2,7 +2,7 @@
  * Checks that run in the page itself: identity, IPC transport, CSS support, network attempts,
  * script execution and leaving the app origin. Each returns check rows; none throws.
  */
-import { smokeInfo } from '../ipc'
+import { IpcError, smokeInfo, UNKNOWN_ERROR_KIND } from '../ipc'
 import {
   errorName,
   LOADED,
@@ -16,7 +16,7 @@ import {
   type SharedAttemptKind,
 } from './attempts'
 import type { CheckId } from './check-ids'
-import { attemptResult, isDebugIdentity, passIf, type CheckResult } from './checks'
+import { attemptResult, isDebugIdentity, passIf, type CheckResult, type CheckStatus } from './checks'
 import samples from './samples.json'
 
 /** Reserved domain for leaving the app: it can never resolve to a real host. */
@@ -79,8 +79,26 @@ const PAGE_ATTEMPT_IDS = {
 /** Rows of the page's network attempts. */
 export const PAGE_NETWORK_IDS: readonly CheckId[] = Object.values(PAGE_ATTEMPT_IDS)
 
+/**
+ * True when the backend registers the debug-only command: Tauri builds the frontend with
+ * `TAURI_ENV_DEBUG=true` for a debug binary (`build --debug`, `dev`), and only a debug binary
+ * has the command. False only under a development server in front of a release binary or of
+ * no app at all, the one case in which the command is missing on purpose.
+ */
+export const SMOKE_COMMAND_EXPECTED: boolean = import.meta.env.TAURI_ENV_DEBUG === 'true'
+
+/**
+ * Status of the identity rows when the command failed. Where the command must exist any failure
+ * is a FAIL; where it is missing on purpose, a failed command call (the backend answers an
+ * unknown command with a bare message, so the error has no kind) only means "not measurable".
+ */
+export function smokeInfoFailureStatus(error: unknown, commandExpected: boolean): CheckStatus {
+  const missingCommand = error instanceof IpcError && error.kind === UNKNOWN_ERROR_KIND
+  return !commandExpected && missingCommand ? 'unavailable' : 'fail'
+}
+
 /** Debug identity, data directory and engine version from the debug-only command. */
-export async function identityChecks(): Promise<CheckResult[]> {
+export async function identityChecks(commandExpected = SMOKE_COMMAND_EXPECTED): Promise<CheckResult[]> {
   const transport = watchIpcRequests()
   try {
     const info = await smokeInfo()
@@ -90,11 +108,12 @@ export async function identityChecks(): Promise<CheckResult[]> {
       transport.result(),
     ]
   } catch (error) {
-    // A build without the command (release profile) cannot report these; the page goes on.
-    const facts = { command: SMOKE_INFO_COMMAND, error: errorName(error) }
+    const status = smokeInfoFailureStatus(error, commandExpected)
+    const kind = error instanceof IpcError ? error.kind : ''
+    const facts = { command: SMOKE_INFO_COMMAND, error: errorName(error), kind, commandExpected }
     return [
-      { id: 'identity', status: 'unavailable', facts },
-      { id: 'webkit-version', status: 'unavailable', facts },
+      { id: 'identity', status, facts },
+      { id: 'webkit-version', status, facts },
       transport.result(),
     ]
   } finally {
