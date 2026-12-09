@@ -126,10 +126,12 @@ impl ObjectKind {
 pub type ObjectGroup = (ObjectKind, &'static [&'static str]);
 
 /// Every named object of the current schema, by kind. A database at the current
-/// version that lacks one of them, or has an object of another kind under its name,
-/// is not an index database. Only names and kinds are compared, so a changed column or
-/// `CHECK` goes unnoticed: comparing the stored schema text would tie the check to
-/// the way each SQLite release writes and rewrites that text.
+/// version that lacks one of them, has an object of another kind under its name, or
+/// has a table, index, view or trigger that is not listed here (SQLite's own
+/// `sqlite_` objects aside) is not an index database; a version that adds a virtual
+/// table lists its shadow tables as well. Names and kinds are compared, not the
+/// stored schema text, so a changed column or `CHECK` goes unnoticed: comparing that
+/// text would tie the check to the way each SQLite release writes and rewrites it.
 pub const SCHEMA_OBJECTS: [ObjectGroup; 4] = [
     (ObjectKind::Table, &TABLES),
     (ObjectKind::Index, &INDEXES),

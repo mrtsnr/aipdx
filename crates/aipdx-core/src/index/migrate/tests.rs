@@ -21,6 +21,8 @@ const UNKNOWN_TABLE_SQL: &str =
     "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('kept');";
 /// A step that creates a table and then fails on a missing table.
 const FAILING_STEP_SQL: &str = "CREATE TABLE extra (x INTEGER); INSERT INTO missing VALUES (1);";
+/// A later step that works and keeps the named objects of the schema.
+const LATER_STEP_SQL: &str = "ALTER TABLE models ADD COLUMN note TEXT;";
 
 /// A later step that changes what `ALTER TABLE` cannot change, the value set of
 /// `files.status`, the way SQLite documents it: a new table, the rows copied, the old
@@ -496,6 +498,62 @@ fn an_object_of_another_kind_cannot_stand_in_for_one_of_the_schema() {
     }
 }
 
+#[test]
+fn a_current_database_with_objects_outside_the_schema_is_refused_untouched() {
+    let cases = [
+        "CREATE TABLE notes (body TEXT);",
+        "CREATE VIEW recent AS SELECT id FROM sessions;",
+        "CREATE INDEX models_by_name ON models (raw_name);",
+        // Would empty `files` behind the back of every writer.
+        "CREATE TRIGGER files_cleanup AFTER INSERT ON sessions BEGIN DELETE FROM files; END;",
+    ];
+    for sql in cases {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(sql).expect("extra object");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+}
+
+#[test]
+fn sqlite_objects_of_maintenance_keep_a_database_current() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("index.db");
+    let mut conn = Connection::open(&path).expect("open");
+    migrate(&mut conn).expect("migration");
+    conn.execute_batch(FILE_WITH_CHILDREN_SQL).expect("rows");
+    let current = Ok(MigrationOutcome {
+        from: SCHEMA_VERSION,
+        to: SCHEMA_VERSION,
+    });
+    for sql in [
+        "ANALYZE;",
+        "PRAGMA optimize;",
+        "VACUUM;",
+        "PRAGMA incremental_vacuum;",
+    ] {
+        conn.execute_batch(sql).expect("maintenance");
+        assert_eq!(migrate(&mut conn), current, "{sql}");
+    }
+    let stats: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'sqlite\\_stat%' ESCAPE '\\'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert!(stats > 0, "ANALYZE left its tables");
+    drop(conn);
+    let mut fresh = Connection::open(&path).expect("reopen");
+    assert_eq!(migrate(&mut fresh), current);
+}
+
 /// Temporary objects named like objects of the schema: tables, a view and an index,
 /// in the case of the schema and in other cases, which SQLite takes for the same name.
 /// A table with the indexed columns of `files` or `content_blocks` would take the
@@ -699,7 +757,7 @@ fn a_failing_step_on_a_current_database_keeps_it_current() {
 fn a_working_later_step_is_applied_once() {
     let mut conn = memory();
     migrate(&mut conn).expect("migration");
-    let steps = with_step("CREATE TABLE extra (x INTEGER);");
+    let steps = with_step(LATER_STEP_SQL);
     let outcome = run(&mut conn, &steps).expect("later step");
     assert_eq!(
         outcome,
@@ -771,7 +829,7 @@ fn a_table_rebuild_that_orphans_rows_is_rolled_back() {
 #[test]
 fn foreign_key_enforcement_comes_back_after_every_run() {
     let later_steps = [
-        "CREATE TABLE extra (x INTEGER);",
+        LATER_STEP_SQL,
         FAILING_STEP_SQL,
         REBUILD_FILES_DROPPING_ROWS_SQL,
     ];
@@ -858,9 +916,6 @@ fn new_file(path: &Path, wal: bool) -> Connection {
     }
     conn
 }
-
-/// A step that another process applies in the race tests.
-const LATER_STEP_SQL: &str = "CREATE TABLE extra (x INTEGER);";
 
 /// Another process has started a migration and holds the write lock when this one
 /// migrates; see [`migrate_after_another_process_commits`].

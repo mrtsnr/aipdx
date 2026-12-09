@@ -5,9 +5,9 @@
 //! [`MIGRATIONS`] in one `BEGIN IMMEDIATE` transaction and writes the version after
 //! each step, so a failure leaves the database exactly as it was; a database that is
 //! already current is only read. A database with a newer version, with tables but
-//! no version, with an unreadable version, or at the current version but without
-//! every named object of [`SCHEMA_OBJECTS`] in its kind is refused without any
-//! change.
+//! no version, with an unreadable version, or at the current version with named
+//! objects other than those of [`SCHEMA_OBJECTS`] (one missing, one of another kind
+//! under its name, or one that the list lacks) is refused without any change.
 //!
 //! The steps run with foreign key enforcement off, as the SQLite procedure for
 //! rebuilding a table requires: with enforcement on, dropping the old table deletes
@@ -52,6 +52,11 @@ const COUNT_OBJECTS_SQL: &str = "SELECT count(*) FROM main.sqlite_master";
 // every comparison of a name uses `NOCASE`, which folds ASCII letters only as well.
 const COUNT_OBJECT_SQL: &str =
     "SELECT count(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2 COLLATE NOCASE";
+const LIST_OBJECTS_SQL: &str = "SELECT type, name FROM main.sqlite_master";
+/// Start of the names that SQLite keeps for its own objects (`sqlite_sequence`, the
+/// `sqlite_stat` tables of `ANALYZE`, the automatic indexes of constraints). SQLite
+/// refuses to create such a name in any letter case, so they are not schema objects.
+const INTERNAL_NAME_PREFIX: &str = "sqlite_";
 const COUNT_TEMPORARY_OBJECT_SQL: &str = "SELECT count(*) FROM temp.sqlite_master \
      WHERE name = ?1 COLLATE NOCASE OR (type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE)";
 const COUNT_META_COLUMNS_SQL: &str = "SELECT count(*) FROM pragma_table_info(?1, 'main') \
@@ -82,7 +87,8 @@ pub enum SchemaError {
     },
     /// The database is not an index database: it has tables but no readable `meta`
     /// table or no schema version, or it lacks a table, an index, a view or a
-    /// trigger of its schema version or has one under the name of another kind.
+    /// trigger of its schema version, has one under the name of another kind, or has
+    /// one that its schema version does not list.
     UnknownDatabase,
     /// The recorded schema version is not a positive whole number.
     InvalidVersion,
@@ -327,17 +333,51 @@ fn refuse_temporary_clashes(conn: &Connection, objects: &[ObjectGroup]) -> Resul
     Ok(())
 }
 
-/// Refuses a database that lacks one of `objects` in its kind: an object of another
-/// kind under the name (a view named like a table) does not count.
+/// Refuses a database whose named objects are not exactly `objects`: one of them is
+/// missing, an object of another kind stands under its name (a view named like a
+/// table), or a table, index, view or trigger is not listed. SQLite's own objects
+/// are left out.
 fn require_objects(conn: &Connection, objects: &[ObjectGroup]) -> Result<(), SchemaError> {
-    for &(kind, names) in objects {
-        for &name in names {
-            if !has_object(conn, kind, name)? {
-                return Err(SchemaError::UnknownDatabase);
-            }
+    let found = named_objects(conn)?;
+    let listed = |kind: &str, name: &str| {
+        objects.iter().any(|&(listed_kind, names)| {
+            listed_kind.as_str() == kind
+                && names.iter().any(|listed| listed.eq_ignore_ascii_case(name))
+        })
+    };
+    let present = |kind: ObjectKind, name: &str| {
+        found.iter().any(|(found_kind, found_name)| {
+            found_kind == kind.as_str() && found_name.eq_ignore_ascii_case(name)
+        })
+    };
+    let complete = objects
+        .iter()
+        .all(|&(kind, names)| names.iter().all(|&name| present(kind, name)));
+    if complete && found.iter().all(|(kind, name)| listed(kind, name)) {
+        Ok(())
+    } else {
+        Err(SchemaError::UnknownDatabase)
+    }
+}
+
+/// The `(type, name)` of every object of the main database except SQLite's own.
+fn named_objects(conn: &Connection) -> Result<Vec<(String, String)>, SchemaError> {
+    let mut stmt = conn.prepare(LIST_OBJECTS_SQL)?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (kind, name): (String, String) = row?;
+        if !is_internal(&name) {
+            found.push((kind, name));
         }
     }
-    Ok(())
+    Ok(found)
+}
+
+/// Whether SQLite keeps the name for an object of its own.
+fn is_internal(name: &str) -> bool {
+    name.get(..INTERNAL_NAME_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(INTERNAL_NAME_PREFIX))
 }
 
 fn has_object(conn: &Connection, kind: ObjectKind, name: &str) -> Result<bool, SchemaError> {
