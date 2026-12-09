@@ -62,6 +62,7 @@ describe('invokeCommand', () => {
     ['an Error with a cause', Object.assign(new Error(SECRET, { cause: new Error(SECRET) }), { kind: 'io' })],
     ['a refusal with details', `get_session not allowed. ${SECRET}`],
     ['a refusal on a window', `get_session not allowed on window "${SECRET}", webview "main", URL: local`],
+    ['an explicit deny', `get_session explicitly denied on origin ${SECRET}\n\nreferenced by: capability: main`],
     ['a missing command followed by text', `Command get_session not found ${SECRET}`],
   ])('carries nothing of %s', async (_case, rejection) => {
     const { invokeCommand, IpcError } = await loadIpc()
@@ -142,6 +143,7 @@ describe('runtime rejections', () => {
     ['a command unknown to the access rules', `${COMMAND} not allowed. Command not found`],
     ['another window', `${COMMAND} not allowed on window "other", webview "other", URL: local\n\nallowed on: []`],
     ['another origin', `${COMMAND} not allowed on origin [https://example.invalid]. Please create a capability`],
+    ['an explicit deny', `${COMMAND} explicitly denied on origin local\n\nreferenced by: capability: main, permission: deny-get-session`],
   ])('tells a command the access rules refuse in %s', async (_case, rejection) => {
     const { NOT_ALLOWED_KIND } = await loadIpc()
     await expect(kindOf(rejection)).resolves.toBe(NOT_ALLOWED_KIND)
@@ -154,6 +156,8 @@ describe('runtime rejections', () => {
     ['has text before the form', `Error: Command ${COMMAND} not found`],
     ['is in another case', `command ${COMMAND} not found`],
     ['has no separator after the refusal', `${COMMAND} not allowedx`],
+    ['is denied for another command', 'smoke_info explicitly denied on origin local'],
+    ['has no separator after the deny', `${COMMAND} explicitly deniedx`],
     ['is a handler message', SECRET],
     ['is an empty string', ''],
     ['is a String object', new String(`Command ${COMMAND} not found`)],

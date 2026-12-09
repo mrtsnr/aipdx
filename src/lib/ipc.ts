@@ -172,15 +172,17 @@ export function reportedErrors(): readonly StoredErrorReport[] {
  * The Tauri runtime rejects with a bare message, never an object, when the build has no handler
  * for a command or its access rules refuse it (tauri 2.13: `webview/mod.rs`, `ipc/authority.rs`).
  * Every form starts with the name of the command that was called and is matched whole or by that
- * prefix; anything else, a handler's own text included, is unknown. Only the kind is kept.
+ * prefix; anything else, a handler's own text included, is unknown. Only the kind is kept. These
+ * are Tauri's internal messages: a form a later version words differently becomes unknown.
  */
 function runtimeErrorKind(command: CommandName, message: string): string {
   if (message === `Command ${command} not found`) return COMMAND_NOT_FOUND_KIND
   if (message === `Command ${command} not allowed by ACL`) return NOT_ALLOWED_KIND
-  if (message.startsWith(`${command} not allowed. `) || message.startsWith(`${command} not allowed on `)) {
-    return NOT_ALLOWED_KIND
-  }
-  return UNKNOWN_ERROR_KIND
+  const refused =
+    message.startsWith(`${command} not allowed. `) ||
+    message.startsWith(`${command} not allowed on `) ||
+    message.startsWith(`${command} explicitly denied `)
+  return refused ? NOT_ALLOWED_KIND : UNKNOWN_ERROR_KIND
 }
 
 // A getter or proxy that throws yields the unknown kind, so its error cannot escape.
