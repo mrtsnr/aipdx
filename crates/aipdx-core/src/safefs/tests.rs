@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -12,6 +12,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::deny::Limits;
+use super::sys::{self, FileId};
 use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
     DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, SafeFs,
@@ -23,9 +24,6 @@ const SECRET: &[u8] = b"secret-canary-6d1e";
 const SESSION: &str = "a.jsonl";
 /// Long enough for a blocked open to show up as a failure instead of a hung test.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-/// New files created to get a freed inode number back. ext4 and XFS hand it to one of
-/// the first new files; btrfs and tmpfs do not reuse numbers that soon.
-const REUSE_ATTEMPTS: usize = 2000;
 
 /// A home directory with a Claude configuration root, secrets and a data directory.
 struct Tree {
@@ -127,18 +125,17 @@ fn read_all(file: &File) -> Vec<u8> {
     content
 }
 
-/// Creates transcripts until one gets the given inode number. `None` where the file
-/// system does not hand it out again soon, or keeps no birth time to tell the new file
-/// from the old one.
-fn transcript_reusing(tree: &Tree, inode: u64) -> Option<PathBuf> {
-    let probe = fs::metadata(tree.in_project(SESSION)).expect("transcript");
-    probe.created().ok()?;
-    (0..REUSE_ATTEMPTS).find_map(|index| {
-        let path = tree.in_project(&format!("new-{index}.jsonl"));
-        tree.write(&path, CONTENT);
-        let reused = fs::metadata(&path).expect("new file").ino() == inode;
-        reused.then_some(path)
-    })
+/// The identity of a file, and the one a file that held its inode number before it
+/// had: the same numbers, an earlier birth time.
+fn identity_and_earlier_holder(path: &Path) -> (FileId, FileId) {
+    let meta = fs::metadata(path).expect("metadata");
+    let id = sys::facts(&meta).expect("facts").id;
+    let born = id
+        .born()
+        .expect("the file systems of the tests keep a birth time");
+    let (device, inode) = id.number();
+    let earlier = born - Duration::from_secs(1);
+    (id, FileId::made_up(device, inode, Some(earlier)))
 }
 
 fn make_fifo(path: &Path) {
@@ -1257,38 +1254,33 @@ fn recognises_a_credential_file_replaced_after_startup() {
 }
 
 #[test]
-fn opens_a_new_transcript_that_reuses_the_inode_of_a_replaced_credential_file() {
+fn opens_a_transcript_that_reuses_the_inode_number_of_a_replaced_credential_file() {
     let tree = Tree::new();
     let gate = tree.gate();
-    let credentials = tree.root.join(".credentials.json");
-    let old = fs::metadata(&credentials).expect("credentials").ino();
-    // A token refresh writes a new file over the old one and frees its inode.
-    let fresh = tree.root.join("fresh.tmp");
-    tree.write(&fresh, SECRET);
-    fs::rename(&fresh, &credentials).expect("replace");
-    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
-    if let Some(reused) = transcript_reusing(&tree, old) {
-        let opened = gate
-            .open(&reused)
-            .expect("a new file, not the old credentials");
-        assert_eq!(read_all(opened.file()), CONTENT);
-    }
+    let path = tree.in_project(SESSION);
+    let (id, earlier) = identity_and_earlier_holder(&path);
+    // A token refresh wrote a new credential file and freed the number of the old one.
+    gate.deny.remember_credential(earlier);
+    let opened = gate
+        .open(&path)
+        .expect("a new file, not the old credentials");
+    assert_eq!(read_all(opened.file()), CONTENT);
+    gate.deny.remember_credential(id);
+    tree.assert_refused(gate.open(&path), SafeFsError::Denied);
 }
 
 #[test]
-fn opens_a_new_transcript_that_reuses_the_inode_of_a_removed_credential_file() {
+fn opens_a_transcript_that_reuses_the_inode_number_of_a_removed_key() {
     let tree = Tree::new();
     let gate = tree.gate();
-    let credentials = tree.root.join(".credentials.json");
-    let old = fs::metadata(&credentials).expect("credentials").ino();
-    // Logging out removes the credential file.
-    fs::remove_file(&credentials).expect("log out");
-    if let Some(reused) = transcript_reusing(&tree, old) {
-        let opened = gate
-            .open(&reused)
-            .expect("a new file, not the old credentials");
-        assert_eq!(read_all(opened.file()), CONTENT);
-    }
+    let path = tree.in_project(SESSION);
+    let (id, earlier) = identity_and_earlier_holder(&path);
+    // A scan found a key that has been removed since.
+    gate.deny.remember_store_file(earlier);
+    let opened = gate.open(&path).expect("a new file, not the old key");
+    assert_eq!(read_all(opened.file()), CONTENT);
+    gate.deny.remember_store_file(id);
+    tree.assert_refused(gate.open(&path), SafeFsError::Denied);
 }
 
 #[test]

@@ -372,6 +372,18 @@ impl DenyList {
         self.credentials().overflowed() || self.targets().stores.overflowed()
     }
 
+    /// Records a credential file identity as if a scan had found it.
+    #[cfg(test)]
+    pub(super) fn remember_credential(&self, id: FileId) {
+        self.credentials().record([id], Instant::now());
+    }
+
+    /// Records the identity of a file of a secret store as if a scan had found it.
+    #[cfg(test)]
+    pub(super) fn remember_store_file(&self, id: FileId) {
+        self.targets().stores.record([id], Instant::now());
+    }
+
     /// Most identities each set keeps: credential files, secret stores, changing
     /// directories.
     #[cfg(test)]
