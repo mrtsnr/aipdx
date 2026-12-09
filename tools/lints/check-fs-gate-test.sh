@@ -423,7 +423,7 @@ manifest_case library-path-under-an-escaped-key <<'TOML'
 [package]
 name = "p"
 [lib]
-"path" = "other/lib.rs"
+"pat\u0068" = "other/lib.rs"
 TOML
 manifest_case library-path-as-a-dotted-quoted-key <<'TOML'
 lib."path" = "other/lib.rs"
@@ -465,8 +465,6 @@ TOML
 manifest_case manifest-the-check-cannot-read <<'TOML'
 [package]
 name = "p
-[lib]
-path = "other/lib.rs"
 TOML
 
 # Cargo configuration that turns test code on or changes the compiler. Each case is
@@ -494,7 +492,7 @@ config_case argument-file-between-root-and-crate crates/.cargo/config.toml <<'TO
 target.'cfg(unix)'.rustflags = ["-C", "debuginfo=1", "@flags.txt"]
 TOML
 config_case escaped-cfg-flag .cargo/config.toml <<'TOML'
-build = { rustflags = ["--cfg", "test"] }
+build = { rustflags = ["\u002d-cfg", "test"] }
 TOML
 config_case compiler-flags-in-the-environment-table .cargo/config.toml <<'TOML'
 [env]
@@ -730,17 +728,22 @@ put "$dir/lib.rs" <<'RS'
 #[cfg(test)]
 mod testutil;
 pub mod gate;
+pub mod plain;
 #[cfg(test)]
 mod inline {
     mod tests;
 }
+RS
+put "$dir/plain.rs" <<'RS'
+#[cfg(test)]
+mod tests;
 RS
 put "$dir/gate/mod.rs" <<'RS'
 #[cfg(unix)]
 #[cfg(all(unix, test))]
 pub(crate) mod tests;
 RS
-for file in testutil/mod.rs testutil/fixtures.rs gate/tests.rs inline/tests.rs; do
+for file in testutil/mod.rs testutil/fixtures.rs gate/tests.rs plain/tests.rs inline/tests.rs; do
     put "$dir/$file" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
