@@ -10,10 +10,11 @@ import { describe, expect, it, vi } from 'vitest'
  * `.mts`, `.cts`, `.svelte.ts` among them) are parsed; styles and data files (`.css`, `.json`,
  * `.txt`) cannot import; any other file type fails. Outside the IPC module a file may not:
  *  - import, export from, `import()` or `require` anything but a relative path or a package of
- *    the app (`dependencies` plus `svelte`, never `@tauri-apps/*`). Type-only imports count too:
+ *    the app (APP_PACKAGES, a closed list; never `@tauri-apps/*`). Type-only imports count too:
  *    the IPC module exports the types the UI needs. A path alias is not a package and fails;
  *  - call `import()` with a specifier that is not a literal, or call `require` at all;
- *  - hold a string, template text or name with `__TAURI` or `tauri-apps` in it;
+ *  - hold a string, template text, markup text, attribute value or name with `__TAURI` or
+ *    `tauri-apps` in it;
  *  - touch `ipc` on a global object or as an undeclared global, or name an address on the IPC
  *    custom protocol;
  *  - index a global object (`window`, `globalThis`, `self`) with a key that is not a literal.
@@ -21,8 +22,12 @@ import { describe, expect, it, vi } from 'vitest'
  * none of which hands out a Tauri function. Allowed hits elsewhere are listed by file, rule and
  * count.
  *
+ * No dependency outside `@tauri-apps/` may have Tauri in its name, and APP_PACKAGES lists only
+ * packages the app depends on.
+ *
  * Out of reach: a global object reached through an alias (`const w = window; w[key]`) or passed
- * to another function, and code that is not in `src/`.
+ * to another function; a name or address assembled at run time (`['i', 'pc:'].join('')`,
+ * `eval`), which the page policy refuses; addresses in stylesheets; code that is not in `src/`.
  */
 const BOUNDARY_MODULE = '/src/lib/ipc.ts'
 
@@ -70,8 +75,20 @@ const ALLOWED_HITS: readonly AllowedHit[] = [
 ]
 
 const TAURI_PACKAGE_PREFIX = '@tauri-apps/'
-/** Packages the app may import besides its dependencies: the Svelte runtime. */
-const RUNTIME_DEV_PACKAGES = ['svelte']
+/** Packages the app may import, besides relative paths. A new one is added here on purpose. */
+const APP_PACKAGES: readonly string[] = [
+  '@fontsource-variable/jetbrains-mono',
+  '@mdit/plugin-alert',
+  '@mdit/plugin-tasklist',
+  '@shikijs/transformers',
+  'dompurify',
+  'markdown-it',
+  'shiki',
+  'svelte',
+  'virtua',
+]
+/** A package name that may wrap the Tauri runtime. */
+const TAURI_LIKE = /tauri/iu
 const PACKAGE_MANIFEST = '/package.json'
 const RELATIVE_SPECIFIER = /^\.{1,2}\//u
 const TAURI_NAME = /__TAURI|tauri-apps/iu
@@ -199,9 +216,10 @@ function checkGlobal(
   if (isReference && node.name === IPC_GLOBAL && !declared.has(IPC_GLOBAL)) add('ipc-global', IPC_GLOBAL)
 }
 
-/** Strings, template text and names a node carries. */
+/** Strings, template text, markup text (attribute values among it) and names a node carries. */
 function names(node: Node): string[] {
   if (node.type === 'Literal' && typeof node.value === 'string') return [node.value]
+  if (node.type === 'Text') return [String(node.data)]
   if (node.type === 'TemplateElement') return [String((node.value as { readonly cooked: unknown }).cooked ?? '')]
   if (node.type === 'Identifier' || node.type === 'PrivateIdentifier') return [String(node.name)]
   return []
@@ -291,10 +309,10 @@ const configs = import.meta.glob<string>(['/vite.config.ts', '/svelte.config.js'
   import: 'default',
   eager: true,
 })
-const manifest = JSON.parse(configs[PACKAGE_MANIFEST]) as { readonly dependencies: Record<string, string> }
-const APP_PACKAGES = [...Object.keys(manifest.dependencies), ...RUNTIME_DEV_PACKAGES].filter(
-  (name) => !name.startsWith(TAURI_PACKAGE_PREFIX),
-)
+const manifest = JSON.parse(configs[PACKAGE_MANIFEST]) as {
+  readonly dependencies: Record<string, string>
+  readonly devDependencies: Record<string, string>
+}
 
 // Hoisted: the IPC module surface test loads the module against these stand-ins.
 const invokeSentinel = vi.hoisted(() => vi.fn())
@@ -338,6 +356,17 @@ describe('Tauri boundary', () => {
     ['TypeScript paths', '{ "compilerOptions": { "paths": { "$lib/*": ["./src/lib/*"] } } }'],
   ])('reads %s as a path alias', (_case, text) => {
     expect(ALIAS.test(text)).toBe(true)
+  })
+
+  it('lists only packages the app depends on', () => {
+    const declared = [...Object.keys(manifest.dependencies), ...Object.keys(manifest.devDependencies)]
+    expect(APP_PACKAGES.filter((name) => !declared.includes(name))).toEqual([])
+    expect(APP_PACKAGES.filter((name) => TAURI_LIKE.test(name))).toEqual([])
+  })
+
+  it('depends on no Tauri package outside the Tauri scope', () => {
+    const names = Object.keys(manifest.dependencies)
+    expect(names.filter((name) => !name.startsWith(TAURI_PACKAGE_PREFIX) && TAURI_LIKE.test(name))).toEqual([])
   })
 
   it('declares no path alias that could rename a package', () => {
@@ -384,6 +413,24 @@ describe('boundary rules', () => {
     ['a comment that names the package', `// the UI never imports @tauri-apps/api here\nexport const x = 1`],
   ])('ignores %s', (_case, source) => {
     expect(check(source)).toEqual([])
+  })
+
+  it.each([
+    ['an IPC address in an attribute', '<img src="ipc://localhost/get_session" alt="" />', 'ipc-address'],
+    ['an IPC address in an attribute with a value', '<a href="http://ipc.localhost/{name}">x</a>', 'ipc-address'],
+    [
+      'a Tauri global in a head script',
+      "<svelte:head><script>window.__TAURI_INTERNALS__.invoke('get_session')</script></svelte:head>",
+      'tauri-name',
+    ],
+    ['a Tauri name in markup text', '<p>__TAURI_INTERNALS__</p>', 'tauri-name'],
+  ])('flags %s in markup', (_case, source, rule) => {
+    expect(check(source, '/src/lib/Probe.svelte')).toContain(rule)
+  })
+
+  it('takes a package the app does not list for a package hit', () => {
+    expect(check(`import { Store } from 'tauri-plugin-store-api'`)).toEqual(['package'])
+    expect(check(`import x from 'left-pad'`)).toEqual(['package'])
   })
 
   it('lets the IPC module import the Tauri packages but nothing else outside the app', () => {
