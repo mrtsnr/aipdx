@@ -16,6 +16,35 @@ readonly USAGE_ERROR=2
 # Seconds a case may take: every rule must take time in proportion to its input, and
 # the large cases below take far longer than this with a rule that does not.
 readonly TIME_LIMIT=10
+# The reasons the check gives, one per rule: a failing case must give the reason of
+# the rule it was written for, not just fail.
+readonly FILE_SYSTEM="the file system module, under any name"
+readonly SYSTEM_CALL_CRATE="system calls that open or read files"
+readonly LISTING="listing a directory or resolving a link"
+readonly FOREIGN_FUNCTION="a foreign function can open a file around the gate"
+readonly ASSEMBLY="assembly can make system calls that open files"
+readonly EXPORTED_SYMBOL="an exported symbol can replace a system function"
+readonly LINT_LIFTED="lifting the ban on unsafe code lets code call the system directly"
+readonly FILE_FUNCTION="a function of a dependency reads or writes a file"
+readonly PROGRAM="running a program"
+readonly MACRO_PATH="a path taken from a macro variable can name any module"
+readonly RENAMED_CRATE="a renamed crate hides from this check"
+readonly OPEN_DATABASE="a database connection opens a file"
+readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
+readonly RENAMED_DATABASE_ITEM="a renamed database item hides from this check"
+readonly PATH_ATTRIBUTE="a module path attribute can pull in any file"
+readonly INCLUDE="including anything but a plain file name next to the source"
+readonly UNREADABLE_INCLUDE="the check cannot read the included file, so it cannot check it"
+readonly FILE_SQL="attaching a database opens a file"
+readonly BUILD_SCRIPT="a build script can read any file into the crate"
+readonly PROGRAM_DIRECTORY="programs that Cargo builds from here are out of reach of this check"
+readonly TARGET_PATH="a target path moves source files out of reach of this check"
+readonly UNREADABLE_TOML="the check cannot read this TOML, so it cannot check it"
+readonly COMPILER_FLAG="a compiler flag can build test code into the library"
+readonly ENVIRONMENT_ENTRY="an environment entry can set compiler flags or a compiler"
+readonly COMPILER_WRAPPER="a compiler wrapper can add compiler flags"
+readonly INCLUDED_CONFIGURATION="an included configuration file is out of reach of this check"
+readonly SYMBOLIC_LINK="a symbolic link below the source directory hides files from this check"
 
 if (($# > 0)); then
     echo "$USAGE" >&2
@@ -30,6 +59,8 @@ trap 'rm -rf -- "$work"' EXIT
 # that holds `.git`; this one keeps it inside the cases.
 mkdir "$work/.git"
 failures=0
+# The reason that the next case must give, set by `because` and used up by `expect`.
+reason=""
 
 # Creates the source directory of a case and prints its path.
 new_case() {
@@ -44,13 +75,24 @@ put() {
     cat >"$1"
 }
 
-# Runs the check on a case and compares its exit status with the expected one.
+# Sets the reason that the next case must give, or a part of its message.
+because() {
+    reason=$1
+}
+
+# Runs the check on a case and compares its exit status with the expected one, and
+# its message with the reason set by `because`, if any.
 expect() {
-    local name=$1 wanted=$2 status=0
+    local name=$1 wanted=$2 status=0 wanted_reason=$reason
+    reason=""
     shift 2
     timeout "$TIME_LIMIT" "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
     if ((status != wanted)); then
         echo "FAIL $name: exit $status, expected $wanted" >&2
+        sed 's/^/    /' "$work/$name.err" >&2
+        failures=$((failures + 1))
+    elif [[ -n $wanted_reason ]] && ! grep -qF -- "$wanted_reason" "$work/$name.err"; then
+        echo "FAIL $name: the reason \"$wanted_reason\" is missing" >&2
         sed 's/^/    /' "$work/$name.err" >&2
         failures=$((failures + 1))
     else
@@ -67,224 +109,286 @@ lib_case() {
 }
 
 # Ways around the gate: each one must fail.
+because "$FILE_SYSTEM"
 lib_case open-a-file "$FAIL" <<'RS'
 use std::fs::File;
 pub fn f() { let _ = File::open("x"); }
 RS
+because "$FILE_SYSTEM"
 lib_case read-a-file "$FAIL" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 lib_case stat-through-the-fs-module "$FAIL" <<'RS'
 pub fn f() { let _ = std::fs::metadata("x"); }
 RS
+because "$FILE_SYSTEM"
 lib_case module-renamed-in-a-group "$FAIL" <<'RS'
 use std::fs::{self as f};
 pub fn g(a: &str, b: &str) { let _ = f::copy(a, b); }
 RS
+because "$FILE_SYSTEM"
 lib_case module-in-a-multi-line-group "$FAIL" <<'RS'
 use std::{
     fs,
     io,
 };
 RS
+because "$FILE_SYSTEM"
 lib_case standard-library-renamed "$FAIL" <<'RS'
 use std as s;
 pub fn f() { let _ = s::fs::read_to_string("x"); }
 RS
+because "$FILE_SYSTEM"
 lib_case raw-identifier "$FAIL" <<'RS'
 use std::r#fs::read;
 RS
+because "$FILE_SYSTEM"
 lib_case unix-extension-module "$FAIL" <<'RS'
 use std::os::unix::fs::FileExt;
 RS
+because "$MACRO_PATH"
 lib_case path-from-a-macro-variable "$FAIL" <<'RS'
 macro_rules! m { ($a:ident, $f:ident) => { std::$a::$f } }
 pub fn f() { let _ = m!(process, Command); }
 RS
+because "$PROGRAM"
 lib_case run-a-program "$FAIL" <<'RS'
 pub fn f() { let _ = std::process::Command::new("cat"); }
 RS
+because "$PROGRAM"
 lib_case program-module-renamed-in-a-group "$FAIL" <<'RS'
 use std::{process as pr};
 pub fn f() { let _ = <pr::Command>::new("cat"); }
 RS
+because "$INCLUDE"
 lib_case include-text-in-brackets "$FAIL" <<'RS'
 pub const X: &str = include_str!["/etc/hostname"];
 RS
+because "$INCLUDE"
 lib_case include-text-in-braces "$FAIL" <<'RS'
 pub const X: &str = include_str!{"../../../../etc/hostname"};
 RS
+because "$INCLUDE"
 lib_case include-bytes-from-a-parent "$FAIL" <<'RS'
 pub const X: &[u8] = include_bytes!("../secret");
 RS
+because "$INCLUDE"
 lib_case include-text-by-absolute-path "$FAIL" <<'RS'
 pub const X: &str = include_str!("/etc/hostname");
 RS
+because "$INCLUDE"
 lib_case include-code "$FAIL" <<'RS'
 include!("evil.inc");
 RS
+because "$INCLUDE"
 lib_case include-through-a-macro "$FAIL" <<'RS'
 macro_rules! inc { ($e:expr) => { include_str!($e) } }
 pub const X: &str = inc!("/etc/hostname");
 RS
+because "$PATH_ATTRIBUTE"
 lib_case module-path-attribute "$FAIL" <<'RS'
 #[path = "/etc/evil.rs"]
 mod evil;
 RS
+because "$PATH_ATTRIBUTE"
 lib_case module-path-in-cfg-attr "$FAIL" <<'RS'
 #[cfg_attr(all(), path = "evil.rs")]
 mod evil;
 RS
+because "$SYSTEM_CALL_CRATE"
 lib_case system-call-crate "$FAIL" <<'RS'
 pub const FLAGS: i32 = libc::O_RDONLY;
 RS
+because "$RENAMED_CRATE"
 lib_case renamed-crate "$FAIL" <<'RS'
 extern crate std as s;
 RS
 # Foreign code: a system function called around the gate, and the lint levels that
 # would let unsafe code do so.
+because "$FOREIGN_FUNCTION"
 lib_case foreign-function-that-needs-no-unsafe-call "$FAIL" <<'RS'
 unsafe extern "C" { safe fn getpid() -> i32; }
 pub fn f() -> i32 { getpid() }
 RS
+because "$FOREIGN_FUNCTION"
 lib_case linked-foreign-block-without-an-abi "$FAIL" <<'RS'
 #[link(name = "c")]
 extern { fn open(path: *const u8, flags: i32) -> i32; }
 RS
+because "$FOREIGN_FUNCTION"
 lib_case function-with-a-foreign-abi "$FAIL" <<'RS'
 pub extern "C" fn f() {}
 RS
+because "$FOREIGN_FUNCTION"
 lib_case foreign-function-pointer "$FAIL" <<'RS'
 pub type Open = unsafe extern "C" fn(*const u8, i32) -> i32;
 RS
+because "$ASSEMBLY"
 lib_case inline-assembly "$FAIL" <<'RS'
 pub fn f() { core::arch::asm!("syscall"); }
 RS
+because "$ASSEMBLY"
 lib_case global-assembly "$FAIL" <<'RS'
 std::arch::global_asm!(".globl open");
 RS
 for symbol in 'no_mangle' 'export_name = "open"' 'link_section = ".init_array"'; do
+    because "$EXPORTED_SYMBOL"
     lib_case "exported-symbol-$(printf '%s' "$symbol" | tr -c 'a-z' '-')" "$FAIL" <<RS
 #[unsafe($symbol)]
 pub static HOOK: u8 = 0;
 RS
 done
+because "$LINT_LIFTED"
 lib_case unsafe-code-allowed-on-an-item "$FAIL" <<'RS'
 #[allow(unsafe_code)]
 pub fn f() {}
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-allowed-for-the-module "$FAIL" <<'RS'
 #![allow(unsafe_code)]
 pub fn f() {}
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-expected "$FAIL" <<'RS'
 #[expect(unsafe_code, reason = "a system call")]
 pub fn f() {}
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-lowered-to-a-warning "$FAIL" <<'RS'
 #[warn(clippy::all, unsafe_code)]
 pub fn f() {}
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-allowed-on-one-platform "$FAIL" <<'RS'
 #[cfg_attr(target_os = "macos", allow(unsafe_code))]
 pub fn f() {}
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-allowed-through-a-macro "$FAIL" <<'RS'
 macro_rules! lint { ($level:meta) => { #[$level] pub fn f() {} } }
 lint!(allow(unsafe_code));
 RS
 # A macro can turn a ban it takes as an argument into an allowance.
+because "$LINT_LIFTED"
 lib_case unsafe-code-allowed-through-a-macro-from-a-ban "$FAIL" <<'RS'
 macro_rules! lint { (deny($l:ident)) => { #[allow($l)] pub fn f() {} } }
 lint!(deny(unsafe_code));
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-allowed-through-a-macro-from-a-ban-attribute "$FAIL" <<'RS'
 macro_rules! lint { (#[forbid($l:ident)]) => { #[allow($l)] pub fn f() {} } }
 lint!(#[forbid(unsafe_code)]);
 RS
+because "$LINT_LIFTED"
 lib_case unsafe-code-under-an-attribute-of-another-crate-named-deny "$FAIL" <<'RS'
 #[lint_tools::deny(unsafe_code)]
 pub fn f() {}
 RS
 # Functions of dependencies that write or read a file at a path.
+because "$FILE_FUNCTION"
 lib_case export-type-bindings "$FAIL" <<'RS'
 pub fn f(cfg: &ts_rs::Config) { let _ = crate::Info::export_all(cfg); }
 RS
+because "$FILE_FUNCTION"
 lib_case export-type-bindings-through-the-trait "$FAIL" <<'RS'
 pub fn f(cfg: &ts_rs::Config) { let _ = <crate::Info as ts_rs::TS>::export(cfg); }
 RS
+because "$FILE_FUNCTION"
 lib_case export-function-taken-as-a-value "$FAIL" <<'RS'
 pub fn f() -> fn(&ts_rs::Config) -> Result<(), ts_rs::ExportError> { crate::Info::export_all }
 RS
+because "$FILE_FUNCTION"
 lib_case back-up-a-database-into-a-file "$FAIL" <<'RS'
 pub fn f(c: &rusqlite::Connection) { let _ = c.backup(rusqlite::MAIN_DB, "copy.db", None); }
 RS
+because "$FILE_FUNCTION"
 lib_case restore-a-database-with-type-arguments "$FAIL" <<'RS'
 pub fn f(c: &mut rusqlite::Connection) { let _ = c.restore::<_, _, fn(_)>(rusqlite::MAIN_DB, "a.db", None); }
 RS
+because "$FILE_FUNCTION"
 lib_case load-a-database-extension "$FAIL" <<'RS'
 pub fn f(c: &rusqlite::Connection) { let _ = rusqlite::Connection::load_extension_enable(c); }
 RS
 # A raw identifier names the same function.
+because "$FILE_FUNCTION"
 lib_case export-type-bindings-through-a-raw-identifier "$FAIL" <<'RS'
 pub fn f(cfg: &ts_rs::Config) { let _ = crate::Info::r#export(cfg); }
 RS
+because "$FILE_FUNCTION"
 lib_case back-up-a-database-through-a-raw-identifier "$FAIL" <<'RS'
 pub fn f(c: &rusqlite::Connection) { let _ = c.r#backup(rusqlite::MAIN_DB, "copy.db", None); }
 RS
+because "$OPEN_DATABASE"
 lib_case open-a-database-through-a-raw-identifier "$FAIL" <<'RS'
 pub fn f() { let _ = rusqlite::Connection::r#open("x.db"); }
 RS
+because "$LISTING"
 lib_case list-a-directory-through-path "$FAIL" <<'RS'
 pub fn f(p: &std::path::Path) { let _ = p.read_dir(); }
 RS
+because "$LISTING"
 lib_case resolve-a-link-through-path "$FAIL" <<'RS'
 pub fn f(p: &std::path::Path) { let _ = p.canonicalize(); }
 RS
+because "$OPEN_DATABASE"
 lib_case open-a-database "$FAIL" <<'RS'
 pub fn f() { let _ = rusqlite::Connection::open("x.db"); }
 RS
+because "$RENAMED_DATABASE_ITEM"
 lib_case database-connection-renamed "$FAIL" <<'RS'
 use rusqlite::Connection as C;
 RS
+because "$CONNECTION_ALIAS"
 lib_case database-connection-alias "$FAIL" <<'RS'
 type C = rusqlite::Connection;
 RS
+because "$FILE_SQL"
 lib_case attach-a-database "$FAIL" <<'RS'
 pub const SQL: &str = "attach database 'other.db' as other";
 RS
 for sql in "ATTACH 'other.db' AS other" "attach ?1 as other" "ATTACH :path AS other" \
     "attach other_db as other" "ATTACH lower('A.DB') AS other" "attach 'a' || '.db' as other"; do
+    because "$FILE_SQL"
     lib_case "attach-a-database-as-$(printf '%s' "$sql" | tr -c 'A-Za-z0-9' '-')" "$FAIL" <<RS
 pub const SQL: &str = "$sql";
 RS
 done
+because "$FILE_SQL"
 lib_case copy-a-database-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM INTO 'copy.db'";
 RS
 # SQLite needs no white space after `ATTACH` and takes comments for white space.
+because "$FILE_SQL"
 lib_case attach-a-database-in-parentheses "$FAIL" <<'RS'
 pub const SQL: &str = "ATTACH('a.db') AS x";
 RS
+because "$FILE_SQL"
 lib_case attach-a-database-after-a-block-comment "$FAIL" <<'RS'
 pub const SQL: &str = "ATTACH/**/'a.db' AS x";
 RS
+because "$FILE_SQL"
 lib_case attach-a-database-without-spaces "$FAIL" <<'RS'
 pub const SQL: &str = "ATTACH'a.db'AS x";
 RS
+because "$FILE_SQL"
 lib_case attach-a-database-after-a-line-comment "$FAIL" <<'RS'
 pub const SQL: &str = "ATTACH--note
 'a.db' AS x";
 RS
+because "$FILE_SQL"
 lib_case attach-a-database-after-an-escaped-line-break "$FAIL" <<'RS'
 pub const SQL: &str = "ATTACH--note\n'a.db' AS x";
 RS
+because "$FILE_SQL"
 lib_case copy-a-database-of-a-schema-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM main INTO 'copy.db'";
 RS
+because "$FILE_SQL"
 lib_case copy-a-database-into-a-file-after-a-comment "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM/**/INTO 'copy.db'";
 RS
+because "$FILE_SQL"
 lib_case copy-a-database-of-a-quoted-schema-into-a-file "$FAIL" <<'RS'
 pub const SQL: &str = "VACUUM\"main\"INTO'copy.db'";
 RS
@@ -298,33 +402,49 @@ sql_case() {
 }
 # Every name quoting of SQLite names the schema, and any expression can stand
 # between `ATTACH` and `AS`, also right after `ATTACH`.
+because "$FILE_SQL"
 sql_case copy-a-database-of-a-single-quoted-schema-into-a-file "$FAIL" "VACUUM 'main' INTO 'copy.db'"
+because "$FILE_SQL"
 sql_case copy-a-database-of-a-schema-with-a-doubled-quote-into-a-file "$FAIL" \
     "VACUUM 'ma''in' INTO 'copy.db'"
+because "$FILE_SQL"
 sql_case copy-a-database-of-a-schema-with-a-doubled-double-quote-into-a-file "$FAIL" \
     "VACUUM \"ma\"\"in\" INTO 'copy.db'"
+because "$FILE_SQL"
 sql_case copy-a-database-of-a-schema-whose-name-holds-a-dollar-into-a-file "$FAIL" \
     "VACUUM ma\$in INTO 'copy.db'"
+because "$FILE_SQL"
 sql_case attach-a-database-in-brackets "$FAIL" "ATTACH[a.db]AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-in-backticks "$FAIL" 'ATTACH`a.db`AS x'
+because "$FILE_SQL"
 sql_case attach-a-database-from-a-named-parameter "$FAIL" "ATTACH:p AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-from-an-at-parameter "$FAIL" "ATTACH@p AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-after-a-sign "$FAIL" "ATTACH+'a.db'AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-from-a-case-expression "$FAIL" "ATTACH CASE WHEN 1 THEN 'a.db' END AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-from-a-negation "$FAIL" "ATTACH NOT 0 AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-across-lines "$FAIL" "ATTACH
     'a.db'
 AS x"
 # A numbered parameter ends at its last digit, so `AS` may follow it right away.
+because "$FILE_SQL"
 sql_case attach-a-database-from-a-numbered-parameter-right-before-as "$FAIL" "ATTACH ?1AS x"
+because "$FILE_SQL"
 sql_case attach-a-database-from-an-expression-that-ends-in-a-numbered-parameter "$FAIL" \
     "ATTACH NOT ?123aS x"
 # The first of two strings that run time puts together.
+because "$FILE_SQL"
 lib_case attach-a-database-split-across-two-strings "$FAIL" <<'RS'
 pub const SQL: [&str; 2] = ["ATTACH DATABASE ?1 ", "AS x"];
 RS
 
-# SQL in a file that a source file takes in, next to that source file.
+# SQL in a file that a source file takes in, next to that source file: the check
+# reports the line of the included file.
 dir=$(new_case attach-a-database-in-an-included-file)
 put "$dir/lib.rs" <<'RS'
 pub mod schema;
@@ -336,6 +456,7 @@ put "$dir/schema/v1.sql" <<'SQL'
 CREATE TABLE t (x INTEGER);
 ATTACH 'other.db' AS other;
 SQL
+because "/schema/v1.sql:2: $FILE_SQL"
 expect attach-a-database-in-an-included-file "$FAIL" "$dir"
 dir=$(new_case copy-a-database-from-included-bytes)
 put "$dir/lib.rs" <<'RS'
@@ -344,17 +465,22 @@ RS
 put "$dir/copy.txt" <<'SQL'
 VACUUM /* the whole file */ INTO 'copy.db';
 SQL
+because "$FILE_SQL"
 expect copy-a-database-from-included-bytes "$FAIL" "$dir"
+because "$UNREADABLE_INCLUDE"
 lib_case include-a-file-that-is-not-there "$FAIL" <<'RS'
 pub const SCHEMA: &str = include_str!("missing.sql");
 RS
+because "$FILE_SYSTEM"
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
 RS
+because "$FILE_SYSTEM"
 lib_case test-module-also-built-with-a-feature "$FAIL" <<'RS'
 #[cfg(any(test, feature = "extra"))]
 mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
 RS
+because "$FILE_SYSTEM"
 lib_case test-module-whose-attribute-a-macro-drops "$FAIL" <<'RS'
 macro_rules! keep { (#[$a:meta] mod $n:ident { $($b:tt)* }) => { pub mod $n { $($b)* } } }
 keep! {
@@ -362,23 +488,28 @@ keep! {
 mod evil { pub fn f() { let _ = std::fs::read("x"); } }
 }
 RS
+because "$FILE_SYSTEM"
 lib_case test-module-in-a-nested-macro-definition "$FAIL" <<'RS'
 macro_rules! outer { () => { macro_rules! inner { () => {
     #[cfg(test)] mod t { pub fn f() { let _ = std::fs::read("x"); } }
 } } } }
 RS
+because "$FILE_SYSTEM"
 lib_case test-module-under-cfg-attr "$FAIL" <<'RS'
 #[cfg_attr(feature = "extra", cfg(test))]
 mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
 RS
+because "$FILE_SYSTEM"
 lib_case test-module-under-not-not-test "$FAIL" <<'RS'
 #[cfg(not(not(test)))]
 mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
 RS
+because "$FILE_SYSTEM"
 lib_case test-module-whose-all-holds-test-only-inside "$FAIL" <<'RS'
 #[cfg(all(any(test, feature = "extra")))]
 mod helpers { pub fn f() { let _ = std::fs::read("x"); } }
 RS
+because "$FILE_SYSTEM"
 lib_case code-after-a-raw-string-that-holds-a-quote "$FAIL" <<'RS'
 #[cfg(test)]
 mod t { const S: &str = r##"a"#}b"##; }
@@ -395,6 +526,7 @@ pub fn f() { let _ = std::fs::read("x"); }
 RS
     expect "$name" "$FAIL" "$dir"
 }
+because "$FILE_SYSTEM"
 tests_file_case tests-file-declared-under-cfg-test-in-a-comment <<'RS'
 /*
 #[cfg(test)]
@@ -402,6 +534,7 @@ mod tests;
 */
 pub mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-declared-under-cfg-test-in-a-string <<'RS'
 pub const NOTE: &str = "
 #[cfg(test)]
@@ -409,6 +542,7 @@ mod tests;
 ";
 pub mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-whose-attribute-a-macro-drops <<'RS'
 macro_rules! keep { (#[$a:meta] mod $n:ident;) => { pub mod $n; } }
 keep! {
@@ -417,53 +551,63 @@ mod tests;
 }
 RS
 
+because "$FILE_SYSTEM"
 tests_file_case tests-file-also-declared-for-builds-without-tests <<'RS'
 #[cfg(test)]
 mod tests;
 #[cfg(not(test))]
 pub mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-also-declared-for-a-feature <<'RS'
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "extra")]
 pub mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-also-declared-under-a-raw-name <<'RS'
 #[cfg(test)]
 mod tests;
 #[cfg(not(test))]
 pub mod r#tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-declared-under-cfg-attr <<'RS'
 #[cfg_attr(all(), cfg(test))]
 mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-declared-under-any-test <<'RS'
 #[cfg(any(test, feature = "extra"))]
 mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-declared-under-not-not-test <<'RS'
 #[cfg(not(not(test)))]
 mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-declared-under-another-attribute <<'RS'
 #[cfg(test)]
 #[some_crate::keep]
 mod tests;
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-whose-name-a-macro-also-declares <<'RS'
 #[cfg(test)]
 mod tests;
 macro_rules! declare { () => { pub mod tests; } }
 declare!();
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-next-to-a-module-named-by-a-macro <<'RS'
 #[cfg(test)]
 mod tests;
 macro_rules! declare { ($name:ident) => { pub mod $name; } }
 declare!(tests);
 RS
+because "$FILE_SYSTEM"
 tests_file_case tests-file-whose-attribute-a-macro-definition-drops <<'RS'
 macro_rules! keep { () => {
 #[cfg(test)]
@@ -479,6 +623,7 @@ put "$dir/tests.rs" <<'RS'
 #![cfg(test)]
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect tests-file-with-an-inner-test-attribute "$FAIL" "$dir"
 
 dir=$(new_case module-with-an-inner-test-attribute)
@@ -489,6 +634,7 @@ put "$dir/helper.rs" <<'RS'
 #![cfg(test)]
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect module-with-an-inner-test-attribute "$FAIL" "$dir"
 
 dir=$(new_case testutil-also-declared-for-builds-without-tests)
@@ -501,6 +647,7 @@ RS
 put "$dir/testutil.rs" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect testutil-also-declared-for-builds-without-tests "$FAIL" "$dir"
 
 # Cargo also builds `src/bin/<name>.rs` as a program of its own, so a test declaration
@@ -518,6 +665,7 @@ RS
     put "$dir/bin/$name.rs" <<'RS'
 fn main() { let _ = std::fs::read("x"); }
 RS
+    because "$FILE_SYSTEM"
     expect "program-named-$name-in-the-bin-directory" "$FAIL" "$dir"
 done
 # `bin/testutil/main.rs` is a file of the `testutil` module for a test declaration,
@@ -535,6 +683,7 @@ RS
 put "$dir/bin/testutil/main.rs" <<'RS'
 fn main() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect program-in-a-testutil-directory-of-the-bin-directory "$FAIL" "$dir"
 # A program in a directory of its own keeps its test file next to `main.rs`; Cargo
 # does not build that file as a program.
@@ -561,6 +710,7 @@ RS
     put "$dir/../$programs/tests.rs" <<'RS'
 fn main() { let _ = std::fs::read("x"); }
 RS
+    because "$PROGRAM_DIRECTORY"
     expect "programs-in-$programs" "$FAIL" "$dir"
 done
 
@@ -575,6 +725,7 @@ RS
     put "$dir/$name.rs" <<'RS'
 fn f() { let _ = std::fs::read("x"); }
 RS
+    because "$FILE_SYSTEM"
     expect "test-file-named-$name" "$FAIL" "$dir"
 done
 
@@ -593,6 +744,7 @@ RS
 put "$dir/tests.rs" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect tests-file-declared-for-tests-only-in-another-module "$FAIL" "$dir"
 
 dir=$(new_case testutil-file-below-a-production-module)
@@ -609,6 +761,7 @@ RS
 put "$dir/helpers/testutil.rs" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect testutil-file-below-a-production-module "$FAIL" "$dir"
 
 dir=$(new_case tests-file-without-cfg-test)
@@ -619,6 +772,7 @@ RS
 put "$dir/tests.rs" <<'RS'
 pub fn f() { let _ = std::fs::read("x"); }
 RS
+because "$FILE_SYSTEM"
 expect tests-file-without-cfg-test "$FAIL" "$dir"
 
 dir=$(new_case build-script)
@@ -628,6 +782,7 @@ RS
 put "$dir/../build.rs" <<'RS'
 fn main() {}
 RS
+because "$BUILD_SCRIPT"
 expect build-script "$FAIL" "$dir"
 
 # A manifest that moves a target's source elsewhere.
@@ -644,6 +799,7 @@ RS
     put "$dir/../Cargo.toml"
     expect "$name" "$FAIL" "$dir"
 }
+because "$TARGET_PATH"
 manifest_case library-path-in-the-manifest <<'TOML'
 [package]
 name = "p"
@@ -651,6 +807,7 @@ name = "p"
 [lib]
 path = "other/lib.rs"
 TOML
+because "$TARGET_PATH"
 manifest_case binary-path-in-the-manifest <<'TOML'
 [package]
 name = "p"
@@ -659,40 +816,47 @@ name = "p"
 name = "b"
 path = "other/lib.rs"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-as-a-dotted-key <<'TOML'
 lib.path = "other/lib.rs"
 
 [package]
 name = "p"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-under-a-quoted-key <<'TOML'
 [package]
 name = "p"
 [lib]
 "path" = "other/lib.rs"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-under-a-literal-key <<'TOML'
 [package]
 name = "p"
 [lib]
 'path' = "other/lib.rs"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-under-an-escaped-key <<'TOML'
 [package]
 name = "p"
 [lib]
 "pat\u0068" = "other/lib.rs"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-as-a-dotted-quoted-key <<'TOML'
 lib."path" = "other/lib.rs"
 [package]
 name = "p"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-in-an-inline-table <<'TOML'
 lib = { name = "p", path = "other/lib.rs" }
 [package]
 name = "p"
 TOML
+because "$TARGET_PATH"
 manifest_case binary-path-in-an-array-of-inline-tables <<'TOML'
 bin = [
     { name = "b", path = "other/lib.rs" },
@@ -700,26 +864,31 @@ bin = [
 [package]
 name = "p"
 TOML
+because "$TARGET_PATH"
 manifest_case library-path-under-a-spaced-header <<'TOML'
 [package]
 name = "p"
 [ lib ]
 path = "other/lib.rs"
 TOML
+because "$BUILD_SCRIPT"
 manifest_case build-script-key <<'TOML'
 [package]
 name = "p"
 build = "gen.rs"
 TOML
+because "$BUILD_SCRIPT"
 manifest_case build-script-under-a-quoted-key <<'TOML'
 [package]
 name = "p"
 "build" = "gen.rs"
 TOML
+because "$BUILD_SCRIPT"
 manifest_case build-script-as-a-dotted-key <<'TOML'
 package.name = "p"
 package.build = "gen.rs"
 TOML
+because "$UNREADABLE_TOML"
 manifest_case manifest-the-check-cannot-read <<'TOML'
 [package]
 name = "p
@@ -738,36 +907,45 @@ RS
     put "$repo/$place"
     expect "$name" "$FAIL" "$repo/crates/core/src"
 }
+because "$COMPILER_FLAG"
 config_case cfg-test-flag-next-to-the-crate crates/core/.cargo/config.toml <<'TOML'
 [build]
 rustflags = ["--cfg", "test"]
 TOML
+because "$COMPILER_FLAG"
 config_case cfg-test-flag-at-the-repository-root .cargo/config <<'TOML'
 [target.x86_64-unknown-linux-gnu]
 rustflags = "-C debuginfo=1 --cfg=test"
 TOML
+because "$COMPILER_FLAG"
 config_case argument-file-between-root-and-crate crates/.cargo/config.toml <<'TOML'
 target.'cfg(unix)'.rustflags = ["-C", "debuginfo=1", "@flags.txt"]
 TOML
+because "$COMPILER_FLAG"
 config_case escaped-cfg-flag .cargo/config.toml <<'TOML'
 build = { rustflags = ["\u002d-cfg", "test"] }
 TOML
+because "$ENVIRONMENT_ENTRY"
 config_case compiler-flags-in-the-environment-table .cargo/config.toml <<'TOML'
 [env]
 RUSTFLAGS = "--cfg test"
 TOML
+because "$ENVIRONMENT_ENTRY"
 config_case encoded-compiler-flags-as-an-environment-table .cargo/config.toml <<'TOML'
 [env.CARGO_ENCODED_RUSTFLAGS]
 value = "-Cdebuginfo=1"
 force = true
 TOML
+because "$COMPILER_WRAPPER"
 config_case compiler-wrapper .cargo/config.toml <<'TOML'
 [build]
 rustc-wrapper = "tools/wrap"
 TOML
+because "$INCLUDED_CONFIGURATION"
 config_case included-configuration .cargo/config.toml <<'TOML'
 include = "more.toml"
 TOML
+because "$UNREADABLE_TOML"
 config_case configuration-the-check-cannot-read .cargo/config.toml <<'TOML'
 [build
 rustflags = ["--cfg", "test"]
@@ -782,6 +960,7 @@ put "$dir/lib.rs" <<'RS'
 pub fn f() {}
 RS
 ln -s "$work/elsewhere" "$dir/linked"
+because "$SYMBOLIC_LINK"
 expect linked-directory "$FAIL" "$dir"
 
 dir=$(new_case database-entry-allows-only-the-database)
@@ -791,6 +970,7 @@ RS
 put "$work/database-entry-allows-only-the-database/allow.txt" <<'TXT'
 db.rs database
 TXT
+because "$FILE_SYSTEM"
 expect database-entry-allows-only-the-database "$FAIL" "$dir" \
     "$work/database-entry-allows-only-the-database/allow.txt"
 
@@ -802,6 +982,7 @@ RS
 put "$work/database-entry-allows-no-foreign-code/allow.txt" <<'TXT'
 db.rs database
 TXT
+because "$FOREIGN_FUNCTION"
 expect database-entry-allows-no-foreign-code "$FAIL" "$dir" \
     "$work/database-entry-allows-no-foreign-code/allow.txt"
 
@@ -821,13 +1002,16 @@ RS
 put "$work/gate-allow.txt" <<'TXT'
 safefs/ gate
 TXT
+because "$PROGRAM"
 gate_case program-run-by-the-gate <<'RS'
 pub fn f() { let _ = std::fs::read("x"); let _ = std::process::Command::new("sh"); }
 RS
+because "$PATH_ATTRIBUTE"
 gate_case module-path-attribute-in-the-gate <<'RS'
 #[path = "/etc/evil.rs"]
 mod evil;
 RS
+because "$INCLUDE"
 gate_case code-included-by-the-gate <<'RS'
 include!("evil.inc");
 RS
@@ -890,6 +1074,18 @@ put "$dir/v1.sql" <<'SQL'
 CREATE TABLE attachments (id INTEGER PRIMARY KEY, name TEXT);
 SQL
 expect include-a-file-next-to-the-source "$PASS" "$dir"
+# The file name is next to the including file, in its directory.
+dir=$(new_case include-a-file-next-to-a-source-in-a-directory)
+put "$dir/lib.rs" <<'RS'
+pub mod schema;
+RS
+put "$dir/schema/mod.rs" <<'RS'
+pub const SCHEMA: &str = include_str!("v1.sql");
+RS
+put "$dir/schema/v1.sql" <<'SQL'
+CREATE TABLE t (x INTEGER);
+SQL
+expect include-a-file-next-to-a-source-in-a-directory "$PASS" "$dir"
 lib_case anonymous-database-import "$PASS" <<'RS'
 use rusqlite as _;
 pub fn f() { let _ = rusqlite::Connection::open_in_memory(); }
