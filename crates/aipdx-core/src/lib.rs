@@ -13,11 +13,6 @@
 #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
 #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
 
-// Declared in Cargo.toml ahead of its first caller (the index). This line only keeps
-// cargo's unused-dependency warning quiet until then; remove it when the crate gets
-// a real use.
-use rusqlite as _;
-
 pub mod dto;
 pub mod export;
 pub mod index;
