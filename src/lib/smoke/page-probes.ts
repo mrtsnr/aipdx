@@ -2,7 +2,7 @@
  * Checks that run in the page itself: identity, IPC transport, CSS support, network attempts,
  * script execution and leaving the app origin. Each returns check rows; none throws.
  */
-import { IpcError, smokeInfo, UNKNOWN_ERROR_KIND } from '../ipc'
+import { COMMAND_NOT_FOUND_KIND, IpcError, smokeInfo } from '../ipc'
 import {
   errorName,
   LOADED,
@@ -114,11 +114,11 @@ export const SMOKE_COMMAND_EXPECTED: boolean = import.meta.env.TAURI_ENV_DEBUG =
 
 /**
  * Status of the identity rows when the command failed. Where the command must exist any failure
- * is a FAIL; where it is missing on purpose, a failed command call (the backend answers an
- * unknown command with a bare message, so the error has no kind) only means "not measurable".
+ * is a FAIL; where it is missing on purpose, only the runtime's "no such command" answer means
+ * "not measurable": a refused command or a failing handler is still a FAIL.
  */
 export function smokeInfoFailureStatus(error: unknown, commandExpected: boolean): CheckStatus {
-  const missingCommand = error instanceof IpcError && error.kind === UNKNOWN_ERROR_KIND
+  const missingCommand = error instanceof IpcError && error.kind === COMMAND_NOT_FOUND_KIND
   return !commandExpected && missingCommand ? 'unavailable' : 'fail'
 }
 

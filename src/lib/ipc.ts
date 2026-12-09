@@ -50,6 +50,15 @@ export type WindowTheme = 'light' | 'dark'
 /** Kind given to failures whose payload does not carry a usable kind. */
 export const UNKNOWN_ERROR_KIND = 'unknown'
 
+/** Kind given when the running build has no handler for the command. */
+export const COMMAND_NOT_FOUND_KIND = 'ipc.command_not_found'
+
+/** Kind given when the capability rules refuse the command. */
+export const NOT_ALLOWED_KIND = 'ipc.not_allowed'
+
+// Kinds only this module assigns; a backend error that claims one of them gets the unknown kind.
+const RUNTIME_KINDS: ReadonlySet<string> = new Set([COMMAND_NOT_FOUND_KIND, NOT_ALLOWED_KIND])
+
 /**
  * Every error code the UI may report. Codes are fixed names, never built from runtime
  * values, so a report cannot carry user content. A new failure adds its code here.
@@ -117,12 +126,15 @@ const UNKNOWN_REPORT: StoredErrorReport = Object.freeze({
 
 const reports: StoredErrorReport[] = []
 
-/** Runs a backend command; a rejection becomes an `IpcError` carrying only its kind. */
+/**
+ * Runs a backend command; a rejection becomes an `IpcError` carrying only its kind: the backend's
+ * own kind, `COMMAND_NOT_FOUND_KIND`, `NOT_ALLOWED_KIND` or `UNKNOWN_ERROR_KIND`.
+ */
 export async function invokeCommand<T>(command: CommandName, args?: InvokeArgs): Promise<T> {
   try {
     return await invoke<T>(command, args)
   } catch (error) {
-    throw new IpcError(command, errorKind(error))
+    throw new IpcError(command, typeof error === 'string' ? runtimeErrorKind(command, error) : errorKind(error))
   }
 }
 
@@ -156,13 +168,29 @@ export function reportedErrors(): readonly StoredErrorReport[] {
   return [...reports]
 }
 
+/*
+ * The Tauri runtime rejects with a bare message, never an object, when the build has no handler
+ * for a command or its access rules refuse it (tauri 2.13: `webview/mod.rs`, `ipc/authority.rs`).
+ * Every form starts with the name of the command that was called and is matched whole or by that
+ * prefix; anything else, a handler's own text included, is unknown. Only the kind is kept.
+ */
+function runtimeErrorKind(command: CommandName, message: string): string {
+  if (message === `Command ${command} not found`) return COMMAND_NOT_FOUND_KIND
+  if (message === `Command ${command} not allowed by ACL`) return NOT_ALLOWED_KIND
+  if (message.startsWith(`${command} not allowed. `) || message.startsWith(`${command} not allowed on `)) {
+    return NOT_ALLOWED_KIND
+  }
+  return UNKNOWN_ERROR_KIND
+}
+
 // A getter or proxy that throws yields the unknown kind, so its error cannot escape.
 function errorKind(error: unknown): string {
   if (typeof error !== 'object' || error === null) return UNKNOWN_ERROR_KIND
   try {
     if (!Object.hasOwn(error, 'kind')) return UNKNOWN_ERROR_KIND
     const { kind } = error as { readonly kind: unknown }
-    return typeof kind === 'string' && IDENTIFIER.test(kind) ? kind : UNKNOWN_ERROR_KIND
+    const usable = typeof kind === 'string' && IDENTIFIER.test(kind) && !RUNTIME_KINDS.has(kind)
+    return usable ? kind : UNKNOWN_ERROR_KIND
   } catch {
     return UNKNOWN_ERROR_KIND
   }
