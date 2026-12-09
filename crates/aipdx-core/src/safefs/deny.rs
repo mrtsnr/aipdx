@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::sys::{self, FileId};
+use super::walk::Hop;
 use super::{SafeFsError, normalize};
 
 /// Pseudo file systems of the kernel and devices.
@@ -151,12 +152,32 @@ impl Patterns {
             .unwrap_or_default();
         name == CREDENTIALS_FILE
             || name.ends_with(KEY_FILE_SUFFIX)
-            || self.dirs.iter().any(|dir| folded.starts_with(dir))
+            || self.in_denied_dir(&folded)
             || (name.starts_with(INDEX_FILE_PREFIX)
                 && folded
                     .parent()
                     .is_some_and(|parent| self.data_dirs.iter().any(|dir| dir == parent)))
     }
+
+    /// Tells whether a location met while resolving a path is denied. A directory
+    /// passed through is matched against the denied directories only: the name
+    /// rules are for files, and a link is judged like the file it stands for.
+    pub(super) fn denies_hop(&self, path: &Path, hop: Hop) -> bool {
+        match hop {
+            Hop::Directory => fold(path).is_none_or(|folded| self.in_denied_dir(&folded)),
+            Hop::Link | Hop::End => self.denies(path),
+        }
+    }
+
+    fn in_denied_dir(&self, folded: &Path) -> bool {
+        self.dirs.iter().any(|dir| folded.starts_with(dir))
+    }
+}
+
+/// Tells whether two paths name the same location under the matching rules of the
+/// deny list.
+pub(super) fn same_location(left: &Path, right: &Path) -> bool {
+    fold(left).is_some_and(|left| Some(left) == fold(right))
 }
 
 /// Checks the form of a context path.

@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
+use super::walk::{Walked, walk};
 use super::{
     DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, SafeFs,
-    SafeFsError, normalize,
+    SafeFsError, normalize, read_handle,
 };
 
 const CONTENT: &[u8] = b"{\"type\":\"user\"}\n";
@@ -96,12 +97,10 @@ impl Tree {
 
     /// Asserts the error kind and that neither the error nor its debug form names
     /// any part of the tree.
-    fn assert_refused(
-        &self,
-        result: Result<super::OpenedFile, SafeFsError>,
-        expected: SafeFsError,
-    ) {
-        let error = result.expect_err("the gate must refuse");
+    fn assert_refused<T>(&self, result: Result<T, SafeFsError>, expected: SafeFsError) {
+        let Err(error) = result else {
+            panic!("the gate must refuse");
+        };
         assert_eq!(error, expected);
         let shown = format!("{error} {error:?}");
         let home = self.home.to_str().expect("UTF-8 path");
@@ -110,6 +109,12 @@ impl Tree {
             "path in: {shown}"
         );
     }
+}
+
+/// Resolves a path with the deny list of the gate, as `SafeFs::open` does.
+fn walk_with(gate: &SafeFs, path: &Path) -> Walked {
+    let patterns = gate.deny.resolve();
+    walk(path, |location, hop| patterns.denies_hop(location, hop)).expect("resolves")
 }
 
 fn read_all(file: &File) -> Vec<u8> {
@@ -127,9 +132,9 @@ fn make_fifo(path: &Path) {
 }
 
 /// Runs an open in a thread so that a blocking open fails the test.
-fn open_with_timeout(
-    open: impl FnOnce() -> Result<super::OpenedFile, SafeFsError> + Send + 'static,
-) -> Result<super::OpenedFile, SafeFsError> {
+fn open_with_timeout<T: Send + 'static>(
+    open: impl FnOnce() -> Result<T, SafeFsError> + Send + 'static,
+) -> Result<T, SafeFsError> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || sender.send(open()));
     receiver
@@ -164,6 +169,14 @@ fn refuses_relative_paths_and_parent_components() {
     let back_in = tree.project.join("..").join("-home-user-app").join(SESSION);
     tree.assert_refused(gate.open(&back_in), SafeFsError::InvalidPath);
     tree.assert_refused(gate.open(Path::new(SESSION)), SafeFsError::InvalidPath);
+}
+
+#[test]
+fn refuses_a_trailing_separator() {
+    let tree = Tree::new();
+    let mut path = tree.in_project(SESSION).into_os_string();
+    path.push("/");
+    tree.assert_refused(tree.gate().open(Path::new(&path)), SafeFsError::InvalidPath);
 }
 
 #[test]
@@ -278,13 +291,11 @@ fn refuses_files_that_are_not_regular() {
         gate.open(&tree.in_project("dir.jsonl")),
         SafeFsError::NotRegularFile,
     );
-    // A device opened behind the early checks is refused on the handle itself.
-    let device = Path::new("/dev/null");
-    let patterns = gate.deny.resolve();
-    tree.assert_refused(
-        gate.open_checked(device, device, &patterns),
-        SafeFsError::NotRegularFile,
-    );
+    // A device that got past the resolution is refused on the handle itself.
+    let device = PathBuf::from("/dev/null");
+    let meta = fs::symlink_metadata(&device).expect("device");
+    let walked = Walked { path: device, meta };
+    tree.assert_refused(gate.open_handle(&walked), SafeFsError::NotRegularFile);
 }
 
 #[test]
@@ -292,14 +303,11 @@ fn decides_on_the_opened_file_when_the_path_is_swapped_for_a_link() {
     let tree = Tree::new();
     let gate = tree.gate();
     let path = tree.in_project(SESSION);
-    let patterns = gate.deny.resolve();
-    let checked = SafeFs::check_resolved(&path, &patterns).expect("regular transcript");
-    fs::remove_file(&path).expect("remove");
+    let walked = walk_with(&gate, &path);
+    // Moved, not removed, so that the link cannot reuse its inode number.
+    fs::rename(&path, tree.in_project("kept.jsonl")).expect("move");
     symlink(tree.home.join(".ssh").join("id_ed25519"), &path).expect("swap");
-    tree.assert_refused(
-        gate.open_checked(&path, &checked, &patterns),
-        SafeFsError::Denied,
-    );
+    tree.assert_refused(gate.open_handle(&walked), SafeFsError::Changed);
 }
 
 #[test]
@@ -307,12 +315,81 @@ fn does_not_block_when_the_path_is_swapped_for_a_fifo() {
     let tree = Tree::new();
     let path = tree.in_project(SESSION);
     let gate = tree.gate();
-    let patterns = gate.deny.resolve();
-    let checked = SafeFs::check_resolved(&path, &patterns).expect("regular transcript");
-    fs::remove_file(&path).expect("remove");
+    let walked = walk_with(&gate, &path);
+    fs::rename(&path, tree.in_project("kept.jsonl")).expect("move");
     make_fifo(&path);
-    let result = open_with_timeout(move || gate.open_checked(&path, &checked, &patterns));
-    tree.assert_refused(result, SafeFsError::NotRegularFile);
+    let result = open_with_timeout(move || gate.open_handle(&walked).map(|_| ()));
+    tree.assert_refused(result, SafeFsError::Changed);
+}
+
+#[test]
+fn refuses_a_file_renamed_after_it_was_opened() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let path = tree.in_project(SESSION);
+    let walked = walk_with(&gate, &path);
+    let handle = gate.open_handle(&walked).expect("regular transcript");
+    fs::rename(&path, tree.in_project("moved.jsonl")).expect("rename");
+    tree.assert_refused(read_handle(&path, &walked, &handle), SafeFsError::Changed);
+}
+
+#[test]
+fn refuses_a_file_removed_after_it_was_opened() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let path = tree.in_project(SESSION);
+    let walked = walk_with(&gate, &path);
+    let handle = gate.open_handle(&walked).expect("regular transcript");
+    fs::remove_file(&path).expect("remove");
+    // The kernel names a removed file "<path> (deleted)"; a decoy of that name exists.
+    tree.write(&tree.in_project(&format!("{SESSION} (deleted)")), CONTENT);
+    tree.assert_refused(read_handle(&path, &walked, &handle), SafeFsError::Changed);
+}
+
+#[test]
+fn refuses_a_handle_whose_file_has_no_name_left() {
+    let tree = Tree::new();
+    let path = tree.in_project(SESSION);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .open(&path)
+        .expect("readable");
+    fs::remove_file(&path).expect("remove");
+    let meta = file.metadata().expect("metadata");
+    tree.assert_refused(tree.gate().check_handle(&meta), SafeFsError::Changed);
+}
+
+#[test]
+fn refuses_chains_that_pass_through_a_denied_location() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let store = tree.home.join("dotfiles");
+    // Dotfile managers link single files into directories that already exist.
+    let linked_files = [
+        tree.home.join(".ssh").join("known_hosts"),
+        tree.home.join(".aws").join("credentials"),
+        tree.root.join("state").join("run2.json"),
+    ];
+    for (index, linked) in linked_files.iter().enumerate() {
+        let stored = store.join(format!("file-{index}"));
+        fs::create_dir_all(&store).expect("directory");
+        fs::create_dir_all(linked.parent().expect("parent")).expect("directory");
+        tree.write(&stored, SECRET);
+        symlink(&stored, linked).expect("symbolic link");
+        let link = tree.link(&format!("chain-{index}.jsonl"), linked);
+        tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    }
+    // A linked directory inside a denied one, reached by a relative link.
+    let profiles = store.join("aws-profiles");
+    fs::create_dir_all(&profiles).expect("directory");
+    tree.write(&profiles.join("work"), SECRET);
+    symlink(&profiles, tree.home.join(".aws").join("profiles")).expect("symbolic link");
+    let relative = Path::new("../../../.aws/profiles/work");
+    let link = tree.link("relative.jsonl", relative);
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    // The stored files themselves are not on the deny list.
+    let direct = tree.link("direct.jsonl", &store.join("file-0"));
+    assert!(gate.open(&direct).is_ok());
 }
 
 #[test]
@@ -353,8 +430,15 @@ fn refuses_overlong_paths_and_names() {
 #[cfg(target_os = "linux")]
 fn refuses_links_into_the_process_file_system() {
     let tree = Tree::new();
+    let gate = tree.gate();
     let link = tree.link("environ.jsonl", Path::new("/proc/self/environ"));
-    tree.assert_refused(tree.gate().open(&link), SafeFsError::Denied);
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
+    // The root link of a process leads anywhere; it is not followed either.
+    let outside = tree.home.join("outside").join("notes.jsonl");
+    let through_proc =
+        Path::new("/proc/self/root").join(outside.strip_prefix("/").expect("absolute"));
+    let link = tree.link("root.jsonl", &through_proc);
+    tree.assert_refused(gate.open(&link), SafeFsError::Denied);
 }
 
 /// Linux file systems accept any bytes in names; APFS refuses names that are not UTF-8.

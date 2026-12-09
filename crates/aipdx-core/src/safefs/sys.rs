@@ -1,12 +1,15 @@
-//! Platform part of the gate: open flags, file identity and the real path of an
+//! Platform part of the gate: opening a handle, file identity and the real path of an
 //! opened file.
 //!
-//! Linux reads the path of the open descriptor from `/proc/self/fd`. Other Unix
-//! systems resolve the opened name again; the caller compares the identity of what
-//! that path names with the opened file, so a swap in between is still caught. On
-//! other systems the gate refuses every file until a handle-based lookup is added.
+//! Linux first opens a path-only handle (`O_PATH | O_NOFOLLOW`): nothing happens to a
+//! FIFO or a device, and a link in the last component is not followed. Only a handle
+//! that names a regular file is opened for reading, through `/proc/self/fd`, which
+//! also gives its real path. Other Unix systems open with `O_NOFOLLOW` and resolve
+//! the opened name again; the caller compares the identity of what that path names
+//! with the opened file, so a swap in between is still caught. On other systems the
+//! gate refuses every file until a handle-based lookup is added.
 
-pub(crate) use imp::{facts, is_symlink_loop, open_read, real_path};
+pub(crate) use imp::{facts, is_symlink_loop, open_handle, real_path, reopen_for_reading};
 
 /// Device and inode number of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,24 +27,13 @@ pub(crate) struct FileFacts {
 
 #[cfg(unix)]
 mod imp {
-    use std::fs::{File, Metadata, OpenOptions};
+    use std::fs::Metadata;
     use std::io;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::{Path, PathBuf};
+    use std::os::unix::fs::MetadataExt;
 
     use super::{FileFacts, FileId};
 
-    /// A FIFO opened without `O_NONBLOCK` blocks until a writer appears, and a
-    /// terminal would become the controlling terminal without `O_NOCTTY`.
-    const OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOCTTY;
-
-    /// Opens a file for reading without blocking on FIFOs or adopting a terminal.
-    pub(crate) fn open_read(path: &Path) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(OPEN_FLAGS)
-            .open(path)
-    }
+    pub(crate) use platform::{open_handle, real_path, reopen_for_reading};
 
     /// Identity and link count of a file.
     pub(crate) fn facts(meta: &Metadata) -> io::Result<FileFacts> {
@@ -54,24 +46,86 @@ mod imp {
         })
     }
 
-    /// The path of the opened file, with every link resolved.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn real_path(file: &File, _opened: &Path) -> io::Result<PathBuf> {
-        use std::os::fd::AsRawFd;
-
-        /// Each entry is a link to the file behind the descriptor of that number.
-        const FD_DIR: &str = "/proc/self/fd";
-        std::fs::read_link(Path::new(FD_DIR).join(file.as_raw_fd().to_string()))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn real_path(_file: &File, opened: &Path) -> io::Result<PathBuf> {
-        std::fs::canonicalize(opened)
-    }
-
     /// Tells whether resolving a path failed on a cycle of symbolic links.
     pub(crate) fn is_symlink_loop(error: &io::Error) -> bool {
         error.raw_os_error() == Some(libc::ELOOP)
+    }
+
+    #[cfg(target_os = "linux")]
+    mod platform {
+        use std::fs::{File, OpenOptions};
+        use std::io;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::{Path, PathBuf};
+
+        /// A path-only handle that does not follow a link in the last component.
+        const HANDLE_FLAGS: i32 = libc::O_PATH | libc::O_NOFOLLOW;
+        /// Each entry is a link to the file behind the descriptor of that number.
+        const FD_DIR: &str = "/proc/self/fd";
+
+        /// Opens a handle that names the file without reading it.
+        pub(crate) fn open_handle(path: &Path) -> io::Result<File> {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(HANDLE_FLAGS)
+                .open(path)
+        }
+
+        /// Opens the file behind a checked handle for reading.
+        pub(crate) fn reopen_for_reading(handle: &File) -> io::Result<File> {
+            OpenOptions::new()
+                .read(true)
+                .open(fd_path(handle))
+                .map_err(without_proc)
+        }
+
+        /// The path of the opened file, with every link resolved.
+        pub(crate) fn real_path(file: &File, _opened: &Path) -> io::Result<PathBuf> {
+            std::fs::read_link(fd_path(file)).map_err(without_proc)
+        }
+
+        fn fd_path(file: &File) -> PathBuf {
+            Path::new(FD_DIR).join(file.as_raw_fd().to_string())
+        }
+
+        /// A missing descriptor entry means `/proc` is not mounted, not that the
+        /// file is gone: the open handle keeps it alive.
+        fn without_proc(error: io::Error) -> io::Error {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::ErrorKind::Unsupported.into()
+            } else {
+                error
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    mod platform {
+        use std::fs::{File, OpenOptions};
+        use std::io;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::{Path, PathBuf};
+
+        /// A FIFO opened without `O_NONBLOCK` blocks until a writer appears, a
+        /// terminal would become the controlling terminal without `O_NOCTTY`, and a
+        /// link in the last component is not followed.
+        const OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW;
+
+        pub(crate) fn open_handle(path: &Path) -> io::Result<File> {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(OPEN_FLAGS)
+                .open(path)
+        }
+
+        pub(crate) fn reopen_for_reading(handle: &File) -> io::Result<File> {
+            handle.try_clone()
+        }
+
+        pub(crate) fn real_path(_file: &File, opened: &Path) -> io::Result<PathBuf> {
+            std::fs::canonicalize(opened)
+        }
     }
 }
 
@@ -83,8 +137,12 @@ mod imp {
 
     use super::FileFacts;
 
-    pub(crate) fn open_read(path: &Path) -> io::Result<File> {
+    pub(crate) fn open_handle(path: &Path) -> io::Result<File> {
         OpenOptions::new().read(true).open(path)
+    }
+
+    pub(crate) fn reopen_for_reading(handle: &File) -> io::Result<File> {
+        handle.try_clone()
     }
 
     pub(crate) fn facts(_meta: &Metadata) -> io::Result<FileFacts> {
