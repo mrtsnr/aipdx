@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { COMMAND_NOT_FOUND_KIND, IpcError, NOT_ALLOWED_KIND, smokeInfo } from '../ipc'
+import { COMMAND_NOT_FOUND_KIND, IpcError, NOT_ALLOWED_KIND, smokeInfo, UNKNOWN_ERROR_KIND } from '../ipc'
 import {
   cssSupportCheck,
   identityChecks,
@@ -66,6 +66,20 @@ describe('identityChecks', () => {
       ['ipc-custom-protocol', 'fail'],
     ])
   })
+
+  it('fails the rows on a page with no Tauri runtime behind it', async () => {
+    const actual = await vi.importActual<typeof import('../ipc')>('../ipc')
+    vi.mocked(smokeInfo).mockImplementation(actual.smokeInfo)
+    expect('__TAURI_INTERNALS__' in window).toBe(false)
+    const rows = await identityChecks(false)
+    expect(rows.map(({ id, status }) => [id, status])).toEqual([
+      ['identity', 'fail'],
+      ['webkit-version', 'fail'],
+      ['ipc-custom-protocol', 'fail'],
+    ])
+    expect(rows[0].facts).toMatchObject({ error: 'IpcError', kind: UNKNOWN_ERROR_KIND, commandExpected: false })
+  })
+
   it('counts IPC requests made with fetch and puts fetch back', async () => {
     const original = window.fetch
     vi.mocked(smokeInfo).mockImplementation(async () => {
