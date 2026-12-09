@@ -15,6 +15,8 @@ use super::{
 use crate::index::schema::{MIGRATIONS, Migration, SCHEMA_VERSION};
 
 const CANARY: &str = "canary-3d8b-transcript";
+/// `PRAGMA auto_vacuum` value of incremental mode (0 none, 1 full, 2 incremental).
+const INCREMENTAL_AUTO_VACUUM: i64 = 2;
 const UNKNOWN_TABLE_SQL: &str =
     "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('kept');";
 /// A step that creates a table and then fails on a missing table.
@@ -264,7 +266,7 @@ fn a_reopened_file_database_is_already_current() {
     let mode: i64 = conn
         .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
         .expect("pragma");
-    assert_eq!(mode, crate::index::schema::AUTO_VACUUM_INCREMENTAL);
+    assert_eq!(mode, INCREMENTAL_AUTO_VACUUM);
     assert!(!migrate(&mut conn).expect("second run").changed());
     assert_eq!(snapshot(&conn), before);
 }
@@ -288,7 +290,7 @@ fn a_new_database_already_in_wal_mode_gets_incremental_auto_vacuum() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("pragmas");
-    assert_eq!(mode, crate::index::schema::AUTO_VACUUM_INCREMENTAL);
+    assert_eq!(mode, INCREMENTAL_AUTO_VACUUM);
     assert_eq!(journal, "wal");
     assert_eq!(schema_version(&conn), Ok(SCHEMA_VERSION));
 }
@@ -326,6 +328,32 @@ fn a_database_of_another_program_is_refused_untouched() {
     assert_eq!(migrate(&mut conn), Err(SchemaError::UnknownDatabase));
     assert_eq!(snapshot(&conn), before);
     assert_eq!(objects_named(&conn, "meta"), 0);
+}
+
+#[test]
+fn a_database_with_only_a_view_is_refused_untouched() {
+    let mut conn = memory();
+    conn.execute_batch("CREATE VIEW notes AS SELECT 1 AS body;")
+        .expect("view");
+    let before = snapshot(&conn);
+    assert_eq!(migrate(&mut conn), Err(SchemaError::UnknownDatabase));
+    assert_eq!(snapshot(&conn), before);
+}
+
+#[test]
+fn a_version_stored_as_a_number_is_refused_untouched() {
+    let mut conn = memory();
+    migrate(&mut conn).expect("migration");
+    // A `meta` table without a declared type keeps the number as a number.
+    conn.execute_batch(
+        "DROP TABLE meta;
+         CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+         INSERT INTO meta VALUES ('schema_version', 1);",
+    )
+    .expect("numeric version");
+    let before = snapshot_without_meta(&conn);
+    assert_eq!(migrate(&mut conn), Err(SchemaError::InvalidVersion));
+    assert_eq!(snapshot_without_meta(&conn), before);
 }
 
 #[test]
@@ -424,7 +452,7 @@ fn a_meta_table_with_other_columns_is_refused_untouched() {
 }
 
 /// The schema and its counter, for a `meta` table that the snapshot cannot read.
-fn snapshot_without_meta(conn: &Connection) -> (Vec<(String, String)>, i64) {
+fn snapshot_without_meta(conn: &Connection) -> (Vec<(String, Option<String>)>, i64) {
     let mut stmt = conn
         .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
         .expect("prepare");

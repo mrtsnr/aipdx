@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, ErrorCode, params};
 
 use super::{
-    AUTO_VACUUM_INCREMENTAL, LIVE_FILE_BY_PATH, LIVE_FILE_CONDITION, LIVE_FILE_CONFLICT_TARGET,
-    MIGRATIONS, MIN_SQLITE_VERSION, SCHEMA_VERSION, SqliteVersion, TABLES,
+    LIVE_FILE_BY_PATH, LIVE_FILE_CONDITION, LIVE_FILE_CONFLICT_TARGET, MIGRATIONS,
+    MIN_SQLITE_VERSION, SCHEMA_VERSION, SqliteVersion, TABLES,
 };
 use crate::index::migrate::migrate;
 use crate::issue::{IssueCategory, IssueCode};
@@ -18,12 +18,13 @@ type Column = (&'static str, &'static str, bool, Option<&'static str>, u32);
 /// `(table, WITHOUT ROWID, columns)`.
 type Table = (&'static str, bool, &'static [Column]);
 
-/// `(name, table, unique, partial, indexed columns with sort order)`.
+/// `(name, table, unique, condition of a partial index, indexed columns with sort
+/// order)`.
 type Index = (
     &'static str,
     &'static str,
     bool,
-    bool,
+    Option<&'static str>,
     &'static [(&'static str, bool)],
 );
 
@@ -205,114 +206,126 @@ const EXPECTED_INDEXES: [Index; 18] = [
         "files_live",
         "files",
         true,
-        true,
+        Some("status <> 'superseded'"),
         &[("source_id", ASC), ("rel_path", ASC)],
     ),
-    ("files_not_ok", "files", false, true, &[("status", ASC)]),
+    (
+        "files_not_ok",
+        "files",
+        false,
+        Some("status <> 'ok'"),
+        &[("status", ASC)],
+    ),
     (
         "files_path",
         "files",
         false,
-        false,
+        None,
         &[("source_id", ASC), ("rel_path", ASC)],
     ),
     (
         "files_session",
         "files",
         false,
-        true,
+        Some("session_id IS NOT NULL"),
         &[("session_id", ASC)],
     ),
     (
         "sessions_recent",
         "sessions",
         false,
-        true,
+        Some("agent_id = ''"),
         &[("last_ts", DESC), ("id", DESC)],
     ),
     (
         "sessions_project_recent",
         "sessions",
         false,
-        true,
+        Some("agent_id = ''"),
         &[("project_id", ASC), ("last_ts", DESC), ("id", DESC)],
     ),
     (
         "sessions_parent",
         "sessions",
         false,
-        true,
+        Some("parent_id IS NOT NULL"),
         &[("parent_id", ASC)],
     ),
     (
         "sessions_file",
         "sessions",
         false,
-        true,
+        Some("file_id IS NOT NULL"),
         &[("file_id", ASC)],
     ),
     (
         "sessions_project",
         "sessions",
         false,
-        true,
+        Some("project_id IS NOT NULL"),
         &[("project_id", ASC)],
     ),
     (
         "sessions_copy_of",
         "sessions",
         false,
-        true,
+        Some("copy_of IS NOT NULL"),
         &[("copy_of", ASC)],
     ),
     (
         "messages_session_order",
         "messages",
         false,
-        false,
+        None,
         &[("session_id", ASC), ("ts", ASC), ("id", ASC)],
     ),
     (
         "messages_usage_key",
         "messages",
         false,
-        true,
+        Some("usage_key IS NOT NULL"),
         &[("usage_key", ASC)],
     ),
-    ("messages_uuid", "messages", false, true, &[("uuid", ASC)]),
+    (
+        "messages_uuid",
+        "messages",
+        false,
+        Some("uuid IS NOT NULL"),
+        &[("uuid", ASC)],
+    ),
     (
         "messages_api_msg",
         "messages",
         false,
-        true,
+        Some("api_message_id IS NOT NULL"),
         &[("api_message_id", ASC)],
     ),
     (
         "content_blocks_doc",
         "content_blocks",
         true,
-        true,
+        Some("doc_id IS NOT NULL"),
         &[("doc_id", ASC)],
     ),
     (
         "content_blocks_pending",
         "content_blocks",
         false,
-        true,
+        Some("fts_state = 0"),
         &[("ts", ASC), ("id", ASC)],
     ),
     (
         "content_blocks_tool",
         "content_blocks",
         false,
-        true,
+        Some("tool_name IS NOT NULL"),
         &[("tool_name", ASC), ("ts", ASC)],
     ),
     (
         "content_blocks_dup",
         "content_blocks",
         false,
-        false,
+        None,
         &[("session_id", ASC), ("text_hash", ASC)],
     ),
 ];
@@ -489,7 +502,8 @@ fn table_options_match_the_description() {
 #[test]
 fn indexes_match_the_description() {
     let conn = migrated();
-    for (name, table, unique, partial, expected_columns) in EXPECTED_INDEXES {
+    for (name, table, unique, condition, expected_columns) in EXPECTED_INDEXES {
+        let partial = condition.is_some();
         let flags: (bool, bool) = conn
             .query_row(
                 "SELECT \"unique\", partial FROM pragma_index_list(?1) WHERE name = ?2",
@@ -498,6 +512,11 @@ fn indexes_match_the_description() {
             )
             .unwrap_or_else(|_| panic!("index {name} on {table}"));
         assert_eq!(flags, (unique, partial), "{name}");
+        assert_eq!(
+            index_condition(&conn, name).as_deref(),
+            condition,
+            "condition of {name}"
+        );
         let mut stmt = conn
             .prepare(
                 "SELECT name, \"desc\" FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno",
@@ -514,6 +533,45 @@ fn indexes_match_the_description() {
             .collect();
         assert_eq!(found, expected, "columns of {name}");
     }
+}
+
+/// The `WHERE` condition of an index as written in the schema, spaces collapsed.
+fn index_condition(conn: &Connection, name: &str) -> Option<String> {
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .expect("index");
+    let (_, condition) = sql.split_once(" WHERE ")?;
+    Some(condition.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[test]
+fn index_keys_compare_bytes() {
+    let conn = migrated();
+    for table in TABLES {
+        for index in strings(&conn, "SELECT name FROM pragma_index_list(?1)", table) {
+            let collations = strings(
+                &conn,
+                "SELECT coll FROM pragma_index_xinfo(?1) WHERE key = 1",
+                &index,
+            );
+            assert!(
+                collations.iter().all(|coll| coll == "BINARY"),
+                "{index}: {collations:?}"
+            );
+        }
+    }
+    // Paths and model names that differ only in case or a slash are different.
+    conn.execute_batch(
+        "INSERT INTO projects (cwd, display_name) VALUES ('/p', 'a'), ('/P', 'b'), ('/p/', 'c');
+         INSERT INTO models (raw_name) VALUES ('m'), ('M'), ('m ');
+         INSERT INTO sources (root_path, origin, added_at)
+              VALUES ('/r', 'user', 0), ('/R', 'user', 0);",
+    )
+    .expect("distinct rows");
 }
 
 #[test]
@@ -693,7 +751,8 @@ fn auto_vacuum_is_incremental() {
     let mode: i64 = conn
         .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
         .expect("pragma");
-    assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
+    // 0 none, 1 full, 2 incremental.
+    assert_eq!(mode, 2);
 }
 
 fn constraint(result: rusqlite::Result<usize>) -> i32 {
@@ -850,29 +909,158 @@ fn parse_errors_take_only_codes_and_a_version() {
         ("data", "invalid_json", Some(text)),
         ("data", "invalid_json", Some("")),
         ("data", "invalid_json", Some(&*"9".repeat(65))),
+        ("data", "invalid_json", Some("2.1 beta")),
+        ("data", "invalid_json", Some("2.1/311")),
     ] {
         assert_eq!(constraint(insert_parse_error(&conn, bad)), CHECK, "{bad:?}");
     }
 }
 
-#[test]
-fn checks_refuse_values_outside_their_sets() {
-    let conn = migrated();
-    let refused = [
-        "INSERT INTO sources (root_path, origin, added_at) VALUES ('/x', 'network', 0)",
-        "INSERT INTO sessions (session_uuid, title_source) VALUES ('s', 'guess')",
-        "INSERT INTO sessions (session_uuid, cost_status) VALUES ('s', 'free')",
-    ];
-    for sql in refused {
-        assert_eq!(constraint(conn.execute(sql, [])), CHECK, "{sql}");
-    }
-    for origin in ["default", "xdg_legacy", "env", "user"] {
-        conn.execute(
-            "INSERT INTO sources (root_path, origin, added_at) VALUES (?1, ?1, 0)",
-            [origin],
+/// `(table, column, every value the CHECK allows, one value it refuses, an insert
+/// that takes the value as ?1)`. The inserts need the rows of [`block_fixture`].
+type CheckedSet = (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+);
+
+const CHECKED_SETS: [CheckedSet; 9] = [
+    (
+        "sources",
+        "origin",
+        &["default", "xdg_legacy", "env", "user"],
+        "network",
+        "INSERT INTO sources (root_path, origin, added_at) VALUES ('/check', ?1, 0)",
+    ),
+    (
+        "files",
+        "kind",
+        &["main", "agent", "workflow", "backup_copy"],
+        "subagent",
+        "INSERT INTO files (source_id, rel_path, kind) VALUES (1, 'check', ?1)",
+    ),
+    (
+        "files",
+        "status",
+        &["ok", "pending", "partial", "gone", "superseded"],
+        "error",
+        "INSERT INTO files (source_id, rel_path, kind, status) VALUES (1, 'check', 'main', ?1)",
+    ),
+    (
+        "parse_errors",
+        "category",
+        &["io", "syntax", "data", "eof"],
+        "unknown",
+        "INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code)
+              VALUES (1, 99, ?1, 1, 1, 'invalid_json')",
+    ),
+    (
+        "parse_errors",
+        "code",
+        &[
+            "read_failed",
+            "invalid_json",
+            "unexpected_value",
+            "truncated_line",
+        ],
+        "invalid_type",
+        "INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code)
+              VALUES (1, 99, 'data', 1, 1, ?1)",
+    ),
+    (
+        "sessions",
+        "title_source",
+        &["custom", "ai", "agent_name", "first_prompt", "none"],
+        "guess",
+        "INSERT INTO sessions (session_uuid, title_source) VALUES ('check', ?1)",
+    ),
+    (
+        "sessions",
+        "cost_status",
+        &["ok", "partial", "unpriced", "none"],
+        "free",
+        "INSERT INTO sessions (session_uuid, cost_status) VALUES ('check', ?1)",
+    ),
+    (
+        "content_blocks",
+        "kind",
+        &[
+            "text",
+            "tool_use",
+            "tool_result",
+            "thinking",
+            "redacted_thinking",
+            "image",
+            "document",
+            "title",
+            "other",
+        ],
+        "audio",
+        "INSERT INTO content_blocks (message_id, block_index, kind, session_id)
+              VALUES (1, 99, ?1, 1)",
+    ),
+    (
+        "content_blocks",
+        "fts_state",
+        &["0", "1", "2"],
+        "3",
+        "INSERT INTO content_blocks (message_id, block_index, kind, session_id, fts_state)
+              VALUES (1, 99, 'text', 1, ?1)",
+    ),
+];
+
+/// The value list of `CHECK (<column> IN (…))` in the definition of `table`.
+fn check_values(conn: &Connection, table: &str, column: &str) -> BTreeSet<String> {
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
         )
-        .expect("listed origin");
+        .expect("table");
+    let opening = format!("CHECK ({column} IN (");
+    let start = sql.find(&opening).expect("value check") + opening.len();
+    let end = start + sql[start..].find(')').expect("end of the list");
+    sql[start..end]
+        .split(',')
+        .map(|value| value.trim().trim_matches('\'').to_owned())
+        .collect()
+}
+
+#[test]
+fn every_value_check_takes_exactly_its_set() {
+    let conn = migrated();
+    block_fixture(&conn);
+    for (table, column, allowed, refused, insert) in CHECKED_SETS {
+        let listed: BTreeSet<String> = allowed.iter().map(|&value| value.to_owned()).collect();
+        assert_eq!(
+            check_values(&conn, table, column),
+            listed,
+            "{table}.{column}"
+        );
+        for value in allowed.iter().chain([&refused]) {
+            // Each value on its own, rolled back afterwards.
+            let tx = conn.unchecked_transaction().expect("transaction");
+            let result = tx.execute(insert, [value]);
+            if value == &refused {
+                assert_eq!(constraint(result), CHECK, "{table}.{column} = {value}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{table}.{column} = {value}: {error}"));
+            }
+        }
     }
+    // No value check of the schema is left out of the list above.
+    let checks: i64 = conn
+        .query_row(
+            "SELECT sum((length(sql) - length(replace(sql, ' IN (', ''))) / length(' IN ('))
+               FROM sqlite_master WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(checks, i64::try_from(CHECKED_SETS.len()).expect("small"));
 }
 
 fn block_fixture(conn: &Connection) {
@@ -957,6 +1145,39 @@ fn deleting_a_source_removes_its_rows() {
         .query_row("SELECT file_id FROM sessions", [], |row| row.get(0))
         .expect("session kept");
     assert_eq!(file, None);
+}
+
+/// Statements that a migration script must not contain: the framework owns the
+/// transaction and the connection settings.
+const FORBIDDEN_IN_SCRIPTS: [&str; 9] = [
+    "BEGIN",
+    "COMMIT",
+    "END",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "VACUUM",
+    "PRAGMA",
+    "ATTACH",
+];
+
+#[test]
+fn migration_scripts_leave_the_transaction_alone() {
+    for step in MIGRATIONS {
+        let code: String = step
+            .sql
+            .lines()
+            .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let words: BTreeSet<String> = code
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .map(str::to_ascii_uppercase)
+            .collect();
+        for word in FORBIDDEN_IN_SCRIPTS {
+            assert!(!words.contains(word), "version {}: {word}", step.version);
+        }
+    }
 }
 
 #[test]
