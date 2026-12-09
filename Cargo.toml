@@ -17,7 +17,7 @@ disallowed_types = "forbid"
 [workspace.dependencies]
 aipdx-core = { path = "crates/aipdx-core" }
 # Bundled SQLite (FTS5 included); the system library is never linked.
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 ts-rs = "12"
 tauri = "2.13.0"
