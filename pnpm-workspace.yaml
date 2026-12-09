@@ -1,0 +1,15 @@
+# Supply-chain hardening; pnpm 10 defaults are permissive.
+# Only accept versions published at least 7 days ago (minutes).
+minimumReleaseAge: 10080
+# Fail when a package loses provenance/trust evidence it had in an earlier version.
+trustPolicy: no-downgrade
+# Exact versions only. chokidar 4.0.2/4.0.3 (Dec 2024, pulled in by svelte-check)
+# were published without provenance after 4.0.1 had it; 5.x has it again.
+trustPolicyExclude:
+  - chokidar@4.0.3
+# Fail the install when a dependency has a build script that is not reviewed below.
+strictDepBuilds: true
+# Transitive dependencies may only come from the registry (no git/tarball URLs).
+blockExoticSubdeps: true
+# Explicit allow list of dependencies whose install scripts may run (package: true).
+allowBuilds: {}
