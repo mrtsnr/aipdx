@@ -15,8 +15,113 @@ const UNKNOWN_TABLE_SQL: &str =
 /// A step that creates a table and then fails on a missing table.
 const FAILING_STEP_SQL: &str = "CREATE TABLE extra (x INTEGER); INSERT INTO missing VALUES (1);";
 
+/// A later step that changes what `ALTER TABLE` cannot change, the value set of
+/// `files.status`, the way SQLite documents it: a new table, the rows copied, the old
+/// table dropped, the new one renamed and its indexes created again. The argument is
+/// the clause that picks the copied rows.
+macro_rules! rebuild_files {
+    ($rows:literal) => {
+        concat!(
+            "CREATE TABLE files_new (
+  id              INTEGER PRIMARY KEY,
+  source_id       INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  rel_path        TEXT NOT NULL,
+  kind            TEXT NOT NULL CHECK (kind IN ('main', 'agent', 'workflow', 'backup_copy')),
+  generation      INTEGER NOT NULL DEFAULT 0,
+  session_id      INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+  size            INTEGER,
+  mtime_ns        INTEGER,
+  file_key        TEXT,
+  head_hash       INTEGER,
+  indexed_offset  INTEGER NOT NULL DEFAULT 0,
+  indexed_lines   INTEGER NOT NULL DEFAULT 0,
+  anchor_hash     INTEGER,
+  bad_lines       INTEGER NOT NULL DEFAULT 0,
+  status          TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('ok', 'pending', 'partial', 'gone', 'superseded', 'held')),
+  parser_version  INTEGER NOT NULL DEFAULT 0,
+  last_indexed_at INTEGER
+);
+INSERT INTO files_new SELECT * FROM files ",
+            $rows,
+            ";
+DROP TABLE files;
+ALTER TABLE files_new RENAME TO files;
+CREATE UNIQUE INDEX files_live ON files(source_id, rel_path) WHERE status <> 'superseded';
+CREATE INDEX files_not_ok ON files(status) WHERE status <> 'ok';"
+        )
+    };
+}
+
+/// The rebuild that copies every row.
+const REBUILD_FILES_SQL: &str = rebuild_files!("");
+
+/// The same rebuild that copies only finished files: the rows below the other files
+/// lose their parent.
+const REBUILD_FILES_DROPPING_ROWS_SQL: &str = rebuild_files!("WHERE status = 'ok'");
+
+/// Rows below one transcript file: a session, a line, a block and a parse error.
+const FILE_WITH_CHILDREN_SQL: &str = "
+INSERT INTO sources (id, root_path, origin, added_at) VALUES (1, '/r', 'default', 0);
+INSERT INTO files (id, source_id, rel_path, kind) VALUES (1, 1, 'a.jsonl', 'main');
+INSERT INTO sessions (id, session_uuid, file_id) VALUES (1, 's', 1);
+INSERT INTO files (id, source_id, rel_path, kind, session_id)
+     VALUES (2, 1, 'a.orphaned-1.jsonl', 'backup_copy', 1);
+INSERT INTO messages (id, session_id, file_id, line_no, byte_offset, byte_len, type)
+     VALUES (1, 1, 1, 1, 0, 10, 'user');
+INSERT INTO content_blocks (message_id, block_index, kind, session_id, text)
+     VALUES (1, 0, 'text', 1, 'kept');
+INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code)
+     VALUES (1, 10, 'syntax', 2, 1, 'invalid_json');
+";
+
 fn memory() -> Connection {
     Connection::open_in_memory().expect("in-memory database")
+}
+
+fn foreign_keys(conn: &Connection) -> bool {
+    conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .expect("pragma")
+}
+
+fn set_foreign_keys(conn: &Connection, on: bool) {
+    conn.pragma_update(None, "foreign_keys", on)
+        .expect("foreign keys");
+}
+
+fn count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .expect("count")
+}
+
+/// A current database with a file and its children, foreign keys enforced.
+fn file_with_children() -> Connection {
+    let mut conn = memory();
+    set_foreign_keys(&conn, true);
+    migrate(&mut conn).expect("migration");
+    conn.execute_batch(FILE_WITH_CHILDREN_SQL).expect("rows");
+    conn
+}
+
+/// Row counts below the file of [`file_with_children`], and the session links.
+fn children(conn: &Connection) -> (i64, i64, i64, Option<i64>, Option<i64>) {
+    let (session_file, copy_session) = conn
+        .query_row(
+            "SELECT (SELECT file_id FROM sessions WHERE id = 1),
+                    (SELECT session_id FROM files WHERE id = 2)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("links");
+    (
+        count(conn, "messages"),
+        count(conn, "content_blocks"),
+        count(conn, "parse_errors"),
+        session_file,
+        copy_session,
+    )
 }
 
 /// Everything that tells two databases apart: the schema, SQLite's schema counter
@@ -315,6 +420,70 @@ fn a_step_that_leaves_dangling_rows_is_rolled_back() {
         .query_row("SELECT count(*) FROM files", [], |row| row.get(0))
         .expect("count");
     assert_eq!(files, 0);
+}
+
+#[test]
+fn a_table_rebuild_keeps_the_child_rows() {
+    let mut conn = file_with_children();
+    let before = children(&conn);
+    assert_eq!(before, (1, 1, 1, Some(1), Some(1)));
+    let outcome = run(&mut conn, &with_step(REBUILD_FILES_SQL)).expect("rebuild");
+    assert_eq!(outcome.to, SCHEMA_VERSION + 1);
+    assert_eq!(children(&conn), before);
+    assert!(foreign_keys(&conn), "enforcement is back on");
+    conn.execute(
+        "INSERT INTO files (source_id, rel_path, kind, status) VALUES (1, 'b.jsonl', 'main', 'held')",
+        [],
+    )
+    .expect("the new status value");
+    assert_eq!(
+        count(&conn, "pragma_foreign_key_check"),
+        0,
+        "no row points to a missing row"
+    );
+}
+
+#[test]
+fn a_table_rebuild_that_orphans_rows_is_rolled_back() {
+    let mut conn = file_with_children();
+    let before = (snapshot(&conn), children(&conn), count(&conn, "files"));
+    assert_eq!(
+        run(&mut conn, &with_step(REBUILD_FILES_DROPPING_ROWS_SQL)),
+        Err(SchemaError::ForeignKeyViolation)
+    );
+    assert_eq!(
+        (snapshot(&conn), children(&conn), count(&conn, "files")),
+        before
+    );
+    assert!(foreign_keys(&conn), "enforcement is back on");
+}
+
+#[test]
+fn foreign_key_enforcement_comes_back_after_every_run() {
+    let later_steps = [
+        "CREATE TABLE extra (x INTEGER);",
+        FAILING_STEP_SQL,
+        REBUILD_FILES_DROPPING_ROWS_SQL,
+    ];
+    for enforced in [true, false] {
+        let mut conn = memory();
+        set_foreign_keys(&conn, enforced);
+        migrate(&mut conn).expect("new database");
+        assert_eq!(foreign_keys(&conn), enforced, "after creating the schema");
+        conn.execute_batch(FILE_WITH_CHILDREN_SQL).expect("rows");
+        for sql in later_steps {
+            let result = run(&mut conn, &with_step(sql));
+            assert_eq!(foreign_keys(&conn), enforced, "{sql} -> {result:?}");
+        }
+        let mut new = memory();
+        set_foreign_keys(&new, enforced);
+        assert!(run(&mut new, &with_step(FAILING_STEP_SQL)).is_err());
+        assert_eq!(
+            foreign_keys(&new),
+            enforced,
+            "after a failure on a new database"
+        );
+    }
 }
 
 #[test]

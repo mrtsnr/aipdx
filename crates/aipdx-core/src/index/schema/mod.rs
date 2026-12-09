@@ -13,7 +13,13 @@ use std::fmt;
 pub struct Migration {
     /// Schema version that the script produces; versions start at 1 and have no gaps.
     pub version: u32,
-    /// DDL statements of the step, run inside the migration transaction.
+    /// DDL statements of the step, run inside the migration transaction with foreign
+    /// key enforcement off. A table that `ALTER TABLE` cannot change is rebuilt the
+    /// way SQLite documents it (create the new table, copy the rows, drop the old
+    /// table, rename the new one, create its indexes again) and its child rows stay.
+    /// No `ON DELETE` action runs inside a step, so a step that removes rows removes
+    /// their children itself; every foreign key is checked before the commit. The
+    /// script controls no transaction and sets no pragma.
     pub sql: &'static str,
 }
 

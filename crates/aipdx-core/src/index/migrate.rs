@@ -8,6 +8,13 @@
 //! newer version, with tables but no version, or with an unreadable version is
 //! refused without any change.
 //!
+//! The steps run with foreign key enforcement off, as the SQLite procedure for
+//! rebuilding a table requires: with enforcement on, dropping the old table deletes
+//! the rows of every child table through their `ON DELETE` actions. SQLite ignores
+//! `PRAGMA foreign_keys` inside a transaction, so the setting is turned off before
+//! the transaction starts and the previous value comes back after it ends, on
+//! success and on failure alike. Before the commit every foreign key is checked.
+//!
 //! Errors keep no SQLite message: a message can quote SQL text, a value or a path.
 //! Only the error codes stay.
 
@@ -23,6 +30,8 @@ use super::schema::{
 };
 
 const AUTO_VACUUM_PRAGMA: &str = "auto_vacuum";
+const FOREIGN_KEYS_PRAGMA: &str = "foreign_keys";
+const READ_FOREIGN_KEYS_SQL: &str = "PRAGMA foreign_keys";
 const READ_AUTO_VACUUM_SQL: &str = "PRAGMA auto_vacuum";
 const VACUUM_SQL: &str = "VACUUM";
 const SQLITE_VERSION_SQL: &str = "SELECT sqlite_version()";
@@ -140,9 +149,29 @@ pub(crate) fn run(
     if current == 0 {
         set_auto_vacuum(conn)?;
     }
+    // Outside any transaction: inside one, SQLite ignores the pragma.
+    let enforced: bool = conn.query_row(READ_FOREIGN_KEYS_SQL, [], |row| row.get(0))?;
+    conn.pragma_update(None, FOREIGN_KEYS_PRAGMA, false)?;
+    let outcome = apply_steps(conn, steps, latest);
+    let restored = conn.pragma_update(None, FOREIGN_KEYS_PRAGMA, enforced);
+    let outcome = outcome?;
+    restored?;
+    Ok(outcome)
+}
+
+/// Runs the missing steps in one `BEGIN IMMEDIATE` transaction; any error rolls the
+/// transaction back.
+fn apply_steps(
+    conn: &mut Connection,
+    steps: &[Migration],
+    latest: u32,
+) -> Result<MigrationOutcome, SchemaError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Read again under the write lock: another process may have migrated meanwhile.
     let from = known_version(schema_version(&tx)?, latest)?;
+    if from == latest {
+        return Ok(MigrationOutcome { from, to: latest });
+    }
     for step in steps.iter().filter(|step| step.version > from) {
         tx.execute_batch(step.sql)?;
         tx.execute(
@@ -150,7 +179,8 @@ pub(crate) fn run(
             (META_SCHEMA_VERSION_KEY, step.version.to_string()),
         )?;
     }
-    // Runs only after a change: the check reads every row that has a foreign key.
+    // Enforcement is off during the steps, so this is where a step that leaves rows
+    // pointing to missing rows fails. It reads every row that has a foreign key.
     let dangling: i64 = tx.query_row(COUNT_FOREIGN_KEY_ERRORS_SQL, [], |row| row.get(0))?;
     if dangling != 0 {
         return Err(SchemaError::ForeignKeyViolation);
