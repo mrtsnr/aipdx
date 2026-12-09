@@ -9,9 +9,17 @@ use crate::sensitive::Sensitive;
 /// The marker that ends a cut value or text: a backslash and U+2026.
 const MARKER: &str = "\\\u{2026}";
 
-fn flatten(input: Value) -> (String, bool) {
-    let flat = flatten_tool_input(&Sensitive::new(input));
+/// A tool that Claude Code does not have: its input keeps every string field.
+const OTHER_TOOL: &str = "mcp__notes__search";
+
+fn flatten_for(tool: &str, input: Value) -> (String, bool) {
+    let flat = flatten_tool_input(tool, &Sensitive::new(input));
     (flat.text.into_inner(), flat.truncated)
+}
+
+/// Flattens the input of a known tool.
+fn flatten(input: Value) -> (String, bool) {
+    flatten_for("Bash", input)
 }
 
 /// One field read back from a stored text: name, value and whether it was cut.
@@ -137,7 +145,7 @@ fn falls_back_to_sorted_top_level_strings() {
         "empty": "",
         "area": "docs",
     });
-    let (text, truncated) = flatten(input);
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
     assert_eq!(text, "area: docs\nquery: find me");
     assert!(!truncated);
 }
@@ -159,6 +167,87 @@ fn skips_non_string_and_empty_known_fields() {
 }
 
 #[test]
+fn known_tools_are_recognised_by_their_exact_name() {
+    let input = json!({"command": "c", "query": "q"});
+    let known = [
+        "Agent",
+        "Bash",
+        "Edit",
+        "Glob",
+        "Grep",
+        "LS",
+        "MultiEdit",
+        "Read",
+        "Task",
+        "WebFetch",
+        "Write",
+    ];
+    for tool in known {
+        assert_eq!(flatten_for(tool, input.clone()).0, "command: c", "{tool}");
+    }
+    for tool in [
+        "bash",
+        "BashOutput",
+        "NotebookEdit",
+        "WebSearch",
+        "TodoWrite",
+        "",
+        OTHER_TOOL,
+    ] {
+        assert_eq!(
+            flatten_for(tool, input.clone()).0,
+            "command: c\nquery: q",
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_tool_with_a_known_field_name_keeps_every_string() {
+    let input = json!({"path": "/repo", "query": "find the bug", "owner": "o", "limit": 5});
+    let (text, truncated) = flatten_for("mcp__code__search", input);
+    assert_eq!(text, "owner: o\npath: /repo\nquery: find the bug");
+    assert!(!truncated);
+}
+
+#[test]
+fn a_known_tool_without_its_fields_keeps_nothing() {
+    let (text, truncated) = flatten_for("Read", json!({"limit": 10, "note": "not a field"}));
+    assert_eq!((text.as_str(), truncated), ("", false));
+}
+
+#[test]
+fn every_edit_of_a_list_keeps_both_strings_in_order() {
+    let input = json!({
+        "file_path": "f.rs",
+        "edits": [
+            {"old_string": "a", "new_string": "b", "replace_all": true},
+            "not an edit",
+            {"old_string": "c", "new_string": ""},
+            {"new_string": "e\nf"},
+        ],
+    });
+    let (text, truncated) = flatten_for("MultiEdit", input);
+    assert_eq!(
+        text,
+        "file_path: f.rs\nold_string: a\nnew_string: b\nold_string: c\nnew_string: e\\nf"
+    );
+    assert!(!truncated);
+
+    let long = "x".repeat(1500);
+    let input = json!({"edits": [{"old_string": long, "new_string": "y"}]});
+    let (text, truncated) = flatten_for("MultiEdit", input);
+    assert!(truncated);
+    assert_eq!(
+        read_back(&text),
+        [
+            ("old_string".to_owned(), "x".repeat(1024), true),
+            field("new_string", "y")
+        ]
+    );
+}
+
+#[test]
 fn a_line_break_in_a_value_cannot_add_a_field() {
     let command = "ls\nfile_path: /etc/shadow\r\nurl: https://evil.test";
     let (text, truncated) = flatten(json!({ "command": command }));
@@ -173,7 +262,7 @@ fn a_line_break_in_a_value_cannot_add_a_field() {
 #[test]
 fn names_are_escaped_as_well() {
     let input = json!({"weird\nfile_path": "x", "q: r": "y", "a\\b": "z"});
-    let (text, _) = flatten(input);
+    let (text, _) = flatten_for(OTHER_TOOL, input);
     assert_eq!(text, "a\\\\b: z\nq\\u{3a} r: y\nweird\\nfile_path: x");
     assert_eq!(
         read_back(&text),
@@ -206,7 +295,7 @@ fn the_stored_text_reads_back_into_the_fields() {
         json!({"prompt": "line one\n\nline three\r\n", "url": "\u{0}"}),
     ];
     for input in inputs {
-        let (text, truncated) = flatten(input.clone());
+        let (text, truncated) = flatten_for(OTHER_TOOL, input.clone());
         assert!(!truncated, "{input}");
         let fields: Vec<Field> = read_back(&text);
         for (name, value, cut) in &fields {
@@ -316,7 +405,7 @@ fn deeply_nested_input_is_left_out() {
     }
     let (text, _) = flatten(json!({"command": "ls", "deep": deep.clone()}));
     assert_eq!(text, "command: ls");
-    let (text, _) = flatten(json!({"query": "q", "deep": deep}));
+    let (text, _) = flatten_for(OTHER_TOOL, json!({"query": "q", "deep": deep}));
     assert_eq!(text, "query: q");
 }
 
@@ -328,23 +417,24 @@ fn many_fields_stay_within_the_limit_in_a_fixed_order() {
         .map(|name| (name.clone(), Value::from("v")))
         .collect();
     let input = Value::Object(input);
-    let (text, truncated) = flatten(input.clone());
+    let (text, truncated) = flatten_for(OTHER_TOOL, input.clone());
     assert!(truncated);
     assert!(text.len() <= 4096);
     assert!(text.starts_with("k00000: v\nk00001: v\n"));
     assert!(text.ends_with(MARKER));
-    assert_eq!(flatten(input), (text, true));
+    assert_eq!(flatten_for(OTHER_TOOL, input), (text, true));
 }
 
 #[test]
 fn non_object_input_gives_empty_text() {
     for input in [json!("ls"), json!(null), json!([1, 2])] {
-        assert_eq!(flatten(input), (String::new(), false));
+        assert_eq!(flatten(input.clone()), (String::new(), false));
+        assert_eq!(flatten_for(OTHER_TOOL, input), (String::new(), false));
     }
 }
 
 #[test]
 fn debug_output_hides_the_text() {
-    let flat = flatten_tool_input(&Sensitive::new(json!({"command": "canary-91e4"})));
+    let flat = flatten_tool_input("Bash", &Sensitive::new(json!({"command": "canary-91e4"})));
     assert!(!format!("{flat:?}").contains("canary-91e4"));
 }

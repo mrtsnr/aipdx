@@ -5,9 +5,12 @@
 //! transcript file is gone the copy is all that is left, so the format is permanent:
 //!
 //! - One field per line, `name: value`, lines separated by a line feed.
-//! - The fields of [`TOOL_INPUT_FIELDS`] in that order, when the input has at least
-//!   one of them as a non-empty string; otherwise every top-level non-empty string
-//!   field, sorted by name. Other value types and nested values are left out.
+//! - For a tool of [`KNOWN_TOOLS`], the fields of [`TOOL_INPUT_FIELDS`] that hold a
+//!   non-empty string, in that order, then the `old_string` and `new_string` of
+//!   each entry of an [`EDIT_LIST_FIELD`] list, in list order. For any other tool
+//!   (an MCP tool, a built-in tool with other field names) every top-level
+//!   non-empty string field, sorted by name. Other value types and other nested
+//!   values are left out.
 //! - Names and values are escaped: a backslash becomes `\\`, a line feed `\n`, a
 //!   carriage return `\r`, a tab `\t`; any other control character and the Unicode
 //!   line and paragraph separators become `\u{…}` with the code point in lowercase
@@ -35,6 +38,27 @@ pub const TOOL_INPUT_FIELDS: [&str; 9] = [
     "old_string",
     "new_string",
 ];
+
+/// Claude Code tools whose input uses the field names of [`TOOL_INPUT_FIELDS`];
+/// matched by exact name. `Task` and `MultiEdit` are older names that older
+/// transcripts hold.
+pub const KNOWN_TOOLS: [&str; 11] = [
+    "Agent",
+    "Bash",
+    "Edit",
+    "Glob",
+    "Grep",
+    "LS",
+    "MultiEdit",
+    "Read",
+    "Task",
+    "WebFetch",
+    "Write",
+];
+
+/// Field of a known tool that lists several edits of one file, each an object with
+/// the fields of [`EDIT_FIELDS`].
+pub const EDIT_LIST_FIELD: &str = "edits";
 
 /// Fields that hold file content and are cut to [`EDIT_FIELD_LIMIT`].
 pub const EDIT_FIELDS: [&str; 2] = ["old_string", "new_string"];
@@ -75,9 +99,10 @@ pub struct FlattenedToolInput {
     pub truncated: bool,
 }
 
-/// Flattens the input of a `tool_use` block into its stored text; see the module
-/// documentation for the format. Input that is not a JSON object gives empty text.
-pub fn flatten_tool_input(input: &Sensitive<Value>) -> FlattenedToolInput {
+/// Flattens the input of a `tool_use` block of the tool named `tool_name` into its
+/// stored text; see the module documentation for the format. Input that is not a
+/// JSON object gives empty text.
+pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> FlattenedToolInput {
     let Some(fields) = input.expose().as_object() else {
         return FlattenedToolInput {
             text: Sensitive::new(String::new()),
@@ -85,7 +110,12 @@ pub fn flatten_tool_input(input: &Sensitive<Value>) -> FlattenedToolInput {
         };
     };
     let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
-    for (index, (name, value)) in selected_fields(fields).into_iter().enumerate() {
+    let selected = if KNOWN_TOOLS.contains(&tool_name) {
+        known_fields(fields)
+    } else {
+        sorted_strings(fields.iter().map(|(name, value)| (name.as_str(), value)))
+    };
+    for (index, (name, value)) in selected.into_iter().enumerate() {
         let limit = EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT);
         if !text.push_field(index == 0, name, value, limit) {
             break;
@@ -98,16 +128,26 @@ pub fn flatten_tool_input(input: &Sensitive<Value>) -> FlattenedToolInput {
     }
 }
 
-/// Picks the fields to keep as `(name, value)` pairs, in output order.
-fn selected_fields(fields: &Map<String, Value>) -> Vec<(&str, &str)> {
-    let known: Vec<(&str, &str)> = TOOL_INPUT_FIELDS
+/// The fields of a known tool as `(name, value)` pairs, in output order.
+fn known_fields(fields: &Map<String, Value>) -> Vec<(&str, &str)> {
+    let mut kept: Vec<(&str, &str)> = TOOL_INPUT_FIELDS
         .iter()
         .filter_map(|&name| non_empty_string(fields.get(name)).map(|value| (name, value)))
         .collect();
-    if !known.is_empty() {
-        return known;
+    let edits = fields
+        .get(EDIT_LIST_FIELD)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object);
+    for edit in edits {
+        kept.extend(
+            EDIT_FIELDS
+                .iter()
+                .filter_map(|&name| non_empty_string(edit.get(name)).map(|value| (name, value))),
+        );
     }
-    sorted_strings(fields.iter().map(|(name, value)| (name.as_str(), value)))
+    kept
 }
 
 /// Keeps the non-empty string values sorted by name. The map keeps insertion order
