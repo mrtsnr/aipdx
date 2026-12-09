@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { COMMAND_NOT_FOUND_KIND, IpcError, NOT_ALLOWED_KIND, smokeInfo, UNKNOWN_ERROR_KIND } from '../ipc'
+import {
+  COMMAND_NOT_FOUND_KIND,
+  invokeCommand,
+  IpcError,
+  NOT_ALLOWED_KIND,
+  smokeInfo,
+  UNKNOWN_ERROR_KIND,
+} from '../ipc'
 import {
   cssSupportCheck,
   identityChecks,
@@ -68,8 +75,9 @@ describe('identityChecks', () => {
   })
 
   it('fails the rows on a page with no Tauri runtime behind it', async () => {
-    const actual = await vi.importActual<typeof import('../ipc')>('../ipc')
-    vi.mocked(smokeInfo).mockImplementation(actual.smokeInfo)
+    // The real command call, from the module instance this file and page-probes were loaded with:
+    // a fresh import after a module reset would throw another IpcError class.
+    vi.mocked(smokeInfo).mockImplementation(() => invokeCommand('smoke_info'))
     expect('__TAURI_INTERNALS__' in window).toBe(false)
     const rows = await identityChecks(false)
     expect(rows.map(({ id, status }) => [id, status])).toEqual([
