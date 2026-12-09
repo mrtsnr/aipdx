@@ -1,19 +1,23 @@
 //! Stored text of a `tool_use` block.
 //!
 //! The index keeps a flattened copy of selected input fields instead of the JSON
-//! tree, and the transcript view and the search feeder both read that copy. The
-//! format is one field per line, `name: value`:
+//! tree, and the transcript view and the search feeder both read that copy. Once the
+//! transcript file is gone the copy is all that is left, so the format is permanent:
 //!
-//! - the fields of [`TOOL_INPUT_FIELDS`] in that order, when the input has at least
-//!   one of them as a non-empty string;
-//! - otherwise every top-level non-empty string field, sorted by name (tools whose
-//!   input does not use the known field names);
-//! - other value types and nested values are left out;
-//! - each field of [`EDIT_FIELDS`] keeps at most [`EDIT_FIELD_LIMIT`] bytes and the
-//!   whole text at most [`TOOL_INPUT_LIMIT`] bytes, both cut at a character boundary.
-//!
-//! Values are copied as they are; a value that contains a line break spans several
-//! lines.
+//! - One field per line, `name: value`, lines separated by a line feed.
+//! - The fields of [`TOOL_INPUT_FIELDS`] in that order, when the input has at least
+//!   one of them as a non-empty string; otherwise every top-level non-empty string
+//!   field, sorted by name. Other value types and nested values are left out.
+//! - Names and values are escaped: a backslash becomes `\\`, a line feed `\n`, a
+//!   carriage return `\r`, a tab `\t`; any other control character and the Unicode
+//!   line and paragraph separators become `\u{…}` with the code point in lowercase
+//!   hexadecimal. In names a colon becomes `\u{3a}` as well. A line therefore never
+//!   breaks inside a value, the first `": "` of a line ends the name, and the text
+//!   can be read back into the fields.
+//! - Each field of [`EDIT_FIELDS`] keeps at most the first [`EDIT_FIELD_LIMIT`] bytes
+//!   of its value and the whole text at most [`TOOL_INPUT_LIMIT`] bytes. Neither cut
+//!   splits a character or an escape sequence, and a cut ends with
+//!   [`TRUNCATION_MARKER`], which escaping never produces.
 
 use serde_json::{Map, Value};
 
@@ -35,10 +39,11 @@ pub const TOOL_INPUT_FIELDS: [&str; 9] = [
 /// Fields that hold file content and are cut to [`EDIT_FIELD_LIMIT`].
 pub const EDIT_FIELDS: [&str; 2] = ["old_string", "new_string"];
 
-/// Most bytes kept from one field of [`EDIT_FIELDS`].
+/// Most bytes kept from the value of one field of [`EDIT_FIELDS`], counted in the
+/// input before escaping.
 pub const EDIT_FIELD_LIMIT: usize = 1024;
 
-/// Most bytes kept from the whole flattened input.
+/// Most bytes of the whole stored text, the marker included.
 pub const TOOL_INPUT_LIMIT: usize = 4 * 1024;
 
 /// Separator between the fields.
@@ -46,6 +51,20 @@ pub const FIELD_SEPARATOR: &str = "\n";
 
 /// Separator between a field name and its value.
 pub const NAME_SEPARATOR: &str = ": ";
+
+/// End of a cut value or text: a backslash and a horizontal ellipsis. Escaping
+/// always doubles a backslash of the input, so the pair cannot come from the input.
+pub const TRUNCATION_MARKER: &str = "\\\u{2026}";
+
+/// Characters with a short escape sequence.
+const SHORT_ESCAPES: [(char, &str); 4] =
+    [('\\', "\\\\"), ('\n', "\\n"), ('\r', "\\r"), ('\t', "\\t")];
+
+/// Characters outside the control range that break lines in some text renderers.
+const LINE_BREAKING: [char; 2] = ['\u{2028}', '\u{2029}'];
+
+/// Character escaped in names only, because `": "` ends the name.
+const NAME_END: char = ':';
 
 /// Flattened input of a `tool_use` block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,25 +84,17 @@ pub fn flatten_tool_input(input: &Sensitive<Value>) -> FlattenedToolInput {
             truncated: false,
         };
     };
-    let mut truncated = false;
-    let lines: Vec<String> = selected_fields(fields)
-        .into_iter()
-        .map(|(name, value)| {
-            let limit = if EDIT_FIELDS.contains(&name) {
-                EDIT_FIELD_LIMIT
-            } else {
-                usize::MAX
-            };
-            let (kept, cut) = cut_at(value, limit);
-            truncated |= cut;
-            format!("{name}{NAME_SEPARATOR}{kept}")
-        })
-        .collect();
-    let joined = lines.join(FIELD_SEPARATOR);
-    let (kept, cut) = cut_at(&joined, TOOL_INPUT_LIMIT);
+    let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
+    for (index, (name, value)) in selected_fields(fields).into_iter().enumerate() {
+        let limit = EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT);
+        if !text.push_field(index == 0, name, value, limit) {
+            break;
+        }
+    }
+    let (text, truncated) = text.finish();
     FlattenedToolInput {
-        text: Sensitive::new(kept.to_owned()),
-        truncated: truncated || cut,
+        text: Sensitive::new(text),
+        truncated,
     }
 }
 
@@ -118,144 +129,111 @@ fn non_empty_string(value: Option<&Value>) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
-/// Keeps at most `limit` bytes of `text`, ending at a character boundary, and tells
-/// whether anything was cut.
-fn cut_at(text: &str, limit: usize) -> (&str, bool) {
-    if text.len() <= limit {
-        return (text, false);
-    }
-    (&text[..text.floor_char_boundary(limit)], true)
+/// Text that grows in indivisible pieces (a character or an escape sequence) up to
+/// a byte limit. When a piece does not fit, the text goes back to the last piece
+/// after which the marker still fits and ends with the marker.
+struct BoundedText {
+    text: String,
+    limit: usize,
+    /// Length after the last piece that leaves room for the marker.
+    room_for_marker: usize,
+    /// Length right after the last marker of a cut field.
+    after_marker: Option<usize>,
+    full: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use super::{
-        EDIT_FIELD_LIMIT, FIELD_SEPARATOR, NAME_SEPARATOR, TOOL_INPUT_FIELDS, TOOL_INPUT_LIMIT,
-        flatten_tool_input, sorted_strings,
-    };
-    use crate::sensitive::Sensitive;
-
-    fn flatten(input: Value) -> (String, bool) {
-        let flat = flatten_tool_input(&Sensitive::new(input));
-        (flat.text.into_inner(), flat.truncated)
-    }
-
-    #[test]
-    fn writes_known_fields_in_the_fixed_order() {
-        let input = json!({
-            "new_string": "b",
-            "timeout": 5,
-            "command": "git status",
-            "old_string": "a",
-            "extra": "dropped because known fields exist",
-            "description": "Show status",
-        });
-        let (text, truncated) = flatten(input);
-        assert_eq!(
-            text,
-            "command: git status\ndescription: Show status\nold_string: a\nnew_string: b"
-        );
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn every_known_field_is_kept_with_the_documented_separators() {
-        let input: serde_json::Map<String, Value> = TOOL_INPUT_FIELDS
-            .iter()
-            .map(|name| ((*name).to_owned(), Value::from(format!("v-{name}"))))
-            .collect();
-        let (text, _) = flatten(Value::Object(input));
-        let expected: Vec<String> = TOOL_INPUT_FIELDS
-            .iter()
-            .map(|name| format!("{name}{NAME_SEPARATOR}v-{name}"))
-            .collect();
-        assert_eq!(text, expected.join(FIELD_SEPARATOR));
-        assert_eq!(FIELD_SEPARATOR, "\n");
-        assert_eq!(NAME_SEPARATOR, ": ");
-    }
-
-    #[test]
-    fn falls_back_to_sorted_top_level_strings() {
-        let input = json!({
-            "query": "find me",
-            "count": 3,
-            "nested": {"command": "not top level"},
-            "empty": "",
-            "area": "docs",
-        });
-        let (text, truncated) = flatten(input);
-        assert_eq!(text, "area: docs\nquery: find me");
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn the_fallback_order_does_not_depend_on_the_map_order() {
-        let (zeta, alpha, count) = (json!("z"), json!("a"), json!(1));
-        let unsorted = [("zeta", &zeta), ("count", &count), ("alpha", &alpha)];
-        assert_eq!(
-            sorted_strings(unsorted.into_iter()),
-            [("alpha", "a"), ("zeta", "z")]
-        );
-    }
-
-    #[test]
-    fn skips_non_string_and_empty_known_fields() {
-        let (text, _) = flatten(json!({"command": ["ls"], "path": "", "url": "https://x.test"}));
-        assert_eq!(text, "url: https://x.test");
-    }
-
-    #[test]
-    fn cuts_edit_fields_at_a_character_boundary() {
-        // Two-byte characters put the limit in the middle of one of them.
-        let long = format!("a{}", "ç".repeat(EDIT_FIELD_LIMIT));
-        let (text, truncated) = flatten(json!({"file_path": "f.rs", "old_string": long}));
-        let value = text
-            .strip_prefix("file_path: f.rs\nold_string: ")
-            .expect("format");
-        assert!(truncated);
-        assert!(value.len() <= EDIT_FIELD_LIMIT);
-        assert_eq!(value.len(), EDIT_FIELD_LIMIT - 1);
-        assert!(long.starts_with(value));
-    }
-
-    #[test]
-    fn other_fields_are_not_cut_to_the_edit_limit() {
-        let command = "x".repeat(EDIT_FIELD_LIMIT * 2);
-        let (text, truncated) = flatten(json!({"command": command}));
-        assert_eq!(text.len(), "command: ".len() + EDIT_FIELD_LIMIT * 2);
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn cuts_the_whole_text_to_the_input_limit() {
-        let command = "ğ".repeat(TOOL_INPUT_LIMIT);
-        let (text, truncated) = flatten(json!({"command": command}));
-        assert!(truncated);
-        assert!(text.len() <= TOOL_INPUT_LIMIT);
-        assert!(text.len() > TOOL_INPUT_LIMIT - "ğ".len());
-        assert!(text.starts_with("command: ğ"));
-    }
-
-    #[test]
-    fn exactly_at_the_limit_is_not_truncated() {
-        let command = "y".repeat(TOOL_INPUT_LIMIT - "command: ".len());
-        let (text, truncated) = flatten(json!({"command": command}));
-        assert_eq!(text.len(), TOOL_INPUT_LIMIT);
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn non_object_input_gives_empty_text() {
-        for input in [json!("ls"), json!(null), json!([1, 2])] {
-            assert_eq!(flatten(input), (String::new(), false));
+impl BoundedText {
+    const fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+            room_for_marker: 0,
+            after_marker: None,
+            full: false,
         }
     }
 
-    #[test]
-    fn debug_output_hides_the_text() {
-        let flat = flatten_tool_input(&Sensitive::new(json!({"command": "canary-91e4"})));
-        assert!(!format!("{flat:?}").contains("canary-91e4"));
+    /// Appends one `name: value` line; `value_limit` caps the bytes taken from the
+    /// value. Returns `false` once the text is full.
+    fn push_field(
+        &mut self,
+        first: bool,
+        name: &str,
+        value: &str,
+        value_limit: Option<usize>,
+    ) -> bool {
+        let (kept, cut) = match value_limit {
+            Some(limit) if value.len() > limit => {
+                (&value[..value.floor_char_boundary(limit)], true)
+            }
+            _ => (value, false),
+        };
+        let pushed = (first || self.push(FIELD_SEPARATOR))
+            && self.push_escaped(name, true)
+            && self.push(NAME_SEPARATOR)
+            && self.push_escaped(kept, false);
+        if pushed && cut {
+            return self.push_marker();
+        }
+        pushed
+    }
+
+    fn push_escaped(&mut self, text: &str, in_name: bool) -> bool {
+        let mut piece = String::new();
+        text.chars().all(|character| {
+            escape(character, in_name, &mut piece);
+            self.push(&piece)
+        })
+    }
+
+    fn push_marker(&mut self) -> bool {
+        let pushed = self.push(TRUNCATION_MARKER);
+        if pushed {
+            self.after_marker = Some(self.text.len());
+        }
+        pushed
+    }
+
+    fn push(&mut self, piece: &str) -> bool {
+        let end = self.text.len() + piece.len();
+        if self.full || end > self.limit {
+            self.full = true;
+            return false;
+        }
+        self.text.push_str(piece);
+        if end + TRUNCATION_MARKER.len() <= self.limit {
+            self.room_for_marker = end;
+        }
+        true
+    }
+
+    /// The text and whether anything was cut.
+    fn finish(mut self) -> (String, bool) {
+        if self.full {
+            self.text.truncate(self.room_for_marker);
+            if self.after_marker != Some(self.text.len()) {
+                self.text.push_str(TRUNCATION_MARKER);
+            }
+        }
+        let cut = self.full || self.after_marker.is_some();
+        (self.text, cut)
     }
 }
+
+/// Writes the stored form of one character into `piece`.
+fn escape(character: char, in_name: bool, piece: &mut String) {
+    piece.clear();
+    if let Some((_, short)) = SHORT_ESCAPES.iter().find(|(from, _)| *from == character) {
+        piece.push_str(short);
+    } else if character.is_control()
+        || LINE_BREAKING.contains(&character)
+        || (in_name && character == NAME_END)
+    {
+        piece.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+    } else {
+        piece.push(character);
+    }
+}
+
+#[cfg(test)]
+mod tests;

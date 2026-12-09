@@ -10,8 +10,8 @@ use std::fmt;
 mod tool_use;
 
 pub use tool_use::{
-    EDIT_FIELD_LIMIT, FIELD_SEPARATOR, FlattenedToolInput, NAME_SEPARATOR, TOOL_INPUT_FIELDS,
-    TOOL_INPUT_LIMIT, flatten_tool_input,
+    EDIT_FIELD_LIMIT, EDIT_FIELDS, FIELD_SEPARATOR, FlattenedToolInput, NAME_SEPARATOR,
+    TOOL_INPUT_FIELDS, TOOL_INPUT_LIMIT, TRUNCATION_MARKER, flatten_tool_input,
 };
 
 /// One step of the schema history: the script that turns the previous version into

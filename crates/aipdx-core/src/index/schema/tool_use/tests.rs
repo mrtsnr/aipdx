@@ -1,0 +1,350 @@
+//! Stored text of tool input: field choice, escaping, limits and reading it back.
+//! Expected texts are written out here instead of built from the module constants.
+
+use serde_json::{Value, json};
+
+use super::{flatten_tool_input, sorted_strings};
+use crate::sensitive::Sensitive;
+
+/// The marker that ends a cut value or text: a backslash and U+2026.
+const MARKER: &str = "\\\u{2026}";
+
+fn flatten(input: Value) -> (String, bool) {
+    let flat = flatten_tool_input(&Sensitive::new(input));
+    (flat.text.into_inner(), flat.truncated)
+}
+
+/// One field read back from a stored text: name, value and whether it was cut.
+type Field = (String, String, bool);
+
+/// Reads a stored text back into its fields. Only the last line may lack the name
+/// separator: the whole-text limit cut it inside the name.
+fn read_back(text: &str) -> Vec<Field> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last = lines.len() - 1;
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| match line.split_once(": ") {
+            Some((name, value)) => {
+                let (name, name_cut) = unescape(name);
+                assert!(!name_cut, "a cut name has no value: {line:?}");
+                let (value, cut) = unescape(value);
+                (name, value, cut)
+            }
+            None => {
+                assert_eq!(index, last, "only the last line may be cut short");
+                let (name, cut) = unescape(line);
+                assert!(cut, "a line without a value was cut: {line:?}");
+                (name, String::new(), true)
+            }
+        })
+        .collect()
+}
+
+/// Undoes the escaping; tells whether the text ends with the marker. Panics on a
+/// sequence that the format does not produce.
+fn unescape(text: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.next().expect("complete escape sequence") {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                assert_eq!(chars.next(), Some('{'), "{text:?}");
+                let hex: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                let code = u32::from_str_radix(&hex, 16).expect("hexadecimal code point");
+                out.push(char::from_u32(code).expect("valid code point"));
+            }
+            '\u{2026}' => {
+                assert!(
+                    chars.as_str().is_empty(),
+                    "the marker ends the text: {text:?}"
+                );
+                return (out, true);
+            }
+            other => panic!("unknown escape {other:?} in {text:?}"),
+        }
+    }
+    (out, false)
+}
+
+fn field(name: &str, value: &str) -> Field {
+    (name.to_owned(), value.to_owned(), false)
+}
+
+#[test]
+fn writes_known_fields_in_the_fixed_order() {
+    let input = json!({
+        "new_string": "b",
+        "timeout": 5,
+        "command": "git status",
+        "old_string": "a",
+        "extra": "dropped because known fields exist",
+        "description": "Show status",
+    });
+    let (text, truncated) = flatten(input);
+    assert_eq!(
+        text,
+        "command: git status\ndescription: Show status\nold_string: a\nnew_string: b"
+    );
+    assert!(!truncated);
+}
+
+#[test]
+fn every_known_field_is_kept_in_the_documented_order() {
+    let names = [
+        "new_string",
+        "old_string",
+        "prompt",
+        "url",
+        "pattern",
+        "path",
+        "file_path",
+        "description",
+        "command",
+    ];
+    let input: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), Value::from(format!("v-{name}"))))
+        .collect();
+    let (text, truncated) = flatten(Value::Object(input));
+    assert_eq!(
+        text,
+        "command: v-command\ndescription: v-description\nfile_path: v-file_path\n\
+         path: v-path\npattern: v-pattern\nurl: v-url\nprompt: v-prompt\n\
+         old_string: v-old_string\nnew_string: v-new_string"
+    );
+    assert!(!truncated);
+}
+
+#[test]
+fn falls_back_to_sorted_top_level_strings() {
+    let input = json!({
+        "query": "find me",
+        "count": 3,
+        "nested": {"command": "not top level"},
+        "empty": "",
+        "area": "docs",
+    });
+    let (text, truncated) = flatten(input);
+    assert_eq!(text, "area: docs\nquery: find me");
+    assert!(!truncated);
+}
+
+#[test]
+fn the_fallback_order_does_not_depend_on_the_map_order() {
+    let (zeta, alpha, count) = (json!("z"), json!("a"), json!(1));
+    let unsorted = [("zeta", &zeta), ("count", &count), ("alpha", &alpha)];
+    assert_eq!(
+        sorted_strings(unsorted.into_iter()),
+        [("alpha", "a"), ("zeta", "z")]
+    );
+}
+
+#[test]
+fn skips_non_string_and_empty_known_fields() {
+    let (text, _) = flatten(json!({"command": ["ls"], "path": "", "url": "https://x.test"}));
+    assert_eq!(text, "url: https://x.test");
+}
+
+#[test]
+fn a_line_break_in_a_value_cannot_add_a_field() {
+    let command = "ls\nfile_path: /etc/shadow\r\nurl: https://evil.test";
+    let (text, truncated) = flatten(json!({ "command": command }));
+    assert_eq!(
+        text,
+        "command: ls\\nfile_path: /etc/shadow\\r\\nurl: https://evil.test"
+    );
+    assert!(!truncated);
+    assert_eq!(read_back(&text), [field("command", command)]);
+}
+
+#[test]
+fn names_are_escaped_as_well() {
+    let input = json!({"weird\nfile_path": "x", "q: r": "y", "a\\b": "z"});
+    let (text, _) = flatten(input);
+    assert_eq!(text, "a\\\\b: z\nq\\u{3a} r: y\nweird\\nfile_path: x");
+    assert_eq!(
+        read_back(&text),
+        [
+            field("a\\b", "z"),
+            field("q: r", "y"),
+            field("weird\nfile_path", "x")
+        ]
+    );
+}
+
+#[test]
+fn control_characters_become_visible_escapes() {
+    let command = "a\u{0}b\u{1b}[31m\tc\u{7f}d\u{85}e\u{2028}f\u{2029}é\\:";
+    let (text, _) = flatten(json!({ "command": command }));
+    assert_eq!(
+        text,
+        "command: a\\u{0}b\\u{1b}[31m\\tc\\u{7f}d\\u{85}e\\u{2028}f\\u{2029}é\\\\:"
+    );
+    assert!(text.chars().all(|c| c == '\n' || !c.is_control()));
+    assert_eq!(read_back(&text), [field("command", command)]);
+}
+
+#[test]
+fn the_stored_text_reads_back_into_the_fields() {
+    let inputs = [
+        json!({"command": "echo \\u{41}", "description": "a: b\\"}),
+        json!({"old_string": "\\\u{2026}", "new_string": "\u{2026}\\", "file_path": "\\"}),
+        json!({"": "empty name", ":": "colon", "\\": "slash", "\t": "tab"}),
+        json!({"prompt": "line one\n\nline three\r\n", "url": "\u{0}"}),
+    ];
+    for input in inputs {
+        let (text, truncated) = flatten(input.clone());
+        assert!(!truncated, "{input}");
+        let fields: Vec<Field> = read_back(&text);
+        for (name, value, cut) in &fields {
+            assert_eq!(
+                input[name.as_str()].as_str(),
+                Some(value.as_str()),
+                "{text:?}"
+            );
+            assert!(!cut);
+        }
+        assert_eq!(fields.len(), text.split('\n').count());
+    }
+}
+
+#[test]
+fn edit_fields_keep_their_first_kibibyte() {
+    // Two-byte characters put the limit in the middle of one of them.
+    let old = format!("a{}", "ç".repeat(1024));
+    let new = "x".repeat(2000);
+    let (text, truncated) =
+        flatten(json!({"file_path": "f.rs", "old_string": old, "new_string": new}));
+    assert!(truncated);
+    let fields = read_back(&text);
+    assert_eq!(fields[0], field("file_path", "f.rs"));
+    let (name, kept, cut) = &fields[1];
+    assert_eq!(
+        (name.as_str(), kept.len(), *cut),
+        ("old_string", 1023, true)
+    );
+    assert!(old.starts_with(kept.as_str()));
+    assert_eq!(fields[2], ("new_string".to_owned(), "x".repeat(1024), true));
+    assert!(text.contains(&format!("\nnew_string: {}{MARKER}", "x".repeat(1024))));
+}
+
+#[test]
+fn other_fields_are_not_cut_to_a_kibibyte() {
+    let command = "x".repeat(2048);
+    let (text, truncated) = flatten(json!({ "command": command }));
+    assert_eq!(text.len(), "command: ".len() + 2048);
+    assert!(!truncated);
+}
+
+#[test]
+fn the_whole_text_keeps_four_kibibytes() {
+    let exact = "y".repeat(4096 - "command: ".len());
+    let (text, truncated) = flatten(json!({ "command": exact }));
+    assert_eq!(text.len(), 4096);
+    assert!(!truncated);
+
+    let over = "y".repeat(4096 - "command: ".len() + 1);
+    let (text, truncated) = flatten(json!({ "command": over }));
+    assert!(truncated);
+    assert_eq!(text.len(), 4096);
+    assert!(text.ends_with(MARKER));
+    assert_eq!(text, format!("command: {}{MARKER}", "y".repeat(4092 - 9)));
+}
+
+#[test]
+fn a_cut_splits_no_character() {
+    let command = "ğ".repeat(4096);
+    let (text, truncated) = flatten(json!({ "command": command }));
+    assert!(truncated);
+    // 9 bytes of name and separator, 2041 two-byte characters, the 4-byte marker.
+    assert_eq!(text.len(), 4095);
+    let fields = read_back(&text);
+    assert_eq!(fields.len(), 1);
+    assert!(command.starts_with(fields[0].1.as_str()));
+
+    let emoji = "\u{1F600}".repeat(2000);
+    let input = json!({"old_string": emoji, "new_string": emoji, "command": emoji});
+    let (text, truncated) = flatten(input);
+    assert!(truncated);
+    assert!(text.len() <= 4096);
+    for (_, value, cut) in read_back(&text) {
+        assert!(emoji.starts_with(value.as_str()));
+        assert!(cut);
+    }
+}
+
+#[test]
+fn a_cut_splits_no_escape_sequence() {
+    // Each character takes five bytes once escaped.
+    let command = "\u{1}".repeat(2000);
+    let (text, truncated) = flatten(json!({ "command": command }));
+    assert!(truncated);
+    assert!(text.len() <= 4096);
+    let fields = read_back(&text);
+    assert_eq!(fields[0].1, "\u{1}".repeat((4092 - 9) / 5));
+
+    // The limit falls inside the next field's name.
+    let first = "z".repeat(4096 - "command: ".len() - "\ndescr".len() - MARKER.len());
+    let (text, truncated) = flatten(json!({"command": first, "description": "d"}));
+    assert!(truncated);
+    assert_eq!(text.len(), 4096);
+    assert!(text.ends_with(&format!("\ndescr{MARKER}")));
+    assert_eq!(
+        read_back(&text)[1],
+        ("descr".to_owned(), String::new(), true)
+    );
+}
+
+#[test]
+fn deeply_nested_input_is_left_out() {
+    let mut deep = json!("leaf");
+    for _ in 0..1000 {
+        deep = json!({ "inner": deep });
+    }
+    let (text, _) = flatten(json!({"command": "ls", "deep": deep.clone()}));
+    assert_eq!(text, "command: ls");
+    let (text, _) = flatten(json!({"query": "q", "deep": deep}));
+    assert_eq!(text, "query: q");
+}
+
+#[test]
+fn many_fields_stay_within_the_limit_in_a_fixed_order() {
+    let names: Vec<String> = (0..10_000).rev().map(|n| format!("k{n:05}")).collect();
+    let input: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|name| (name.clone(), Value::from("v")))
+        .collect();
+    let input = Value::Object(input);
+    let (text, truncated) = flatten(input.clone());
+    assert!(truncated);
+    assert!(text.len() <= 4096);
+    assert!(text.starts_with("k00000: v\nk00001: v\n"));
+    assert!(text.ends_with(MARKER));
+    assert_eq!(flatten(input), (text, true));
+}
+
+#[test]
+fn non_object_input_gives_empty_text() {
+    for input in [json!("ls"), json!(null), json!([1, 2])] {
+        assert_eq!(flatten(input), (String::new(), false));
+    }
+}
+
+#[test]
+fn debug_output_hides_the_text() {
+    let flat = flatten_tool_input(&Sensitive::new(json!({"command": "canary-91e4"})));
+    assert!(!format!("{flat:?}").contains("canary-91e4"));
+}
