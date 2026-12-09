@@ -4,9 +4,12 @@
 //! denied as well. Every location is kept both as given and with its symbolic links
 //! resolved, because the gate compares against the real path of the opened file.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use super::sys::{self, FileId};
 
 /// Pseudo file systems of the kernel and devices.
 const SYSTEM_DIRS: [&str; 3] = ["/proc", "/sys", "/dev"];
@@ -43,10 +46,12 @@ pub struct DenyContext {
 pub struct DenyList {
     dirs: Vec<PathBuf>,
     data_dirs: Vec<PathBuf>,
+    identities: HashSet<FileId>,
 }
 
 impl DenyList {
-    /// Builds the list.
+    /// Builds the list and records the identity of each credential file that exists
+    /// now, so a hard link to it is caught even after the original name is removed.
     pub fn new(context: &DenyContext) -> Self {
         let home = &context.home;
         let anthropic = context
@@ -59,9 +64,17 @@ impl DenyList {
         for root in &context.claude_config_dirs {
             dirs.extend(CONFIG_SECRET_DIRS.iter().map(|dir| root.join(dir)));
         }
+        let identities = context
+            .claude_config_dirs
+            .iter()
+            .filter_map(|root| fs::metadata(root.join(CREDENTIALS_FILE)).ok())
+            .filter_map(|meta| sys::facts(&meta).ok())
+            .map(|facts| facts.id)
+            .collect();
         Self {
             dirs: with_resolved(&dirs),
             data_dirs: with_resolved(&context.data_dirs),
+            identities,
         }
     }
 
@@ -82,6 +95,11 @@ impl DenyList {
                 && folded
                     .parent()
                     .is_some_and(|parent| self.data_dirs.iter().any(|dir| dir == parent)))
+    }
+
+    /// Tells whether the file is one of the credential files seen at startup.
+    pub(crate) fn denies_identity(&self, id: FileId) -> bool {
+        self.identities.contains(&id)
     }
 }
 

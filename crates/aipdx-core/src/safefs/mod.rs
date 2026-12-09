@@ -1,8 +1,277 @@
-//! The single file-opening gate: deny-list and per-source allow-list checks.
+//! The single file-opening gate.
 //!
-//! The deny list names the files the application never reads, whatever root they
-//! sit under; the gate applies it to the real path of every file it opens.
+//! Every file the core reads is opened through [`SafeFs::open`]. Two questions are
+//! answered separately:
+//! - "Is this a transcript?" is decided on the requested (logical) path: it must be
+//!   absolute, free of `..` and inside the `projects` directory of a known root.
+//!   A symbolic link there is followed, so dotfile managers keep working.
+//! - "Is it safe to read?" is decided on the file actually opened: the deny list is
+//!   applied to its real path, and it must be a regular file with a single name and
+//!   a bounded size. Checking the opened handle, not a path looked up earlier, closes
+//!   the window in which a path could be swapped for a link to a secret.
+//!
+//! Errors and debug output carry no path and no file content.
 
 mod deny;
+mod sys;
+#[cfg(all(test, unix))]
+mod tests;
+
+use std::fmt;
+use std::fs::{self, File, Metadata};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 pub use deny::{DenyContext, DenyList};
+
+/// Default upper bound of a readable file: far above the largest transcript seen.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 1 << 30;
+/// Longest accepted path in bytes (Linux `PATH_MAX`).
+const MAX_PATH_BYTES: usize = 4096;
+/// Longest accepted path component in bytes (`NAME_MAX`).
+const MAX_NAME_BYTES: usize = 255;
+/// Directory of a configuration root that holds the transcripts.
+const TRANSCRIPT_DIR: &str = "projects";
+
+/// Why the gate refused a file. Holds no path, so it is safe to log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafeFsError {
+    /// The path is relative or contains `..`.
+    InvalidPath,
+    /// The path is not valid UTF-8.
+    NonUtf8Path,
+    /// The path or one of its components is too long.
+    PathTooLong,
+    /// The path is outside every transcript root.
+    NotAllowed,
+    /// The path or the opened file is on the deny list.
+    Denied,
+    /// The file does not exist.
+    NotFound,
+    /// The file is not readable.
+    PermissionDenied,
+    /// Resolving the path ran into a cycle of symbolic links.
+    SymlinkLoop,
+    /// The file is a directory, FIFO, socket or device.
+    NotRegularFile,
+    /// The file has more than one name (hard link).
+    MultipleLinks,
+    /// The file is larger than the limit.
+    TooLarge,
+    /// The file changed between the checks and the opening.
+    Changed,
+    /// The platform offers no way to verify the opened file yet.
+    Unsupported,
+    /// Any other input or output error.
+    Io(io::ErrorKind),
+}
+
+impl fmt::Display for SafeFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::InvalidPath => "the path is not absolute or contains `..`",
+            Self::NonUtf8Path => "the path is not valid UTF-8",
+            Self::PathTooLong => "the path is too long",
+            Self::NotAllowed => "the path is outside the transcript roots",
+            Self::Denied => "the file is on the deny list",
+            Self::NotFound => "the file does not exist",
+            Self::PermissionDenied => "the file is not readable",
+            Self::SymlinkLoop => "the path contains a cycle of symbolic links",
+            Self::NotRegularFile => "the file is not a regular file",
+            Self::MultipleLinks => "the file has more than one name",
+            Self::TooLarge => "the file is larger than the limit",
+            Self::Changed => "the file changed while it was being opened",
+            Self::Unsupported => "opening files is not supported on this platform",
+            Self::Io(kind) => return write!(f, "the file could not be opened: {kind}"),
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for SafeFsError {}
+
+/// A file that passed every check, opened for reading.
+pub struct OpenedFile {
+    file: File,
+    real_path: PathBuf,
+    len: u64,
+    via_symlink: bool,
+}
+
+impl OpenedFile {
+    /// The open file.
+    pub const fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Takes the open file.
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
+    /// The real path of the opened file, for display next to a linked source.
+    pub fn real_path(&self) -> &Path {
+        &self.real_path
+    }
+
+    /// Size in bytes when the file was opened.
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Tells whether the file is empty.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Tells whether the requested path reached the file through a symbolic link.
+    pub const fn via_symlink(&self) -> bool {
+        self.via_symlink
+    }
+}
+
+impl fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedFile")
+            .field("len", &self.len)
+            .field("via_symlink", &self.via_symlink)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The gate. See the module documentation.
+pub struct SafeFs {
+    transcript_dirs: Vec<PathBuf>,
+    deny: DenyList,
+    max_file_bytes: u64,
+}
+
+impl SafeFs {
+    /// Creates the gate for the given configuration roots; transcripts are read from
+    /// their `projects` directories. Each root must be an absolute path without `..`.
+    pub fn new(roots: &[PathBuf], deny: DenyList) -> Result<Self, SafeFsError> {
+        let transcript_dirs = roots
+            .iter()
+            .map(|root| normalize(root).map(|root| root.join(TRANSCRIPT_DIR)))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            transcript_dirs,
+            deny,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        })
+    }
+
+    /// Replaces the size limit.
+    #[must_use]
+    pub const fn with_max_file_bytes(mut self, max_file_bytes: u64) -> Self {
+        self.max_file_bytes = max_file_bytes;
+        self
+    }
+
+    /// Opens a transcript file for reading after all checks.
+    pub fn open(&self, path: &Path) -> Result<OpenedFile, SafeFsError> {
+        let logical = self.check_logical(path)?;
+        let resolved = self.check_resolved(&logical)?;
+        self.open_checked(&logical, &resolved)
+    }
+
+    /// Source decision on the requested path, before touching the file system.
+    fn check_logical(&self, path: &Path) -> Result<PathBuf, SafeFsError> {
+        let logical = normalize(path)?;
+        let inside = |dir: &PathBuf| logical.starts_with(dir) && logical != *dir;
+        if !self.transcript_dirs.iter().any(inside) {
+            return Err(SafeFsError::NotAllowed);
+        }
+        if self.deny.denies(&logical) {
+            return Err(SafeFsError::Denied);
+        }
+        Ok(logical)
+    }
+
+    /// Early refusal of denied and special files, so that the common case never
+    /// opens them. The checks on the opened handle remain the binding ones.
+    fn check_resolved(&self, logical: &Path) -> Result<PathBuf, SafeFsError> {
+        let resolved = normalize(&fs::canonicalize(logical).map_err(from_io)?)?;
+        if self.deny.denies(&resolved) {
+            return Err(SafeFsError::Denied);
+        }
+        if !fs::metadata(&resolved).map_err(from_io)?.is_file() {
+            return Err(SafeFsError::NotRegularFile);
+        }
+        Ok(resolved)
+    }
+
+    /// Opens the file and decides on what was actually opened.
+    fn open_checked(&self, logical: &Path, resolved: &Path) -> Result<OpenedFile, SafeFsError> {
+        let file = sys::open_read(resolved).map_err(from_io)?;
+        let meta = file.metadata().map_err(from_io)?;
+        let facts = self.check_handle(&meta)?;
+        let real_path = normalize(&sys::real_path(&file, resolved).map_err(from_io)?)?;
+        if self.deny.denies(&real_path) {
+            return Err(SafeFsError::Denied);
+        }
+        let named = sys::facts(&fs::metadata(&real_path).map_err(from_io)?).map_err(from_io)?;
+        if named.id != facts.id {
+            return Err(SafeFsError::Changed);
+        }
+        Ok(OpenedFile {
+            via_symlink: real_path != logical,
+            file,
+            real_path,
+            len: meta.len(),
+        })
+    }
+
+    fn check_handle(&self, meta: &Metadata) -> Result<sys::FileFacts, SafeFsError> {
+        if !meta.is_file() {
+            return Err(SafeFsError::NotRegularFile);
+        }
+        if meta.len() > self.max_file_bytes {
+            return Err(SafeFsError::TooLarge);
+        }
+        let facts = sys::facts(meta).map_err(from_io)?;
+        if facts.links > 1 {
+            return Err(SafeFsError::MultipleLinks);
+        }
+        if self.deny.denies_identity(facts.id) {
+            return Err(SafeFsError::Denied);
+        }
+        Ok(facts)
+    }
+}
+
+/// Checks the form of a path and drops its `.` components.
+fn normalize(path: &Path) -> Result<PathBuf, SafeFsError> {
+    let text = path.to_str().ok_or(SafeFsError::NonUtf8Path)?;
+    if text.len() > MAX_PATH_BYTES {
+        return Err(SafeFsError::PathTooLong);
+    }
+    if !path.is_absolute() {
+        return Err(SafeFsError::InvalidPath);
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => return Err(SafeFsError::InvalidPath),
+            Component::CurDir => {}
+            Component::Normal(name) if name.len() > MAX_NAME_BYTES => {
+                return Err(SafeFsError::PathTooLong);
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(normalized)
+}
+
+fn from_io(error: io::Error) -> SafeFsError {
+    if sys::is_symlink_loop(&error) {
+        return SafeFsError::SymlinkLoop;
+    }
+    match error.kind() {
+        io::ErrorKind::NotFound => SafeFsError::NotFound,
+        io::ErrorKind::PermissionDenied => SafeFsError::PermissionDenied,
+        io::ErrorKind::InvalidFilename => SafeFsError::PathTooLong,
+        io::ErrorKind::Unsupported => SafeFsError::Unsupported,
+        kind => SafeFsError::Io(kind),
+    }
+}
