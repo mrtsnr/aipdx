@@ -9,11 +9,12 @@ const fence = (lang: string, code: string) => `\`\`\`${lang}\n${code}\n\`\`\`\n`
 
 const PREPARED = ['ts', 'typescript', 'md', 'rust', 'json']
 
-let highlighter: CodeHighlighter
+// Tests share this renderer but never its highlighter: a test that prepares a grammar builds a
+// highlighter of its own, so no test sees a language another test prepared.
 let render: MarkdownRenderer
 
 beforeAll(async () => {
-  highlighter = await createShikiHighlighter()
+  const highlighter = await createShikiHighlighter()
   for (const name of PREPARED) await highlighter.prepareLanguage(name)
   render = createMarkdownRenderer(highlighter)
 })
@@ -84,8 +85,9 @@ describe('code blocks', () => {
   })
 
   it('highlights a language once it is prepared', async () => {
-    await highlighter.prepareLanguage('zig')
-    const output = await render(fence('zig', 'const x: u8 = 1;'))
+    const fresh = await createShikiHighlighter()
+    await fresh.prepareLanguage('zig')
+    const output = await createMarkdownRenderer(fresh)(fence('zig', 'const x: u8 = 1;'))
     expect(output.html).toMatch(/^<pre class="shiki /u)
     expect(output.missingLanguages).toEqual([])
   })
