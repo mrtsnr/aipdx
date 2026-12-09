@@ -1138,6 +1138,51 @@ fn keeps_the_identity_of_a_removed_key_however_often_browser_profiles_change() {
 }
 
 #[test]
+fn refuses_a_hard_link_to_a_browser_or_state_file_whose_original_name_is_gone() {
+    let tree = Tree::new();
+    let cookies = tree.home.join(".mozilla").join("firefox").join("cookies");
+    fs::create_dir_all(cookies.parent().expect("parent")).expect("directory");
+    tree.write(&cookies, SECRET);
+    let state = tree.root.join("state").join("run.json");
+    let gate = tree.gate();
+    for (index, original) in [cookies, state].iter().enumerate() {
+        let alias = tree.in_project(&format!("alias-{index}.jsonl"));
+        fs::hard_link(original, &alias).expect("hard link");
+        fs::remove_file(original).expect("remove the original name");
+        tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+    }
+}
+
+#[test]
+fn keeps_the_newest_identities_of_browser_profiles_once_their_set_is_full() {
+    let tree = Tree::new();
+    let limits = Limits {
+        credentials: ROOMY,
+        per_store: ROOMY,
+        per_changing_dir: 1,
+    };
+    let gate = gate_with_limits(&tree, limits);
+    let [_, _, room] = gate.deny.identity_limits();
+    let cache = tree.home.join(".mozilla").join("cache");
+    fs::create_dir_all(&cache).expect("directory");
+    for index in 0..room {
+        tree.write(&cache.join(format!("old-{index}")), b"c");
+    }
+    gate.observe_denied_files();
+    // The old files live on elsewhere, so that no inode number is handed out again.
+    fs::rename(&cache, tree.home.join("outside").join("cache")).expect("move");
+    fs::create_dir_all(&cache).expect("directory");
+    let newest = cache.join("cookies");
+    tree.write(&newest, SECRET);
+    gate.observe_denied_files();
+    let alias = tree.in_project("cookies.jsonl");
+    fs::hard_link(&newest, &alias).expect("hard link");
+    fs::remove_file(&newest).expect("remove the original name");
+    tree.assert_refused(gate.open(&alias), SafeFsError::Denied);
+    assert!(gate.open(&tree.in_project(SESSION)).is_ok());
+}
+
+#[test]
 fn refuses_unreadable_files() {
     let tree = Tree::new();
     let path = tree.in_project("locked.jsonl");
