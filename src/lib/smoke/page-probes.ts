@@ -8,13 +8,14 @@ import {
   LOADED,
   loopbackTarget,
   runAttempt,
-  SHARED_ATTEMPT_KINDS,
   SHARED_RUNNERS,
   untilEvent,
   waitFor,
   VIOLATION_WAIT_MS,
   type AttemptRunner,
+  type SharedAttemptKind,
 } from './attempts'
+import type { CheckId } from './check-ids'
 import { attemptResult, isDebugIdentity, passIf, type CheckResult } from './checks'
 import samples from './samples.json'
 
@@ -29,7 +30,7 @@ const SMOKE_INFO_COMMAND = 'smoke_info'
 const QUEUED = 'queued'
 const NOT_QUEUED = 'notQueued'
 
-const PAGE_ONLY_RUNNERS: Readonly<Record<string, AttemptRunner>> = {
+const PAGE_ONLY_RUNNERS = {
   // A beacon gives no failure signal of its own; only the violation tells it was refused.
   beacon: async (url) => [true, navigator.sendBeacon(url, '') ? QUEUED : NOT_QUEUED],
   image: (url) =>
@@ -58,7 +59,25 @@ const PAGE_ONLY_RUNNERS: Readonly<Record<string, AttemptRunner>> = {
         (error: unknown) => done(true, errorName(error)),
       )
     }),
-}
+} as const satisfies Record<string, AttemptRunner>
+
+type PageAttemptKind = SharedAttemptKind | keyof typeof PAGE_ONLY_RUNNERS
+
+/** The row of each attempt the page makes, in the order they run. */
+const PAGE_ATTEMPT_IDS = {
+  fetch: 'page-fetch',
+  xhr: 'page-xhr',
+  websocket: 'page-websocket',
+  eventsource: 'page-eventsource',
+  import: 'page-import',
+  beacon: 'page-beacon',
+  image: 'page-image',
+  stylesheet: 'page-stylesheet',
+  font: 'page-font',
+} as const satisfies Record<PageAttemptKind, CheckId>
+
+/** Rows of the page's network attempts. */
+export const PAGE_NETWORK_IDS: readonly CheckId[] = Object.values(PAGE_ATTEMPT_IDS)
 
 /** Debug identity, data directory and engine version from the debug-only command. */
 export async function identityChecks(): Promise<CheckResult[]> {
@@ -95,12 +114,11 @@ export function cssSupportCheck(): CheckResult {
 
 /** Every way the page could reach the network, each against its own loopback address. */
 export async function pageNetworkChecks(): Promise<CheckResult[]> {
-  const runners: Record<string, AttemptRunner> = { ...SHARED_RUNNERS, ...PAGE_ONLY_RUNNERS }
-  const kinds = [...SHARED_ATTEMPT_KINDS, ...Object.keys(PAGE_ONLY_RUNNERS)]
+  const runners: Readonly<Record<PageAttemptKind, AttemptRunner>> = { ...SHARED_RUNNERS, ...PAGE_ONLY_RUNNERS }
   const results: CheckResult[] = []
-  for (const kind of kinds) {
+  for (const [kind, id] of Object.entries(PAGE_ATTEMPT_IDS) as [PageAttemptKind, CheckId][]) {
     const outcome = await runAttempt(document, loopbackTarget(kind), runners[kind])
-    results.push(attemptResult(`page-${kind}`, outcome))
+    results.push(attemptResult(id, outcome))
   }
   return results
 }
@@ -144,7 +162,7 @@ export async function navigationCheck(): Promise<CheckResult> {
   return { id: 'cross-origin-navigation', status: passIf(location.href === before), facts: { stayed: location.href === before } }
 }
 
-async function scriptCheck(id: string, run: () => void, ran: () => boolean): Promise<CheckResult> {
+async function scriptCheck(id: CheckId, run: () => void, ran: () => boolean): Promise<CheckResult> {
   const directives: string[] = []
   const onViolation = (event: SecurityPolicyViolationEvent): void => {
     directives.push(event.effectiveDirective || event.violatedDirective)

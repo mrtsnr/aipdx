@@ -6,8 +6,8 @@
    */
   import { VList, type VListHandle } from 'virtua/svelte'
   import { createTranslator, LOCALE, smokeEn, type SmokeMessageKey } from '../lib/i18n/messages'
-  import { summarize, type CheckResult, type CheckStatus, type Facts } from '../lib/smoke/checks'
-  import { LIST_ROW_COUNT, runSmokeChecks } from '../lib/smoke/run'
+  import { allPassed, summarize, type CheckResult, type CheckStatus, type Facts } from '../lib/smoke/checks'
+  import { LIST_ROW_COUNT, notRunRows, runSmokeChecks } from '../lib/smoke/run'
   import { chordLabel, matchShortcut, SHORTCUTS } from '../lib/smoke/shortcuts'
 
   type KeyOutcome = 'waiting' | 'received' | 'conflict'
@@ -23,6 +23,7 @@
     fail: 'smoke.status.fail',
     info: 'smoke.status.info',
     unavailable: 'smoke.status.unavailable',
+    notRun: 'smoke.status.notRun',
   } as const satisfies Record<CheckStatus, SmokeMessageKey>
 
   const KEY_TEXT = {
@@ -33,13 +34,14 @@
 
   const rows = Array.from({ length: LIST_ROW_COUNT }, (_, index) => index)
 
-  let results: readonly CheckResult[] = $state.raw([])
+  let results: readonly CheckResult[] = $state.raw(notRunRows())
   let done = $state(false)
   let keys: ReadonlyMap<string, KeyOutcome> = $state.raw(new Map())
   let scratch: HTMLElement
   let list: VListHandle
 
   const summary = $derived(summarize(results))
+  const verdict = $derived(allPassed(summary) ? 'clean' : 'incomplete')
 
   $effect(() => {
     void runSmokeChecks({ scratch, scroll: (offset) => list.scrollTo(offset) }, (next) => {
@@ -83,9 +85,17 @@
   data-fail={summary.fail}
   data-unavailable={summary.unavailable}
   data-info={summary.info}
+  data-not-run={summary.notRun}
+  data-expected={summary.expected}
+  data-verdict={verdict}
 >
   <h1>{t('smoke.title')}</h1>
-  <p aria-live="polite">{done ? t('smoke.summary', { ...summary }) : t('smoke.running')}</p>
+  <p aria-live="polite">
+    {done ? t('smoke.summary', { ...summary }) : t('smoke.running')}
+    {#if done}
+      <strong>{t(verdict === 'clean' ? 'smoke.verdict.clean' : 'smoke.verdict.incomplete')}</strong>
+    {/if}
+  </p>
 
   <table>
     <thead>
@@ -163,7 +173,8 @@
     font-weight: bold;
   }
 
-  .fail {
+  .fail,
+  .notRun {
     color: var(--color-danger);
   }
 

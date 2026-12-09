@@ -45,7 +45,10 @@ export type MessageKey = TextKey<typeof en>
 export const smokeEn = {
   'smoke.title': 'Smoke checks',
   'smoke.running': 'Running checks…',
-  'smoke.summary': '{pass} passed, {fail} failed, {unavailable} unavailable, {info} for information',
+  'smoke.summary':
+    '{pass} passed, {fail} failed, {notRun} not run, {unavailable} unavailable, {info} for information, of {expected} checks.',
+  'smoke.verdict.clean': 'Every check ran and none failed.',
+  'smoke.verdict.incomplete': 'Not every check passed: see the rows marked FAIL, NOT RUN or UNAVAILABLE.',
   'smoke.column.check': 'Check',
   'smoke.column.status': 'Result',
   'smoke.column.facts': 'Measured',
@@ -53,6 +56,7 @@ export const smokeEn = {
   'smoke.status.fail': 'FAIL',
   'smoke.status.info': 'INFO',
   'smoke.status.unavailable': 'UNAVAILABLE',
+  'smoke.status.notRun': 'NOT RUN',
   'smoke.check.identity': 'Debug identity and data directory (smoke_info)',
   'smoke.check.webkit-version': 'Web engine version',
   'smoke.check.ipc-custom-protocol': 'Commands use the IPC protocol, no postMessage fallback',

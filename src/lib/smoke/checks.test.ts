@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  allPassed,
   attemptResult,
   cancelHeld,
   caughtUpWithinBudgets,
@@ -13,7 +14,9 @@ import {
   unexpectedMarkup,
   workerAttemptResult,
   type CheckResult,
+  type CheckStatus,
 } from './checks'
+import { CHECK_IDS } from './check-ids'
 
 const refused = { failed: true, ending: 'TypeError', violations: 1, directive: 'connect-src' }
 
@@ -89,15 +92,42 @@ describe('rounded and summarize', () => {
     expect(rounded(2)).toBe(2)
   })
 
-  it('counts rows by status', () => {
+  it('counts rows by status and a row the page expects but lacks as not run', () => {
     const rows: CheckResult[] = [
-      { id: 'a', status: 'pass', facts: {} },
-      { id: 'b', status: 'pass', facts: {} },
-      { id: 'c', status: 'fail', facts: {} },
-      { id: 'd', status: 'unavailable', facts: {} },
-      { id: 'e', status: 'info', facts: {} },
+      { id: 'identity', status: 'pass', facts: {} },
+      { id: 'css-supports', status: 'pass', facts: {} },
+      { id: 'eval', status: 'fail', facts: {} },
+      { id: 'webkit-version', status: 'unavailable', facts: {} },
+      { id: 'markdown-reports', status: 'info', facts: {} },
+      { id: 'page-fetch', status: 'notRun', facts: {} },
     ]
-    expect(summarize(rows)).toEqual({ pass: 2, fail: 1, unavailable: 1, info: 1 })
+    const absent = CHECK_IDS.length - rows.length
+    expect(summarize(rows)).toEqual({
+      pass: 2,
+      fail: 1,
+      unavailable: 1,
+      info: 1,
+      notRun: 1 + absent,
+      expected: CHECK_IDS.length,
+    })
+  })
+})
+
+describe('allPassed', () => {
+  const every = (status: CheckStatus): CheckResult[] => CHECK_IDS.map((id) => ({ id, status, facts: {} }))
+
+  it('holds when every expected row passed or is for information', () => {
+    const rows = every('pass').map((row, index) => (index === 0 ? { ...row, status: 'info' as const } : row))
+    expect(allPassed(summarize(rows))).toBe(true)
+  })
+
+  it('does not hold for a failed, unmeasured or missing row', () => {
+    for (const status of ['fail', 'notRun', 'unavailable'] as const) {
+      const rows = every('pass').map((row, index) => (index === 1 ? { ...row, status } : row))
+      expect(allPassed(summarize(rows)), status).toBe(false)
+    }
+    expect(allPassed(summarize(every('pass').slice(1)))).toBe(false)
+    expect(allPassed(summarize([]))).toBe(false)
   })
 })
 

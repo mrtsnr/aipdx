@@ -1,11 +1,23 @@
 /** The probe worker: network attempts from inside a worker, under the policy of worker responses. */
-import { ATTEMPT_TIMEOUT_MS, SHARED_ATTEMPT_KINDS, VIOLATION_WAIT_MS } from './attempts'
+import { ATTEMPT_TIMEOUT_MS, SHARED_ATTEMPT_KINDS, VIOLATION_WAIT_MS, type SharedAttemptKind } from './attempts'
+import type { CheckId } from './check-ids'
 import { workerAttemptResult, type CheckResult } from './checks'
 import { parseProbeResult, PROBE_REQUEST, type ProbeResult } from './probe-protocol'
 
 // Every attempt may run to its timeout, and so may the policy control before them.
 const PROBE_TIMEOUT_MS = (SHARED_ATTEMPT_KINDS.length + 1) * (ATTEMPT_TIMEOUT_MS + VIOLATION_WAIT_MS)
 const NO_ANSWER = 'noAnswer'
+
+const WORKER_ATTEMPT_IDS = {
+  fetch: 'worker-fetch',
+  xhr: 'worker-xhr',
+  websocket: 'worker-websocket',
+  eventsource: 'worker-eventsource',
+  import: 'worker-import',
+} as const satisfies Record<SharedAttemptKind, CheckId>
+
+/** Rows of the attempts made inside the probe worker. */
+export const WORKER_NETWORK_IDS: readonly CheckId[] = Object.values(WORKER_ATTEMPT_IDS)
 
 /** Starts a probe worker; it also speaks the Markdown worker protocol but never finishes a block. */
 export function startProbeWorker(): Worker {
@@ -34,10 +46,11 @@ export async function workerNetworkChecks(): Promise<CheckResult[]> {
   worker.terminate()
   document.removeEventListener('securitypolicyviolation', onViolation)
   if (answer === null) {
-    return SHARED_ATTEMPT_KINDS.map((kind) => ({ id: `worker-${kind}`, status: 'fail', facts: { ending: NO_ANSWER } }))
+    return SHARED_ATTEMPT_KINDS.map((kind) => ({ id: WORKER_ATTEMPT_IDS[kind], status: 'fail', facts: { ending: NO_ANSWER } }))
   }
   return answer.outcomes.map((outcome) => {
-    const row = workerAttemptResult(`worker-${outcome.kind}`, outcome, answer.policyInForce)
+    const id = WORKER_ATTEMPT_IDS[outcome.kind as SharedAttemptKind]
+    const row = workerAttemptResult(id, outcome, answer.policyInForce)
     return { ...row, facts: { ...row.facts, target: outcome.url, pageViolations } }
   })
 }

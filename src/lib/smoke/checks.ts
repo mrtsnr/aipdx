@@ -5,17 +5,19 @@
  */
 import type { SmokeInfo } from '../gen/SmokeInfo'
 import type { AttemptOutcome } from './attempts'
+import { CHECK_IDS, type CheckId } from './check-ids'
 
 /**
  * `info` rows record a measurement that has no pass mark of its own; `unavailable` rows could not
- * be measured in this build (for example a debug-only command that is not registered).
+ * be measured in this build (for example a debug-only command that is not registered); `notRun`
+ * rows have no answer yet, or never got one.
  */
-export type CheckStatus = 'pass' | 'fail' | 'info' | 'unavailable'
+export type CheckStatus = 'pass' | 'fail' | 'info' | 'unavailable' | 'notRun'
 
 export type Facts = Readonly<Record<string, string | number | boolean>>
 
 export interface CheckResult {
-  readonly id: string
+  readonly id: CheckId
   readonly status: CheckStatus
   readonly facts: Facts
 }
@@ -25,6 +27,9 @@ export interface Summary {
   readonly fail: number
   readonly unavailable: number
   readonly info: number
+  readonly notRun: number
+  /** Rows the page has to show, whether or not they have an answer. */
+  readonly expected: number
 }
 
 /** One block in a language the worker had not prepared: its first render, the preparation, the render again. */
@@ -96,7 +101,7 @@ export function refusedByPolicy(outcome: AttemptOutcome): boolean {
 }
 
 /** The check row of one network attempt. */
-export function attemptResult(id: string, outcome: AttemptOutcome): CheckResult {
+export function attemptResult(id: CheckId, outcome: AttemptOutcome): CheckResult {
   return {
     id,
     status: passIf(refusedByPolicy(outcome)),
@@ -113,7 +118,7 @@ export function attemptResult(id: string, outcome: AttemptOutcome): CheckResult 
  * The check row of an attempt made in a worker. WebKit reports no violation events there, so a
  * failed attempt also counts as refused when the worker's policy was shown to be in force.
  */
-export function workerAttemptResult(id: string, outcome: AttemptOutcome, policyInForce: boolean): CheckResult {
+export function workerAttemptResult(id: CheckId, outcome: AttemptOutcome, policyInForce: boolean): CheckResult {
   const row = attemptResult(id, outcome)
   const refused = outcome.failed && (outcome.violations > 0 || policyInForce)
   return { ...row, status: passIf(refused), facts: { ...row.facts, policyInForce } }
@@ -137,9 +142,29 @@ export function rounded(value: number): number {
   return Math.round(value * DISPLAY_SCALE) / DISPLAY_SCALE
 }
 
+/** Counts the rows by status. A row the page expects but `results` lacks counts as not run. */
 export function summarize(results: readonly CheckResult[]): Summary {
   const count = (status: CheckStatus): number => results.filter((result) => result.status === status).length
-  return { pass: count('pass'), fail: count('fail'), unavailable: count('unavailable'), info: count('info') }
+  const present = new Set(results.map((result) => result.id))
+  const absent = CHECK_IDS.filter((id) => !present.has(id)).length
+  return {
+    pass: count('pass'),
+    fail: count('fail'),
+    unavailable: count('unavailable'),
+    info: count('info'),
+    notRun: count('notRun') + absent,
+    expected: CHECK_IDS.length,
+  }
+}
+
+/** True only when every expected row has an answer and none failed or could not be measured. */
+export function allPassed(summary: Summary): boolean {
+  return (
+    summary.fail === 0 &&
+    summary.notRun === 0 &&
+    summary.unavailable === 0 &&
+    summary.pass + summary.info === summary.expected
+  )
 }
 
 /**
