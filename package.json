@@ -10,6 +10,7 @@
     "build:debug": "tauri build --debug --no-bundle -c src-tauri/tauri.dev.conf.json",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:shuffle": "vitest run --sequence.shuffle",
     "check": "svelte-check --tsconfig ./tsconfig.app.json --fail-on-warnings && tsc -p tsconfig.node.json"
   },
   "devDependencies": {
