@@ -29,6 +29,18 @@ const OPEN_DIR: u32 = 0o755;
 /// A mode that lets nobody open the file, its owner included.
 #[cfg(unix)]
 const NO_ACCESS: u32 = 0o000;
+/// An owner-only file mode with the set-user-ID bit.
+#[cfg(unix)]
+const SET_USER_ID_FILE: u32 = 0o4600;
+/// An owner-only directory mode with the sticky bit.
+#[cfg(unix)]
+const STICKY_DIR: u32 = 0o1700;
+/// A directory mode that lets its owner enter it and add entries, but not list it.
+#[cfg(unix)]
+const UNLISTABLE_DIR: u32 = 0o300;
+/// A directory mode that lets its owner list and enter it, but not add entries.
+#[cfg(unix)]
+const READ_ONLY_DIR: u32 = 0o500;
 
 fn prepared(path: &Path) -> DataDir {
     DataDir::prepare(path)
@@ -43,6 +55,27 @@ fn refuses_a_data_directory_that_is_a_file() {
     fs::write(&path, CONTENT).expect("write a file");
 
     assert_eq!(DataDir::prepare(&path).err(), Some(DbError::NotADirectory));
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_a_data_directory_it_cannot_create() {
+    let root = TempDir::new().expect("temporary directory");
+    let parent = root.path().join("parent");
+    fs::create_dir(&parent).expect("create the parent");
+    set_mode(&parent, READ_ONLY_DIR);
+    // A privileged user adds entries anywhere; then there is nothing to check here.
+    let writable = fs::create_dir(parent.join("probe")).is_ok();
+
+    let result = DataDir::prepare(&parent.join("data")).err();
+
+    set_mode(&parent, OWNER_ONLY_DIR);
+    if !writable {
+        assert_eq!(
+            result,
+            Some(DbError::DataDir(io::ErrorKind::PermissionDenied))
+        );
+    }
 }
 
 #[test]
@@ -93,6 +126,46 @@ fn tightens_a_too_open_data_directory() {
 
 #[cfg(unix)]
 #[test]
+fn clears_special_bits_of_the_data_directory() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join("data");
+    fs::create_dir(&path).expect("create the directory");
+    set_mode(&path, STICKY_DIR);
+
+    let (_dir, repair) = DataDir::prepare(&path).expect("prepare the data directory");
+
+    assert_eq!(mode_of(&path), OWNER_ONLY_DIR);
+    assert_eq!(
+        repair,
+        Some(ModeRepair {
+            file: IndexFile::DataDir,
+            previous_mode: STICKY_DIR,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_a_data_directory_it_cannot_list() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = prepared(root.path());
+    set_mode(dir.path(), UNLISTABLE_DIR);
+    // A privileged user lists any directory; then there is nothing to check here.
+    let listable = fs::read_dir(dir.path()).is_ok();
+
+    let result = dir.tighten_index_file_modes();
+
+    set_mode(dir.path(), OWNER_ONLY_DIR);
+    if !listable {
+        assert_eq!(
+            result,
+            Err(DbError::DataDir(io::ErrorKind::PermissionDenied))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_a_database_file_that_is_a_link() {
     let root = TempDir::new().expect("temporary directory");
     let outside = root.path().join("outside");
@@ -128,6 +201,11 @@ fn tightens_index_files_without_opening_them() {
         ("index.db-journal", IndexFile::Journal, READABLE_BY_ALL),
         ("index.db.bak-1", IndexFile::OtherIndexFile, READABLE_BY_ALL),
         ("index.db.new", IndexFile::OtherIndexFile, NO_ACCESS),
+        (
+            "index.db.bak-2",
+            IndexFile::OtherIndexFile,
+            SET_USER_ID_FILE,
+        ),
     ];
     for (name, _, mode) in files {
         let path = dir.path().join(name);
