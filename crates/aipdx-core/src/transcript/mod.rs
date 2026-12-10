@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 pub use block::{
     Block, Content, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock,
 };
-pub use envelope::FieldTally;
+pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{

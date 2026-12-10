@@ -9,7 +9,7 @@ use std::fmt;
 
 use serde_json::value::RawValue;
 
-use super::envelope::{FieldTally, from_raw_json, lenient_struct};
+use super::envelope::{Checked, FieldTally, from_raw_json, lenient_struct};
 use super::probe::TypeProbe;
 use super::records::UserLine;
 use crate::sensitive::Sensitive;
@@ -194,16 +194,18 @@ impl UserLine {
     }
 
     /// Whether a person typed the line: prompt text that Claude Code did not
-    /// inject, no tool result, a human origin if any, and not in a side chain.
+    /// inject, no tool result, a human origin if any, and not in a side chain. A
+    /// flag or an origin of another type counts against it.
     pub fn is_human_prompt(&self) -> bool {
-        let injected = self.is_meta == Some(true)
-            || self.is_sidechain == Some(true)
-            || self.tool_use_result.is_some()
-            || self
-                .origin
-                .as_ref()
-                .is_some_and(|origin| origin.kind.as_deref() != Some(HUMAN_ORIGIN));
-        if injected {
+        let typed = is_unset(self.is_meta.as_ref())
+            && is_unset(self.is_sidechain.as_ref())
+            && self.tool_use_result.is_none()
+            && self.origin.as_ref().is_none_or(|origin| {
+                origin
+                    .valid()
+                    .is_some_and(|origin| origin.kind.as_deref() == Some(HUMAN_ORIGIN))
+            });
+        if !typed {
             return false;
         }
         self.prompt_text().is_some_and(|text| {
@@ -213,4 +215,9 @@ impl UserLine {
                 .any(|prefix| text.starts_with(prefix))
         })
     }
+}
+
+/// Whether a flag is missing or false; a value of another type is neither.
+fn is_unset(flag: Option<&Checked<bool>>) -> bool {
+    matches!(flag, None | Some(Checked::Valid(false)))
 }

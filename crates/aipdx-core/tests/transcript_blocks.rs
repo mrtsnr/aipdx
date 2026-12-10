@@ -159,6 +159,38 @@ fn user_content_variants_and_human_prompts() {
     assert!(lines[5].prompt_text().is_none());
 }
 
+/// A user line with plain prompt text and the given extra top-level fields.
+fn typed_prompt_with(fields: &str) -> UserLine {
+    serde_json::from_str(&format!(
+        r#"{{"type":"user","message":{{"role":"user","content":"Hello"}}{fields}}}"#
+    ))
+    .expect("an object")
+}
+
+#[test]
+fn a_flag_or_origin_of_another_type_does_not_make_a_typed_prompt() {
+    for fields in [
+        "",
+        r#","isMeta":false"#,
+        r#","isSidechain":false"#,
+        r#","origin":{"kind":"human"}"#,
+    ] {
+        assert!(typed_prompt_with(fields).is_human_prompt(), "{fields}");
+    }
+    for fields in [
+        r#","isMeta":"true""#,
+        r#","isMeta":0"#,
+        r#","isSidechain":"true""#,
+        r#","origin":"peer""#,
+        r#","origin":["human"]"#,
+        r#","origin":{"kind":5}"#,
+    ] {
+        let line = typed_prompt_with(fields);
+        assert!(!line.is_human_prompt(), "{fields}");
+        assert_eq!(line.field_tally().mismatched, 1, "{fields}");
+    }
+}
+
 #[test]
 fn unknown_and_invalid_blocks_are_counted() {
     let mut pass = parse_buffer(UNKNOWN);
