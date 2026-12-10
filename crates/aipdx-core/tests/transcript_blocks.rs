@@ -192,6 +192,45 @@ fn a_flag_or_origin_of_another_type_does_not_make_a_typed_prompt() {
 }
 
 #[test]
+fn each_typed_prompt_condition_rules_a_line_out_on_its_own() {
+    assert!(typed_prompt_with("").is_human_prompt());
+    for fields in [
+        r#","isMeta":true"#,
+        r#","isSidechain":true"#,
+        r#","toolUseResult":"ok""#,
+        r#","origin":{"kind":"peer"}"#,
+        r#","origin":{"kind":"task-notification"}"#,
+        r#","origin":{}"#,
+    ] {
+        assert!(!typed_prompt_with(fields).is_human_prompt(), "{fields}");
+    }
+    let with_content = |content: &str| -> UserLine {
+        serde_json::from_str(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":{content}}}}}"#
+        ))
+        .expect("an object")
+    };
+    // A tool result in the list rules the line out without a toolUseResult key.
+    let result_list = with_content(
+        r#"[{"type":"text","text":"Hello"},{"type":"tool_result","tool_use_id":"t","content":"ok"}]"#,
+    );
+    assert!(result_list.prompt_text().is_none());
+    assert!(!result_list.is_human_prompt());
+    // Each text that Claude Code writes is ruled out by its start alone.
+    for prefix in [
+        "<local-command-stdout>",
+        "<local-command-caveat>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+        "<command-message>",
+        "<task-notification>",
+    ] {
+        let line = with_content(&format!(r#"" {prefix}text""#));
+        assert!(!line.is_human_prompt(), "{prefix}");
+    }
+}
+
+#[test]
 fn prompt_text_of_white_space_only_is_not_a_typed_prompt() {
     for content in [
         r#""""#,
