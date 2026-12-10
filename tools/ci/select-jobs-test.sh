@@ -114,6 +114,26 @@ expect() {
     fi
 }
 
+# Writes a stand-in for git whose `diff` prints its list and then fails, while every
+# other command runs as it is, and prints the directory to put first in `PATH`.
+git_with_failing_diff() {
+    local dir=$work/git-with-failing-diff real_git
+    real_git=$(command -v git)
+    mkdir -p "$dir"
+    cat > "$dir/git" << STAND_IN
+#!/usr/bin/env bash
+for argument in "\$@"; do
+    if [[ \$argument == diff ]]; then
+        "$real_git" "\$@"
+        exit 1
+    fi
+done
+exec "$real_git" "\$@"
+STAND_IN
+    chmod +x "$dir/git"
+    printf '%s\n' "$dir"
+}
+
 # A pull request that changes the given files; the expected jobs come first.
 pr_case() {
     local name=$1 wanted_jobs=$2 repo
@@ -208,6 +228,12 @@ edit "$repo" README.md
 merge_topic "$repo"
 git_in "$work" clone -q --depth 1 "file://$repo" shallow-clone
 expect shallow-checkout-of-documentation "$work/shallow-clone" "$OK" "$ALL" EVENT_NAME=pull_request
+
+repo=$(pr_repo failed-diff-of-documentation)
+edit "$repo" README.md
+merge_topic "$repo"
+expect failed-diff-of-documentation "$repo" "$OK" "$ALL" EVENT_NAME=pull_request \
+    PATH="$(git_with_failing_diff):$PATH"
 
 # Usage errors.
 expect argument-given "$repo" "$USAGE_ERROR" "$NONE" EVENT_NAME=push REF=refs/heads/main -- extra
