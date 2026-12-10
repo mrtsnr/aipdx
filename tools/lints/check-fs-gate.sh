@@ -193,10 +193,13 @@ binmode(STDERR, ":encoding(UTF-8)");
 my ($dir, $allow_file) = @ARGV;
 $dir =~ s{/+\z}{};
 
-# What an allow list entry permits.
+# What an allow list entry permits: the groups of rules it lifts.
 my %KINDS = (
-    gate     => "the file system and foreign code rules: the file-opening gate itself",
-    database => "opening the database file",
+    # The file-opening gate itself. Its group holds the foreign code rules and the
+    # rule on the unsafe code lint name too.
+    gate     => [qw(file_system)],
+    # Opening the database file.
+    database => [qw(database)],
 );
 # A plain file name next to the source, the only thing `include_str!` may name.
 my $PLAIN_NAME = qr/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/;
@@ -328,6 +331,13 @@ sub kind_of {
         return $allow{$entry} if $relative eq $entry || ($entry =~ m{/\z} && index($relative, $entry) == 0);
     }
     return undef;
+}
+
+# Tells whether the files of a kind may break the rules of a group; a file of no
+# entry has the empty kind and breaks none.
+sub lifts {
+    my ($kind, $group) = @_;
+    return $kind ne "" && grep { $_ eq $group } @{ $KINDS{$kind} };
 }
 
 # Checks the manifest of the crate for a build script and for target paths.
@@ -541,18 +551,18 @@ sub check_file {
         [qr/\b(?:no_mangle|export_name|link_section)\b/, "an exported symbol can replace a system function"],
         [$DEPENDENCY_FILE_CALL, "a function of a dependency reads or writes a file"],
     );
-    push @rules, @file_system_rules if $kind ne "gate";
+    push @rules, @file_system_rules if !lifts($kind, "file_system");
     my @database_rules = (
         [qr/\bConnection\s*>?\s*::\s*(?:r\#)?open(?!_in_memory\b)\w*/, "a database connection opens a file"],
         [qr/\btype\s+\w+[^;=]*=[^;]*\bConnection\b/, "an alias of the database connection hides from this check"],
     );
-    push @rules, @database_rules if $kind ne "database";
+    push @rules, @database_rules if !lifts($kind, "database");
     for my $rule (@rules) {
         while ($code =~ /$rule->[0]/g) {
             $at->($-[0], $rule->[1]);
         }
     }
-    if ($kind ne "gate") {
+    if (!lifts($kind, "file_system")) {
         my $lints = without_lint_bans($code);
         while ($lints =~ /\bunsafe_code\b/gi) {
             $at->($-[0], "lifting the ban on unsafe code lets code call the system directly");
@@ -565,7 +575,7 @@ sub check_file {
         my ($span, $offset) = ($&, $-[0]);
         $at->($offset, "running a program") if $span =~ /\bprocess\b/;
         $at->($offset, "a renamed database item hides from this check")
-            if $kind ne "database" && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
+            if !lifts($kind, "database") && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
     }
     my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {
