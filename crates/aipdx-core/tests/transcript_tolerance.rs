@@ -168,6 +168,35 @@ fn carriage_returns_before_line_feeds_change_nothing() {
 }
 
 #[test]
+fn when_the_type_key_repeats_its_last_value_picks_the_record() {
+    let kind = |line: &str| match parse_line(line.as_bytes(), FIRST_LINE) {
+        Ok(Some(Record::Assistant(_))) => "assistant",
+        Ok(Some(Record::User(_))) => "user",
+        Ok(Some(Record::Title(..))) => "title",
+        Ok(Some(Record::Unknown)) => "unknown",
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let cases = [
+        (
+            r#"{"type":"user","type":"assistant","message":{"id":"m"}}"#,
+            "assistant",
+        ),
+        (
+            r#"{"type":"assistant","message":{"id":"m"},"type":"user"}"#,
+            "user",
+        ),
+        (
+            r#"{"type":"future-thing","aiTitle":"t","type":"ai-title"}"#,
+            "title",
+        ),
+        (r#"{"type":"ai-title","type":"future-thing"}"#, "unknown"),
+    ];
+    for (line, expected) in cases {
+        assert_eq!(kind(line), expected, "{line}");
+    }
+}
+
+#[test]
 fn a_line_that_is_not_utf8_is_an_issue_whatever_its_type() {
     for kind in [
         "user",
