@@ -5,28 +5,58 @@
 # workspace crate; the desktop crate needs the rest of the file system API. In the
 # core crate this check forbids, under any name, everything that can open, list or
 # resolve a file or run a program, except where the allow list permits it (the
-# file-opening gate may use the file system module, the system call crates and the
-# listing and resolving calls; every other rule holds there too):
+# file-opening gate may use the file system module, the system call crates, foreign
+# code, the file functions of dependencies and the listing and resolving calls; every
+# other rule holds there too):
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
 #   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
-#   plain file name next to the source: `include_str!("v1.sql")`;
+#   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
+#   definition (`macro_rules!`) every include fails, as the compiler takes the file
+#   next to the code that calls the macro, in whatever directory that is;
 # - `#[path = ...]` and `cfg_attr(..., path = ...)`, which pull in any file;
 # - the system call crates `libc`, `nix` and `rustix`, and `extern crate`, which
 #   renames crates;
+# - foreign code, which can call the system directly: `extern` in every other form
+#   (an `extern` block, also `unsafe extern`, whose `safe fn` items need no unsafe
+#   code to call, an `extern "C" fn` and its pointer type; `#[link]` and
+#   `#[link_name]` act on an `extern` block only), `asm!`, `global_asm!` and
+#   `naked_asm!`, the symbol attributes `no_mangle`, `export_name` and
+#   `link_section`, which can replace a system function the gate calls, and the lint
+#   name `unsafe_code` anywhere but inside `forbid(...)` or `deny(...)` that is a
+#   whole attribute (`#![forbid(...)]`) or one of the attributes that `cfg_attr` adds
+#   after its condition, so that no `allow`, `expect` or `warn` lifts the ban on
+#   unsafe code of the crate root; a path (`tool::deny`), a raw identifier
+#   (`r#deny`), an argument of another attribute (`wrap(deny(...))`), an attribute
+#   inside a macro call or definition and every macro argument count as anywhere: an
+#   attribute macro or any other macro can turn `deny(unsafe_code)` into
+#   `allow(unsafe_code)`;
+# - the functions of dependencies that write or read a file at a path, named after
+#   `::`, also as a value, or called as a method, also with type arguments, and also
+#   as a raw identifier (`r#export`): `export`, `export_all`, `export_all_into` and
+#   `export_to` of ts-rs, `backup`, `restore` and `load_extension...` of rusqlite; a
+#   module of the same name stays allowed inside a path (`crate::export::Item`),
+#   though not at its end (`use crate::export;`), and a field of the same name stays
+#   allowed;
 # - listing a directory or resolving a link through `Path` (`read_dir`, `read_link`,
 #   `canonicalize`); `Path::metadata` and `Path::exists` stay allowed, they cannot
 #   read a file;
-# - opening a database file: `Connection::open*` but `open_in_memory`, a renamed
-#   `rusqlite` item (`as _` names nothing and stays allowed) and a type alias of
-#   `Connection`;
-# - a string with SQL that attaches a database (`ATTACH ... AS`) or copies one into
-#   a file (`VACUUM [schema] INTO`), which opens a file from SQL; comments count as
-#   white space, `ATTACH` needs none before a quote or a parenthesis, and the escapes
-#   of the string are resolved first;
+# - opening a database file: `Connection::open*`, also `Connection::r#open`, but
+#   `open_in_memory`, a renamed `rusqlite` item (`as _` names nothing and stays
+#   allowed) and a type alias of `Connection`;
+# - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
+#   it, whatever expression stands between, also right after a number as in `?1AS`;
+#   or `ATTACH` followed by what can only begin its expression, such as `DATABASE`, a
+#   quote or a parameter, even with no `AS` in the same string) or copies one into a
+#   file (`VACUUM [schema] INTO`, the schema bare or quoted in any of the four SQL
+#   ways), which opens a file from SQL; comments count as white space, `ATTACH` needs
+#   none before any character that cannot go on a name, and the escapes of the
+#   string are resolved first. Plain text that says "attach" and later "as" fails
+#   too. The rule also reads the file that `include_str!` or `include_bytes!` takes
+#   in outside a macro definition, as it is, and a file it cannot read fails it;
 # - a build script, a `build.rs` next to the manifest or a `build` key of the package,
 #   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
@@ -80,8 +110,50 @@
 #   directory and a `.cargo/config.toml` in any directory above the repository root,
 #   which cargo reads up to the file system root while this check stops at the
 #   repository. `--cfg test` there builds every exempt test module into the library,
-#   so CI must build with none of them set. The same holds for `rustflags` in a
-#   profile of the workspace manifest, which only a nightly cargo reads.
+#   so CI must build with none of them set, and `-A unsafe_code` or `--cap-lints`
+#   there lifts the ban on unsafe code. The same holds for `rustflags` in a profile of
+#   the workspace manifest, which only a nightly cargo reads;
+# - foreign code, unsafe code and file functions in code that a macro of another crate
+#   generates, such as the test that the ts-rs derive adds for `#[ts(export)]`, which
+#   writes the bindings in test builds with the `ts` feature;
+# - whether the crate root bans unsafe code at all: the rules on foreign code rely on
+#   that ban (`#![forbid(unsafe_code)]` in `lib.rs`) to stop a call such as
+#   `unsafe { rusqlite::ffi::sqlite3_open(...) }`, and a crate root without it, or
+#   with it only under a `cfg_attr` whose condition never holds, passes this check;
+# - a file function of a dependency under any other name, or behind a function of
+#   another crate: a new dependency, or a new feature of one, must be read for them;
+# - a file function of a dependency called through a macro of the crate that puts the
+#   call together from its arguments, such as one that takes the method name as a
+#   macro variable (`$receiver.$method()`) or adds the parentheses to what it is
+#   given: the argument is then a bare name, which this check cannot tell from any
+#   other word.
+#
+# What fails although it opens no file, and the way out:
+# - text that says "attach" and later "as" anywhere in one string literal, at any
+#   distance and across lines, or "attach" followed by what can only begin an SQL
+#   expression (`"attach database"`, `"attach (optional) files"`, `"attach - then
+#   send"`); and the same anywhere in a file that `include_str!` or `include_bytes!`
+#   takes in, its SQL comments included, where the error names the line of "attach".
+#   Comments of Rust code are not read. No allow list entry lifts the SQL rule, not
+#   even the gate one: rewording the text is the way out;
+# - a function or method of the crate itself named `export`, `backup` or `restore`,
+#   called or taken as a value (`report.export()`, `Type::restore`); defining one
+#   passes. Outside the gate entry, renaming it is the way out;
+# - every identifier named `no_mangle`, `export_name` or `link_section`, such as a
+#   parameter, the raw identifier `r#extern`, and every identifier named
+#   `unsafe_code` in any case (`const UNSAFE_CODE`), though not one that only holds
+#   it (`unsafe_code_free`). Outside the gate entry, renaming it is the way out;
+# - `deny(unsafe_code)` or `forbid(unsafe_code)` inside a macro call or definition,
+#   even where the macro only passes it on. Putting the attribute outside the macro,
+#   on the macro call or on a module around it, is the way out; the crate root bans
+#   unsafe code already;
+# - `deny(unsafe_code)` or `forbid(unsafe_code)` that a `cfg_attr` adds inside
+#   another `cfg_attr`: `cfg_attr(unix, cfg_attr(target_os = "linux",
+#   deny(unsafe_code)))`. Joining the conditions in one `cfg_attr(all(...), ...)` is
+#   the way out;
+# - `include_str!` or `include_bytes!` of a plain file name inside a macro
+#   definition, even where every call of the macro sits next to that file. Including
+#   the file outside the macro, in a constant that the macro names, is the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -115,6 +187,7 @@ use strict;
 use warnings;
 use Cwd qw(abs_path);
 use File::Find;
+use List::Util qw(min);
 
 binmode(STDERR, ":encoding(UTF-8)");
 my ($dir, $allow_file) = @ARGV;
@@ -122,13 +195,20 @@ $dir =~ s{/+\z}{};
 
 # What an allow list entry permits.
 my %KINDS = (
-    gate     => "the file system rules: the file-opening gate itself",
+    gate     => "the file system and foreign code rules: the file-opening gate itself",
     database => "opening the database file",
 );
 # A plain file name next to the source, the only thing `include_str!` may name.
 my $PLAIN_NAME = qr/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/;
 # A bracketed attribute body, brackets nested; it holds one capture group.
 my $BRACKETS = qr/(\[(?:[^\[\]]++|(?-1))*\])/;
+# A bracketed group of tokens of any of the three kinds, brackets nested; it holds one
+# capture group.
+my $TOKEN_TREE = qr/([(\[{](?:[^(){}\[\]]++|(?-1))*[)\]}])/;
+# One argument of an attribute, up to the comma or bracket that ends it.
+my $ATTRIBUTE_ARGUMENT = qr/(?:[^(){}\[\],]++|$TOKEN_TREE)*/;
+# A lint ban, `forbid(...)` or `deny(...)`; it holds one capture group.
+my $LINT_BAN = qr/(?:forbid|deny)\s*(\((?:[^()]++|(?-1))*\))/;
 # Attributes, written without white space, that may stand next to a test attribute:
 # none of them can turn code on.
 my $NEUTRAL_ATTRIBUTE = qr/\A(?:(?:allow|expect|warn|deny|forbid)\(|doc[=(])/;
@@ -140,16 +220,40 @@ my $PROGRAM_ROOT = qr{\A(?:main\.rs|bin/[^/]+\.rs|bin/[^/]+/main\.rs)\z};
 # Directories next to the source directory whose files Cargo builds as programs of
 # their own and which this check does not read.
 my @PROGRAM_DIRS = ("examples", "benches");
-# What separates SQL words: white space and comments, `/* ... */` and `-- ...`.
-my $SQL_SPACE = qr{(?:\s|(?s:/\*.*?\*/)|--[^\n]*(?:\n|\z))};
-# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>`, whose
-# expression is a literal, a parameter, a call, a concatenation or a bare name, also
-# right after `ATTACH` without a space, and `VACUUM [<schema>] INTO`. Plain text that
-# merely says "attach" does not match.
-my $ATTACH_SQL = qr{
+# What separates SQL words: white space and comments, `/* ... */` and `-- ...`. A
+# block comment ends at the first `*/`, as in SQLite, and is never taken further: that
+# keeps a text of many comments from taking time that grows with its square.
+my $SQL_SPACE = qr{(?:\s|(?>(?s:/\*.*?\*/))|--[^\n]*(?:\n|\z))};
+# A name in SQL: bare, where `$` is part of a name too, or quoted in one of the four
+# ways, a doubled quote standing for itself.
+my $SQL_NAME = qr{[\w\$]+|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|`(?:[^`]|``)*`};
+# SQL that opens a database file: `ATTACH [DATABASE] <expression> AS <name>` and
+# `VACUUM [<schema>] INTO`. `ATTACH` ends where a name cannot go on, so it needs no
+# space before a quote, a bracket, a parameter or an operator. `AS` may follow a
+# number right away, as in `?1AS`, but not a letter or `_`, which would go on a name.
+my $ATTACH = qr/\battach(?![\w\$])/i;
+my $AS = qr/(?<![^\W\d])as\b/i;
+# `ATTACH` followed by what can only begin its expression: `DATABASE`, a quote, a
+# parenthesis, a parameter, an operator, or a name followed by `(`, `||` or `AS`.
+my $ATTACH_START = qr{
     \battach(?:$SQL_SPACE+(?:database\b|[^\s\w]|x'|\w+$SQL_SPACE*(?:\(|\|\||as\b))|['"(?])
-    |\bvacuum\b$SQL_SPACE*(?:(?:\w+|"[^"]*"|\[[^\]]*\]|`[^`]*`)$SQL_SPACE*)?(?<!\w)into\b
 }xi;
+my $VACUUM_INTO = qr{
+    \bvacuum(?![\w\$])$SQL_SPACE*(?:(?:$SQL_NAME)$SQL_SPACE*)?(?<![\w\$])into\b
+}xi;
+# A function of a dependency that writes or reads a file at a path: the binding export
+# of ts-rs and the backup, restore and extension loading of rusqlite. After `::` it
+# counts unless a path goes on (`crate::export::Item` is a module), so a function
+# taken as a value counts too; after `.` only as a method call, not as a field. A raw
+# identifier (`r#export`) names the same function.
+my $FILE_FUNCTION = qr/(?:r\#)?(?:export(?:_all|_all_into|_to)?|backup|restore|load_extension\w*)\b/;
+my $DEPENDENCY_FILE_CALL = qr/
+    ::\s*$FILE_FUNCTION(?!\s*::\s*[\w\{*])
+    |\.\s*$FILE_FUNCTION\s*(?:\(|::\s*<)
+/x;
+# What starts a macro definition, `macro_rules! name`, and a macro call, `name!`.
+my $MACRO_DEFINITION = qr/\bmacro_rules\s*!\s*(?:r\#)?\w+/;
+my $MACRO_CALL = qr/\b\w+\s*!/;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
 # Compiler arguments that turn code on: a `cfg` flag, an argument file, a crate
@@ -432,16 +536,26 @@ sub check_file {
         [qr/(?<![\w\$])fs(?!\w)/, "the file system module, under any name"],
         [qr/\b(?:libc|nix|rustix)\b/, "system calls that open or read files"],
         [qr/\b(?:read_dir|read_link|canonicalize)\b/, "listing a directory or resolving a link"],
+        [qr/\bextern\b(?!\s*crate\b)/, "a foreign function can open a file around the gate"],
+        [qr/\b(?:global_|naked_)?asm\s*!/, "assembly can make system calls that open files"],
+        [qr/\b(?:no_mangle|export_name|link_section)\b/, "an exported symbol can replace a system function"],
+        [$DEPENDENCY_FILE_CALL, "a function of a dependency reads or writes a file"],
     );
     push @rules, @file_system_rules if $kind ne "gate";
     my @database_rules = (
-        [qr/\bConnection\s*>?\s*::\s*open(?!_in_memory\b)\w*/, "a database connection opens a file"],
+        [qr/\bConnection\s*>?\s*::\s*(?:r\#)?open(?!_in_memory\b)\w*/, "a database connection opens a file"],
         [qr/\btype\s+\w+[^;=]*=[^;]*\bConnection\b/, "an alias of the database connection hides from this check"],
     );
     push @rules, @database_rules if $kind ne "database";
     for my $rule (@rules) {
         while ($code =~ /$rule->[0]/g) {
             $at->($-[0], $rule->[1]);
+        }
+    }
+    if ($kind ne "gate") {
+        my $lints = without_lint_bans($code);
+        while ($lints =~ /\bunsafe_code\b/gi) {
+            $at->($-[0], "lifting the ban on unsafe code lets code call the system directly");
         }
     }
     while ($code =~ /\#\s*!?\s*(\[(?:[^\[\]]++|(?1))*\])/g) {
@@ -453,15 +567,121 @@ sub check_file {
         $at->($offset, "a renamed database item hides from this check")
             if $kind ne "database" && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
     }
+    my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {
         my $offset = $-[0];
         my $rest = substr($code, $offset);
-        next if $rest =~ /\Ainclude_(?:str|bytes)\s*!\s*\(\s*"S(\d+)"\s*\)/ && $strings[$1] =~ $PLAIN_NAME;
-        $at->($offset, "including anything but a plain file name next to the source");
+        my $name = $rest =~ /\Ainclude_(?:str|bytes)\s*!\s*\(\s*"S(\d+)"\s*\)/ ? $strings[$1] : "";
+        if ($name !~ $PLAIN_NAME) {
+            $at->($offset, "including anything but a plain file name next to the source");
+        } elsif (grep { $_->[0] <= $offset && $offset < $_->[1] } @definitions) {
+            # The compiler takes the file next to the code that calls the macro, which
+            # may be in any directory.
+            $at->($offset, "an include inside a macro definition reads a file next to where the macro is called");
+        } else {
+            check_included($path =~ s{[^/]*\z}{}r . $name, sub { $at->($offset, $_[0]) });
+        }
     }
     while ($code =~ /"S(\d+)"/g) {
-        $at->($-[0], "attaching a database opens a file") if string_text($strings[$1]) =~ $ATTACH_SQL;
+        $at->($-[0], "attaching a database opens a file") if defined file_sql_at(string_text($strings[$1]));
     }
+}
+
+# Where the first SQL that opens a database file starts in a text, or undef: `ATTACH`
+# with `AS` anywhere after it, whatever expression stands between, `ATTACH` with what
+# can only begin its expression, and `VACUUM [<schema>] INTO`. Only the first `ATTACH`
+# is followed to an `AS`: an `AS` after a later one is after the first one too, and
+# following each one would take time that grows with the square of the text.
+sub file_sql_at {
+    my ($text) = @_;
+    my @starts;
+    push @starts, $-[0] if $text =~ $ATTACH_START;
+    push @starts, $-[0] if $text =~ $VACUUM_INTO;
+    if ($text =~ /$ATTACH/g) {
+        my $first = $-[0];
+        push @starts, $first if $text =~ /\G.*?$AS/s;
+    }
+    return min(@starts);
+}
+
+# The code with `forbid(...)` and `deny(...)` blanked where they ban lints: as the
+# whole of an attribute, or as one of the attributes that a `cfg_attr` attribute
+# adds after its condition. Every other spelling keeps its text: a path (`tool::deny`)
+# or a raw identifier (`r#deny`) names some other attribute, and an argument of
+# another attribute (`wrap(deny(...))`) goes to whatever that attribute does. An
+# attribute inside a macro call or definition keeps its text, and so does every macro
+# argument: the macro may take a lint name out of it and put it into any other
+# attribute.
+sub without_lint_bans {
+    my ($code) = @_;
+    my $lints = $code;
+    # The spans come in order and do not overlap, and the attributes come in order:
+    # one pass over both finds the span each attribute may be in.
+    my @macros = macro_spans($code, qr/$MACRO_DEFINITION|$MACRO_CALL/);
+    my $next = 0;
+    while ($code =~ /\#\s*!?\s*$BRACKETS/g) {
+        my ($start, $attribute) = ($-[0], $&);
+        $next++ while $next < @macros && $macros[$next][1] <= $start;
+        next if $next < @macros && $macros[$next][0] <= $start;
+        substr($lints, $start, length $attribute) = without_bans_in_attribute($attribute);
+    }
+    return $lints;
+}
+
+# An attribute, `#[...]` or `#![...]`, with the lint bans it holds blanked: its whole
+# body when that is `forbid(...)` or `deny(...)`, or each argument of `cfg_attr` after
+# the condition that is.
+sub without_bans_in_attribute {
+    my ($attribute) = @_;
+    return $attribute =~ s/\A\#\s*!?\s*\[\s*\K$LINT_BAN(?=\s*\]\z)/blank($&)/er
+        if $attribute !~ /\A\#\s*!?\s*\[\s*cfg_attr\s*\(/gc;
+    my $blanked = $attribute;
+    $attribute =~ /\G$ATTRIBUTE_ARGUMENT/gc;
+    while ($attribute =~ /\G,\s*/gc) {
+        my $at = pos($attribute);
+        if ($attribute =~ /\G$LINT_BAN(?=\s*[,)])/gc) {
+            substr($blanked, $at, pos($attribute) - $at) = blank($&);
+        } else {
+            $attribute =~ /\G$ATTRIBUTE_ARGUMENT/gc;
+        }
+    }
+    return $blanked;
+}
+
+# The spans of the macros in the code that start as the given pattern does, calls or
+# definitions, from the name of the macro to the bracket that closes its tokens; one
+# whose tokens do not close runs to the end of the code. A macro inside another one
+# that the pattern matches is part of the outer span.
+sub macro_spans {
+    my ($code, $start_pattern) = @_;
+    my @spans;
+    while ($code =~ /$start_pattern\s*(?=[(\[{])/g) {
+        my $start = $-[0];
+        if ($code !~ /\G$TOKEN_TREE/gc) {
+            push @spans, [$start, length $code];
+            last;
+        }
+        push @spans, [$start, pos($code)];
+    }
+    return @spans;
+}
+
+# Checks the text that a source file takes in with `include_str!` or `include_bytes!`
+# as SQL, as it is, for it may be run as SQL; a file the check cannot read fails at the
+# include.
+sub check_included {
+    my ($file, $at_include) = @_;
+    my $in;
+    if (!-f $file || !open($in, "<:raw", $file)) {
+        $at_include->("the check cannot read the included file, so it cannot check it");
+        return;
+    }
+    my $text = do { local $/; <$in> };
+    close($in);
+    my $start = file_sql_at($text);
+    return if !defined $start;
+    my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
+    report($file, $line, "attaching a database opens a file", (split /\n/, substr($text, $start))[0] // "");
 }
 
 # The text of a string literal with its escapes resolved, as SQL receives it: an
