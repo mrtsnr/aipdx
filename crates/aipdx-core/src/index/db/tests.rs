@@ -19,7 +19,7 @@ use super::{
 use crate::index::fsmode::ModeRepair;
 use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
 use crate::index::lock::{LockAttempt, WriterLock};
-use crate::index::migrate::schema_version;
+use crate::index::migrate::{migrate, schema_version};
 use crate::index::schema::SCHEMA_VERSION;
 use crate::testutil::{child_dir, retry_until_released, run_child};
 #[cfg(unix)]
@@ -488,12 +488,22 @@ fn a_wal_reply_other_than_wal_fails() {
 #[test]
 fn migrates_before_switching_to_wal() {
     let root = TempDir::new().expect("temporary directory");
-    let mut writer = new_writer(&root);
-    let conn = writer.connection();
+    let outside = TempDir::new().expect("temporary directory");
+    let mut reference = Connection::open(outside.path().join(DATABASE_FILE)).expect("create");
+    migrate(&mut reference).expect("migrate in rollback mode");
 
+    let mut writer = new_writer(&root);
+
+    let conn = writer.connection();
     assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
     assert_eq!(pragma_integer(conn, "auto_vacuum"), INCREMENTAL_AUTO_VACUUM);
     assert_eq!(pragma_text(conn, "journal_mode"), WAL);
+    // A `VACUUM` adds one to the schema cookie: the cookie of a database migrated in
+    // rollback mode shows that the new database needed none.
+    assert_eq!(
+        pragma_integer(conn, "schema_version"),
+        pragma_integer(&reference, "schema_version")
+    );
 }
 
 #[test]
@@ -594,19 +604,19 @@ fn the_writer_keeps_the_lock_after_the_index_is_dropped() {
 #[test]
 fn the_connection_closes_before_the_lock_is_released() {
     let root = TempDir::new().expect("temporary directory");
-    let mut db = IndexDb::open(root.path()).expect("open the index");
+    // The writer alone holds the lock once the index is dropped.
+    let mut writer = new_writer(&root);
     let (held, result) = mpsc::channel();
     let probe = LockProbe {
         dir: root.path().to_path_buf(),
         held,
     };
-    let writer = db.writer.as_mut().expect("the writer");
     writer
         .connection()
         .progress_handler(PROBE_OPS, Some(move || probe.interrupts()))
         .expect("set a progress handler");
 
-    drop(db);
+    drop(writer);
 
     assert_eq!(result.recv_timeout(DROP_TIMEOUT), Ok(true));
 }
