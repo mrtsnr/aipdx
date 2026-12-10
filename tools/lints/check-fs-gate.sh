@@ -116,6 +116,10 @@
 # - foreign code, unsafe code and file functions in code that a macro of another crate
 #   generates, such as the test that the ts-rs derive adds for `#[ts(export)]`, which
 #   writes the bindings in test builds with the `ts` feature;
+# - whether the crate root bans unsafe code at all: the rules on foreign code rely on
+#   that ban (`#![forbid(unsafe_code)]` in `lib.rs`) to stop a call such as
+#   `unsafe { rusqlite::ffi::sqlite3_open(...) }`, and a crate root without it, or
+#   with it only under a `cfg_attr` whose condition never holds, passes this check;
 # - a file function of a dependency under any other name, or behind a function of
 #   another crate: a new dependency, or a new feature of one, must be read for them;
 # - a file function of a dependency called through a macro of the crate that puts the
@@ -143,6 +147,10 @@
 #   even where the macro only passes it on. Putting the attribute outside the macro,
 #   on the macro call or on a module around it, is the way out; the crate root bans
 #   unsafe code already;
+# - `deny(unsafe_code)` or `forbid(unsafe_code)` that a `cfg_attr` adds inside
+#   another `cfg_attr`: `cfg_attr(unix, cfg_attr(target_os = "linux",
+#   deny(unsafe_code)))`. Joining the conditions in one `cfg_attr(all(...), ...)` is
+#   the way out;
 # - `include_str!` or `include_bytes!` of a plain file name inside a macro
 #   definition, even where every call of the macro sits next to that file. Including
 #   the file outside the macro, in a constant that the macro names, is the way out.
