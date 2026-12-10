@@ -29,7 +29,7 @@ use crate::index::lock::{LockAttempt, WriterLock};
 use crate::index::migrate::{SchemaError, migrate, schema_version};
 use crate::index::pool::ReaderPool;
 use crate::index::schema::{META_SCHEMA_VERSION_KEY, SCHEMA_VERSION};
-use crate::testutil::{child_dir, retry_until_released, run_child};
+use crate::testutil::{child_dir, retry_until_released, run_child, take_reader};
 #[cfg(unix)]
 use crate::testutil::{mode_of, run_child_without_mask, set_mode};
 
@@ -145,6 +145,8 @@ const DROP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_OPS: i32 = 1_000_000;
 /// How many readers the index opens, as its design gives it.
 const READERS: usize = 2;
+/// How long a test waits for a value that a thread with a reader sends.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The writer of a new index in `root`; the lock stays held while it lives.
 fn new_writer(root: &TempDir) -> IndexWriter {
@@ -338,7 +340,7 @@ fn second_open_is_read_only() {
 
     assert!(!first.is_readonly());
     assert!(second.is_readonly());
-    let reader = second.reader_pool().get();
+    let reader = take_reader(&second.reader_pool());
     assert_eq!(schema_version(reader.connection()), Ok(SCHEMA_VERSION));
     drop(reader);
     assert!(second.take_writer().is_none());
@@ -404,7 +406,7 @@ fn read_only_readers_see_what_the_writer_commits_and_change_no_file() {
         assert_eq!(meta_value(conn, PROBE.0).as_deref(), Some(PROBE.1));
     });
     assert_eq!(index_files(root.path()), before);
-    let reader = read_only.reader_pool().get();
+    let reader = take_reader(&read_only.reader_pool());
     write_meta(&mut writer, LATER);
     assert_eq!(
         meta_value(reader.connection(), LATER.0).as_deref(),
@@ -694,22 +696,11 @@ fn assert_settings(conn: &Connection, settings: &[(&str, i64)]) {
 
 /// Takes both readers of `pool` at once and runs `check` on each. Fails, instead of
 /// waiting for ever, when the pool hands out fewer at once.
-fn check_both_readers(pool: &ReaderPool, check: impl Fn(&Connection) + Sync) {
-    let first = pool.get();
-    let check = &check;
-    thread::scope(|scope| {
-        let (sender, checked) = mpsc::channel();
-        scope.spawn(move || {
-            let second = pool.get();
-            check(second.connection());
-            sender.send(()).ok();
-        });
-        let second = checked.recv_timeout(DROP_TIMEOUT);
-        check(first.connection());
-        // Lets a request for a second reader that still waits end.
-        drop(first);
-        assert_eq!(second, Ok(()), "a second reader while the first is out");
-    });
+fn check_both_readers(pool: &ReaderPool, check: impl Fn(&Connection)) {
+    let readers = [take_reader(pool), take_reader(pool)];
+    for reader in &readers {
+        check(reader.connection());
+    }
 }
 
 #[test]
@@ -739,8 +730,8 @@ fn a_returned_reader_keeps_its_settings() {
     let db = IndexDb::open(root.path()).expect("open the index");
     let pool = db.reader_pool();
 
-    drop(pool.get());
-    let again = pool.get();
+    drop(take_reader(&pool));
+    let again = take_reader(&pool);
 
     assert_settings(again.connection(), &READER_SETTINGS);
 }
@@ -759,7 +750,7 @@ fn readers_cannot_write() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
 
-    let reader = db.reader_pool().get();
+    let reader = take_reader(&db.reader_pool());
 
     assert_refused_write(reader.connection().execute_batch(WRITE_SQL));
 }
@@ -806,7 +797,7 @@ fn no_connection_can_open_another_database() {
     let copy_path = copy.to_str().expect("a UTF-8 path");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let mut writer = db.take_writer().expect("the writer");
-    let reader = db.reader_pool().get();
+    let reader = take_reader(&db.reader_pool());
 
     for conn in [&*writer.connection(), reader.connection()] {
         // A database in memory needs no file: only the limit can refuse to attach it.
@@ -830,7 +821,7 @@ fn double_quoted_strings_are_not_literals() {
     let root = TempDir::new().expect("temporary directory");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let mut writer = db.take_writer().expect("the writer");
-    let reader = db.reader_pool().get();
+    let reader = take_reader(&db.reader_pool());
 
     for conn in [&*writer.connection(), reader.connection()] {
         let select = conn.query_row("SELECT \"no_such_column\"", [], |row| {
@@ -1215,7 +1206,7 @@ fn the_connections_of_a_reader_pool_close_before_its_share_of_the_lock_is_releas
     let (held, reports) = mpsc::channel();
     let reader = probed(open_reader_connection, &base, &root, "reader", &held);
     let pool = ReaderPool::new(vec![reader], Some(Arc::new(lock)));
-    let taken = pool.get();
+    let taken = take_reader(&pool);
 
     drop(pool);
     assert_eq!(reports.try_recv(), Err(TryRecvError::Empty));
@@ -1231,7 +1222,7 @@ fn the_reader_pool_keeps_the_writer_lock_until_its_last_handle_and_reader_are_dr
     let root = TempDir::new().expect("temporary directory");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let pool = db.reader_pool();
-    let reader = pool.get();
+    let reader = take_reader(&pool);
     drop(db.take_writer());
     drop(db);
 
@@ -1278,7 +1269,7 @@ fn read_in_threads_at_once(pool: &ReaderPool) {
         });
     }
     for _ in 0..READERS {
-        let value = values.recv_timeout(DROP_TIMEOUT);
+        let value = values.recv_timeout(READ_TIMEOUT);
         assert_eq!(value, Ok(Some(PROBE.1.to_owned())));
     }
 }

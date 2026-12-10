@@ -2,9 +2,9 @@
 //! while every connection is out, and the return of a connection when its reader is
 //! dropped, while a panic unwinds and after a panic poisoned the lock of the pool.
 
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use tempfile::TempDir;
 
 use super::{PooledReader, ReaderPool};
 use crate::index::db::IndexDb;
+use crate::testutil::take_reader;
 
 /// How many connections the pools of these tests hold.
 const CONNECTIONS: usize = 2;
@@ -68,33 +69,29 @@ fn poison(pool: &ReaderPool) {
 }
 
 /// Takes every connection of `pool`, asks for one more in another thread and checks
-/// that the request is served only by the connection given back, after it is.
+/// that the request is served only by the connection given back, after it is. A
+/// request that is never served fails the test and is left behind.
 fn assert_a_request_waits_for_a_return(pool: &ReaderPool) {
-    let first = pool.get();
-    let second = pool.get();
+    let first = take_reader(pool);
+    let second = take_reader(pool);
     mark(first.connection());
-    let given_back = AtomicBool::new(false);
+    let given_back = Arc::new(AtomicBool::new(false));
     let (sender, served) = mpsc::channel();
-    thread::scope(|scope| {
-        let given_back = &given_back;
-        scope.spawn(move || {
-            let third = pool.get();
-            let report = (
-                given_back.load(Ordering::SeqCst),
-                is_marked(third.connection()),
-            );
-            sender.send(report).ok();
-        });
-        let early = served.recv_timeout(NOT_YET);
-        given_back.store(true, Ordering::SeqCst);
-        drop(first);
-        let late = served.recv_timeout(MUST_HAPPEN);
-        // Wakes a request that missed the return, so that a failure ends the test
-        // instead of leaving it waiting.
-        pool.shared.returned.notify_all();
-        assert_eq!(early, Err(RecvTimeoutError::Timeout));
-        assert_eq!(late, Ok((true, true)));
+    let (waiting, seen) = (pool.clone(), Arc::clone(&given_back));
+    thread::spawn(move || {
+        let third = waiting.get();
+        let report = (seen.load(Ordering::SeqCst), is_marked(third.connection()));
+        drop(third);
+        sender.send(report).ok();
     });
+
+    let early = served.recv_timeout(NOT_YET);
+    given_back.store(true, Ordering::SeqCst);
+    drop(first);
+    let late = served.recv_timeout(MUST_HAPPEN);
+
+    assert_eq!(early, Err(RecvTimeoutError::Timeout));
+    assert_eq!(late, Ok((true, true)));
     drop(second);
     assert_eq!(idle(pool), CONNECTIONS);
 }
@@ -103,9 +100,9 @@ fn assert_a_request_waits_for_a_return(pool: &ReaderPool) {
 fn hands_out_each_connection_to_one_holder() {
     let pool = pool();
 
-    let first = pool.get();
+    let first = take_reader(&pool);
     mark(first.connection());
-    let second = pool.get();
+    let second = take_reader(&pool);
 
     assert!(!is_marked(second.connection()));
     assert_eq!(idle(&pool), 0);
@@ -142,7 +139,7 @@ fn a_poisoned_lock_still_hands_out_and_takes_back() {
     let pool = pool();
     poison(&pool);
 
-    let reader = pool.get();
+    let reader = take_reader(&pool);
     assert_eq!(idle(&pool), CONNECTIONS - 1);
     drop(reader);
 
