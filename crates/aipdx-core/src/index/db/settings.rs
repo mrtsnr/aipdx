@@ -1,11 +1,13 @@
 //! The settings of the index connections: applied right after a connection opens,
 //! before any other statement, and read back before the connection is used. A setting
-//! that reads back otherwise fails the open.
+//! that reads back otherwise fails the open. A reader gets them again, and reads them
+//! back again, each time it comes back to its pool.
 //!
 //! No connection may attach another database: SQL put together at run time could
-//! otherwise open any file. The limit is set once and never lifted. SQLite also runs
-//! `VACUUM` by attaching a database, so no index connection can run it; the open
-//! refuses the one kind of database that would need it.
+//! otherwise open any file. The connection layer sets the limit in one place and
+//! never lifts it. SQLite also runs `VACUUM` by attaching a database, so no index
+//! connection can run it; the open refuses the one kind of database that would need
+//! it.
 
 use std::time::Duration;
 
@@ -20,6 +22,9 @@ use crate::index::schema::AUTO_VACUUM_INCREMENTAL;
 
 /// How many databases a connection may attach.
 const ATTACHED_LIMIT: i32 = 0;
+/// Where the first attached database of a connection would be in its list of
+/// databases, after `main` and `temp`.
+const FIRST_ATTACHED_DATABASE: usize = 2;
 /// How long a statement waits for a lock held by another connection, in milliseconds.
 const BUSY_TIMEOUT_MS: u32 = 5000;
 /// A pragma value that turns a setting on.
@@ -168,10 +173,14 @@ fn apply(conn: &Connection, profile: &Profile) -> Result<(), DbError> {
     expect(mmap_size, profile.mmap_size, Setting::MmapSize)
 }
 
-/// Reads back the settings every connection has.
+/// Reads back the settings every connection has, and checks that no database is
+/// attached: a reader that comes back from a holder who raised the limit and attached
+/// one keeps it after the limit is set again.
 fn verify(conn: &Connection, profile: &Profile) -> Result<(), DbError> {
-    let attached = conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?;
-    expect(attached, ATTACHED_LIMIT, Setting::DatabaseLimit)?;
+    let limit = conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?;
+    expect(limit, ATTACHED_LIMIT, Setting::DatabaseLimit)?;
+    let attached = conn.db_name(FIRST_ATTACHED_DATABASE).is_ok();
+    expect(attached, false, Setting::DatabaseLimit)?;
     for config in DOUBLE_QUOTED_STRINGS {
         expect(conn.db_config(config)?, false, Setting::DoubleQuotedStrings)?;
     }

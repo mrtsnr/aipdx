@@ -924,6 +924,7 @@ fn verify_names_the_setting_that_differs() {
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)
             .expect("set the limit");
     });
+    assert_verify_finds(Setting::DatabaseLimit, attach_in_memory);
     for config in DOUBLE_QUOTED_STRINGS {
         assert_verify_finds(Setting::DoubleQuotedStrings, |conn| {
             conn.set_db_config(config, true).expect("allow them");
@@ -933,6 +934,31 @@ fn verify_names_the_setting_that_differs() {
         conn.busy_timeout(Duration::from_secs(1))
             .expect("set the timeout");
     });
+}
+
+/// Attaches a database in memory, with the limit raised for it and set back after.
+fn attach_in_memory(conn: &Connection) {
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)
+        .expect("raise the limit");
+    conn.execute_batch("ATTACH DATABASE ':memory:' AS other")
+        .expect("attach a database");
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .expect("set the limit back");
+}
+
+/// A reader that comes back with a database still attached cannot be set up again,
+/// so the pool closes it.
+#[test]
+fn a_returned_reader_with_a_database_attached_fails_its_reset() {
+    let root = TempDir::new().expect("temporary directory");
+    let db = IndexDb::open(root.path()).expect("open the index");
+    let reader = take_reader(&db.reader_pool());
+    assert_eq!(reset_reader(reader.connection()), Ok(()));
+
+    attach_in_memory(reader.connection());
+
+    let reset = reset_reader(reader.connection());
+    assert_eq!(reset, Err(DbError::Setting(Setting::DatabaseLimit)));
 }
 
 /// Undoes one setting of a new writer through `change` and checks that verifying the
