@@ -192,6 +192,23 @@ fn a_flag_or_origin_of_another_type_does_not_make_a_typed_prompt() {
 }
 
 #[test]
+fn prompt_text_of_white_space_only_is_not_a_typed_prompt() {
+    for content in [
+        r#""""#,
+        r#"" \n\t ""#,
+        r#"[{"type":"text","text":""}]"#,
+        r#"[{"type":"image","source":{}},{"type":"text","text":"  "}]"#,
+    ] {
+        let line: UserLine = serde_json::from_str(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":{content}}}}}"#
+        ))
+        .expect("an object");
+        assert!(line.prompt_text().is_some(), "{content}");
+        assert!(!line.is_human_prompt(), "{content}");
+    }
+}
+
+#[test]
 fn unknown_and_invalid_blocks_are_counted() {
     let mut pass = parse_buffer(UNKNOWN);
     let records = pass.records();

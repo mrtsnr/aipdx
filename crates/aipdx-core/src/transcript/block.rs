@@ -195,7 +195,8 @@ impl UserLine {
 
     /// Whether a person typed the line: prompt text that Claude Code did not
     /// inject, no tool result, a human origin if any, and not in a side chain. A
-    /// flag or an origin of another type counts against it.
+    /// flag or an origin of another type counts against it, and so does prompt text
+    /// of white space only.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())
@@ -210,9 +211,10 @@ impl UserLine {
         }
         self.prompt_text().is_some_and(|text| {
             let text = text.expose().trim_start();
-            !INJECTED_TEXT_PREFIXES
-                .iter()
-                .any(|prefix| text.starts_with(prefix))
+            !text.is_empty()
+                && !INJECTED_TEXT_PREFIXES
+                    .iter()
+                    .any(|prefix| text.starts_with(prefix))
         })
     }
 }
