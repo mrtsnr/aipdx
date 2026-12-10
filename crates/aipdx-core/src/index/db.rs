@@ -21,9 +21,12 @@ use super::lock::{LockAttempt, WriterLock};
 use super::migrate;
 
 /// How the writer opens the database file: for reading and writing, without creating
-/// it (it exists with an owner-only mode by then), without reading the name as a URI
-/// and, on Unix, without following a link in any component of the path. Each
-/// connection is used by one thread at a time, so SQLite needs no mutex of its own.
+/// it (it exists with an owner-only mode by then) and, on Unix, without following a
+/// link in any component of the path. Each connection is used by one thread at a
+/// time, so SQLite needs no mutex of its own. The URI flag is left out, but the
+/// bundled SQLite reads a name that begins with `file:` as a URI anyway. On Unix the
+/// writer is given the absolute path below the resolved data directory, which never
+/// does.
 const WRITER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
     .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
     .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
