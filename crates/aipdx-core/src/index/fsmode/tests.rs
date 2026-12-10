@@ -1,13 +1,15 @@
 //! Data directory: creation, refused entries and the modes of the index files.
 
 use std::fs;
+#[cfg(unix)]
+use std::io;
 use std::path::Path;
 
 use tempfile::TempDir;
 
 use super::{DATABASE_FILE, DataDir};
 #[cfg(unix)]
-use super::{IndexFile, ModeRepair};
+use super::{IndexFile, ModeRepair, skip_if_gone, tighten_index_file};
 use crate::index::db::DbError;
 #[cfg(unix)]
 use crate::testutil::{mode_of, set_mode};
@@ -193,4 +195,32 @@ fn reports_nothing_when_modes_are_right() {
 
     assert_eq!(repair, None);
     assert_eq!(dir.tighten_index_file_modes().expect("check the modes"), []);
+}
+
+#[cfg(unix)]
+#[test]
+fn skips_an_index_file_that_is_gone() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = prepared(root.path());
+
+    let repair = tighten_index_file(&dir.path().join("index.db-wal"), IndexFile::Wal);
+
+    assert_eq!(repair, Ok(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_missing_entry_is_skipped() {
+    let gone = io::Error::from(io::ErrorKind::NotFound);
+    let refused = io::Error::from(io::ErrorKind::PermissionDenied);
+
+    assert_eq!(skip_if_gone(Ok(()), IndexFile::Wal), Ok(Some(())));
+    assert_eq!(skip_if_gone::<()>(Err(gone), IndexFile::Wal), Ok(None));
+    assert_eq!(
+        skip_if_gone::<()>(Err(refused), IndexFile::Wal),
+        Err(DbError::File(
+            IndexFile::Wal,
+            io::ErrorKind::PermissionDenied
+        ))
+    );
 }

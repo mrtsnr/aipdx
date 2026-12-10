@@ -181,7 +181,8 @@ impl DataDir {
 
     /// Gives every regular file whose name starts with the database file name an
     /// owner-only mode by path, without opening it, and returns what it tightened.
-    /// Links and other entries that are not regular files are left alone.
+    /// Links and other entries that are not regular files are left alone, and so is an
+    /// entry that is gone by the time it is looked at.
     #[cfg(unix)]
     pub(crate) fn tighten_index_file_modes(&self) -> Result<Vec<ModeRepair>, DbError> {
         let entries = fs::read_dir(&self.path).map_err(|error| DbError::DataDir(error.kind()))?;
@@ -191,15 +192,7 @@ impl DataDir {
             let Some(file) = index_file(&entry.file_name()) else {
                 continue;
             };
-            let path = entry.path();
-            let meta =
-                fs::symlink_metadata(&path).map_err(|error| DbError::File(file, error.kind()))?;
-            if !meta.is_file() {
-                continue;
-            }
-            repairs.extend(tighten(&meta, file, FILE_MODE, |mode| {
-                fs::set_permissions(&path, mode)
-            })?);
+            repairs.extend(tighten_index_file(&entry.path(), file)?);
         }
         Ok(repairs)
     }
@@ -265,15 +258,58 @@ fn tighten(
     mode: u32,
     apply: impl FnOnce(Permissions) -> io::Result<()>,
 ) -> Result<Option<ModeRepair>, DbError> {
-    let previous_mode = meta.permissions().mode() & MODE_BITS;
-    if previous_mode == mode {
+    let Some(previous_mode) = differing_mode(meta, mode) else {
         return Ok(None);
-    }
+    };
     apply(Permissions::from_mode(mode)).map_err(|error| DbError::File(file, error.kind()))?;
     Ok(Some(ModeRepair {
         file,
         previous_mode,
     }))
+}
+
+/// Gives the index file at `path` an owner-only mode by path when it is a regular
+/// file with another mode. An entry that is gone by now is skipped.
+#[cfg(unix)]
+fn tighten_index_file(path: &Path, file: IndexFile) -> Result<Option<ModeRepair>, DbError> {
+    let Some(meta) = skip_if_gone(fs::symlink_metadata(path), file)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let Some(previous_mode) = differing_mode(&meta, FILE_MODE) else {
+        return Ok(None);
+    };
+    let changed = skip_if_gone(
+        fs::set_permissions(path, Permissions::from_mode(FILE_MODE)),
+        file,
+    )?;
+    Ok(changed.map(|()| ModeRepair {
+        file,
+        previous_mode,
+    }))
+}
+
+/// The permission bits of a file when they differ from `mode`.
+#[cfg(unix)]
+fn differing_mode(meta: &Metadata, mode: u32) -> Option<u32> {
+    let previous_mode = meta.permissions().mode() & MODE_BITS;
+    (previous_mode != mode).then_some(previous_mode)
+}
+
+/// The value of `result`, or `None` when the entry it looked at no longer exists.
+///
+/// A file listed a moment ago may be gone: another process that closes the database
+/// last removes its write-ahead log and its shared memory file. Any other error stays
+/// an error of `file`.
+#[cfg(unix)]
+fn skip_if_gone<T>(result: io::Result<T>, file: IndexFile) -> Result<Option<T>, DbError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DbError::File(file, error.kind())),
+    }
 }
 
 /// Which index file a directory entry is, by name; `None` for other entries.
