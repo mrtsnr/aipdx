@@ -1,8 +1,10 @@
 # Advisories the dependency scan accepts. Every entry expires: after its
-# effectiveUntil date the scan fails again and the entry must be reviewed. A new
-# entry needs the same reason as an ignore entry in deny.toml, or proof that the
-# crate is in Cargo.lock only and not built for any target; the check
-# tools/ci/check-advisory-exceptions.sh enforces both.
+# effectiveUntil date the scan fails again and the entry must be reviewed. The
+# date lies at most 180 days ahead (MAX_DAYS_AHEAD in the check below). The same
+# advisory must be ignored in deny.toml as well, or its crate must be in
+# Cargo.lock only and not built for any target. IgnoredVulns is the only key this
+# file may set. The check tools/ci/check-advisory-exceptions.sh enforces all of
+# this.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0370"
