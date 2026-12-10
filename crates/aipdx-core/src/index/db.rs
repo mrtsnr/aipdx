@@ -36,8 +36,9 @@ const WRITER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
     .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
     .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
 /// How a reader opens the database file: for reading only, otherwise as the writer
-/// does. A reader also refuses to write through its settings, so either one alone
-/// keeps it from writing.
+/// does. A reader also refuses to write through its settings, so a mistake in either
+/// one alone does not make it write. SQL run on a reader can turn that setting off
+/// until the reader goes back to the pool; this flag still refuses every write then.
 const READER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
     .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
     .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
