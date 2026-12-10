@@ -3,7 +3,13 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
+/// How long a test waits for a lock it released to become free again.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two attempts to take a released lock.
+const RETRY_PAUSE: Duration = Duration::from_millis(10);
 /// Environment variable that hands a child test its working directory.
 const CHILD_DIR_VAR: &str = "AIPDX_TEST_CHILD_DIR";
 /// What the test harness prints when exactly one test ran and passed.
@@ -61,6 +67,27 @@ pub(crate) fn mode_of(path: &Path) -> u32 {
 pub(crate) fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("set a mode");
+}
+
+/// Calls `attempt` until it takes a lock that was just released, and returns what it
+/// took. Panics when the lock is still held after [`RELEASE_TIMEOUT`].
+///
+/// Tests run in parallel threads, and some of them start child processes. A child
+/// that is being started holds a copy of every open handle of the test program until
+/// it runs its own program, so a lock released in that moment stays held a little
+/// longer. A lock that is never released still makes the test fail.
+pub(crate) fn retry_until_released<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + RELEASE_TIMEOUT;
+    loop {
+        if let Some(taken) = attempt() {
+            return taken;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the lock was still held after {RELEASE_TIMEOUT:?}"
+        );
+        thread::sleep(RETRY_PAUSE);
+    }
 }
 
 fn run(mut command: Command, module: &str, test: &str, dir: &Path) {

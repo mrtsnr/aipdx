@@ -11,6 +11,7 @@ use crate::index::{
     db::DbError,
     fsmode::{IndexFile, ModeRepair},
 };
+use crate::testutil::retry_until_released;
 #[cfg(unix)]
 use crate::testutil::{mode_of, set_mode};
 
@@ -56,7 +57,10 @@ fn dropping_the_lock_releases_it() {
 
     drop(first);
 
-    assert!(matches!(attempt(&dir), LockAttempt::Acquired(_)));
+    retry_until_released(|| match attempt(&dir) {
+        LockAttempt::Acquired(lock) => Some(lock),
+        LockAttempt::HeldElsewhere => None,
+    });
 }
 
 #[test]
