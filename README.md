@@ -44,7 +44,7 @@ pnpm tauri build --no-bundle    # release binary: target/release/aipdx
 
 The repository checks that continuous integration runs are in `tools/`. They are Bash scripts that use coreutils (`timeout` among them), `git` and `cargo`. Beyond those:
 
-- the scripts in `tools/ci/` need `jq`, all but `select-jobs.sh`;
+- the scripts in `tools/ci/` need `jq`, all but the job selection (`select-jobs*.sh`);
 - the advisory check and its test (`tools/ci/check-advisory-exceptions*.sh`) need Python 3.11 or later;
 - the file gate check and its test (`tools/lints/check-fs-gate*.sh`) need `perl`.
 
