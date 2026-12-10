@@ -35,6 +35,7 @@ readonly RENAMED_DATABASE_ITEM="a renamed database item hides from this check"
 readonly PATH_ATTRIBUTE="a module path attribute can pull in any file"
 readonly INCLUDE="including anything but a plain file name next to the source"
 readonly UNREADABLE_INCLUDE="the check cannot read the included file, so it cannot check it"
+readonly MACRO_INCLUDE="an include inside a macro definition reads a file next to where the macro is called"
 readonly FILE_SQL="attaching a database opens a file"
 readonly BUILD_SCRIPT="a build script can read any file into the crate"
 readonly PROGRAM_DIRECTORY="programs that Cargo builds from here are out of reach of this check"
@@ -507,6 +508,113 @@ because "$UNREADABLE_INCLUDE"
 lib_case include-a-file-that-is-not-there "$FAIL" <<'RS'
 pub const SCHEMA: &str = include_str!("missing.sql");
 RS
+# An include inside a macro definition takes the file next to the code that calls
+# the macro, not next to the definition: here the harmless `v1.sql` next to the
+# definition is not the one built in.
+dir=$(new_case attach-a-database-through-a-macro-called-from-another-directory)
+put "$dir/lib.rs" <<'RS'
+#[macro_use]
+mod defs;
+pub mod sub;
+RS
+put "$dir/defs.rs" <<'RS'
+macro_rules! schema {
+    () => {
+        include_str!("v1.sql")
+    };
+}
+RS
+put "$dir/v1.sql" <<'SQL'
+CREATE TABLE t (x INTEGER);
+SQL
+put "$dir/sub/mod.rs" <<'RS'
+pub fn schema() -> &'static str {
+    schema!()
+}
+RS
+put "$dir/sub/v1.sql" <<'SQL'
+ATTACH 'other.db' AS other;
+SQL
+because "/defs.rs:3: $MACRO_INCLUDE"
+expect attach-a-database-through-a-macro-called-from-another-directory "$FAIL" "$dir"
+dir=$(new_case copy-a-database-through-a-macro-called-from-another-directory)
+put "$dir/lib.rs" <<'RS'
+macro_rules! script { () => { include_bytes!("copy.txt") } }
+pub mod sub;
+RS
+put "$dir/copy.txt" <<'SQL'
+SELECT 1;
+SQL
+put "$dir/sub/mod.rs" <<'RS'
+pub const SCRIPT: &[u8] = script!();
+RS
+put "$dir/sub/copy.txt" <<'SQL'
+VACUUM INTO 'copy.db';
+SQL
+because "$MACRO_INCLUDE"
+expect copy-a-database-through-a-macro-called-from-another-directory "$FAIL" "$dir"
+# Every way to write a macro definition, with a harmless file next to it.
+macro_include_case() {
+    local name=$1 dir
+    dir=$(new_case "$name")
+    put "$dir/lib.rs"
+    put "$dir/v1.sql" <<<'CREATE TABLE t (x INTEGER);'
+    because "$MACRO_INCLUDE"
+    expect "$name" "$FAIL" "$dir"
+}
+macro_include_case include-in-a-macro-defined-in-parentheses <<'RS'
+macro_rules! schema ( () => { include_str!("v1.sql") } );
+RS
+macro_include_case include-in-a-macro-defined-in-brackets <<'RS'
+macro_rules! schema [ () => { include_bytes!("v1.sql") } ];
+RS
+macro_include_case include-in-a-macro-with-a-raw-name-spaced-out <<'RS'
+macro_rules ! r#schema{ () => { include_str!("v1.sql") } }
+RS
+macro_include_case include-in-a-later-arm-of-a-macro <<'RS'
+macro_rules! schema {
+    (none) => { "" };
+    (v1) => { concat!(include_str!("v1.sql"), "") };
+}
+RS
+macro_include_case include-in-a-macro-defined-by-a-macro <<'RS'
+macro_rules! outer { () => { macro_rules! inner { () => { include_str!("v1.sql") } } } }
+RS
+macro_include_case include-in-a-macro-defined-inside-a-macro-call <<'RS'
+macro_rules! keep { ($($i:tt)*) => { $($i)* } }
+keep! {
+    macro_rules! schema { () => { include_str!("v1.sql") } }
+}
+RS
+macro_include_case include-in-a-macro-under-a-test-attribute <<'RS'
+#[cfg(test)]
+macro_rules! schema { () => { include_str!("v1.sql") } }
+RS
+because "$INCLUDE"
+lib_case include-code-of-a-plain-name-in-a-macro "$FAIL" <<'RS'
+macro_rules! code { () => { include!("v1.rs"); } }
+RS
+# Outside a macro definition, the check still reads the included file: in an
+# argument of a macro call and after a definition.
+dir=$(new_case attach-a-database-in-a-file-included-in-a-macro-argument)
+put "$dir/lib.rs" <<'RS'
+pub const SCHEMA: &str = concat!(include_str!("v1.sql"), "");
+RS
+put "$dir/v1.sql" <<'SQL'
+ATTACH 'other.db' AS other;
+SQL
+because "/v1.sql:1: $FILE_SQL"
+expect attach-a-database-in-a-file-included-in-a-macro-argument "$FAIL" "$dir"
+dir=$(new_case attach-a-database-in-a-file-included-after-a-macro-definition)
+put "$dir/lib.rs" <<'RS'
+macro_rules! two { () => { 2 } }
+pub const SCHEMA: &str = include_str!("v1.sql");
+RS
+put "$dir/v1.sql" <<'SQL'
+ATTACH 'other.db' AS other;
+SQL
+because "/v1.sql:1: $FILE_SQL"
+expect attach-a-database-in-a-file-included-after-a-macro-definition "$FAIL" "$dir"
 because "$FILE_SYSTEM"
 lib_case code-after-a-quote-character "$FAIL" <<'RS'
 pub fn f() -> char { let quote = '"'; let _ = std::fs::read("x"); quote }
@@ -1130,6 +1238,23 @@ put "$dir/schema/v1.sql" <<'SQL'
 CREATE TABLE t (x INTEGER);
 SQL
 expect include-a-file-next-to-a-source-in-a-directory "$PASS" "$dir"
+# A file included in an argument of a macro call or after a macro definition is read
+# next to the source; a macro definition in a comment or a string is none, and a
+# macro may name a constant that includes the file outside the macro.
+dir=$(new_case include-a-file-outside-macro-definitions)
+put "$dir/lib.rs" <<'RS'
+// macro_rules! commented { () => { include_str!("v1.sql") } }
+pub const WORDS: &str = "macro_rules! quoted { () => {";
+macro_rules! two { () => { 2 } }
+pub const SCHEMA: &str = include_str!("v1.sql");
+pub const BOTH: &str = concat!(include_str!("v1.sql"), "");
+macro_rules! schema { () => { crate::SCHEMA } }
+pub fn schema() -> &'static str { schema!() }
+RS
+put "$dir/v1.sql" <<'SQL'
+CREATE TABLE t (x INTEGER);
+SQL
+expect include-a-file-outside-macro-definitions "$PASS" "$dir"
 lib_case anonymous-database-import "$PASS" <<'RS'
 use rusqlite as _;
 pub fn f() { let _ = rusqlite::Connection::open_in_memory(); }
