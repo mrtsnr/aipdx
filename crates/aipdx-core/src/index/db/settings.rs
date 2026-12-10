@@ -97,7 +97,8 @@ pub(crate) fn enable_wal(conn: &Connection) -> Result<(), DbError> {
 /// no index connection may do. Here, on a new file, the setting writes the first page
 /// with the incremental mode, so no open of the index leaves a file that fails: only
 /// another program does, one that switched the file to write-ahead log mode, say. In
-/// such a file the setting changes nothing.
+/// such a file the setting changes nothing, and the connection keeps the log of the
+/// other program out of the file when it closes.
 pub(crate) fn require_incremental_auto_vacuum(conn: &Connection) -> Result<(), DbError> {
     if migrate::schema_version(conn)? != EMPTY_SCHEMA_VERSION {
         return Ok(());
@@ -106,6 +107,7 @@ pub(crate) fn require_incremental_auto_vacuum(conn: &Connection) -> Result<(), D
     if read::<i64>(conn, AUTO_VACUUM_PRAGMA)? == AUTO_VACUUM_INCREMENTAL {
         return Ok(());
     }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     Err(DbError::EmptyDatabaseOfAnotherProgram)
 }
 

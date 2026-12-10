@@ -70,6 +70,8 @@ const WAL: &str = "wal";
 const ROLLBACK_JOURNAL: &str = "delete";
 /// The rollback journal of the database file.
 const JOURNAL_FILE: &str = "index.db-journal";
+/// The write-ahead log of the database file.
+const WAL_FILE: &str = "index.db-wal";
 /// Starts a transaction that writes far more pages than a cache of the smallest size
 /// holds, and leaves it open.
 const SPILLING_TRANSACTION: &str = "PRAGMA cache_size = 1;
@@ -805,6 +807,26 @@ fn refuses_an_empty_database_another_program_wrote() {
         assert_eq!(error, Some(DbError::EmptyDatabaseOfAnotherProgram), "{sql}");
         assert_eq!(read_bytes(&path), before, "{sql}");
     }
+}
+
+#[test]
+fn refuses_an_empty_database_with_a_log_another_program_left_unchanged() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join(DATABASE_FILE);
+    let log = root.path().join(WAL_FILE);
+    let conn = Connection::open(&path).expect("create a database");
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA user_version = 1")
+        .expect("write a page to the log");
+    // The other program stops without copying its log into the database file.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log");
+    drop(conn);
+    let before = (read_bytes(&path), read_bytes(&log));
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(error, Some(DbError::EmptyDatabaseOfAnotherProgram));
+    assert_eq!((read_bytes(&path), read_bytes(&log)), before);
 }
 
 #[test]

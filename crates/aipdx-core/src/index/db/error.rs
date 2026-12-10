@@ -26,8 +26,10 @@ pub enum DbError {
     /// The database file holds no table, index, view or trigger, but another program
     /// has already fixed in it an auto-vacuum mode that the index cannot use. Only a
     /// rebuild changes that mode, and SQLite rebuilds a database by attaching another
-    /// one, which no index connection may do. The file is left unchanged. It holds no
-    /// data of the index: removing it lets the next open create the index anew.
+    /// one, which no index connection may do. The open changes nothing in the file,
+    /// apart from rolling back a transaction that another program left unfinished, as
+    /// any connection does. The file holds no data of the index: removing it lets the
+    /// next open create the index anew.
     EmptyDatabaseOfAnotherProgram,
     /// SQLite reported an error while opening or setting up a connection.
     Database(DatabaseFailure),

@@ -67,8 +67,8 @@ impl IndexDb {
     /// connection and the lock are released. A database file that another program set
     /// up without any table, index, view or trigger, but with an auto-vacuum mode that
     /// only a rebuild could change, fails with
-    /// [`DbError::EmptyDatabaseOfAnotherProgram`] and is left unchanged: the migration
-    /// never gets to rebuild it.
+    /// [`DbError::EmptyDatabaseOfAnotherProgram`] before the migration could try to
+    /// rebuild it.
     ///
     /// Right after another handle of this process releases the lock, an open may still
     /// find it held for a moment, and open read-only, when another thread is starting
