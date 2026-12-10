@@ -14,7 +14,9 @@
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
 #   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
-#   plain file name next to the source: `include_str!("v1.sql")`;
+#   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
+#   definition (`macro_rules!`) every include fails, as the compiler takes the file
+#   next to the code that calls the macro, in whatever directory that is;
 # - `#[path = ...]` and `cfg_attr(..., path = ...)`, which pull in any file;
 # - the system call crates `libc`, `nix` and `rustix`, and `extern crate`, which
 #   renames crates;
@@ -54,7 +56,7 @@
 #   none before any character that cannot go on a name, and the escapes of the
 #   string are resolved first. Plain text that says "attach" and later "as" fails
 #   too. The rule also reads the file that `include_str!` or `include_bytes!` takes
-#   in, as it is, and a file it cannot read fails it;
+#   in outside a macro definition, as it is, and a file it cannot read fails it;
 # - a build script, a `build.rs` next to the manifest or a `build` key of the package,
 #   which runs at build time and can read any file into the crate;
 # - a `path` key in the manifest outside the dependency tables, as `[lib]`, `[[bin]]`,
@@ -140,7 +142,10 @@
 # - `deny(unsafe_code)` or `forbid(unsafe_code)` inside a macro call or definition,
 #   even where the macro only passes it on. Putting the attribute outside the macro,
 #   on the macro call or on a module around it, is the way out; the crate root bans
-#   unsafe code already.
+#   unsafe code already;
+# - `include_str!` or `include_bytes!` of a plain file name inside a macro
+#   definition, even where every call of the macro sits next to that file. Including
+#   the file outside the macro, in a constant that the macro names, is the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -238,6 +243,9 @@ my $DEPENDENCY_FILE_CALL = qr/
     ::\s*$FILE_FUNCTION(?!\s*::\s*[\w\{*])
     |\.\s*$FILE_FUNCTION\s*(?:\(|::\s*<)
 /x;
+# What starts a macro definition, `macro_rules! name`, and a macro call, `name!`.
+my $MACRO_DEFINITION = qr/\bmacro_rules\s*!\s*(?:r\#)?\w+/;
+my $MACRO_CALL = qr/\b\w+\s*!/;
 # Name of every module in a `mod` whose name a macro variable gives.
 my $ANY_MODULE = "*";
 # Compiler arguments that turn code on: a `cfg` flag, an argument file, a crate
@@ -551,15 +559,20 @@ sub check_file {
         $at->($offset, "a renamed database item hides from this check")
             if $kind ne "database" && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
     }
+    my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {
         my $offset = $-[0];
         my $rest = substr($code, $offset);
         my $name = $rest =~ /\Ainclude_(?:str|bytes)\s*!\s*\(\s*"S(\d+)"\s*\)/ ? $strings[$1] : "";
-        if ($name =~ $PLAIN_NAME) {
+        if ($name !~ $PLAIN_NAME) {
+            $at->($offset, "including anything but a plain file name next to the source");
+        } elsif (grep { $_->[0] <= $offset && $offset < $_->[1] } @definitions) {
+            # The compiler takes the file next to the code that calls the macro, which
+            # may be in any directory.
+            $at->($offset, "an include inside a macro definition reads a file next to where the macro is called");
+        } else {
             check_included($path =~ s{[^/]*\z}{}r . $name, sub { $at->($offset, $_[0]) });
-            next;
         }
-        $at->($offset, "including anything but a plain file name next to the source");
     }
     while ($code =~ /"S(\d+)"/g) {
         $at->($-[0], "attaching a database opens a file") if defined file_sql_at(string_text($strings[$1]));
@@ -596,7 +609,7 @@ sub without_lint_bans {
     my $lints = $code;
     # The spans come in order and do not overlap, and the attributes come in order:
     # one pass over both finds the span each attribute may be in.
-    my @macros = macro_spans($code);
+    my @macros = macro_spans($code, qr/$MACRO_DEFINITION|$MACRO_CALL/);
     my $next = 0;
     while ($code =~ /\#\s*!?\s*$BRACKETS/g) {
         my ($start, $attribute) = ($-[0], $&);
@@ -627,13 +640,14 @@ sub without_bans_in_attribute {
     return $blanked;
 }
 
-# The spans of the macro calls and definitions in the code, from the name of the
-# macro to the bracket that closes its tokens; one whose tokens do not close runs to
-# the end of the code. A macro inside another one is part of the outer span.
+# The spans of the macros in the code that start as the given pattern does, calls or
+# definitions, from the name of the macro to the bracket that closes its tokens; one
+# whose tokens do not close runs to the end of the code. A macro inside another one
+# that the pattern matches is part of the outer span.
 sub macro_spans {
-    my ($code) = @_;
+    my ($code, $start_pattern) = @_;
     my @spans;
-    while ($code =~ /(?:\bmacro_rules\s*!\s*(?:r\#)?\w+|\b\w+\s*!)\s*(?=[(\[{])/g) {
+    while ($code =~ /$start_pattern\s*(?=[(\[{])/g) {
         my $start = $-[0];
         if ($code !~ /\G$TOKEN_TREE/gc) {
             push @spans, [$start, length $code];
