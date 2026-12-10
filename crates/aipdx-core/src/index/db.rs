@@ -131,15 +131,22 @@ impl IndexWriter {
 /// current schema, in write-ahead log mode.
 fn open_writer(path: &Path) -> Result<Connection, DbError> {
     let mut conn = open_writer_connection(path)?;
-    settings::apply_writer(&conn)?;
-    settings::require_incremental_auto_vacuum(&conn)?;
-    migrate::migrate(&mut conn)?;
-    settings::enable_wal(&conn)?;
-    settings::verify_writer(&conn)?;
+    set_up_writer(&mut conn)?;
     Ok(conn)
 }
 
 /// Opens the existing database file for writing, without settings.
 fn open_writer_connection(path: &Path) -> Result<Connection, DbError> {
     Ok(Connection::open_with_flags(path, WRITER_FLAGS)?)
+}
+
+/// Gives a new writer connection its settings and its database the current schema:
+/// the settings first, then the migration, with full synchronization, then
+/// write-ahead log mode with `synchronous=NORMAL`, and last every setting read back.
+fn set_up_writer(conn: &mut Connection) -> Result<(), DbError> {
+    settings::apply_writer(conn)?;
+    settings::require_incremental_auto_vacuum(conn)?;
+    migrate::migrate(conn)?;
+    settings::enable_wal(conn)?;
+    settings::verify_writer(conn)
 }
