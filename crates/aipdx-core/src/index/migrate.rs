@@ -484,15 +484,23 @@ fn parse_version(text: &str) -> Option<u32> {
 
 impl From<rusqlite::Error> for SchemaError {
     fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+/// Keeps the codes of the error and drops everything else: its message, the SQL text
+/// and the position in it, and the path of a file that could not be opened.
+impl From<rusqlite::Error> for DatabaseFailure {
+    fn from(error: rusqlite::Error) -> Self {
         let failure = match &error {
             rusqlite::Error::SqliteFailure(failure, _)
             | rusqlite::Error::SqlInputError { error: failure, .. } => Some(failure),
             _ => None,
         };
-        Self::Database(DatabaseFailure {
+        Self {
             code: failure.map(|failure| failure.code),
             extended_code: failure.map(|failure| failure.extended_code),
-        })
+        }
     }
 }
 
