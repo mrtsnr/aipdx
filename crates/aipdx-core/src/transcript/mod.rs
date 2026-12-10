@@ -80,9 +80,9 @@ impl fmt::Debug for Record {
 /// # Errors
 ///
 /// A [`ParseIssue`] when the line is not valid UTF-8, is not JSON, is not an object,
-/// or has no string `type`, whatever its record type. Read records through this
-/// function: the `serde_json` error of reading a
-/// record type directly can quote the line, and the issue holds none of its text.
+/// or has no string `type`, whatever its record type. The issue holds none of the
+/// line's text. Read records through this function: read directly with `serde_json`,
+/// a record type reports a damaged field value as a data error, not a syntax error.
 pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, ParseIssue> {
     if text.iter().all(|byte| is_json_white_space(*byte)) {
         return Ok(None);
