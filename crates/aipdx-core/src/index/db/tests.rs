@@ -6,9 +6,11 @@ use std::fs;
 use tempfile::TempDir;
 
 use super::{DbError, IndexDb};
+#[cfg(unix)]
+use crate::index::fsmode::ModeRepair;
 use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
 use crate::index::lock::{LockAttempt, WriterLock};
-use crate::testutil::{child_dir, run_child};
+use crate::testutil::{child_dir, retry_until_released, run_child};
 #[cfg(unix)]
 use crate::testutil::{mode_of, run_child_without_mask, set_mode};
 
@@ -24,6 +26,9 @@ const UNMASKED_FILE: u32 = 0o666;
 /// A common mode of a file that others may read.
 #[cfg(unix)]
 const READABLE_BY_ALL: u32 = 0o644;
+/// A common mode of a directory that others may enter.
+#[cfg(unix)]
+const OPEN_DIR: u32 = 0o755;
 
 /// Takes the writer lock of `root` the way another handle would, without creating
 /// any index file.
@@ -89,6 +94,20 @@ fn second_open_is_read_only() {
 }
 
 #[test]
+fn dropping_the_index_releases_the_writer_lock() {
+    let root = TempDir::new().expect("temporary directory");
+    let first = IndexDb::open(root.path()).expect("open the index");
+    assert!(!first.is_readonly());
+
+    drop(first);
+
+    retry_until_released(|| {
+        let db = IndexDb::open(root.path()).expect("open it again");
+        (!db.is_readonly()).then_some(db)
+    });
+}
+
+#[test]
 fn another_process_opens_read_only() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
@@ -127,18 +146,69 @@ fn read_only_open_creates_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn read_only_open_changes_no_mode() {
+fn read_only_open_changes_no_index_file_mode() {
     let root = TempDir::new().expect("temporary directory");
     let _lock = hold_the_lock(&root);
     let database = root.path().join(DATABASE_FILE);
+    let lock_file = root.path().join(LOCK_FILE);
     fs::write(&database, CONTENT).expect("write the database file");
     set_mode(&database, READABLE_BY_ALL);
+    set_mode(&lock_file, READABLE_BY_ALL);
+    set_mode(root.path(), OPEN_DIR);
 
     let db = IndexDb::open(root.path()).expect("open the index");
 
     assert!(db.is_readonly());
     assert_eq!(mode_of(&database), READABLE_BY_ALL);
-    assert_eq!(db.mode_repairs(), []);
+    // The lock file has to be opened to try the lock; it and its directory are set.
+    assert_eq!(mode_of(&lock_file), OWNER_ONLY_FILE);
+    assert_eq!(mode_of(root.path()), OWNER_ONLY_DIR);
+    assert_eq!(
+        db.mode_repairs(),
+        [
+            ModeRepair {
+                file: IndexFile::DataDir,
+                previous_mode: OPEN_DIR,
+            },
+            ModeRepair {
+                file: IndexFile::Lock,
+                previous_mode: READABLE_BY_ALL,
+            },
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_every_mode_it_replaced() {
+    let root = TempDir::new().expect("temporary directory");
+    let data = root.path().join("data");
+    fs::create_dir(&data).expect("create the directory");
+    for name in [LOCK_FILE, DATABASE_FILE, "index.db-wal"] {
+        let path = data.join(name);
+        fs::write(&path, CONTENT).expect("write a file of the index");
+        set_mode(&path, READABLE_BY_ALL);
+    }
+    set_mode(&data, OPEN_DIR);
+    let expected = [
+        (IndexFile::DataDir, OPEN_DIR),
+        (IndexFile::Lock, READABLE_BY_ALL),
+        (IndexFile::Database, READABLE_BY_ALL),
+        (IndexFile::Wal, READABLE_BY_ALL),
+    ];
+
+    let db = IndexDb::open(&data).expect("open the index");
+
+    assert!(!db.is_readonly());
+    let repairs = db.mode_repairs();
+    assert_eq!(repairs.len(), expected.len(), "{repairs:?}");
+    for (file, previous_mode) in expected {
+        let repair = ModeRepair {
+            file,
+            previous_mode,
+        };
+        assert!(repairs.contains(&repair), "{repair:?} in {repairs:?}");
+    }
 }
 
 #[cfg(unix)]
