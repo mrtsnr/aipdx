@@ -11,7 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-rusqlite.workspace = true
+# `limits` lets every index connection allow no attached database.
+rusqlite = { workspace = true, features = ["limits"] }
 serde.workspace = true
 serde_json.workspace = true
 ts-rs = { workspace = true, optional = true }
