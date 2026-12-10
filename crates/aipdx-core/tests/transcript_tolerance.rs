@@ -168,6 +168,20 @@ fn carriage_returns_before_line_feeds_change_nothing() {
 }
 
 #[test]
+fn only_json_white_space_makes_a_blank_line() {
+    for blank in [&b""[..], b" ", b"\t \r", b"  \t\t"] {
+        assert!(matches!(parse_line(blank, FIRST_LINE), Ok(None)));
+    }
+    // A form feed or a vertical tab is not white space to JSON.
+    for damaged in [&b"\x0C"[..], b" \x0C ", b"\x0B"] {
+        assert_eq!(
+            issue_kind(&parse_line(damaged, FIRST_LINE)),
+            Some((IssueCategory::Syntax, IssueCode::InvalidJson))
+        );
+    }
+}
+
+#[test]
 fn a_line_of_several_megabytes_is_read_whole() {
     let text = "a".repeat(LONG_TEXT_LEN);
     let line = format!(

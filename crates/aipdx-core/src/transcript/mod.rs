@@ -73,7 +73,9 @@ impl fmt::Debug for Record {
 /// Parses one transcript line, given without its line break. `line_number` is the
 /// one-based number that a [`ParseIssue`] reports.
 ///
-/// Returns `Ok(None)` for a line of white space only.
+/// Returns `Ok(None)` for a line of JSON white space only: spaces, tabs and carriage
+/// returns. Any other byte, a form feed or a non-breaking space too, goes to the
+/// parser.
 ///
 /// # Errors
 ///
@@ -81,7 +83,7 @@ impl fmt::Debug for Record {
 /// `type`. Read records through this function: the `serde_json` error of reading a
 /// record type directly can quote the line, and the issue holds none of its text.
 pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, ParseIssue> {
-    if text.iter().all(u8::is_ascii_whitespace) {
+    if text.iter().all(|byte| is_json_white_space(*byte)) {
         return Ok(None);
     }
     let issue = |error: serde_json::Error| ParseIssue::from_json_error(&error, line_number);
@@ -139,6 +141,11 @@ impl ParseCounters {
         self.unknown_fields += u64::from(tally.unknown);
         self.mismatched_fields += u64::from(tally.mismatched);
     }
+}
+
+/// Whether a byte is white space to a JSON parser.
+fn is_json_white_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// Reads a record struct from a whole line.
