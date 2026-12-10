@@ -123,6 +123,9 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all --check
 
+      - name: Test the job selection
+        run: tools/ci/select-jobs-test.sh
+
       - name: Check lint scope
         run: tools/lints/check-lint-scope.sh
 
