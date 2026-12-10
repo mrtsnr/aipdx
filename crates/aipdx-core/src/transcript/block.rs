@@ -172,8 +172,9 @@ lenient_struct! {
 
 /// Telling a person's prompt apart, which needs the content.
 impl UserLine {
-    /// The text of the line as a prompt: string content, or the first text block of
-    /// a list without tool results.
+    /// The text of the line as a prompt: string content, or the first text block
+    /// with string text in a list without tool results. A list item that is not a
+    /// block could be a damaged tool result, so it rules the list out too.
     pub fn prompt_text(&self) -> Option<Sensitive<String>> {
         let raw = self.message.as_ref()?.content.as_ref()?;
         match Content::parse(raw.expose())? {
@@ -181,7 +182,7 @@ impl UserLine {
             Content::Blocks(blocks) => {
                 if blocks
                     .iter()
-                    .any(|block| matches!(block, Block::ToolResult(_)))
+                    .any(|block| matches!(block, Block::ToolResult(_) | Block::Invalid))
                 {
                     return None;
                 }
@@ -195,8 +196,8 @@ impl UserLine {
 
     /// Whether a person typed the line: prompt text that Claude Code did not
     /// inject, no tool result, a human origin if any, and not in a side chain. A
-    /// flag or an origin of another type counts against it, and so does prompt text
-    /// of white space only.
+    /// flag or an origin of another type counts against it, and so do prompt text
+    /// of white space only and a content list item that is not a block.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())

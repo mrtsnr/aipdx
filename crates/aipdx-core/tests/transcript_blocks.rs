@@ -2,7 +2,7 @@
 
 mod common;
 
-use aipdx_core::transcript::{AssistantLine, Block, Content, Record, UserLine};
+use aipdx_core::transcript::{AssistantLine, Block, Content, ParseCounters, Record, UserLine};
 use serde_json::value::RawValue;
 
 use common::parse_buffer;
@@ -245,6 +245,51 @@ fn prompt_text_of_white_space_only_is_not_a_typed_prompt() {
         assert!(line.prompt_text().is_some(), "{content}");
         assert!(!line.is_human_prompt(), "{content}");
     }
+}
+
+/// A user line with the given message content.
+fn user_with_content(content: &str) -> UserLine {
+    serde_json::from_str(&format!(
+        r#"{{"type":"user","message":{{"role":"user","content":{content}}}}}"#
+    ))
+    .expect("an object")
+}
+
+#[test]
+fn a_content_list_item_that_is_not_a_block_rules_a_typed_prompt_out() {
+    let text = r#"{"type":"text","text":"Hello"}"#;
+    for content in [
+        format!("[5,{text}]"),
+        format!("[null,{text}]"),
+        format!(r#"[{{"tool_use_id":"t"}},{text}]"#),
+        format!(r#"[{{"type":"tool_result","type":5}},{text}]"#),
+        format!(r#"[{{"type":5,"type":"tool_result"}},{text}]"#),
+    ] {
+        let line = user_with_content(&content);
+        assert!(line.prompt_text().is_none(), "{content}");
+        assert!(!line.is_human_prompt(), "{content}");
+        let Content::Blocks(blocks) = user_content(&line) else {
+            panic!("expected blocks: {content}");
+        };
+        let mut counters = ParseCounters::default();
+        counters.add_blocks(&blocks);
+        assert_eq!(counters.invalid_blocks, 1, "{content}");
+    }
+    let image = r#"{"type":"image","source":{"type":"base64"}}"#;
+    for content in [
+        String::from(r#""Hello""#),
+        format!("[{text}]"),
+        format!("[{image},{text}]"),
+        format!(r#"[{{"type":"text","text":5}},{text}]"#),
+        format!(r#"[{{"type":"document"}},{text}]"#),
+    ] {
+        let line = user_with_content(&content);
+        let prompt = line.prompt_text().map(|text| text.expose().clone());
+        assert_eq!(prompt.as_deref(), Some("Hello"), "{content}");
+        assert!(line.is_human_prompt(), "{content}");
+    }
+    let result = r#"{"type":"tool_result","tool_use_id":"t","content":"ok"}"#;
+    assert!(!user_with_content(&format!("[{text},{result}]")).is_human_prompt());
 }
 
 #[test]
