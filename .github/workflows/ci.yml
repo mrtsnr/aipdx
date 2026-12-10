@@ -2,9 +2,9 @@ name: CI
 
 # Pull requests run without a base branch filter, so stacked pull requests are
 # checked too. The select-jobs job decides which jobs run: everything after a merge
-# to main; on pull requests everything but the macOS and Windows tests (runner
-# minutes while the repository is private), and only the secret scan when the
-# change touches documentation alone; on a manual run the jobs chosen in the form.
+# to main; on pull requests the Linux jobs, the macOS and Windows tests only when
+# the change can affect the core crate, and only the secret scan when the change
+# touches documentation alone; on a manual run the jobs chosen in the form.
 # The ci-result job fails unless every selected job passed and every other job was
 # skipped; it is the one check to require on pull requests.
 on:
@@ -293,6 +293,8 @@ jobs:
       - name: Build front end
         run: pnpm build
 
+  # On pull requests only when a changed file matches CORE_TEST_PATHS in
+  # tools/ci/select-jobs.sh; that list follows what this job builds and reads.
   core-tests:
     name: Core tests (${{ matrix.os }})
     needs: select-jobs
