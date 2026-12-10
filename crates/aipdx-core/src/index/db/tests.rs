@@ -79,6 +79,9 @@ const READ_ONLY_FLAGS: OpenFlags =
     OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 /// Reads the schema, which needs a consistent database file.
 const COUNT_SCHEMA_SQL: &str = "SELECT count(*) FROM sqlite_master";
+/// How SQLite's message begins when a connection would attach more databases than
+/// its limit allows.
+const ATTACH_LIMIT_MESSAGE: &str = "too many attached databases";
 /// How long a test waits for a value that a drop sends.
 const DROP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Progress handler interval: large enough never to run during the test.
@@ -422,19 +425,23 @@ fn writer_has_every_setting() {
 fn no_connection_can_open_another_database() {
     let root = TempDir::new().expect("temporary directory");
     let outside = TempDir::new().expect("temporary directory");
-    let other = outside.path().join("other.db");
     let copy = outside.path().join("copy.db");
     let mut writer = new_writer(&root);
     let conn = writer.connection();
 
-    let other_path = other.to_str().expect("a UTF-8 path");
+    // A database in memory needs no file: only the limit can refuse to attach it.
+    let attach = conn.execute("ATTACH DATABASE ':memory:' AS other", []);
     let copy_path = copy.to_str().expect("a UTF-8 path");
-    let attach = conn.execute("ATTACH DATABASE ?1 AS other", [other_path]);
     let vacuum = conn.execute("VACUUM INTO ?1", [copy_path]);
 
-    assert!(attach.is_err(), "{attach:?}");
-    assert!(vacuum.is_err(), "{vacuum:?}");
-    assert!(!other.exists());
+    for result in [attach, vacuum] {
+        assert!(
+            matches!(&result, Err(rusqlite::Error::SqliteFailure(failure, Some(message)))
+                if failure.extended_code == ffi::SQLITE_ERROR
+                    && message.starts_with(ATTACH_LIMIT_MESSAGE)),
+            "{result:?}"
+        );
+    }
     assert!(!copy.exists());
 }
 
