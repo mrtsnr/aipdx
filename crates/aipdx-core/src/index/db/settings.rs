@@ -30,6 +30,10 @@ const BYTES_PER_MIB: i64 = 1024 * KIB_PER_MIB;
 const WRITER_CACHE_SIZE: i64 = -64 * KIB_PER_MIB;
 /// The writer reads nothing through memory mapping.
 const WRITER_MMAP_SIZE: i64 = 0;
+/// Page cache of a reader, in KiB as the sign says.
+const READER_CACHE_SIZE: i64 = -16 * KIB_PER_MIB;
+/// How much of the database file a reader reads through memory mapping, in bytes.
+const READER_MMAP_SIZE: i64 = 256 * BYTES_PER_MIB;
 /// Size in bytes the journal is cut back to after a transaction.
 const JOURNAL_SIZE_LIMIT: i64 = 64 * BYTES_PER_MIB;
 /// `synchronous=NORMAL`: safe against power loss in WAL mode.
@@ -69,6 +73,24 @@ const WRITER: Profile = Profile {
     cache_size: WRITER_CACHE_SIZE,
     mmap_size: WRITER_MMAP_SIZE,
 };
+
+/// A reader refuses to write, also on a connection opened for writing by mistake.
+const READER: Profile = Profile {
+    query_only: true,
+    cache_size: READER_CACHE_SIZE,
+    mmap_size: READER_MMAP_SIZE,
+};
+
+/// Applies the settings of a reader. Its journal mode is the one of the database file,
+/// which only the writer sets: a reader neither sets nor checks it.
+pub(crate) fn apply_reader(conn: &Connection) -> Result<(), DbError> {
+    apply(conn, &READER)
+}
+
+/// Reads every setting of a reader back; the first that differs fails.
+pub(crate) fn verify_reader(conn: &Connection) -> Result<(), DbError> {
+    verify(conn, &READER)
+}
 
 /// Applies the settings of the writer that hold in any journal mode.
 pub(crate) fn apply_writer(conn: &Connection) -> Result<(), DbError> {

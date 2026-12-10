@@ -2,7 +2,8 @@
 //!
 //! [`IndexDb::open`] prepares the data directory, takes the writer lock and only then,
 //! as the lock holder, prepares the database file with an owner-only mode and opens
-//! the writer connection. This is the only module that opens the database file.
+//! the writer connection and the read-only connections. This is the only module that
+//! opens the database file.
 
 mod error;
 mod settings;
@@ -19,6 +20,7 @@ pub use error::{DbError, Setting};
 use super::fsmode::{DataDir, ModeRepair};
 use super::lock::{LockAttempt, WriterLock};
 use super::migrate;
+use super::pool::ReaderPool;
 
 /// How the writer opens the database file: for reading and writing, without creating
 /// it (it exists with an owner-only mode by then) and, on Unix, without following a
@@ -30,14 +32,26 @@ use super::migrate;
 const WRITER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
     .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
     .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+/// How a reader opens the database file: for reading only, otherwise as the writer
+/// does. A reader also refuses to write through its settings, so either one alone
+/// keeps it from writing.
+const READER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
+    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+/// How many read-only connections the index opens.
+const READER_COUNT: usize = 2;
 
-/// The index of one data directory: the writer when this handle holds the writer lock.
+/// The index of one data directory: when this handle holds the writer lock, the writer
+/// and read-only connections.
 pub struct IndexDb {
+    // Fields are dropped in the order they are declared. The readers close before the
+    // writer, so that the writer, when it closes last, can copy the write-ahead log
+    // into the database file and remove it. The lock comes last, so it is released
+    // only after every connection of this handle has closed.
+    readers: Option<ReaderPool>,
     writer: Option<IndexWriter>,
     dir: DataDir,
     repairs: Vec<ModeRepair>,
-    // Fields are dropped in the order they are declared: the lock comes last, so it is
-    // released only after every connection of this handle has closed.
     lock: Option<Arc<WriterLock>>,
 }
 
@@ -63,8 +77,9 @@ impl IndexDb {
     ///
     /// The lock holder then opens the writer connection, applies its settings, brings
     /// the database to the current schema, switches it to write-ahead log mode and
-    /// reads every setting back. Any failure on the way returns an error, and the
-    /// connection and the lock are released. A database file that another program set
+    /// reads every setting back. Last it opens two read-only connections and reads
+    /// their settings back. Any failure on the way returns an error, and the
+    /// connections and the lock are released. A database file that another program set
     /// up without any table, index, view or trigger, but with an auto-vacuum mode that
     /// only a rebuild could change, fails with
     /// [`DbError::EmptyDatabaseOfAnotherProgram`] before the migration could try to
@@ -79,6 +94,7 @@ impl IndexDb {
         let mut repairs: Vec<ModeRepair> = dir_repair.into_iter().chain(lock_repair).collect();
         let LockAttempt::Acquired(lock) = attempt else {
             return Ok(Self {
+                readers: None,
                 writer: None,
                 dir,
                 repairs,
@@ -87,9 +103,12 @@ impl IndexDb {
         };
         dir.ensure_database_file()?;
         repairs.extend(dir.tighten_index_file_modes()?);
-        let conn = open_writer(&dir.database_path())?;
+        let path = dir.database_path();
+        let conn = open_writer(&path)?;
+        let readers = open_readers(&path)?;
         let lock = Arc::new(lock);
         Ok(Self {
+            readers: Some(readers),
             writer: Some(IndexWriter {
                 conn,
                 _lock: Arc::clone(&lock),
@@ -120,6 +139,11 @@ impl IndexDb {
     /// index is read-only or the writer was taken already.
     pub fn take_writer(&mut self) -> Option<IndexWriter> {
         self.writer.take()
+    }
+
+    /// The read-only connections; `None` when the index is read-only.
+    pub fn readers(&self) -> Option<&ReaderPool> {
+        self.readers.as_ref()
     }
 }
 
@@ -152,4 +176,30 @@ fn set_up_writer(conn: &mut Connection) -> Result<(), DbError> {
     migrate::migrate(conn)?;
     settings::enable_wal(conn)?;
     settings::verify_writer(conn)
+}
+
+/// Opens the read-only connections, each with its settings.
+fn open_readers(path: &Path) -> Result<ReaderPool, DbError> {
+    let readers = (0..READER_COUNT)
+        .map(|_| open_reader(path))
+        .collect::<Result<_, _>>()?;
+    Ok(ReaderPool::new(readers))
+}
+
+/// Opens a read-only connection with its settings.
+fn open_reader(path: &Path) -> Result<Connection, DbError> {
+    let conn = open_reader_connection(path)?;
+    set_up_reader(&conn)?;
+    Ok(conn)
+}
+
+/// Opens the existing database file for reading only, without settings.
+fn open_reader_connection(path: &Path) -> Result<Connection, DbError> {
+    Ok(Connection::open_with_flags(path, READER_FLAGS)?)
+}
+
+/// Gives a new reader its settings and reads every one of them back.
+fn set_up_reader(conn: &Connection) -> Result<(), DbError> {
+    settings::apply_reader(conn)?;
+    settings::verify_reader(conn)
 }

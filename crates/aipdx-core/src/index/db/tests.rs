@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -16,14 +17,15 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use tempfile::TempDir;
 
 use super::{
-    DbError, IndexDb, IndexWriter, Setting, WRITER_FLAGS, open_writer_connection, set_up_writer,
-    settings,
+    DbError, IndexDb, IndexWriter, READER_FLAGS, Setting, WRITER_FLAGS, open_reader_connection,
+    open_writer_connection, set_up_reader, set_up_writer, settings,
 };
 #[cfg(unix)]
 use crate::index::fsmode::ModeRepair;
 use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
 use crate::index::lock::{LockAttempt, WriterLock};
 use crate::index::migrate::{SchemaError, migrate, schema_version};
+use crate::index::pool::ReaderPool;
 use crate::index::schema::SCHEMA_VERSION;
 use crate::testutil::{child_dir, retry_until_released, run_child};
 #[cfg(unix)]
@@ -60,6 +62,29 @@ const WRITER_SETTINGS: [(&str, i64); 8] = [
     ("journal_size_limit", 67_108_864),
     ("synchronous", 1),
 ];
+/// Every whole-number setting of a reader, as the design of the index gives it: the
+/// busy timeout, foreign keys and secure delete of the writer, writes refused, a
+/// 16 MiB page cache (negative: in KiB) and 256 MiB read through memory mapping.
+const READER_SETTINGS: [(&str, i64); 6] = [
+    ("busy_timeout", 5000),
+    ("foreign_keys", 1),
+    ("secure_delete", 1),
+    ("query_only", 1),
+    ("cache_size", -16_384),
+    ("mmap_size", 268_435_456),
+];
+/// The pragmas that a reader reads back, in order, after the attach limit and the
+/// double-quoted strings, which it reads without SQL.
+const VERIFIED_READER_PRAGMAS: [&str; 6] = [
+    "busy_timeout",
+    "foreign_keys",
+    "secure_delete",
+    "query_only",
+    "cache_size",
+    "mmap_size",
+];
+/// A statement that writes the database.
+const WRITE_SQL: &str = "CREATE TABLE probe (x)";
 /// `PRAGMA auto_vacuum` in full mode.
 const FULL_AUTO_VACUUM: i64 = 1;
 /// `PRAGMA auto_vacuum` in incremental mode.
@@ -137,11 +162,12 @@ fn read_bytes(path: &Path) -> Vec<u8> {
     bytes
 }
 
-/// Sends whether the writer lock of `dir` is held by another handle when it is
-/// dropped: a connection drops it while it closes.
+/// Sends its name and whether the writer lock of `dir` is held by another handle when
+/// it is dropped: a connection drops it while it closes.
 struct LockProbe {
     dir: PathBuf,
-    held: Sender<bool>,
+    name: &'static str,
+    held: Sender<(&'static str, bool)>,
 }
 
 impl LockProbe {
@@ -156,7 +182,9 @@ impl Drop for LockProbe {
         let dir = DataDir::prepare(&self.dir).expect("prepare").0;
         let attempt = WriterLock::try_acquire(&dir).expect("try the lock").0;
         let held = matches!(attempt, LockAttempt::HeldElsewhere);
-        self.held.send(held).expect("send the probe result");
+        self.held
+            .send((self.name, held))
+            .expect("send the probe result");
     }
 }
 
@@ -441,12 +469,8 @@ fn errors_name_no_path() {
     }
 }
 
-#[test]
-fn writer_has_every_setting() {
-    let root = TempDir::new().expect("temporary directory");
-    let mut writer = new_writer(&root);
-    let conn = writer.connection();
-
+/// Checks the settings that every connection has, and the whole-number `settings`.
+fn assert_settings(conn: &Connection, settings: &[(&str, i64)]) {
     let attached = conn.limit(Limit::SQLITE_LIMIT_ATTACHED).expect("limit");
     assert_eq!(attached, 0, "no attached database");
     for config in [
@@ -455,10 +479,120 @@ fn writer_has_every_setting() {
     ] {
         assert!(!conn.db_config(config).expect("read"), "{config:?}");
     }
-    for (pragma, value) in WRITER_SETTINGS {
-        assert_eq!(pragma_integer(conn, pragma), value, "{pragma}");
+    for (pragma, value) in settings {
+        assert_eq!(pragma_integer(conn, pragma), *value, "{pragma}");
     }
+}
+
+/// The readers of an index that has them.
+fn readers_of(db: &IndexDb) -> &ReaderPool {
+    db.readers().expect("the readers")
+}
+
+/// Takes both readers of `pool` at once and runs `check` on each. Fails, instead of
+/// waiting for ever, when the pool hands out fewer at once.
+fn check_both_readers(pool: &ReaderPool, check: impl Fn(&Connection) + Sync) {
+    let first = pool.get();
+    let check = &check;
+    thread::scope(|scope| {
+        let (sender, checked) = mpsc::channel();
+        scope.spawn(move || {
+            let second = pool.get();
+            check(second.connection());
+            sender.send(()).ok();
+        });
+        let second = checked.recv_timeout(DROP_TIMEOUT);
+        check(first.connection());
+        // Lets a request for a second reader that still waits end.
+        drop(first);
+        assert_eq!(second, Ok(()), "a second reader while the first is out");
+    });
+}
+
+#[test]
+fn writer_has_every_setting() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+    let conn = writer.connection();
+
+    assert_settings(conn, &WRITER_SETTINGS);
     assert_eq!(pragma_text(conn, "journal_mode"), WAL);
+}
+
+#[test]
+fn every_reader_has_every_setting() {
+    let root = TempDir::new().expect("temporary directory");
+
+    let db = IndexDb::open(root.path()).expect("open the index");
+
+    check_both_readers(readers_of(&db), |conn| {
+        assert_settings(conn, &READER_SETTINGS);
+    });
+}
+
+#[test]
+fn a_returned_reader_keeps_its_settings() {
+    let root = TempDir::new().expect("temporary directory");
+    let db = IndexDb::open(root.path()).expect("open the index");
+    let pool = readers_of(&db);
+
+    drop(pool.get());
+    let again = pool.get();
+
+    assert_settings(again.connection(), &READER_SETTINGS);
+}
+
+/// Checks that `result` is SQLite's refusal to write.
+fn assert_refused_write(result: rusqlite::Result<()>) {
+    assert!(
+        matches!(&result, Err(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.code == ErrorCode::ReadOnly),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn readers_cannot_write() {
+    let root = TempDir::new().expect("temporary directory");
+    let db = IndexDb::open(root.path()).expect("open the index");
+
+    let reader = readers_of(&db).get();
+
+    assert_refused_write(reader.connection().execute_batch(WRITE_SQL));
+}
+
+#[test]
+fn query_only_alone_stops_writes() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = canonical_root(&root).join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let conn = open_writer_connection(&path).expect("open the file for writing");
+
+    settings::apply_reader(&conn).expect("apply the settings of a reader");
+
+    assert_refused_write(conn.execute_batch(WRITE_SQL));
+}
+
+#[test]
+fn read_only_flag_alone_stops_writes() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = canonical_root(&root).join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let conn = open_reader_connection(&path).expect("open the file");
+
+    conn.pragma_update(None, "query_only", false)
+        .expect("allow writes");
+
+    assert_refused_write(conn.execute_batch(WRITE_SQL));
+}
+
+#[test]
+fn reader_flags_are_read_only_without_mutex_or_links() {
+    let expected = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    assert_eq!(READER_FLAGS, expected);
 }
 
 #[test]
@@ -466,21 +600,24 @@ fn no_connection_can_open_another_database() {
     let root = TempDir::new().expect("temporary directory");
     let outside = TempDir::new().expect("temporary directory");
     let copy = outside.path().join("copy.db");
-    let mut writer = new_writer(&root);
-    let conn = writer.connection();
-
-    // A database in memory needs no file: only the limit can refuse to attach it.
-    let attach = conn.execute("ATTACH DATABASE ':memory:' AS other", []);
     let copy_path = copy.to_str().expect("a UTF-8 path");
-    let vacuum = conn.execute("VACUUM INTO ?1", [copy_path]);
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    let reader = readers_of(&db).get();
 
-    for result in [attach, vacuum] {
-        assert!(
-            matches!(&result, Err(rusqlite::Error::SqliteFailure(failure, Some(message)))
-                if failure.extended_code == ffi::SQLITE_ERROR
-                    && message.starts_with(ATTACH_LIMIT_MESSAGE)),
-            "{result:?}"
-        );
+    for conn in [&*writer.connection(), reader.connection()] {
+        // A database in memory needs no file: only the limit can refuse to attach it.
+        let attach = conn.execute("ATTACH DATABASE ':memory:' AS other", []);
+        let vacuum = conn.execute("VACUUM INTO ?1", [copy_path]);
+
+        for result in [attach, vacuum] {
+            assert!(
+                matches!(&result, Err(rusqlite::Error::SqliteFailure(failure, Some(message)))
+                    if failure.extended_code == ffi::SQLITE_ERROR
+                        && message.starts_with(ATTACH_LIMIT_MESSAGE)),
+                "{result:?}"
+            );
+        }
     }
     assert!(!copy.exists());
 }
@@ -488,15 +625,19 @@ fn no_connection_can_open_another_database() {
 #[test]
 fn double_quoted_strings_are_not_literals() {
     let root = TempDir::new().expect("temporary directory");
-    let mut writer = new_writer(&root);
-    let conn = writer.connection();
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    let reader = readers_of(&db).get();
 
-    let select = conn.query_row("SELECT \"no_such_column\"", [], |row| {
-        row.get::<_, String>(0)
-    });
-    let create = conn.execute_batch("CREATE TABLE probe (x CHECK (x <> \"no_such_column\"))");
-
-    assert!(select.is_err(), "{select:?}");
+    for conn in [&*writer.connection(), reader.connection()] {
+        let select = conn.query_row("SELECT \"no_such_column\"", [], |row| {
+            row.get::<_, String>(0)
+        });
+        assert!(select.is_err(), "{select:?}");
+    }
+    let create = writer
+        .connection()
+        .execute_batch("CREATE TABLE probe (x CHECK (x <> \"no_such_column\"))");
     assert!(create.is_err(), "{create:?}");
 }
 
@@ -648,6 +789,47 @@ fn the_writer_set_up_reads_every_setting_back_after_the_last_change() {
     assert_eq!(steps[normal + 1..], reads);
 }
 
+/// Sets up a reader on a new database file and returns its steps in order.
+fn reader_set_up_steps() -> Vec<SetUpStep> {
+    let root = TempDir::new().expect("temporary directory");
+    let path = canonical_root(&root).join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let mut conn = open_reader_connection(&path).expect("open the file");
+    let (sender, steps) = mpsc::channel();
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } = context.action
+        {
+            let step = SetUpStep::Pragma(pragma_name.to_owned(), pragma_value.map(str::to_owned));
+            sender.send(step).expect("record a step");
+        }
+        Authorization::Allow
+    }))
+    .expect("watch the statements");
+
+    set_up_reader(&conn).expect("set up the reader");
+
+    steps.try_iter().collect()
+}
+
+/// A reader reads every setting back after the last one it sets.
+#[test]
+fn the_reader_set_up_reads_every_setting_back_after_the_last_change() {
+    let steps = reader_set_up_steps();
+
+    let last_change = steps
+        .iter()
+        .rposition(|step| matches!(step, SetUpStep::Pragma(_, Some(_))))
+        .expect("the reader sets pragmas");
+    let reads: Vec<_> = VERIFIED_READER_PRAGMAS
+        .iter()
+        .map(|name| SetUpStep::Pragma((*name).to_owned(), None))
+        .collect();
+    assert_eq!(steps[last_change + 1..], reads, "{steps:?}");
+}
+
 #[test]
 fn reopens_a_current_database() {
     let root = TempDir::new().expect("temporary directory");
@@ -767,6 +949,58 @@ fn the_writer_keeps_the_lock_after_the_index_is_dropped() {
     });
 }
 
+/// A connection to the database file in `base` whose progress handler reports, under
+/// `name`, whether the writer lock of `root` is still held when the connection closes.
+fn probed(
+    open: fn(&Path) -> Result<Connection, DbError>,
+    base: &Path,
+    root: &TempDir,
+    name: &'static str,
+    held: &Sender<(&'static str, bool)>,
+) -> Connection {
+    let mut conn = open(&base.join(DATABASE_FILE)).expect("open the file");
+    let probe = LockProbe {
+        dir: root.path().to_path_buf(),
+        name,
+        held: held.clone(),
+    };
+    conn.progress_handler(PROBE_OPS, Some(move || probe.interrupts()))
+        .expect("set a progress handler");
+    conn
+}
+
+/// The fields of the index close its connections, the readers first, before they
+/// release the lock.
+#[test]
+fn the_connections_of_the_index_close_before_its_lock_is_released() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    fs::write(base.join(DATABASE_FILE), "").expect("create the database file");
+    let lock = hold_the_lock(&root);
+    // The writer holds a share of the lock of another directory, so that only the
+    // order of the fields of the index decides when the lock of `root` is released.
+    let other = TempDir::new().expect("temporary directory");
+    let writer_lock = hold_the_lock(&other);
+    let (held, reports) = mpsc::channel();
+    let reader = probed(open_reader_connection, &base, &root, "reader", &held);
+    let conn = probed(open_writer_connection, &base, &root, "writer", &held);
+    let db = IndexDb {
+        readers: Some(ReaderPool::new(vec![reader])),
+        writer: Some(IndexWriter {
+            conn,
+            _lock: Arc::new(writer_lock),
+        }),
+        dir: DataDir::prepare(&base).expect("prepare").0,
+        repairs: Vec::new(),
+        lock: Some(Arc::new(lock)),
+    };
+
+    drop(db);
+
+    let reports: Vec<_> = reports.try_iter().collect();
+    assert_eq!(reports, [("reader", true), ("writer", true)]);
+}
+
 #[test]
 fn the_connection_closes_before_the_lock_is_released() {
     let root = TempDir::new().expect("temporary directory");
@@ -775,6 +1009,7 @@ fn the_connection_closes_before_the_lock_is_released() {
     let (held, result) = mpsc::channel();
     let probe = LockProbe {
         dir: root.path().to_path_buf(),
+        name: "writer",
         held,
     };
     writer
@@ -784,7 +1019,7 @@ fn the_connection_closes_before_the_lock_is_released() {
 
     drop(writer);
 
-    assert_eq!(result.recv_timeout(DROP_TIMEOUT), Ok(true));
+    assert_eq!(result.recv_timeout(DROP_TIMEOUT), Ok(("writer", true)));
 }
 
 /// Statements of another program that write the first page of a database without
@@ -969,10 +1204,11 @@ fn opens_after_a_first_open_stopped_before_the_log_mode_switch() {
 }
 
 /// The sources of the connection layer of the index.
-const CONNECTION_SOURCES: [&str; 3] = [
+const CONNECTION_SOURCES: [&str; 4] = [
     include_str!("../db.rs"),
     include_str!("settings.rs"),
     include_str!("error.rs"),
+    include_str!("../pool.rs"),
 ];
 /// A call that changes a limit of a connection, such as the one on attached databases.
 const SET_LIMIT_CALL: &str = ".set_limit(";
