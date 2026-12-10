@@ -1,24 +1,50 @@
 //! The index database of one data directory.
 //!
 //! [`IndexDb::open`] prepares the data directory, takes the writer lock and only then,
-//! as the lock holder, prepares the database file with an owner-only mode.
+//! as the lock holder, prepares the database file with an owner-only mode and opens
+//! the writer connection. This is the only module that opens the database file.
 
 mod error;
+mod settings;
 #[cfg(test)]
 mod tests;
 
 use std::path::Path;
+use std::sync::Arc;
 
-pub use error::DbError;
+use rusqlite::{Connection, OpenFlags};
+
+pub use error::{DbError, Setting};
 
 use super::fsmode::{DataDir, ModeRepair};
 use super::lock::{LockAttempt, WriterLock};
+use super::migrate;
 
-/// The index of one data directory.
+/// How the writer opens the database file: for reading and writing, without creating
+/// it (it exists with an owner-only mode by then), without reading the name as a URI
+/// and, on Unix, without following a link in any component of the path. Each
+/// connection is used by one thread at a time, so SQLite needs no mutex of its own.
+const WRITER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
+    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+
+/// The index of one data directory: the writer when this handle holds the writer lock.
 pub struct IndexDb {
+    writer: Option<IndexWriter>,
     dir: DataDir,
-    lock: Option<WriterLock>,
     repairs: Vec<ModeRepair>,
+    // Fields are dropped in the order they are declared: the lock comes last, so it is
+    // released only after every connection of this handle has closed.
+    lock: Option<Arc<WriterLock>>,
+}
+
+/// The only connection that writes the index. It shares the writer lock, so the lock
+/// stays held while the writer lives, also after the [`IndexDb`] it came from is
+/// dropped.
+pub struct IndexWriter {
+    conn: Connection,
+    // Declared after the connection, so that it is released after the connection closes.
+    _lock: Arc<WriterLock>,
 }
 
 impl IndexDb {
@@ -32,6 +58,11 @@ impl IndexDb {
     /// `index.db`. When another handle holds the lock, in this process or in another
     /// one, the index opens read-only and creates or changes none of those files.
     ///
+    /// The lock holder then opens the writer connection, applies its settings, brings
+    /// the database to the current schema, switches it to write-ahead log mode and
+    /// reads every setting back. Any failure on the way returns an error, and the
+    /// connection and the lock are released.
+    ///
     /// Right after another handle of this process releases the lock, an open may still
     /// find it held for a moment, and open read-only, when another thread is starting
     /// a child process just then: see the writer lock module.
@@ -41,17 +72,24 @@ impl IndexDb {
         let mut repairs: Vec<ModeRepair> = dir_repair.into_iter().chain(lock_repair).collect();
         let LockAttempt::Acquired(lock) = attempt else {
             return Ok(Self {
+                writer: None,
                 dir,
-                lock: None,
                 repairs,
+                lock: None,
             });
         };
         dir.ensure_database_file()?;
         repairs.extend(dir.tighten_index_file_modes()?);
+        let conn = open_writer(&dir.database_path())?;
+        let lock = Arc::new(lock);
         Ok(Self {
+            writer: Some(IndexWriter {
+                conn,
+                _lock: Arc::clone(&lock),
+            }),
             dir,
-            lock: Some(lock),
             repairs,
+            lock: Some(lock),
         })
     }
 
@@ -70,4 +108,33 @@ impl IndexDb {
     pub fn mode_repairs(&self) -> &[ModeRepair] {
         &self.repairs
     }
+
+    /// Moves the writer out, for the thread that writes the index. `None` when the
+    /// index is read-only or the writer was taken already.
+    pub fn take_writer(&mut self) -> Option<IndexWriter> {
+        self.writer.take()
+    }
+}
+
+impl IndexWriter {
+    /// The connection, for the transactions of the indexer.
+    pub fn connection(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+/// Opens the writer connection with its settings and brings the database to the
+/// current schema, in write-ahead log mode.
+fn open_writer(path: &Path) -> Result<Connection, DbError> {
+    let mut conn = open_writer_connection(path)?;
+    settings::apply_writer(&conn)?;
+    migrate::migrate(&mut conn)?;
+    settings::enable_wal(&conn)?;
+    settings::verify_writer(&conn)?;
+    Ok(conn)
+}
+
+/// Opens the existing database file for writing, without settings.
+fn open_writer_connection(path: &Path) -> Result<Connection, DbError> {
+    Ok(Connection::open_with_flags(path, WRITER_FLAGS)?)
 }

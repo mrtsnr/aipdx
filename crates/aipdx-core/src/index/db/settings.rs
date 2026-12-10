@@ -1,0 +1,168 @@
+//! The settings of the index connections: applied right after a connection opens,
+//! before any other statement, and read back before the connection is used. A setting
+//! that reads back otherwise fails the open.
+//!
+//! No connection may attach another database: SQL put together at run time could
+//! otherwise open any file. SQLite also runs `VACUUM` by attaching a database, so no
+//! index connection can run it either.
+
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
+use rusqlite::types::FromSql;
+use rusqlite::{Connection, ToSql};
+
+use super::error::{DbError, Setting};
+
+/// How many databases a connection may attach.
+const ATTACHED_LIMIT: i32 = 0;
+/// How long a statement waits for a lock held by another connection, in milliseconds.
+const BUSY_TIMEOUT_MS: u32 = 5000;
+/// A pragma value that turns a setting on.
+const ON: i64 = 1;
+const KIB_PER_MIB: i64 = 1024;
+const BYTES_PER_MIB: i64 = 1024 * KIB_PER_MIB;
+/// Page cache of the writer; a negative `cache_size` counts KiB, not pages.
+const WRITER_CACHE_SIZE: i64 = -64 * KIB_PER_MIB;
+/// The writer reads nothing through memory mapping.
+const WRITER_MMAP_SIZE: i64 = 0;
+/// Size in bytes the journal is cut back to after a transaction.
+const JOURNAL_SIZE_LIMIT: i64 = 64 * BYTES_PER_MIB;
+/// `synchronous=NORMAL`: safe against power loss in WAL mode.
+const SYNCHRONOUS_NORMAL: i64 = 1;
+/// The reply of `journal_mode` in write-ahead log mode.
+const WAL_MODE: &str = "wal";
+
+const BUSY_TIMEOUT_PRAGMA: &str = "busy_timeout";
+const FOREIGN_KEYS_PRAGMA: &str = "foreign_keys";
+const SECURE_DELETE_PRAGMA: &str = "secure_delete";
+const QUERY_ONLY_PRAGMA: &str = "query_only";
+const CACHE_SIZE_PRAGMA: &str = "cache_size";
+const MMAP_SIZE_PRAGMA: &str = "mmap_size";
+const JOURNAL_SIZE_LIMIT_PRAGMA: &str = "journal_size_limit";
+const JOURNAL_MODE_PRAGMA: &str = "journal_mode";
+const SYNCHRONOUS_PRAGMA: &str = "synchronous";
+
+/// Both settings that let SQLite read double-quoted text as a string: in schema
+/// statements and in other statements.
+const DOUBLE_QUOTED_STRINGS: [DbConfig; 2] = [
+    DbConfig::SQLITE_DBCONFIG_DQS_DDL,
+    DbConfig::SQLITE_DBCONFIG_DQS_DML,
+];
+
+/// The settings that differ from one kind of connection to another.
+struct Profile {
+    query_only: bool,
+    cache_size: i64,
+    mmap_size: i64,
+}
+
+const WRITER: Profile = Profile {
+    query_only: false,
+    cache_size: WRITER_CACHE_SIZE,
+    mmap_size: WRITER_MMAP_SIZE,
+};
+
+/// Applies the settings of the writer that hold in any journal mode.
+pub(crate) fn apply_writer(conn: &Connection) -> Result<(), DbError> {
+    apply(conn, &WRITER)?;
+    let limit: i64 = set_and_read(conn, JOURNAL_SIZE_LIMIT_PRAGMA, JOURNAL_SIZE_LIMIT)?;
+    expect(limit, JOURNAL_SIZE_LIMIT, Setting::JournalSizeLimit)
+}
+
+/// Switches the writer to write-ahead log mode, then to `synchronous=NORMAL`. Runs
+/// after the migration, which needs the rollback journal for a new database and runs
+/// with full synchronization.
+pub(crate) fn enable_wal(conn: &Connection) -> Result<(), DbError> {
+    let mode: String = set_and_read(conn, JOURNAL_MODE_PRAGMA, WAL_MODE)?;
+    expect(mode.as_str(), WAL_MODE, Setting::JournalMode)?;
+    conn.pragma_update(None, SYNCHRONOUS_PRAGMA, SYNCHRONOUS_NORMAL)?;
+    Ok(())
+}
+
+/// Reads every setting of the writer back; the first that differs fails.
+pub(crate) fn verify_writer(conn: &Connection) -> Result<(), DbError> {
+    verify(conn, &WRITER)?;
+    let writer_only = [
+        (
+            JOURNAL_SIZE_LIMIT_PRAGMA,
+            JOURNAL_SIZE_LIMIT,
+            Setting::JournalSizeLimit,
+        ),
+        (SYNCHRONOUS_PRAGMA, SYNCHRONOUS_NORMAL, Setting::Synchronous),
+    ];
+    for (pragma, value, setting) in writer_only {
+        expect(read::<i64>(conn, pragma)?, value, setting)?;
+    }
+    let mode: String = read(conn, JOURNAL_MODE_PRAGMA)?;
+    expect(mode.as_str(), WAL_MODE, Setting::JournalMode)
+}
+
+/// Applies the settings every connection has, the limit on attached databases first.
+fn apply(conn: &Connection, profile: &Profile) -> Result<(), DbError> {
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, ATTACHED_LIMIT)?;
+    for config in DOUBLE_QUOTED_STRINGS {
+        conn.set_db_config(config, false)?;
+    }
+    conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
+    conn.pragma_update(None, FOREIGN_KEYS_PRAGMA, ON)?;
+    let secure_delete: i64 = set_and_read(conn, SECURE_DELETE_PRAGMA, ON)?;
+    expect(secure_delete, ON, Setting::SecureDelete)?;
+    conn.pragma_update(None, QUERY_ONLY_PRAGMA, profile.query_only)?;
+    conn.pragma_update(None, CACHE_SIZE_PRAGMA, profile.cache_size)?;
+    let mmap_size: i64 = set_and_read(conn, MMAP_SIZE_PRAGMA, profile.mmap_size)?;
+    expect(mmap_size, profile.mmap_size, Setting::MmapSize)
+}
+
+/// Reads back the settings every connection has.
+fn verify(conn: &Connection, profile: &Profile) -> Result<(), DbError> {
+    let attached = conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?;
+    expect(attached, ATTACHED_LIMIT, Setting::DatabaseLimit)?;
+    for config in DOUBLE_QUOTED_STRINGS {
+        expect(conn.db_config(config)?, false, Setting::DoubleQuotedStrings)?;
+    }
+    let settings = [
+        (
+            BUSY_TIMEOUT_PRAGMA,
+            i64::from(BUSY_TIMEOUT_MS),
+            Setting::BusyTimeout,
+        ),
+        (FOREIGN_KEYS_PRAGMA, ON, Setting::ForeignKeys),
+        (SECURE_DELETE_PRAGMA, ON, Setting::SecureDelete),
+        (
+            QUERY_ONLY_PRAGMA,
+            i64::from(profile.query_only),
+            Setting::QueryOnly,
+        ),
+        (CACHE_SIZE_PRAGMA, profile.cache_size, Setting::CacheSize),
+        (MMAP_SIZE_PRAGMA, profile.mmap_size, Setting::MmapSize),
+    ];
+    for (pragma, value, setting) in settings {
+        expect(read::<i64>(conn, pragma)?, value, setting)?;
+    }
+    Ok(())
+}
+
+/// Sets a pragma that replies with its new value, and reads that reply.
+fn set_and_read<T: FromSql>(
+    conn: &Connection,
+    pragma: &str,
+    value: impl ToSql,
+) -> Result<T, DbError> {
+    Ok(conn.pragma_update_and_check(None, pragma, value, |row| row.get(0))?)
+}
+
+/// Reads the value of a pragma.
+fn read<T: FromSql>(conn: &Connection, pragma: &str) -> Result<T, DbError> {
+    Ok(conn.pragma_query_value(None, pragma, |row| row.get(0))?)
+}
+
+/// Fails with `setting` unless `found` is `expected`.
+fn expect<T: PartialEq>(found: T, expected: T, setting: Setting) -> Result<(), DbError> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(DbError::Setting(setting))
+    }
+}

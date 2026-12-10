@@ -129,13 +129,18 @@ impl DataDir {
         &self.path
     }
 
+    /// The database file in the directory.
+    pub(crate) fn database_path(&self) -> PathBuf {
+        self.path.join(DATABASE_FILE)
+    }
+
     /// Creates the database file with an owner-only mode when it is missing and closes
     /// it at once, so SQLite never creates it with a mode of its own.
     ///
     /// The creation fails on any existing entry, a link included, so an existing file
     /// is neither followed nor opened nor shortened; it is only looked at.
     pub(crate) fn ensure_database_file(&self) -> Result<(), DbError> {
-        let path = self.path.join(DATABASE_FILE);
+        let path = self.database_path();
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
