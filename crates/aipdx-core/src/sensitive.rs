@@ -7,10 +7,14 @@
 
 use std::fmt;
 
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
 /// What `Debug` and `Display` print instead of the wrapped value.
 pub const REDACTED: &str = "<redacted>";
+
+/// The message of the error for a wrapped value that could not be read.
+const UNREADABLE: &str = "a sensitive value could not be read";
 
 /// A value that carries transcript text. See the module documentation.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -46,10 +50,15 @@ impl<T> fmt::Display for Sensitive<T> {
     }
 }
 
-/// Reads the wrapped value as if the wrapper were not there.
+/// Reads the wrapped value as if the wrapper were not there. A failed read gets a
+/// fixed message in place of the error of the wrapped type, which can quote the
+/// value it turned down; so a value cut short is reported the same way as one of
+/// another type.
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Sensitive<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        T::deserialize(deserializer).map(Self)
+        T::deserialize(deserializer)
+            .map(Self)
+            .map_err(|_| D::Error::custom(UNREADABLE))
     }
 }
 
@@ -59,7 +68,7 @@ mod tests {
 
     use serde::Serialize;
 
-    use super::{REDACTED, Sensitive};
+    use super::{REDACTED, Sensitive, UNREADABLE};
 
     const CANARY: &str = "canary-7f3a-transcript-text";
 
@@ -112,5 +121,23 @@ mod tests {
         let record: Record = serde_json::from_str(&json).expect("valid record");
         assert_eq!(record.text.expose(), CANARY);
         assert_eq!(record.text.into_inner(), CANARY);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_quote_the_value() {
+        let bare = format!("\"{CANARY}\"");
+        let in_list = format!("[\"{CANARY}\"]");
+        let errors = [
+            serde_json::from_str::<Sensitive<u32>>(&bare).expect_err("a string is no number"),
+            serde_json::from_str::<Sensitive<Vec<u32>>>(&bare).expect_err("a string is no list"),
+            serde_json::from_str::<Vec<Sensitive<u32>>>(&in_list)
+                .expect_err("a string is no number"),
+        ];
+        for error in errors {
+            for output in [format!("{error}"), format!("{error:?}")] {
+                assert!(!output.contains(CANARY), "leaked: {output}");
+                assert!(output.contains(UNREADABLE), "other error: {output}");
+            }
+        }
     }
 }
