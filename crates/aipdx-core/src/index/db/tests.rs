@@ -9,12 +9,14 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use tempfile::TempDir;
 
 use super::{
-    DbError, IndexDb, IndexWriter, Setting, WRITER_FLAGS, open_writer_connection, settings,
+    DbError, IndexDb, IndexWriter, Setting, WRITER_FLAGS, open_writer_connection, set_up_writer,
+    settings,
 };
 #[cfg(unix)]
 use crate::index::fsmode::ModeRepair;
@@ -79,6 +81,21 @@ const READ_ONLY_FLAGS: OpenFlags =
     OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 /// Reads the schema, which needs a consistent database file.
 const COUNT_SCHEMA_SQL: &str = "SELECT count(*) FROM sqlite_master";
+const JOURNAL_MODE: &str = "journal_mode";
+const SYNCHRONOUS: &str = "synchronous";
+/// The pragmas that the writer reads back, in order, after the attach limit and the
+/// double-quoted strings, which it reads without SQL.
+const VERIFIED_PRAGMAS: [&str; 9] = [
+    "busy_timeout",
+    "foreign_keys",
+    "secure_delete",
+    "query_only",
+    "cache_size",
+    "mmap_size",
+    "journal_size_limit",
+    SYNCHRONOUS,
+    JOURNAL_MODE,
+];
 /// How SQLite's message begins when a connection would attach more databases than
 /// its limit allows.
 const ATTACH_LIMIT_MESSAGE: &str = "too many attached databases";
@@ -542,6 +559,70 @@ fn migrates_before_switching_to_wal() {
         pragma_integer(conn, "schema_version"),
         pragma_integer(&reference, "schema_version")
     );
+}
+
+/// What setting up a writer asks SQLite to do, as its authorizer sees it.
+#[derive(Debug, PartialEq)]
+enum SetUpStep {
+    /// A pragma, with the value it sets or `None` when it only reads.
+    Pragma(String, Option<String>),
+    /// A new table of the migration.
+    Table,
+}
+
+/// Sets up a writer on a new database file and returns its steps in order.
+fn set_up_steps() -> Vec<SetUpStep> {
+    let root = TempDir::new().expect("temporary directory");
+    let path = canonical_root(&root).join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let mut conn = open_writer_connection(&path).expect("open the file");
+    let (sender, steps) = mpsc::channel();
+    let record = move |context: AuthContext<'_>| {
+        let step = match context.action {
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } => Some(SetUpStep::Pragma(
+                pragma_name.to_owned(),
+                pragma_value.map(str::to_lowercase),
+            )),
+            AuthAction::CreateTable { .. } => Some(SetUpStep::Table),
+            _ => None,
+        };
+        if let Some(step) = step {
+            sender.send(step).expect("record a step");
+        }
+        Authorization::Allow
+    };
+    conn.authorizer(Some(record)).expect("watch the statements");
+
+    set_up_writer(&mut conn).expect("set up the writer");
+
+    steps.try_iter().collect()
+}
+
+/// The migration runs with full synchronization in rollback journal mode; only then
+/// the writer switches to write-ahead log mode and `synchronous=NORMAL`, and reads
+/// every setting back after the last change.
+#[test]
+fn the_writer_set_up_reads_every_setting_back_after_the_last_change() {
+    let steps = set_up_steps();
+
+    let last_table = steps.iter().rposition(|step| *step == SetUpStep::Table);
+    let switch = steps
+        .iter()
+        .position(|step| *step == SetUpStep::Pragma(JOURNAL_MODE.to_owned(), Some(WAL.to_owned())));
+    let normal = steps
+        .iter()
+        .position(|step| matches!(step, SetUpStep::Pragma(name, Some(_)) if name == SYNCHRONOUS));
+    assert!(last_table.is_some(), "{steps:?}");
+    assert!(last_table < switch && switch < normal, "{steps:?}");
+    let normal = normal.expect("synchronous is set");
+    let reads: Vec<_> = VERIFIED_PRAGMAS
+        .iter()
+        .map(|name| SetUpStep::Pragma((*name).to_owned(), None))
+        .collect();
+    assert_eq!(steps[normal + 1..], reads);
 }
 
 #[test]
