@@ -3,8 +3,8 @@
 //! A transcript is a JSON Lines file. [`Lines`] splits a buffer into complete lines
 //! and [`parse_line`] turns one line into a [`Record`] in two passes: a probe reads
 //! only the record type, then the struct of that type reads the line. Unknown record
-//! types and keys are counted, not errors; a line that is not a JSON object with a
-//! string type becomes a [`ParseIssue`], which holds no text.
+//! types and keys are counted, not errors; a line that is not valid UTF-8, or not a
+//! JSON object with a string type, becomes a [`ParseIssue`], which holds no text.
 //! The parser opens no file: it works on bytes that the caller has read.
 
 mod envelope;
@@ -24,7 +24,7 @@ pub use records::{
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };
 
-use crate::issue::ParseIssue;
+use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;
 
 /// One parsed transcript line.
@@ -79,13 +79,15 @@ impl fmt::Debug for Record {
 ///
 /// # Errors
 ///
-/// A [`ParseIssue`] when the line is not JSON, is not an object, or has no string
-/// `type`. Read records through this function: the `serde_json` error of reading a
+/// A [`ParseIssue`] when the line is not valid UTF-8, is not JSON, is not an object,
+/// or has no string `type`, whatever its record type. Read records through this
+/// function: the `serde_json` error of reading a
 /// record type directly can quote the line, and the issue holds none of its text.
 pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, ParseIssue> {
     if text.iter().all(|byte| is_json_white_space(*byte)) {
         return Ok(None);
     }
+    let text = std::str::from_utf8(text).map_err(|error| invalid_utf8(&error, line_number))?;
     let issue = |error: serde_json::Error| ParseIssue::from_json_error(&error, line_number);
     let kind = TypeProbe::parse(text).map_err(issue)?.kind();
     let record = match kind {
@@ -148,7 +150,20 @@ fn is_json_white_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
+/// Describes a line that is not valid UTF-8, which JSON text must be. The column is
+/// that of the first invalid byte, counted from one like the parser does.
+fn invalid_utf8(error: &std::str::Utf8Error, line: u64) -> ParseIssue {
+    let column =
+        u64::try_from(error.valid_up_to()).map_or(u64::MAX, |valid| valid.saturating_add(1));
+    ParseIssue {
+        category: IssueCategory::Syntax,
+        line,
+        column,
+        code: IssueCode::InvalidJson,
+    }
+}
+
 /// Reads a record struct from a whole line.
-fn read<T: DeserializeOwned>(text: &[u8]) -> Result<Box<T>, serde_json::Error> {
-    serde_json::from_slice(text).map(Box::new)
+fn read<T: DeserializeOwned>(text: &str) -> Result<Box<T>, serde_json::Error> {
+    serde_json::from_str(text).map(Box::new)
 }

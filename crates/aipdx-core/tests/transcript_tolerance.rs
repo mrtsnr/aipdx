@@ -168,6 +168,28 @@ fn carriage_returns_before_line_feeds_change_nothing() {
 }
 
 #[test]
+fn a_line_that_is_not_utf8_is_an_issue_whatever_its_type() {
+    for kind in [
+        "user",
+        "assistant",
+        "ai-title",
+        "system",
+        "api-request",
+        "future-thing",
+    ] {
+        let mut line = format!(r#"{{"type":"{kind}","cwd":""#).into_bytes();
+        let column = u64::try_from(line.len() + 1).expect("fits");
+        line.extend_from_slice(b"\xFF\"}");
+        let issue = parse_line(&line, FIRST_LINE).expect_err(kind);
+        assert_eq!(
+            (issue.category, issue.code, issue.column),
+            (IssueCategory::Syntax, IssueCode::InvalidJson, column),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
 fn only_json_white_space_makes_a_blank_line() {
     for blank in [&b""[..], b" ", b"\t \r", b"  \t\t"] {
         assert!(matches!(parse_line(blank, FIRST_LINE), Ok(None)));

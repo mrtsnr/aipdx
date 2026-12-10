@@ -56,8 +56,8 @@ impl<'a> TypeProbe<'a> {
     ///
     /// The `serde_json` error; its message can quote the line, so callers keep only
     /// its class and position ([`crate::issue::ParseIssue::from_json_error`]).
-    pub(crate) fn parse(line: &'a [u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(line)
+    pub(crate) fn parse(line: &'a str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line)
     }
 
     /// The type name as written.
