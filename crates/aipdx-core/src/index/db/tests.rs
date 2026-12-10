@@ -20,7 +20,7 @@ use tempfile::TempDir;
 
 use super::{
     DbError, IndexDb, IndexWriter, READER_FLAGS, Setting, WRITER_FLAGS, open_reader_connection,
-    open_writer_connection, set_up_reader, set_up_writer, settings,
+    open_writer_connection, reset_reader, set_up_reader, set_up_writer, settings,
 };
 #[cfg(unix)]
 use crate::index::fsmode::ModeRepair;
@@ -75,6 +75,25 @@ const READER_SETTINGS: [(&str, i64); 6] = [
     ("cache_size", -16_384),
     ("mmap_size", 268_435_456),
 ];
+/// Statements that each change one whole-number setting of a reader, in the order of
+/// [`READER_SETTINGS`], with the value each one sets.
+const READER_SQL_CHANGES: [(&str, i64); 6] = [
+    ("PRAGMA busy_timeout = 1000", 1000),
+    ("PRAGMA foreign_keys = 0", 0),
+    ("PRAGMA secure_delete = 0", 0),
+    ("PRAGMA query_only = 0", 0),
+    ("PRAGMA cache_size = -2000", -2000),
+    ("PRAGMA mmap_size = 4096", 4096),
+];
+/// A limit on attached databases that lets a connection attach some.
+const RAISED_ATTACH_LIMIT: i32 = 10;
+/// Both settings that let SQLite read double-quoted text as a string.
+const DOUBLE_QUOTED_STRINGS: [DbConfig; 2] = [
+    DbConfig::SQLITE_DBCONFIG_DQS_DDL,
+    DbConfig::SQLITE_DBCONFIG_DQS_DML,
+];
+/// Starts a transaction, which takes its snapshot at its first read.
+const BEGIN_SQL: &str = "BEGIN";
 /// The pragmas that a reader reads back, in order, after the attach limit and the
 /// double-quoted strings, which it reads without SQL.
 const VERIFIED_READER_PRAGMAS: [&str; 6] = [
@@ -683,10 +702,7 @@ fn errors_name_no_path() {
 fn assert_settings(conn: &Connection, settings: &[(&str, i64)]) {
     let attached = conn.limit(Limit::SQLITE_LIMIT_ATTACHED).expect("limit");
     assert_eq!(attached, 0, "no attached database");
-    for config in [
-        DbConfig::SQLITE_DBCONFIG_DQS_DDL,
-        DbConfig::SQLITE_DBCONFIG_DQS_DML,
-    ] {
+    for config in DOUBLE_QUOTED_STRINGS {
         assert!(!conn.db_config(config).expect("read"), "{config:?}");
     }
     for (pragma, value) in settings {
@@ -724,16 +740,66 @@ fn every_reader_has_every_setting() {
     });
 }
 
+/// Changes every setting of a reader that its holder can change through `&Connection`,
+/// and checks that each change took.
+fn undo_reader_settings(conn: &Connection) {
+    for (sql, _) in READER_SQL_CHANGES {
+        conn.execute_batch(sql).expect("change a setting");
+    }
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, RAISED_ATTACH_LIMIT)
+        .expect("raise the limit");
+    for config in DOUBLE_QUOTED_STRINGS {
+        conn.set_db_config(config, true).expect("allow them");
+    }
+    for ((pragma, value), (_, changed)) in READER_SETTINGS.iter().zip(READER_SQL_CHANGES) {
+        assert_eq!(
+            pragma_integer(conn, pragma),
+            changed,
+            "{pragma} from {value}"
+        );
+    }
+    let attached = conn.limit(Limit::SQLITE_LIMIT_ATTACHED).expect("limit");
+    assert_eq!(attached, RAISED_ATTACH_LIMIT);
+    for config in DOUBLE_QUOTED_STRINGS {
+        assert!(conn.db_config(config).expect("read"), "{config:?}");
+    }
+}
+
 #[test]
-fn a_returned_reader_keeps_its_settings() {
+fn a_returned_reader_gets_every_setting_back() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
     let pool = db.reader_pool();
+    let reader = take_reader(&pool);
+    undo_reader_settings(reader.connection());
 
-    drop(take_reader(&pool));
-    let again = take_reader(&pool);
+    drop(reader);
 
-    assert_settings(again.connection(), &READER_SETTINGS);
+    check_both_readers(&pool, |conn| assert_settings(conn, &READER_SETTINGS));
+}
+
+#[test]
+fn a_reader_left_inside_a_transaction_comes_back_without_it() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    let pool = db.reader_pool();
+    let reader = take_reader(&pool);
+    reader
+        .connection()
+        .execute_batch(BEGIN_SQL)
+        .expect("begin a transaction");
+    // The first read fixes what the transaction sees.
+    assert_eq!(meta_value(reader.connection(), LATER.0), None);
+
+    drop(reader);
+    write_meta(&mut writer, LATER);
+
+    check_both_readers(&pool, |conn| {
+        assert!(conn.is_autocommit(), "a transaction is open");
+        assert_eq!(meta_value(conn, LATER.0).as_deref(), Some(LATER.1));
+        conn.unchecked_transaction().expect("begin a transaction");
+    });
 }
 
 /// Checks that `result` is SQLite's refusal to write.
@@ -858,10 +924,7 @@ fn verify_names_the_setting_that_differs() {
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)
             .expect("set the limit");
     });
-    for config in [
-        DbConfig::SQLITE_DBCONFIG_DQS_DDL,
-        DbConfig::SQLITE_DBCONFIG_DQS_DML,
-    ] {
+    for config in DOUBLE_QUOTED_STRINGS {
         assert_verify_finds(Setting::DoubleQuotedStrings, |conn| {
             conn.set_db_config(config, true).expect("allow them");
         });
@@ -985,6 +1048,11 @@ fn the_writer_set_up_reads_every_setting_back_after_the_last_change() {
 
 /// Sets up a reader on a new database file and returns its steps in order.
 fn reader_set_up_steps() -> Vec<SetUpStep> {
+    reader_steps(set_up_reader)
+}
+
+/// Runs `set_up` on a new read-only connection and returns its steps in order.
+fn reader_steps(set_up: fn(&Connection) -> Result<(), DbError>) -> Vec<SetUpStep> {
     let root = TempDir::new().expect("temporary directory");
     let path = canonical_root(&root).join(DATABASE_FILE);
     fs::write(&path, "").expect("create the database file");
@@ -1003,7 +1071,7 @@ fn reader_set_up_steps() -> Vec<SetUpStep> {
     }))
     .expect("watch the statements");
 
-    set_up_reader(&conn).expect("set up the reader");
+    set_up(&conn).expect("set up the reader");
 
     steps.try_iter().collect()
 }
@@ -1022,6 +1090,14 @@ fn the_reader_set_up_reads_every_setting_back_after_the_last_change() {
         .map(|name| SetUpStep::Pragma((*name).to_owned(), None))
         .collect();
     assert_eq!(steps[last_change + 1..], reads, "{steps:?}");
+}
+
+/// A reader that comes back to the pool goes through the whole set-up of a new reader.
+#[test]
+fn a_returned_reader_is_set_up_again_as_a_new_one() {
+    let steps = reader_steps(reset_reader);
+
+    assert_eq!(steps, reader_set_up_steps());
 }
 
 #[test]
@@ -1179,7 +1255,7 @@ fn the_connections_of_the_index_close_before_its_lock_is_released() {
     let reader = probed(open_reader_connection, &base, &root, "reader", &held);
     let conn = probed(open_writer_connection, &base, &root, "writer", &held);
     let db = IndexDb {
-        readers: ReaderPool::new(vec![reader], None),
+        readers: ReaderPool::new(vec![reader], reset_reader, None),
         writer: Some(IndexWriter {
             conn,
             _lock: Arc::new(writer_lock),
@@ -1205,7 +1281,7 @@ fn the_connections_of_a_reader_pool_close_before_its_share_of_the_lock_is_releas
     let lock = hold_the_lock(root.path());
     let (held, reports) = mpsc::channel();
     let reader = probed(open_reader_connection, &base, &root, "reader", &held);
-    let pool = ReaderPool::new(vec![reader], Some(Arc::new(lock)));
+    let pool = ReaderPool::new(vec![reader], reset_reader, Some(Arc::new(lock)));
     let taken = take_reader(&pool);
 
     drop(pool);
@@ -1263,7 +1339,7 @@ fn read_in_threads_at_once(pool: &ReaderPool) {
     for _ in 0..READERS {
         let (pool, all_held, sender) = (pool.clone(), Arc::clone(&all_held), sender.clone());
         thread::spawn(move || {
-            let reader = pool.get();
+            let reader = pool.get().expect("a reader");
             all_held.wait();
             sender.send(meta_value(reader.connection(), PROBE.0)).ok();
         });

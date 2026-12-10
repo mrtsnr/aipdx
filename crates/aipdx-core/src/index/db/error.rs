@@ -1,4 +1,5 @@
-//! Why the index could not be opened. The error holds no path, so it is safe to log.
+//! Why the index could not be opened or read. The error holds no path, so it is safe to
+//! log.
 
 use std::fmt;
 use std::io;
@@ -6,8 +7,8 @@ use std::io;
 use crate::index::fsmode::IndexFile;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
 
-/// Why the index could not be opened. Holds no path, no file name, no SQL text and no
-/// SQLite message.
+/// Why the index could not be opened or read. Holds no path, no file name, no SQL text
+/// and no SQLite message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DbError {
     /// The data directory could not be created, resolved or listed.
@@ -45,6 +46,9 @@ pub enum DbError {
     Database(DatabaseFailure),
     /// A connection setting did not take effect.
     Setting(Setting),
+    /// Every read-only connection of the index was closed, each because it could not
+    /// be set up again when it came back to the pool.
+    NoReader,
 }
 
 /// A connection setting of the index.
@@ -100,6 +104,7 @@ impl fmt::Display for DbError {
                 write!(f, "the index database could not be opened: {failure}")
             }
             Self::Setting(setting) => write!(f, "{setting} did not take effect"),
+            Self::NoReader => f.write_str("no read-only connection of the index is left"),
         }
     }
 }

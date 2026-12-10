@@ -1,9 +1,10 @@
 //! The pool of read-only connections: one holder per connection, a request that waits
-//! while every connection is out, and the return of a connection when its reader is
-//! dropped, while a panic unwinds and after a panic poisoned the lock of the pool.
+//! while every connection is out, the return of a connection when its reader is
+//! dropped, while a panic unwinds and after a panic poisoned the lock of the pool, and
+//! the close of a connection that cannot be set up again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -13,8 +14,8 @@ use rusqlite::config::DbConfig;
 use tempfile::TempDir;
 
 use super::{PooledReader, ReaderPool};
-use crate::index::db::IndexDb;
-use crate::testutil::take_reader;
+use crate::index::db::{DbError, IndexDb, Setting};
+use crate::testutil::{ask_for_reader, take_reader};
 
 /// How many connections the pools of these tests hold.
 const CONNECTIONS: usize = 2;
@@ -28,13 +29,67 @@ const MARK: DbConfig = DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP;
 const NOT_YET: Duration = Duration::from_millis(100);
 /// How long a test waits for something that must happen.
 const MUST_HAPPEN: Duration = Duration::from_secs(5);
+/// How many requests wait at once in the tests that have several wait.
+const WAITERS: usize = 3;
+/// Progress handler interval: large enough never to run during the test.
+const PROBE_OPS: i32 = 1_000_000;
 
-/// A pool of connections to databases in memory.
-fn pool() -> ReaderPool {
-    let connections = (0..CONNECTIONS)
+/// Connections to databases in memory.
+fn connections() -> Vec<Connection> {
+    (0..CONNECTIONS)
         .map(|_| Connection::open_in_memory().expect("a database in memory"))
+        .collect()
+}
+
+/// A pool of connections to databases in memory, which takes back every connection.
+fn pool() -> ReaderPool {
+    ReaderPool::new(connections(), keep, None)
+}
+
+/// A reset that leaves a connection as it is.
+fn keep(_conn: &Connection) -> Result<(), DbError> {
+    Ok(())
+}
+
+/// A reset that fails for a marked connection, and leaves any other one as it is.
+fn refuse_marked(conn: &Connection) -> Result<(), DbError> {
+    if is_marked(conn) {
+        Err(DbError::Setting(Setting::QueryOnly))
+    } else {
+        Ok(())
+    }
+}
+
+/// A pool whose connections are all marked, so that each one fails its reset when it
+/// comes back. Each connection sends on `closed` when it closes.
+fn failing_pool(closed: &Sender<()>) -> ReaderPool {
+    let connections = connections()
+        .into_iter()
+        .map(|mut conn| {
+            mark(&conn);
+            let probe = CloseProbe(closed.clone());
+            conn.progress_handler(PROBE_OPS, Some(move || probe.interrupts()))
+                .expect("set a progress handler");
+            conn
+        })
         .collect();
-    ReaderPool::new(connections, None)
+    ReaderPool::new(connections, refuse_marked, None)
+}
+
+/// Sends on its channel when it is dropped: a connection drops it while it closes.
+struct CloseProbe(Sender<()>);
+
+impl CloseProbe {
+    /// The reply of a progress handler that lets every statement go on.
+    fn interrupts(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for CloseProbe {
+    fn drop(&mut self) {
+        self.0.send(()).ok();
+    }
 }
 
 fn mark(conn: &Connection) {
@@ -51,7 +106,17 @@ fn idle(pool: &ReaderPool) -> usize {
         .idle
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .connections
         .len()
+}
+
+/// How many connections the pool has, in it or out of it.
+fn live(pool: &ReaderPool) -> usize {
+    pool.shared
+        .idle
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .live
 }
 
 /// Panics in another thread while it holds the lock of the pool.
@@ -79,7 +144,7 @@ fn assert_a_request_waits_for_a_return(pool: &ReaderPool) {
     let (sender, served) = mpsc::channel();
     let (waiting, seen) = (pool.clone(), Arc::clone(&given_back));
     thread::spawn(move || {
-        let third = waiting.get();
+        let third = waiting.get().expect("a reader");
         let report = (seen.load(Ordering::SeqCst), is_marked(third.connection()));
         drop(third);
         sender.send(report).ok();
@@ -123,7 +188,7 @@ fn a_reader_gives_its_connection_back_while_a_panic_unwinds() {
     let outcome = thread::scope(|scope| {
         scope
             .spawn(|| {
-                let _reader = pool.get();
+                let _reader = pool.get().expect("a reader");
                 panic!("a panic while a reader is held");
             })
             .join()
@@ -152,6 +217,43 @@ fn a_request_waits_for_a_return_after_the_lock_was_poisoned() {
     poison(&pool);
 
     assert_a_request_waits_for_a_return(&pool);
+}
+
+#[test]
+fn a_connection_that_cannot_be_set_up_again_is_closed_and_not_handed_out() {
+    let (closed_sender, closed) = mpsc::channel();
+    let pool = failing_pool(&closed_sender);
+
+    drop(take_reader(&pool));
+    assert_eq!(closed.try_recv(), Ok(()));
+    assert_eq!(
+        (idle(&pool), live(&pool)),
+        (CONNECTIONS - 1, CONNECTIONS - 1)
+    );
+    drop(take_reader(&pool));
+
+    assert_eq!(closed.try_recv(), Ok(()));
+    assert_eq!((idle(&pool), live(&pool)), (0, 0));
+    assert_eq!(ask_for_reader(&pool).err(), Some(DbError::NoReader));
+}
+
+#[test]
+fn every_waiting_request_fails_once_the_last_connection_is_closed() {
+    let (closed_sender, _closed) = mpsc::channel();
+    let pool = failing_pool(&closed_sender);
+    let held = [take_reader(&pool), take_reader(&pool)];
+    let (sender, replies) = mpsc::channel();
+    for _ in 0..WAITERS {
+        let (pool, sender) = (pool.clone(), sender.clone());
+        thread::spawn(move || sender.send(pool.get().err()).ok());
+    }
+
+    drop(held);
+
+    for _ in 0..WAITERS {
+        let reply = replies.recv_timeout(MUST_HAPPEN);
+        assert_eq!(reply, Ok(Some(DbError::NoReader)));
+    }
 }
 
 #[test]

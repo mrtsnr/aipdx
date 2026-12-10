@@ -43,6 +43,8 @@ const READER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
     .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
 /// How many read-only connections the index opens.
 const READER_COUNT: usize = 2;
+/// Ends a transaction that the holder of a reader left open.
+const ROLLBACK_SQL: &str = "ROLLBACK";
 
 /// The index of one data directory: read-only connections, and the writer when this
 /// handle holds the writer lock. It may move to another thread but not be shared, as
@@ -204,7 +206,7 @@ fn open_read_only(dir: &DataDir) -> Result<ReaderPool, DbError> {
         return Err(DbError::Missing);
     }
     let readers = open_readers(&dir.database_path(), None)?;
-    require_current_schema(readers.get().connection())?;
+    require_current_schema(readers.get()?.connection())?;
     Ok(readers)
 }
 
@@ -233,7 +235,7 @@ fn open_readers(path: &Path, lock: Option<Arc<WriterLock>>) -> Result<ReaderPool
     let readers = (0..READER_COUNT)
         .map(|_| open_reader(path))
         .collect::<Result<_, _>>()?;
-    Ok(ReaderPool::new(readers, lock))
+    Ok(ReaderPool::new(readers, reset_reader, lock))
 }
 
 /// Opens a read-only connection with its settings.
@@ -252,4 +254,15 @@ fn open_reader_connection(path: &Path) -> Result<Connection, DbError> {
 fn set_up_reader(conn: &Connection) -> Result<(), DbError> {
     settings::apply_reader(conn)?;
     settings::verify_reader(conn)
+}
+
+/// Sets a reader that comes back to the pool up as it was first set up: rolls back a
+/// transaction that its holder left open, which would keep showing the next holder an
+/// old state of the database, then gives it its settings again and reads every one
+/// of them back.
+fn reset_reader(conn: &Connection) -> Result<(), DbError> {
+    if !conn.is_autocommit() {
+        conn.execute_batch(ROLLBACK_SQL)?;
+    }
+    set_up_reader(conn)
 }
