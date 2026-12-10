@@ -4,10 +4,12 @@
 //! it may be read and written by its owner only (mode 0600). The modes are given
 //! explicitly when the directory and the database file are created, so they do not
 //! depend on the file creation mask of the process, and they are checked again at
-//! every open. A broader mode is tightened by path, without opening the file: opening
-//! and closing a database file in a process drops the locks SQLite holds on it there.
-//! Other systems have no such modes; there the directory relies on the access rules
-//! of the user profile.
+//! every open. Any other mode, the set-user-ID, set-group-ID and sticky bits included,
+//! is replaced: on the directory and the index files by path, without opening them
+//! (opening and closing a database file in a process drops the locks SQLite holds on
+//! it there), on the lock file through the handle that is open anyway. Other systems
+//! have no such modes; there the directory relies on the access rules of the user
+//! profile.
 //!
 //! The writer lock file lives here too. It is opened, never read, written, shortened
 //! or removed.
@@ -51,7 +53,8 @@ const SHARED_MEMORY_SUFFIX: &[u8] = b"-shm";
 #[cfg(unix)]
 const JOURNAL_SUFFIX: &[u8] = b"-journal";
 
-/// A file or directory of the index whose mode was tightened while it was opened.
+/// A file or directory of the index whose mode was set to its owner-only mode while
+/// the index was opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModeRepair {
     /// Which one.
@@ -100,7 +103,7 @@ pub(crate) struct DataDir {
 
 impl DataDir {
     /// Creates the directory and its missing parents with an owner-only mode, resolves
-    /// it to a path without links on Unix and tightens a broader mode.
+    /// it to a path without links on Unix and replaces any other mode of it.
     ///
     /// A link the user made to keep the data elsewhere is followed; SQLite opens the
     /// database without following links in any component, so it gets the resolved
@@ -153,7 +156,7 @@ impl DataDir {
     }
 
     /// Opens the writer lock file, creating it with an owner-only mode when it is
-    /// missing, and tightens a broader mode through the open file. A link in its place
+    /// missing, and replaces any other mode through the open file. A link in its place
     /// is not followed.
     pub(crate) fn open_lock_file(&self) -> Result<(LockFile, Option<ModeRepair>), DbError> {
         let mut options = OpenOptions::new();

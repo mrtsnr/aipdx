@@ -5,6 +5,11 @@
 //! the file releases it, also when the process ends abnormally. The lock file is never
 //! removed: a second writer could then lock a new file while the first one still holds
 //! the removed one.
+//!
+//! On Unix, a child process that another thread is starting holds a copy of every open
+//! handle of this process until it runs its program, which closes the copy. A lock released
+//! in that moment stays held until then, so an attempt made right after the release
+//! may briefly find it held elsewhere. Nothing here waits or tries again for that.
 
 #[cfg(test)]
 mod tests;

@@ -25,9 +25,16 @@ impl IndexDb {
     /// Opens the index in `data_dir`, creating the directory when it is missing, and
     /// tries to take the writer lock without waiting.
     ///
-    /// The lock holder creates a missing database file and tightens broader modes of
-    /// the index files. When another handle holds the lock, in this process or in
-    /// another one, the index opens read-only and its files are left as they are.
+    /// Every open, read-only or not, sets the owner-only mode on the data directory
+    /// and on the lock file when they have another one: the lock file has to be opened
+    /// to try the lock. Only the lock holder creates a missing database file and sets
+    /// the owner-only mode on the index files, the ones whose name starts with
+    /// `index.db`. When another handle holds the lock, in this process or in another
+    /// one, the index opens read-only and creates or changes none of those files.
+    ///
+    /// Right after another handle of this process releases the lock, an open may still
+    /// find it held for a moment, and open read-only, when another thread is starting
+    /// a child process just then: see the writer lock module.
     pub fn open(data_dir: &Path) -> Result<Self, DbError> {
         let (dir, dir_repair) = DataDir::prepare(data_dir)?;
         let (attempt, lock_repair) = WriterLock::try_acquire(&dir)?;
@@ -48,7 +55,7 @@ impl IndexDb {
         })
     }
 
-    /// True when another handle holds the writer lock: this one writes nothing.
+    /// True when another handle holds the writer lock: this one writes no index file.
     pub fn is_readonly(&self) -> bool {
         self.lock.is_none()
     }
@@ -59,7 +66,7 @@ impl IndexDb {
         self.dir.path()
     }
 
-    /// The modes tightened while opening, for a warning that names no path.
+    /// The modes replaced while opening, for a warning that names no path.
     pub fn mode_repairs(&self) -> &[ModeRepair] {
         &self.repairs
     }
