@@ -3,9 +3,9 @@
 //! dropped, while a panic unwinds and after a panic poisoned the lock of the pool, and
 //! the close of a connection that cannot be set up again.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Barrier, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -33,6 +33,14 @@ const MUST_HAPPEN: Duration = Duration::from_secs(5);
 const WAITERS: usize = 3;
 /// Progress handler interval: large enough never to run during the test.
 const PROBE_OPS: i32 = 1_000_000;
+/// How many threads take readers in a loop from one pool.
+const WORKERS: usize = 6;
+/// How many readers each of those threads takes, one after another.
+const TAKES_PER_WORKER: usize = 300;
+/// How many times a test with several waiting requests sets its scene up again. A
+/// correct pool passes every round however the threads run; a pool that loses a
+/// wake-up fails a round only when the threads run in an order that shows it.
+const ROUNDS: usize = 50;
 
 /// Connections to databases in memory.
 fn connections() -> Vec<Connection> {
@@ -240,20 +248,102 @@ fn a_connection_that_cannot_be_set_up_again_is_closed_and_not_handed_out() {
 #[test]
 fn every_waiting_request_fails_once_the_last_connection_is_closed() {
     let (closed_sender, _closed) = mpsc::channel();
-    let pool = failing_pool(&closed_sender);
-    let held = [take_reader(&pool), take_reader(&pool)];
+    for round in 0..ROUNDS {
+        let pool = failing_pool(&closed_sender);
+        let held = [take_reader(&pool), take_reader(&pool)];
+        let replies = request_in_threads(&pool, WAITERS);
+
+        drop(held);
+
+        for _ in 0..WAITERS {
+            let reply = replies.recv_timeout(MUST_HAPPEN);
+            assert_eq!(reply, Ok(Err(DbError::NoReader)), "round {round}");
+        }
+    }
+}
+
+/// Asks for a reader of `pool` in each of `count` new threads. Each thread gives back
+/// at once the reader it gets, and then sends what its request returned.
+fn request_in_threads(pool: &ReaderPool, count: usize) -> Receiver<Result<(), DbError>> {
     let (sender, replies) = mpsc::channel();
-    for _ in 0..WAITERS {
+    for _ in 0..count {
         let (pool, sender) = (pool.clone(), sender.clone());
-        thread::spawn(move || sender.send(pool.get().err()).ok());
+        thread::spawn(move || sender.send(pool.get().map(drop)).ok());
     }
+    replies
+}
 
-    drop(held);
-
-    for _ in 0..WAITERS {
+/// Checks that each of `count` requests got a reader, within the time limit each.
+fn assert_served(replies: &Receiver<Result<(), DbError>>, count: usize, round: usize) {
+    for _ in 0..count {
         let reply = replies.recv_timeout(MUST_HAPPEN);
-        assert_eq!(reply, Ok(Some(DbError::NoReader)));
+        assert_eq!(reply, Ok(Ok(())), "round {round}");
     }
+}
+
+/// Several requests wait while every connection is out. As the connections come back
+/// each request gets one, and gives it back for the next.
+#[test]
+fn waiting_requests_are_served_one_after_another_as_connections_come_back() {
+    for round in 0..ROUNDS {
+        let pool = pool();
+        let held = [take_reader(&pool), take_reader(&pool)];
+        let replies = request_in_threads(&pool, WAITERS);
+
+        drop(held);
+
+        assert_served(&replies, WAITERS, round);
+        assert_eq!(idle(&pool), CONNECTIONS, "round {round}");
+    }
+}
+
+/// A connection that is closed when it comes back wakes the waiting requests while
+/// no connection is idle: each one waits again, and the one connection left serves
+/// them all.
+#[test]
+fn requests_woken_without_a_connection_wait_again() {
+    for round in 0..ROUNDS {
+        let pool = ReaderPool::new(connections(), refuse_marked, None);
+        let closing = take_reader(&pool);
+        let staying = take_reader(&pool);
+        mark(closing.connection());
+        let replies = request_in_threads(&pool, WAITERS);
+
+        drop(closing);
+        drop(staying);
+
+        assert_served(&replies, WAITERS, round);
+        assert_eq!((idle(&pool), live(&pool)), (1, 1), "round {round}");
+    }
+}
+
+/// Threads that take readers in a loop from a pool with fewer connections are each
+/// served every time, and never hold more readers at once than it has connections.
+#[test]
+fn many_threads_share_few_connections() {
+    let pool = pool();
+    let (out, most_out) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let start = Arc::new(Barrier::new(WORKERS));
+    let (sender, finished) = mpsc::channel();
+    for _ in 0..WORKERS {
+        let (pool, sender) = (pool.clone(), sender.clone());
+        let (out, most_out, start) = (Arc::clone(&out), Arc::clone(&most_out), Arc::clone(&start));
+        thread::spawn(move || {
+            start.wait();
+            let result = (0..TAKES_PER_WORKER).try_for_each(|_| {
+                let reader = pool.get()?;
+                most_out.fetch_max(out.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                out.fetch_sub(1, Ordering::SeqCst);
+                drop(reader);
+                Ok(())
+            });
+            sender.send(result).ok();
+        });
+    }
+
+    assert_served(&finished, WORKERS, 0);
+    assert!(most_out.load(Ordering::SeqCst) <= CONNECTIONS);
+    assert_eq!(idle(&pool), CONNECTIONS);
 }
 
 #[test]
