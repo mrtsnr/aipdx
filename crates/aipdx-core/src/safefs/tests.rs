@@ -1,5 +1,6 @@
 //! Tests of the file-opening gate on synthetic trees in temporary directories.
 
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::deny::{Limits, same_location};
+use super::deny::{Limits, SYSTEM_DIRS, same_location};
 use super::sys::{self, FileId};
 use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
@@ -24,6 +25,44 @@ const SECRET: &[u8] = b"secret-canary-6d1e";
 const SESSION: &str = "a.jsonl";
 /// Long enough for a blocked open to show up as a failure instead of a hung test.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Where temporary directories go when the one of the environment lies below a
+/// location that the deny list always covers, such as `/dev/shm`.
+const FALLBACK_TEMP_DIR: &str = "/tmp";
+/// Permissions that grant nobody access, and ones that give the owner all of it back.
+const NO_ACCESS: u32 = 0o000;
+const OWNER_ONLY: u32 = 0o700;
+
+/// A temporary directory that no location of the deny list covers: below one of the
+/// system directories, every file of a fixture would be denied.
+pub(super) fn temp_dir() -> TempDir {
+    let base = [env::temp_dir(), PathBuf::from(FALLBACK_TEMP_DIR)]
+        .into_iter()
+        .find(|dir| {
+            dir.canonicalize()
+                .is_ok_and(|real| !SYSTEM_DIRS.iter().any(|system| real.starts_with(system)))
+        })
+        .expect("a temporary directory outside the system directories");
+    tempfile::tempdir_in(base).expect("temporary directory")
+}
+
+/// Tells whether this process is refused a file that it has no permission to read.
+/// The superuser, and a process allowed to override file permissions, read it
+/// anyway: the tests that need the refusal say so in their names and return early
+/// there. The probe opens the file directly, not through the gate, so a broken gate
+/// cannot make them return early; any other failure of the probe fails the test.
+fn permissions_apply(locked: &Path) -> bool {
+    match fs::OpenOptions::new().read(true).open(locked) {
+        Ok(_) => false,
+        Err(error) => {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied,
+                "the probe may fail only for lack of permission"
+            );
+            true
+        }
+    }
+}
 
 /// A home directory with a Claude configuration root, secrets and a data directory.
 struct Tree {
@@ -36,7 +75,7 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = temp_dir();
         let home = dir.path().canonicalize().expect("canonical").join("home");
         let root = home.join(".claude");
         let project = root.join("projects").join("-home-user-app");
@@ -192,6 +231,32 @@ fn refuses_a_trailing_separator() {
     let mut path = tree.in_project(SESSION).into_os_string();
     path.push("/");
     tree.assert_refused(tree.gate().open(Path::new(&path)), SafeFsError::InvalidPath);
+}
+
+#[test]
+fn refuses_paths_that_ask_for_a_directory() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let session = tree.in_project(SESSION);
+    let session = session.to_str().expect("UTF-8 path");
+    // For a file the kernel answers each of these with "not a directory".
+    for suffix in ["/.", "/./", "//", "/./.", "/..", "/../"] {
+        let path = format!("{session}{suffix}");
+        tree.assert_refused(gate.open(Path::new(&path)), SafeFsError::InvalidPath);
+    }
+    // The file system root, however it is spelled.
+    for root in ["/", "/.", "//", "/.."] {
+        tree.assert_refused(gate.open(Path::new(root)), SafeFsError::InvalidPath);
+    }
+    // A `.` component inside the path asks for no directory, nor does a name that
+    // ends in a dot.
+    let inner = format!("{}/./{SESSION}", tree.project.to_str().expect("UTF-8 path"));
+    assert!(gate.open(Path::new(&inner)).is_ok());
+    assert!(gate.open(Path::new(session)).is_ok());
+    tree.assert_refused(
+        gate.open(&tree.in_project("a.jsonl.")),
+        SafeFsError::NotAllowed,
+    );
 }
 
 #[test]
@@ -883,16 +948,28 @@ fn refuses_other_names_without_looking_at_the_file_system() {
     for name in ["missing.json", "missing.txt", "MEMORY.md", "gone/x.json"] {
         tree.assert_refused(gate.open(&tree.in_project(name)), SafeFsError::NotAllowed);
     }
-    let locked = tree.project.join("locked");
-    fs::create_dir(&locked).expect("directory");
-    tree.write(&locked.join("x.json"), CONTENT);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
-    let result = gate.open(&locked.join("x.json"));
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("chmod back");
-    tree.assert_refused(result, SafeFsError::NotAllowed);
     let fifo = tree.in_project("fifo.json");
     make_fifo(&fifo);
     let result = open_with_timeout(move || gate.open(&fifo).map(|_| ()));
+    tree.assert_refused(result, SafeFsError::NotAllowed);
+}
+
+#[test]
+fn refuses_other_names_in_an_unreadable_directory_where_permissions_apply() {
+    let tree = Tree::new();
+    let gate = tree.gate();
+    let locked = tree.project.join("locked");
+    fs::create_dir(&locked).expect("directory");
+    let path = locked.join("x.json");
+    tree.write(&path, CONTENT);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
+    let applies = permissions_apply(&path);
+    let result = gate.open(&path);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
+    if !applies {
+        return;
+    }
+    // A look at the file system would fail on the directory: the name alone decides.
     tree.assert_refused(result, SafeFsError::NotAllowed);
 }
 
@@ -1217,11 +1294,14 @@ fn keeps_the_newest_identities_of_browser_profiles_once_their_set_is_full() {
 }
 
 #[test]
-fn refuses_unreadable_files() {
+fn refuses_unreadable_files_where_permissions_apply() {
     let tree = Tree::new();
     let path = tree.in_project("locked.jsonl");
     tree.write(&path, CONTENT);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    fs::set_permissions(&path, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
+    if !permissions_apply(&path) {
+        return;
+    }
     tree.assert_refused(tree.gate().open(&path), SafeFsError::PermissionDenied);
 }
 

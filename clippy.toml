@@ -41,9 +41,12 @@ disallowed-methods = [
     { path = "libc::syscall", reason = "a raw system call bypasses the socket rules; use a typed binding" },
     { path = "nix::sys::socket::connect", reason = "the application makes no network connections" },
     { path = "nix::sys::socket::socket", reason = "the application opens no sockets" },
-    { path = "rustix::net::connect", reason = "the application makes no network connections" },
-    { path = "rustix::net::socket", reason = "the application opens no sockets" },
-    { path = "rustix::net::socket_with", reason = "the application opens no sockets" },
+    # rustix builds its `net` module only with its `net` feature, which a build of the
+    # core crate alone leaves off; clippy would warn that these paths lead nowhere. The
+    # entries still apply wherever the module is built, as in a workspace build.
+    { path = "rustix::net::connect", reason = "the application makes no network connections", allow-invalid = true },
+    { path = "rustix::net::socket", reason = "the application opens no sockets", allow-invalid = true },
+    { path = "rustix::net::socket_with", reason = "the application opens no sockets", allow-invalid = true },
     { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the application resolves no host names" },
     { path = "tokio::net::lookup_host", reason = "the application resolves no host names" },
 ]

@@ -162,7 +162,7 @@ fn push_steps(steps: &mut Vec<Step>, path: &Path) {
 
 /// Tells whether a path asks for a directory at its end: it ends in a separator or in
 /// a `.` component, both of which `components()` drops.
-fn ends_as_directory(path: &Path) -> bool {
+pub(super) fn ends_as_directory(path: &Path) -> bool {
     let ends_in_separator = |bytes: &[u8]| {
         bytes
             .last()
