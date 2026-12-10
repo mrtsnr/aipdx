@@ -1,0 +1,224 @@
+//! Reading message content blocks and telling a person's prompt apart.
+
+mod common;
+
+use aipdx_core::transcript::{AssistantLine, Block, Content, Record, UserLine};
+use serde_json::value::RawValue;
+
+use common::parse_buffer;
+
+const ONE_MESSAGE: &[u8] = include_bytes!("fixtures/transcript/three-lines-one-message.jsonl");
+const USER_VARIANTS: &[u8] = include_bytes!("fixtures/transcript/user-content-variants.jsonl");
+const UNKNOWN: &[u8] = include_bytes!("fixtures/transcript/unknown-type-and-fields.jsonl");
+
+/// A marker that stands for transcript text.
+const CANARY: &str = "secret canary 0d5e";
+
+/// The shape of a content value, for comparing.
+#[derive(Debug, PartialEq, Eq)]
+enum Shape {
+    Text,
+    Blocks(Vec<&'static str>),
+}
+
+fn block_name(block: &Block) -> &'static str {
+    match block {
+        Block::Text(_) => "text",
+        Block::Thinking(_) => "thinking",
+        Block::ToolUse(_) => "tool_use",
+        Block::ToolResult(_) => "tool_result",
+        Block::Image(_) => "image",
+        Block::Unknown => "unknown",
+        Block::Invalid => "invalid",
+    }
+}
+
+fn shape(content: &Content) -> Shape {
+    match content {
+        Content::Text(_) => Shape::Text,
+        Content::Blocks(blocks) => Shape::Blocks(blocks.iter().map(block_name).collect()),
+    }
+}
+
+fn assistant_content(line: &AssistantLine) -> Content {
+    let raw = line
+        .message
+        .as_ref()
+        .and_then(|m| m.content.as_ref())
+        .expect("content");
+    Content::parse(raw.expose()).expect("a string or a list")
+}
+
+fn user_content(line: &UserLine) -> Content {
+    let raw = line
+        .message
+        .as_ref()
+        .and_then(|m| m.content.as_ref())
+        .expect("content");
+    Content::parse(raw.expose()).expect("a string or a list")
+}
+
+fn users(buffer: &[u8]) -> Vec<UserLine> {
+    parse_buffer(buffer)
+        .outcomes
+        .into_iter()
+        .filter_map(|(_, outcome)| match outcome {
+            Ok(Some(Record::User(line))) => Some(*line),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_lines_of_one_message_hold_thinking_text_and_a_tool_call() {
+    let pass = parse_buffer(ONE_MESSAGE);
+    assert_eq!((pass.consumed, pass.unconsumed), (ONE_MESSAGE.len(), 0));
+    let contents: Vec<_> = pass
+        .records()
+        .into_iter()
+        .map(|record| match record {
+            Record::Assistant(line) => assistant_content(line),
+            other => panic!("expected an assistant line, got {other:?}"),
+        })
+        .collect();
+    let shapes: Vec<_> = contents.iter().map(shape).collect();
+    let expected = ["thinking", "text", "tool_use"].map(|name| Shape::Blocks(vec![name]));
+    assert_eq!(shapes, expected);
+    let Content::Blocks(blocks) = &contents[2] else {
+        panic!("expected blocks");
+    };
+    let Block::ToolUse(call) = &blocks[0] else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(call.id.as_deref(), Some("toolu_TEST0001"));
+    assert_eq!(call.name.as_deref(), Some("Read"));
+    assert!(
+        call.input
+            .as_ref()
+            .expect("input")
+            .expose()
+            .get()
+            .starts_with('{')
+    );
+    let Content::Blocks(first) = &contents[0] else {
+        panic!("expected blocks");
+    };
+    let Block::Thinking(thinking) = &first[0] else {
+        panic!("expected thinking");
+    };
+    assert_eq!(
+        thinking
+            .thinking
+            .as_ref()
+            .map(|text| text.expose().as_str()),
+        Some("")
+    );
+}
+
+#[test]
+fn user_content_variants_and_human_prompts() {
+    let lines = users(USER_VARIANTS);
+    let shapes: Vec<_> = lines
+        .iter()
+        .map(|line| shape(&user_content(line)))
+        .collect();
+    let tool_result = || Shape::Blocks(vec!["tool_result"]);
+    let expected = [
+        Shape::Text,
+        Shape::Blocks(vec!["text"]),
+        Shape::Blocks(vec!["image", "text"]),
+        Shape::Text,
+        Shape::Text,
+        tool_result(),
+        tool_result(),
+        tool_result(),
+        Shape::Text,
+        Shape::Text,
+        Shape::Text,
+    ];
+    assert_eq!(shapes, expected);
+    let human: Vec<_> = lines.iter().map(|line| line.is_human_prompt()).collect();
+    // Plain text, a text block, an image with text and a slash command are typed by
+    // a person; meta text, tool results, task notices and command output are not.
+    let expected_human = [
+        true, true, true, false, true, false, false, false, false, false, true,
+    ];
+    assert_eq!(human, expected_human);
+    let result_starts: Vec<_> = lines[5..8]
+        .iter()
+        .map(|line| {
+            let raw = line.tool_use_result.as_ref().expect("tool result");
+            raw.expose().get().chars().next()
+        })
+        .collect();
+    assert_eq!(result_starts, [Some('"'), Some('{'), Some('[')]);
+    assert_eq!(
+        lines[2].prompt_text().map(|text| text.expose().clone()),
+        Some(String::from("What is in this picture?"))
+    );
+    assert!(lines[5].prompt_text().is_none());
+}
+
+#[test]
+fn unknown_and_invalid_blocks_are_counted() {
+    let mut pass = parse_buffer(UNKNOWN);
+    let records = pass.records();
+    let Record::Assistant(line) = records[1] else {
+        panic!("expected an assistant line, got {:?}", records[1]);
+    };
+    let Content::Blocks(blocks) = assistant_content(line) else {
+        panic!("expected blocks");
+    };
+    let names: Vec<_> = blocks.iter().map(block_name).collect();
+    assert_eq!(names, ["unknown", "text"]);
+    let before = pass.counters.clone();
+    pass.counters.add_blocks(&blocks);
+    assert_eq!(pass.counters.unknown_block_types, 1);
+    assert_eq!(pass.counters.unknown_fields, before.unknown_fields);
+
+    let raw = RawValue::from_string(String::from(
+        r#"[1,{"text":"no type"},{"type":"text","text":"x","extra":1},{"type":"tool_use","id":5},{"type":"two words"}]"#,
+    ))
+    .expect("valid JSON");
+    let Some(Content::Blocks(odd)) = Content::parse(&raw) else {
+        panic!("expected blocks");
+    };
+    let names: Vec<_> = odd.iter().map(block_name).collect();
+    assert_eq!(names, ["invalid", "invalid", "text", "tool_use", "unknown"]);
+    pass.counters.add_blocks(&odd);
+    assert_eq!(pass.counters.invalid_blocks, 2);
+    assert_eq!(pass.counters.unknown_block_types, 2);
+    assert_eq!(pass.counters.unknown_fields, before.unknown_fields + 1);
+    assert_eq!(
+        pass.counters.mismatched_fields,
+        before.mismatched_fields + 1
+    );
+    let number = RawValue::from_string(String::from("12")).expect("valid JSON");
+    assert!(Content::parse(&number).is_none());
+}
+
+#[test]
+fn debug_output_of_content_holds_no_transcript_text() {
+    let raw = RawValue::from_string(
+        r#"[{"type":"text","text":"@"},{"type":"thinking","thinking":"@"},
+            {"type":"tool_use","id":"t","name":"Bash","input":{"command":"@"}},
+            {"type":"tool_result","tool_use_id":"t","content":"@"},
+            {"type":"image","source":{"data":"@"}},{"type":"text","text":7,"@":"@"}]"#
+            .replace('@', CANARY),
+    )
+    .expect("valid JSON");
+    let content = Content::parse(&raw).expect("a list");
+    let text = RawValue::from_string(format!("\"{CANARY}\"")).expect("valid JSON");
+    let plain = Content::parse(&text).expect("a string");
+    for output in [
+        format!("{content:?}"),
+        format!("{content:#?}"),
+        format!("{plain:?}"),
+    ] {
+        assert!(!output.contains(CANARY), "leaked: {output}");
+    }
+    let Content::Blocks(blocks) = &content else {
+        panic!("expected blocks");
+    };
+    assert_eq!(blocks.len(), 6);
+}
