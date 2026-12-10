@@ -1,0 +1,196 @@
+//! Data directory: creation, refused entries and the modes of the index files.
+
+use std::fs;
+use std::path::Path;
+
+use tempfile::TempDir;
+
+use super::{DATABASE_FILE, DataDir};
+#[cfg(unix)]
+use super::{IndexFile, ModeRepair};
+use crate::index::db::DbError;
+#[cfg(unix)]
+use crate::testutil::{mode_of, set_mode};
+
+/// Bytes of an index file that the code must keep.
+const CONTENT: &str = "existing index content";
+#[cfg(unix)]
+const OWNER_ONLY_DIR: u32 = 0o700;
+#[cfg(unix)]
+const OWNER_ONLY_FILE: u32 = 0o600;
+/// A common mode of a file that others may read.
+#[cfg(unix)]
+const READABLE_BY_ALL: u32 = 0o644;
+/// A common mode of a directory that others may enter.
+#[cfg(unix)]
+const OPEN_DIR: u32 = 0o755;
+/// A mode that lets nobody open the file, its owner included.
+#[cfg(unix)]
+const NO_ACCESS: u32 = 0o000;
+
+fn prepared(path: &Path) -> DataDir {
+    DataDir::prepare(path)
+        .expect("prepare the data directory")
+        .0
+}
+
+#[test]
+fn refuses_a_data_directory_that_is_a_file() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join("data");
+    fs::write(&path, CONTENT).expect("write a file");
+
+    assert_eq!(DataDir::prepare(&path).err(), Some(DbError::NotADirectory));
+}
+
+#[test]
+fn creates_a_missing_database_file() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = prepared(&root.path().join("data"));
+
+    dir.ensure_database_file()
+        .expect("create the database file");
+
+    assert!(dir.path().join(DATABASE_FILE).is_file());
+}
+
+#[test]
+fn precreation_keeps_an_existing_database() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = prepared(root.path());
+    let database = dir.path().join(DATABASE_FILE);
+    fs::write(&database, CONTENT).expect("write the database file");
+
+    dir.ensure_database_file().expect("keep the database file");
+
+    assert_eq!(
+        fs::read_to_string(&database).expect("read it back"),
+        CONTENT
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tightens_a_too_open_data_directory() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join("data");
+    fs::create_dir(&path).expect("create the directory");
+    set_mode(&path, OPEN_DIR);
+
+    let (_dir, repair) = DataDir::prepare(&path).expect("prepare the data directory");
+
+    assert_eq!(mode_of(&path), OWNER_ONLY_DIR);
+    assert_eq!(
+        repair,
+        Some(ModeRepair {
+            file: IndexFile::DataDir,
+            previous_mode: OPEN_DIR,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_database_file_that_is_a_link() {
+    let root = TempDir::new().expect("temporary directory");
+    let outside = root.path().join("outside");
+    fs::write(&outside, CONTENT).expect("write the target");
+    set_mode(&outside, READABLE_BY_ALL);
+    let dir = prepared(&root.path().join("data"));
+    let database = dir.path().join(DATABASE_FILE);
+    std::os::unix::fs::symlink(&outside, &database).expect("link the database file");
+
+    assert_eq!(
+        dir.ensure_database_file().err(),
+        Some(DbError::NotARegularFile(IndexFile::Database))
+    );
+    fs::remove_file(&database).expect("remove the link");
+    std::os::unix::fs::symlink(root.path().join("missing"), &database).expect("dangling link");
+    assert_eq!(
+        dir.ensure_database_file().err(),
+        Some(DbError::NotARegularFile(IndexFile::Database))
+    );
+    assert!(!root.path().join("missing").exists());
+    assert_eq!(mode_of(&outside), READABLE_BY_ALL);
+}
+
+#[cfg(unix)]
+#[test]
+fn tightens_index_files_without_opening_them() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = prepared(root.path());
+    let files = [
+        ("index.db", IndexFile::Database, READABLE_BY_ALL),
+        ("index.db-wal", IndexFile::Wal, NO_ACCESS),
+        ("index.db-shm", IndexFile::SharedMemory, READABLE_BY_ALL),
+        ("index.db-journal", IndexFile::Journal, READABLE_BY_ALL),
+        ("index.db.bak-1", IndexFile::OtherIndexFile, READABLE_BY_ALL),
+        ("index.db.new", IndexFile::OtherIndexFile, NO_ACCESS),
+    ];
+    for (name, _, mode) in files {
+        let path = dir.path().join(name);
+        fs::write(&path, CONTENT).expect("write an index file");
+        set_mode(&path, mode);
+    }
+
+    let repairs = dir.tighten_index_file_modes().expect("tighten the modes");
+
+    assert_eq!(repairs.len(), files.len());
+    for (name, file, mode) in files {
+        assert_eq!(mode_of(&dir.path().join(name)), OWNER_ONLY_FILE, "{name}");
+        let repair = ModeRepair {
+            file,
+            previous_mode: mode,
+        };
+        assert!(repairs.contains(&repair), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leaves_links_among_index_files_alone() {
+    let root = TempDir::new().expect("temporary directory");
+    let outside = root.path().join("outside");
+    fs::write(&outside, CONTENT).expect("write the target");
+    set_mode(&outside, READABLE_BY_ALL);
+    let dir = prepared(&root.path().join("data"));
+    std::os::unix::fs::symlink(&outside, dir.path().join("index.db.bak-x")).expect("link");
+
+    let repairs = dir.tighten_index_file_modes().expect("tighten the modes");
+
+    assert_eq!(repairs, []);
+    assert_eq!(mode_of(&outside), READABLE_BY_ALL);
+}
+
+#[cfg(unix)]
+#[test]
+fn leaves_other_files_alone() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = prepared(root.path());
+    let other = dir.path().join("settings.json");
+    fs::write(&other, CONTENT).expect("write another file");
+    set_mode(&other, READABLE_BY_ALL);
+
+    let repairs = dir.tighten_index_file_modes().expect("tighten the modes");
+
+    assert_eq!(repairs, []);
+    assert_eq!(mode_of(&other), READABLE_BY_ALL);
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_nothing_when_modes_are_right() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join("data");
+    let dir = prepared(&path);
+    for name in ["index.db", "index.db-wal", "index.db-shm"] {
+        let file = dir.path().join(name);
+        fs::write(&file, CONTENT).expect("write an index file");
+        set_mode(&file, OWNER_ONLY_FILE);
+    }
+
+    let (_again, repair) = DataDir::prepare(&path).expect("prepare it again");
+
+    assert_eq!(repair, None);
+    assert_eq!(dir.tighten_index_file_modes().expect("check the modes"), []);
+}
