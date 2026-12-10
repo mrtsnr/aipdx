@@ -17,6 +17,8 @@ pub enum DbError {
     NotARegularFile(IndexFile),
     /// A file of the index could not be created, inspected or given its mode.
     File(IndexFile, io::ErrorKind),
+    /// The writer lock could not be taken for a reason other than another holder.
+    Lock(io::ErrorKind),
 }
 
 impl fmt::Display for DbError {
@@ -28,6 +30,9 @@ impl fmt::Display for DbError {
             Self::NotADirectory => f.write_str("the index data directory is not a directory"),
             Self::NotARegularFile(file) => write!(f, "{file} is not a regular file"),
             Self::File(file, kind) => write!(f, "{file} could not be prepared: {kind}"),
+            Self::Lock(kind) => {
+                write!(f, "the writer lock of the index could not be taken: {kind}")
+            }
         }
     }
 }

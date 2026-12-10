@@ -2,5 +2,6 @@
 
 pub mod db;
 pub mod fsmode;
+mod lock;
 pub mod migrate;
 pub mod schema;

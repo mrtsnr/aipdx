@@ -1,14 +1,16 @@
-//! Opening the index: the data directory, the files it creates and their modes, and
-//! errors without paths.
+//! Opening the index: the data directory, the files it creates and their modes, the
+//! read-only open while another handle holds the writer lock, and errors without paths.
 
 use std::fs;
 
 use tempfile::TempDir;
 
 use super::{DbError, IndexDb};
-use crate::index::fsmode::{DATABASE_FILE, IndexFile};
+use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
+use crate::index::lock::{LockAttempt, WriterLock};
+use crate::testutil::{child_dir, run_child};
 #[cfg(unix)]
-use crate::testutil::{child_dir, mode_of, run_child_without_mask};
+use crate::testutil::{mode_of, run_child_without_mask, set_mode};
 
 /// Bytes of a file that stands where the data directory should be.
 const CONTENT: &str = "not a directory";
@@ -19,6 +21,21 @@ const OWNER_ONLY_FILE: u32 = 0o600;
 /// Mode of a file created without an explicit mode and without a creation mask.
 #[cfg(unix)]
 const UNMASKED_FILE: u32 = 0o666;
+/// A common mode of a file that others may read.
+#[cfg(unix)]
+const READABLE_BY_ALL: u32 = 0o644;
+
+/// Takes the writer lock of `root` the way another handle would, without creating
+/// any index file.
+fn hold_the_lock(root: &TempDir) -> WriterLock {
+    let dir = DataDir::prepare(root.path())
+        .expect("prepare the data directory")
+        .0;
+    match WriterLock::try_acquire(&dir).expect("try the lock").0 {
+        LockAttempt::Acquired(lock) => lock,
+        LockAttempt::HeldElsewhere => panic!("the lock of a new directory is free"),
+    }
+}
 
 #[cfg(unix)]
 #[test]
@@ -55,6 +72,72 @@ fn child_creates_owner_only_files() {
     assert_eq!(mode_of(&parent), OWNER_ONLY_DIR);
     assert_eq!(mode_of(&data), OWNER_ONLY_DIR);
     assert_eq!(mode_of(&data.join(DATABASE_FILE)), OWNER_ONLY_FILE);
+    assert_eq!(mode_of(&data.join(LOCK_FILE)), OWNER_ONLY_FILE);
+    assert_eq!(db.mode_repairs(), []);
+    assert!(!db.is_readonly());
+}
+
+#[test]
+fn second_open_is_read_only() {
+    let root = TempDir::new().expect("temporary directory");
+
+    let first = IndexDb::open(root.path()).expect("open the index");
+    let second = IndexDb::open(root.path()).expect("open it again");
+
+    assert!(!first.is_readonly());
+    assert!(second.is_readonly());
+}
+
+#[test]
+fn another_process_opens_read_only() {
+    let root = TempDir::new().expect("temporary directory");
+    let db = IndexDb::open(root.path()).expect("open the index");
+    assert!(!db.is_readonly());
+
+    run_child(module_path!(), "child_expects_read_only", root.path());
+}
+
+/// Runs only in the process started by the test above, which holds the writer lock.
+#[test]
+#[ignore = "runs only as the child process of another test"]
+fn child_expects_read_only() {
+    let Some(root) = child_dir() else {
+        return;
+    };
+
+    let db = IndexDb::open(&root).expect("open the index");
+
+    assert!(db.is_readonly());
+}
+
+#[test]
+fn read_only_open_creates_nothing() {
+    let root = TempDir::new().expect("temporary directory");
+    let _lock = hold_the_lock(&root);
+
+    let db = IndexDb::open(root.path()).expect("open the index");
+
+    assert!(db.is_readonly());
+    let names: Vec<_> = fs::read_dir(root.path())
+        .expect("list the directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(names, [LOCK_FILE]);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_open_changes_no_mode() {
+    let root = TempDir::new().expect("temporary directory");
+    let _lock = hold_the_lock(&root);
+    let database = root.path().join(DATABASE_FILE);
+    fs::write(&database, CONTENT).expect("write the database file");
+    set_mode(&database, READABLE_BY_ALL);
+
+    let db = IndexDb::open(root.path()).expect("open the index");
+
+    assert!(db.is_readonly());
+    assert_eq!(mode_of(&database), READABLE_BY_ALL);
     assert_eq!(db.mode_repairs(), []);
 }
 
@@ -81,11 +164,14 @@ fn errors_name_no_path() {
     let below_a_file = file.join("data");
     let blocked = root.path().join("blocked");
     fs::create_dir_all(blocked.join(DATABASE_FILE)).expect("a directory as database");
+    let no_lock = root.path().join("no-lock");
+    fs::create_dir_all(no_lock.join(LOCK_FILE)).expect("a directory as lock file");
 
     let errors = [
         IndexDb::open(&file).err(),
         IndexDb::open(&below_a_file).err(),
         IndexDb::open(&blocked).err(),
+        IndexDb::open(&no_lock).err(),
     ];
 
     assert_eq!(errors[0], Some(DbError::NotADirectory));
@@ -94,6 +180,7 @@ fn errors_name_no_path() {
         errors[2],
         Some(DbError::NotARegularFile(IndexFile::Database) | DbError::File(IndexFile::Database, _))
     ));
+    assert!(matches!(errors[3], Some(DbError::File(IndexFile::Lock, _))));
     let root_text = root.path().to_string_lossy();
     for error in errors.into_iter().flatten() {
         for text in [error.to_string(), format!("{error:?}")] {

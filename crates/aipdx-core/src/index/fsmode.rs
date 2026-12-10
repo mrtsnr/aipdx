@@ -8,6 +8,9 @@
 //! and closing a database file in a process drops the locks SQLite holds on it there.
 //! Other systems have no such modes; there the directory relies on the access rules
 //! of the user profile.
+//!
+//! The writer lock file lives here too. It is opened, never read, written, shortened
+//! or removed.
 
 #[cfg(test)]
 mod tests;
@@ -15,7 +18,7 @@ mod tests;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 #[cfg(unix)]
 use std::fs::{Metadata, Permissions};
 use std::io;
@@ -36,6 +39,8 @@ const FILE_MODE: u32 = 0o600;
 const MODE_BITS: u32 = 0o7777;
 /// Name of the database file; its journals and copies share it as a prefix.
 pub(crate) const DATABASE_FILE: &str = "index.db";
+/// Name of the writer lock file.
+pub(crate) const LOCK_FILE: &str = "aipdx.lock";
 /// What follows the database file name in the name of its write-ahead log.
 #[cfg(unix)]
 const WAL_SUFFIX: &[u8] = b"-wal";
@@ -70,6 +75,8 @@ pub enum IndexFile {
     Journal,
     /// Another file whose name starts with the database file name, such as a copy.
     OtherIndexFile,
+    /// The writer lock file.
+    Lock,
 }
 
 impl fmt::Display for IndexFile {
@@ -81,6 +88,7 @@ impl fmt::Display for IndexFile {
             Self::SharedMemory => "the shared memory file of the index",
             Self::Journal => "the rollback journal of the index",
             Self::OtherIndexFile => "a file of the index",
+            Self::Lock => "the writer lock file of the index",
         })
     }
 }
@@ -144,6 +152,33 @@ impl DataDir {
         }
     }
 
+    /// Opens the writer lock file, creating it with an owner-only mode when it is
+    /// missing, and tightens a broader mode through the open file. A link in its place
+    /// is not followed.
+    pub(crate) fn open_lock_file(&self) -> Result<(LockFile, Option<ModeRepair>), DbError> {
+        let mut options = OpenOptions::new();
+        // Windows locks no file that is open for appending only.
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(FILE_MODE).custom_flags(libc::O_NOFOLLOW);
+        let file = options
+            .open(self.path.join(LOCK_FILE))
+            .map_err(|error| DbError::File(IndexFile::Lock, error.kind()))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| DbError::File(IndexFile::Lock, error.kind()))?;
+        if !meta.is_file() {
+            return Err(DbError::NotARegularFile(IndexFile::Lock));
+        }
+        #[cfg(unix)]
+        let repair = tighten(&meta, IndexFile::Lock, FILE_MODE, |mode| {
+            file.set_permissions(mode)
+        })?;
+        #[cfg(not(unix))]
+        let repair = None;
+        Ok((LockFile { file }, repair))
+    }
+
     /// Gives every regular file whose name starts with the database file name an
     /// owner-only mode by path, without opening it, and returns what it tightened.
     /// Links and other entries that are not regular files are left alone.
@@ -173,6 +208,24 @@ impl DataDir {
     #[cfg(not(unix))]
     pub(crate) fn tighten_index_file_modes(&self) -> Result<Vec<ModeRepair>, DbError> {
         Ok(Vec::new())
+    }
+}
+
+/// The open writer lock file. Closing it releases every lock taken through it.
+pub(crate) struct LockFile {
+    file: File,
+}
+
+impl LockFile {
+    /// Takes an exclusive lock without waiting (`flock` on Unix, `LockFileEx` on
+    /// Windows). `false` when another open handle of the file holds a lock, in this
+    /// process or in another one.
+    pub(crate) fn try_lock_exclusive(&self) -> Result<bool, DbError> {
+        match self.file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(error)) => Err(DbError::Lock(error.kind())),
+        }
     }
 }
 

@@ -1,17 +1,12 @@
 //! Shared helpers for unit tests (synthetic fixtures only).
 
-#[cfg(unix)]
 use std::env;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Command;
 
 /// Environment variable that hands a child test its working directory.
-#[cfg(unix)]
 const CHILD_DIR_VAR: &str = "AIPDX_TEST_CHILD_DIR";
 /// What the test harness prints when exactly one test ran and passed.
-#[cfg(unix)]
 const ONE_TEST_PASSED: &str = "test result: ok. 1 passed;";
 /// Shell that sets the file creation mask of the child before it starts it.
 #[cfg(unix)]
@@ -27,17 +22,22 @@ const NO_MASK: &str = "000";
 const MODE_BITS: u32 = 0o7777;
 
 /// The directory handed to a child test, or `None` when the test was not started by
-/// [`run_child_without_mask`]: a child test then does nothing, so that
-/// `cargo test -- --ignored` passes it.
-#[cfg(unix)]
+/// [`run_child`]: a child test then does nothing, so that `cargo test -- --ignored`
+/// passes it.
 pub(crate) fn child_dir() -> Option<PathBuf> {
     env::var_os(CHILD_DIR_VAR).map(PathBuf::from)
 }
 
 /// Runs the ignored test `test` of the module `module` (its `module_path!()`) in a new
-/// process of this test program, with `dir` as its directory and a file creation mask
-/// that removes no bit, so that every mode the child sees is the mode the code asked
-/// for. Panics with the output of the child unless exactly that test ran and passed.
+/// process of this test program, with `dir` as its directory. Panics with the output
+/// of the child unless exactly that test ran and passed.
+pub(crate) fn run_child(module: &str, test: &str, dir: &Path) {
+    let program = env::current_exe().expect("path of the test program");
+    run(Command::new(program), module, test, dir);
+}
+
+/// Like [`run_child`], with a file creation mask that removes no bit, so that every
+/// mode the child sees is the mode the code asked for.
 #[cfg(unix)]
 pub(crate) fn run_child_without_mask(module: &str, test: &str, dir: &Path) {
     let program = env::current_exe().expect("path of the test program");
@@ -63,7 +63,6 @@ pub(crate) fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("set a mode");
 }
 
-#[cfg(unix)]
 fn run(mut command: Command, module: &str, test: &str, dir: &Path) {
     // The harness names tests by their path below the crate.
     let module = module.split_once("::").map_or("", |(_, below)| below);
