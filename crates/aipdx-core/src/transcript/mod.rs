@@ -1,10 +1,10 @@
 //! Transcript reading: tolerant parsing, deduplication and linking of session records.
 //!
 //! A transcript is a JSON Lines file. [`Lines`] splits a buffer into complete lines
-//! and [`parse_line`] turns one line into a [`Record`] in two passes: a
-//! [`TypeProbe`] reads the record type, then the struct of that type reads the
-//! line. Unknown record types and keys are counted, not errors; a line that is not
-//! a JSON object with a string type becomes a [`ParseIssue`], which holds no text.
+//! and [`parse_line`] turns one line into a [`Record`] in two passes: a probe reads
+//! only the record type, then the struct of that type reads the line. Unknown record
+//! types and keys are counted, not errors; a line that is not a JSON object with a
+//! string type becomes a [`ParseIssue`], which holds no text.
 //! The parser opens no file: it works on bytes that the caller has read.
 
 mod envelope;
@@ -18,13 +18,14 @@ use serde::de::DeserializeOwned;
 
 pub use envelope::FieldTally;
 pub use lines::{FIRST_LINE, Line, Lines};
-pub use probe::{RecordKind, TypeProbe, UNREAD_TYPES};
+pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
     AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };
 
 use crate::issue::ParseIssue;
+use probe::TypeProbe;
 
 /// One parsed transcript line.
 pub enum Record {
@@ -77,7 +78,8 @@ impl fmt::Debug for Record {
 /// # Errors
 ///
 /// A [`ParseIssue`] when the line is not JSON, is not an object, or has no string
-/// `type`.
+/// `type`. Read records through this function: the `serde_json` error of reading a
+/// record type directly can quote the line, and the issue holds none of its text.
 pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, ParseIssue> {
     if text.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);

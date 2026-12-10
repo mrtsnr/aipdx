@@ -96,6 +96,21 @@ fn sensitive_fields_print_the_placeholder_only() {
 }
 
 #[test]
+fn a_line_of_only_a_string_gives_an_issue_without_its_text() {
+    for line in [format!("\"{CANARY}\""), format!("\"{WORD_CANARY}\"")] {
+        let issue = parse_line(line.as_bytes(), FIRST_LINE).expect_err("not an object");
+        for output in [
+            issue.to_string(),
+            format!("{issue:?}"),
+            format!("{issue:#?}"),
+        ] {
+            assert!(!output.contains(CANARY), "leaked: {output}");
+            assert!(!output.contains(WORD_CANARY), "leaked: {output}");
+        }
+    }
+}
+
+#[test]
 fn a_type_or_key_of_one_word_is_counted_but_not_kept() {
     let buffer = [
         r#"{"type":"@","payload":1}"#,

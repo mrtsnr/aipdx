@@ -41,8 +41,9 @@ pub const UNREAD_TYPES: [&str; 22] = [
 /// Key of the type in every line and content block.
 const TYPE_KEY: &str = "type";
 
-/// The type of a line or content block, read without the rest of it.
-pub struct TypeProbe<'a> {
+/// The type of a line or content block, read without the rest of it. It stays inside
+/// the crate because its parse error can quote the line.
+pub(crate) struct TypeProbe<'a> {
     /// Value of the `type` key.
     name: JsonStr<'a>,
 }
@@ -55,7 +56,7 @@ impl<'a> TypeProbe<'a> {
     ///
     /// The `serde_json` error; its message can quote the line, so callers keep only
     /// its class and position ([`crate::issue::ParseIssue::from_json_error`]).
-    pub fn parse(line: &'a [u8]) -> Result<Self, serde_json::Error> {
+    pub(crate) fn parse(line: &'a [u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(line)
     }
 
@@ -65,7 +66,7 @@ impl<'a> TypeProbe<'a> {
     }
 
     /// What the type name says about the record.
-    pub fn kind(&self) -> RecordKind {
+    pub(crate) fn kind(&self) -> RecordKind {
         RecordKind::from_name(self.name())
     }
 }
