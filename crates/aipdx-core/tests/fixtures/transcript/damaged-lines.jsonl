@@ -1,0 +1,8 @@
+{"parentUuid":null,"isSidechain":false,"cwd":"/home/user/project","sessionId":"10000000-0000-4000-8000-000000000005","version":"2.1.300","type":"user","message":{"role":"user","content":"First prompt."},"uuid":"00000000-0000-4000-8000-000000000041","timestamp":"2026-01-02T14:00:00.000Z"}
+
+{"type":"user","message": not json}
+{"type":"assistant","message":{"id":"msg_TEST00
+["user"]
+{"uuid":"00000000-0000-4000-8000-000000000042"}
+{"type":"ai-title","sessionId":"10000000-0000-4000-8000-000000000005","aiTitle":"Damaged file"}
+{"type":"ai-title","sessionId":"10000000-0000-4000-8000-0000000
