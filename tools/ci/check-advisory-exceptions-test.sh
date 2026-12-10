@@ -155,7 +155,7 @@ TOML
 # Keys other than IgnoredVulns: each one must fail. An empty PackageOverrides list
 # changes nothing in the scan, but the check refuses it too: allowing exactly one
 # key leaves no judgement about which values are harmless.
-osv_case package-overrides "$FAIL" "sets PackageOverrides" <<TOML
+osv_case package-overrides "$FAIL" 'sets "PackageOverrides"' <<TOML
 [[PackageOverrides]]
 name = "some-crate"
 ecosystem = "crates.io"
@@ -163,13 +163,13 @@ ignore = true
 effectiveUntil = $TOMORROW
 reason = "test"
 TOML
-osv_case empty-package-overrides "$FAIL" "sets PackageOverrides" <<'TOML'
+osv_case empty-package-overrides "$FAIL" 'sets "PackageOverrides"' <<'TOML'
 PackageOverrides = []
 TOML
-osv_case go-version-override "$FAIL" "sets GoVersionOverride" <<'TOML'
+osv_case go-version-override "$FAIL" 'sets "GoVersionOverride"' <<'TOML'
 GoVersionOverride = "1.0.0"
 TOML
-osv_case unknown-key-beside-a-valid-entry "$FAIL" "sets Unknown" <<TOML
+osv_case unknown-key-beside-a-valid-entry "$FAIL" 'sets "Unknown"' <<TOML
 Unknown = true
 
 [[IgnoredVulns]]
@@ -177,7 +177,7 @@ id = "$ADVISORY"
 effectiveUntil = $TOMORROW
 reason = "test"
 TOML
-osv_case second-list-key-in-lower-case "$FAIL" "sets ignoredVulns" <<TOML
+osv_case second-list-key-in-lower-case "$FAIL" 'sets "ignoredVulns"' <<TOML
 [[IgnoredVulns]]
 id = "$ADVISORY"
 effectiveUntil = $TOMORROW
@@ -187,6 +187,13 @@ reason = "test"
 id = "$ADVISORY"
 effectiveUntil = 2099-12-31
 reason = "test"
+TOML
+# A key that is empty or holds a line break is named whole, in one error.
+osv_case empty-key "$FAIL" 'sets ""' <<'TOML'
+"" = true
+TOML
+osv_case key-with-a-line-break "$FAIL" 'sets "a\nb"' <<'TOML'
+"a\nb" = 1
 TOML
 
 # Entry keys other than id, effectiveUntil and reason: each one must fail. The
@@ -219,6 +226,13 @@ id = "$ADVISORY"
 effectiveUntil = $TOMORROW
 ignoreUntil = $TOMORROW
 reason = "test"
+TOML
+osv_case empty-key-in-an-entry "$FAIL" 'sets the key ""' <<TOML
+[[IgnoredVulns]]
+id = "$ADVISORY"
+effectiveUntil = $TOMORROW
+reason = "test"
+"" = true
 TOML
 osv_case unknown-key-in-a-second-entry "$FAIL" 'sets the key "note"' <<TOML
 [[IgnoredVulns]]
