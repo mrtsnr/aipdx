@@ -155,7 +155,7 @@ TOML
 # Keys other than IgnoredVulns: each one must fail. An empty PackageOverrides list
 # changes nothing in the scan, but the check refuses it too: allowing exactly one
 # key leaves no judgement about which values are harmless.
-osv_case package-overrides "$FAIL" "sets PackageOverrides" <<TOML
+osv_case package-overrides "$FAIL" 'sets "PackageOverrides"' <<TOML
 [[PackageOverrides]]
 name = "some-crate"
 ecosystem = "crates.io"
@@ -163,13 +163,13 @@ ignore = true
 effectiveUntil = $TOMORROW
 reason = "test"
 TOML
-osv_case empty-package-overrides "$FAIL" "sets PackageOverrides" <<'TOML'
+osv_case empty-package-overrides "$FAIL" 'sets "PackageOverrides"' <<'TOML'
 PackageOverrides = []
 TOML
-osv_case go-version-override "$FAIL" "sets GoVersionOverride" <<'TOML'
+osv_case go-version-override "$FAIL" 'sets "GoVersionOverride"' <<'TOML'
 GoVersionOverride = "1.0.0"
 TOML
-osv_case unknown-key-beside-a-valid-entry "$FAIL" "sets Unknown" <<TOML
+osv_case unknown-key-beside-a-valid-entry "$FAIL" 'sets "Unknown"' <<TOML
 Unknown = true
 
 [[IgnoredVulns]]
@@ -177,7 +177,7 @@ id = "$ADVISORY"
 effectiveUntil = $TOMORROW
 reason = "test"
 TOML
-osv_case second-list-key-in-lower-case "$FAIL" "sets ignoredVulns" <<TOML
+osv_case second-list-key-in-lower-case "$FAIL" 'sets "ignoredVulns"' <<TOML
 [[IgnoredVulns]]
 id = "$ADVISORY"
 effectiveUntil = $TOMORROW

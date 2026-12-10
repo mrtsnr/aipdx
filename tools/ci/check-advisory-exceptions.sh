@@ -105,10 +105,11 @@ check_until() {
 osv=$(python3 -I -c "$TOML_TO_JSON" "$ROOT/osv-scanner.toml")
 deny=$(python3 -I -c "$TOML_TO_JSON" "$ROOT/deny.toml")
 deny_ids=$(jq -r '.advisories.ignore // [] | .[] | .id? // .' <<< "$deny")
+# Keys of osv-scanner.toml other than ALLOWED_KEY, printed as JSON strings so that
+# an empty key still prints a line and a key with a line break prints only one.
 other_keys=$(jq -r --arg allowed "$ALLOWED_KEY" \
-    'keys_unsorted[] | select(. != $allowed)' <<< "$osv")
-# Keys of IgnoredVulns entries outside ENTRY_KEYS, printed as JSON strings so
-# that an empty key still prints a line.
+    'keys_unsorted[] | select(. != $allowed) | tojson' <<< "$osv")
+# Keys of IgnoredVulns entries outside ENTRY_KEYS, printed the same way.
 entry_keys=$(jq -r '.IgnoredVulns // [] | .[] | keys_unsorted[]
     | select(IN($ARGS.positional[]) | not) | tojson' --args "${ENTRY_KEYS[@]}" <<< "$osv")
 # One line per entry; the unit separator keeps empty fields, which a tab would merge.
