@@ -1,0 +1,316 @@
+//! Tolerant field reading shared by the record types, and the macros that declare them.
+//!
+//! `#[serde(flatten)]` and untagged enums buffer their input, and a raw JSON value
+//! cannot be read from that buffer, so the record types use neither. Instead
+//! `lenient_struct!` declares a struct together with a hand-written map visitor, and
+//! `envelope_record!` adds the fields shared by all conversation records to it.
+//!
+//! Every field is optional. A missing key or `null` leaves the field `None`. A value of
+//! an unexpected type also leaves it `None` and is counted as mismatched; a key that
+//! the struct does not know is skipped and counted as unknown. Neither fails the line:
+//! only text that is not JSON, or JSON that is not an object, fails it. When a key
+//! repeats, its last value wins. The error of a failed read names the kind of value
+//! at most, never the value: a line can put any text there.
+//!
+//! The visitor borrows the raw value of each field from the input, so these types can
+//! only be read from a complete line in memory (`serde_json::from_slice`), not from a
+//! reader.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::ops::AddAssign;
+
+use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, Unexpected, Visitor};
+use serde_json::value::RawValue;
+
+use crate::sensitive::Sensitive;
+
+/// The JSON text of `null`, as a raw value holds it.
+const NULL: &str = "null";
+
+/// What a record type expects to read, as its errors say.
+const EXPECTED_OBJECT: &str = "a JSON object";
+
+/// The message for a value that could not be read in place.
+const UNREADABLE_VALUE: &str = "a field value could not be read";
+
+/// Counts of the keys of an object that were not read into a field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FieldTally {
+    /// Keys that the record type does not know.
+    pub unknown: u32,
+    /// Known keys whose value has an unexpected type.
+    pub mismatched: u32,
+}
+
+impl AddAssign for FieldTally {
+    fn add_assign(&mut self, other: Self) {
+        self.unknown = self.unknown.saturating_add(other.unknown);
+        self.mismatched = self.mismatched.saturating_add(other.mismatched);
+    }
+}
+
+/// A value that a tolerant field can hold.
+pub(crate) trait Lenient: Sized {
+    /// Reads the value from its raw JSON; `None` when the JSON has another type.
+    fn from_raw(raw: &RawValue) -> Option<Self>;
+
+    /// The tally of the value's own fields; zero for a value without fields.
+    fn tally(&self) -> FieldTally {
+        FieldTally::default()
+    }
+}
+
+/// Reads a value with its `Deserialize` implementation; the error and its message,
+/// which can quote the value, are dropped.
+pub(crate) fn from_raw_json<T: DeserializeOwned>(raw: &RawValue) -> Option<T> {
+    serde_json::from_str(raw.get()).ok()
+}
+
+/// Implements [`Lenient`] through `Deserialize` for types that need nothing else.
+macro_rules! lenient_through_serde {
+    ($($ty:ty),* $(,)?) => {
+        $(impl Lenient for $ty {
+            fn from_raw(raw: &RawValue) -> Option<Self> {
+                from_raw_json(raw)
+            }
+        })*
+    };
+}
+
+lenient_through_serde!(String, bool, u32, u64);
+
+impl Lenient for Box<RawValue> {
+    fn from_raw(raw: &RawValue) -> Option<Self> {
+        Some(raw.to_owned())
+    }
+}
+
+impl<T: Lenient> Lenient for Sensitive<T> {
+    fn from_raw(raw: &RawValue) -> Option<Self> {
+        T::from_raw(raw).map(Self::new)
+    }
+}
+
+/// Reads one field: `None` without a count for `null`, `None` with a mismatch count
+/// for a value of another type.
+pub(crate) fn read_field<T: Lenient>(raw: &RawValue, tally: &mut FieldTally) -> Option<T> {
+    if raw.get() == NULL {
+        return None;
+    }
+    let value = T::from_raw(raw);
+    if value.is_none() {
+        tally.mismatched = tally.mismatched.saturating_add(1);
+    }
+    value
+}
+
+/// The error for a value that is not an object; `kind` names its JSON type.
+pub(crate) fn not_an_object<E: Error>(kind: &'static str) -> E {
+    E::invalid_type(Unexpected::Other(kind), &EXPECTED_OBJECT)
+}
+
+/// The error for a field value that could not be borrowed from the input. It
+/// replaces the parser's own error, which quotes the value when the input is a reader
+/// or a `serde_json::Value`.
+pub(crate) fn unreadable_value<E: Error>() -> E {
+    E::custom(UNREADABLE_VALUE)
+}
+
+/// Visitor methods that turn down every JSON value but an object with
+/// [`not_an_object`]; the `serde` defaults for these quote the value.
+macro_rules! reject_all_but_objects {
+    () => {
+        crate::transcript::envelope::reject_all_but_objects! {
+            visit_bool(bool) = "boolean",
+            visit_i64(i64) = "integer",
+            visit_i128(i128) = "integer",
+            visit_u64(u64) = "integer",
+            visit_u128(u128) = "integer",
+            visit_f64(f64) = "floating point number",
+            visit_str(&str) = "string",
+            visit_bytes(&[u8]) = "byte array",
+        }
+    };
+    ($($method:ident($ty:ty) = $kind:literal,)*) => {
+        $(fn $method<E: ::serde::de::Error>(self, _: $ty) -> Result<Self::Value, E> {
+            Err(crate::transcript::envelope::not_an_object($kind))
+        })*
+    };
+}
+
+/// A JSON string (an object key or a type name), borrowed from the input when it
+/// has no escapes.
+pub(crate) struct JsonStr<'de>(Cow<'de, str>);
+
+impl JsonStr<'_> {
+    /// The text of the string.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = JsonStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: Error>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(JsonStr(Cow::Borrowed(text)))
+            }
+
+            fn visit_str<E: Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(JsonStr(Cow::Owned(text.to_owned())))
+            }
+        }
+
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+/// Declares a struct of optional fields that reads a JSON object tolerantly.
+///
+/// Each field is written `name: Type = "jsonKey",` and becomes `pub name:
+/// Option<Type>`; `Type` must implement `Lenient`. The keys listed after `ignoring`
+/// belong to the object but are not read, so they are not counted as unknown. The
+/// generated `Debug` prints the tally only, never a field.
+macro_rules! lenient_struct {
+    (
+        $(#[$attr:meta])*
+        pub struct $name:ident ignoring [$($ignored:literal),* $(,)?] {
+            $($(#[$field_attr:meta])* $field:ident: $ty:ty = $key:literal,)*
+        }
+    ) => {
+        $(#[$attr])*
+        #[derive(Default)]
+        pub struct $name {
+            $($(#[$field_attr])* pub $field: Option<$ty>,)*
+            /// Keys of this object that were not read into a field.
+            pub tally: crate::transcript::envelope::FieldTally,
+        }
+
+        impl $name {
+            /// Keys that belong to this object but are not read.
+            const IGNORED_KEYS: &'static [&'static str] = &[$($ignored),*];
+
+            /// The tally of this object and of the objects read into its fields.
+            pub fn field_tally(&self) -> crate::transcript::envelope::FieldTally {
+                let mut total = self.tally;
+                $(if let Some(value) = &self.$field {
+                    total += crate::transcript::envelope::Lenient::tally(value);
+                })*
+                total
+            }
+        }
+
+        impl crate::transcript::envelope::Lenient for $name {
+            fn from_raw(raw: &::serde_json::value::RawValue) -> Option<Self> {
+                crate::transcript::envelope::from_raw_json(raw)
+            }
+
+            fn tally(&self) -> crate::transcript::envelope::FieldTally {
+                self.field_tally()
+            }
+        }
+
+        impl ::std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("tally", &self.tally)
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: ::serde::Deserializer<'de>,
+            {
+                struct FieldVisitor;
+
+                impl<'de> ::serde::de::Visitor<'de> for FieldVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+
+                    crate::transcript::envelope::reject_all_but_objects!();
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: ::serde::de::MapAccess<'de>,
+                    {
+                        use crate::transcript::envelope::{JsonStr, read_field, unreadable_value};
+
+                        let mut out = <$name>::default();
+                        while let Some(key) = map.next_key::<JsonStr<'de>>()? {
+                            let raw: &'de ::serde_json::value::RawValue = map
+                                .next_value()
+                                .map_err(|_| unreadable_value::<A::Error>())?;
+                            match key.as_str() {
+                                $($key => out.$field = read_field(raw, &mut out.tally),)*
+                                other if <$name>::IGNORED_KEYS.contains(&other) => {}
+                                _ => out.tally.unknown = out.tally.unknown.saturating_add(1),
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+
+                // Any, not map: a value of another type then reaches the visitor,
+                // whose error names its type only.
+                deserializer.deserialize_any(FieldVisitor)
+            }
+        }
+    };
+}
+
+/// Declares a conversation record (`user`, `assistant`, …): a `lenient_struct!`
+/// with the envelope fields that every such record carries, followed by its own.
+macro_rules! envelope_record {
+    (
+        $(#[$attr:meta])*
+        pub struct $name:ident ignoring [$($ignored:literal),* $(,)?] {
+            $($fields:tt)*
+        }
+    ) => {
+        crate::transcript::envelope::lenient_struct! {
+            $(#[$attr])*
+            pub struct $name ignoring [
+                "type", "userType", "entrypoint", "session_id", "slug", $($ignored),*
+            ] {
+                /// Id of the record in the conversation tree.
+                uuid: String = "uuid",
+                /// Id of the parent record; `None` for a root.
+                parent_uuid: String = "parentUuid",
+                /// Whether the record is part of a subagent's side chain.
+                is_sidechain: bool = "isSidechain",
+                /// Session the record belongs to.
+                session_id: String = "sessionId",
+                /// Subagent that wrote the record; set in subagent files only.
+                agent_id: String = "agentId",
+                /// When the record was written, as ISO-8601 text; file order does not
+                /// follow it.
+                timestamp: String = "timestamp",
+                /// Working directory of the session.
+                cwd: crate::sensitive::Sensitive<String> = "cwd",
+                /// Version of Claude Code that wrote the record.
+                version: String = "version",
+                /// Git branch of the working directory.
+                git_branch: crate::sensitive::Sensitive<String> = "gitBranch",
+                $($fields)*
+            }
+        }
+    };
+}
+
+pub(crate) use envelope_record;
+pub(crate) use lenient_struct;
+pub(crate) use reject_all_but_objects;
