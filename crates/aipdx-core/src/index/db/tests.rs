@@ -403,7 +403,8 @@ fn errors_name_no_path() {
         CONTENT.repeat(PAGE_OF_TEXT),
     )
     .expect("write the database file");
-    let missing = root.path().join(DATABASE_FILE);
+    let base = canonical_root(&root);
+    let missing = base.join(DATABASE_FILE);
 
     let errors = [
         IndexDb::open(&file).err(),
@@ -426,8 +427,7 @@ fn errors_name_no_path() {
     // The error that SQLite reports through rusqlite names the path.
     let raw = Connection::open_with_flags(&missing, WRITER_FLAGS).expect_err("missing file");
     assert!(
-        raw.to_string()
-            .contains(root.path().to_string_lossy().as_ref()),
+        raw.to_string().contains(base.to_string_lossy().as_ref()),
         "{raw}"
     );
     let root_text = root.path().to_string_lossy();
@@ -676,7 +676,7 @@ fn reopens_a_current_database() {
 #[test]
 fn writer_never_creates_the_database_file() {
     let root = TempDir::new().expect("temporary directory");
-    let path = root.path().join(DATABASE_FILE);
+    let path = canonical_root(&root).join(DATABASE_FILE);
 
     let error = open_writer_connection(&path).err();
 
@@ -730,10 +730,11 @@ fn refuses_a_database_file_that_is_not_a_database() {
 #[test]
 fn refuses_a_path_through_a_link() {
     let root = TempDir::new().expect("temporary directory");
-    let real = root.path().join("real");
+    let base = canonical_root(&root);
+    let real = base.join("real");
     fs::create_dir(&real).expect("create the directory");
     fs::write(real.join(DATABASE_FILE), "").expect("create the database file");
-    let link = root.path().join("link");
+    let link = base.join("link");
     std::os::unix::fs::symlink(&real, &link).expect("link the directory");
 
     let error = open_writer_connection(&link.join(DATABASE_FILE)).err();
@@ -742,7 +743,7 @@ fn refuses_a_path_through_a_link() {
         matches!(
             error,
             Some(DbError::Database(failure))
-                if failure.extended_code == Some(rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK)
+                if failure.extended_code == Some(ffi::SQLITE_CANTOPEN_SYMLINK)
         ),
         "{error:?}"
     );
@@ -842,10 +843,15 @@ fn refuses_the_database_of_another_program_unchanged() {
     assert_eq!(read_bytes(&path), before);
 }
 
-/// The data directory `root` resolved, so that a path below it has no link on any
-/// platform: a writer connection refuses a link in any component.
+/// The temporary directory `root` as the index resolves a data directory: without
+/// links on Unix, where a writer connection refuses a link in any component of the
+/// path (the temporary directory of macOS is below one), and as it is elsewhere.
 fn canonical_root(root: &TempDir) -> PathBuf {
-    fs::canonicalize(root.path()).expect("resolve the temporary directory")
+    if cfg!(unix) {
+        fs::canonicalize(root.path()).expect("resolve the temporary directory")
+    } else {
+        root.path().to_path_buf()
+    }
 }
 
 /// Opens the index in `root` and checks that it is writable, at the current schema
