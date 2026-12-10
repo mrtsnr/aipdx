@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -236,10 +237,27 @@ fn write_meta(writer: &mut IndexWriter, (key, value): (&str, &str)) {
         .expect("write a row");
 }
 
-/// The name and the mode of every entry of the data directory `dir`, sorted, with the
-/// bytes of the database file and of its write-ahead log. The bytes of the shared
-/// memory file of the log are left out: every reader of the log writes to it.
-fn index_files(dir: &Path) -> (Vec<(OsString, u32)>, [Vec<u8>; 2]) {
+/// The length and a digest of the bytes of a test file, which tell two contents apart
+/// and keep a failure message short.
+fn digest(path: &Path) -> (usize, u64) {
+    let bytes = read_bytes(path);
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    (bytes.len(), hasher.finish())
+}
+
+/// What a data directory holds, as far as an open that writes nothing must keep it.
+#[derive(Debug, PartialEq)]
+struct IndexFiles {
+    /// The name and the mode of every entry, sorted.
+    entries: Vec<(OsString, u32)>,
+    /// The length and a digest of the database file and of its write-ahead log. The
+    /// shared memory file of the log is left out: every reader of the log writes to it.
+    contents: [(usize, u64); 2],
+}
+
+/// The entries of the data directory `dir` and the content of its database files.
+fn index_files(dir: &Path) -> IndexFiles {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .expect("list the directory")
         .map(|entry| {
@@ -249,8 +267,8 @@ fn index_files(dir: &Path) -> (Vec<(OsString, u32)>, [Vec<u8>; 2]) {
         })
         .collect();
     entries.sort();
-    let bytes = [DATABASE_FILE, WAL_FILE].map(|name| read_bytes(&dir.join(name)));
-    (entries, bytes)
+    let contents = [DATABASE_FILE, WAL_FILE].map(|name| digest(&dir.join(name)));
+    IndexFiles { entries, contents }
 }
 
 #[cfg(unix)]
