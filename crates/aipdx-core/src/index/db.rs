@@ -45,12 +45,15 @@ const READER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
 const READER_COUNT: usize = 2;
 
 /// The index of one data directory: read-only connections, and the writer when this
-/// handle holds the writer lock.
+/// handle holds the writer lock. It may move to another thread but not be shared, as
+/// the writer may not; threads share the readers through clones of
+/// [`IndexDb::reader_pool`].
 pub struct IndexDb {
     // Fields are dropped in the order they are declared. The readers close before the
-    // writer, so that the writer, when it closes last, can copy the write-ahead log
-    // into the database file and remove it. The lock comes last, so it is released
-    // only after every connection of this handle has closed.
+    // writer, unless a clone of the pool keeps them open, so that the writer, when it
+    // closes last, can copy the write-ahead log into the database file and remove it.
+    // The lock comes last: the writer and the pool hold shares of it too, and each of
+    // them closes its connections before it lets its share go.
     readers: ReaderPool,
     writer: Option<IndexWriter>,
     dir: DataDir,
@@ -60,7 +63,7 @@ pub struct IndexDb {
 
 /// The only connection that writes the index. It shares the writer lock, so the lock
 /// stays held while the writer lives, also after the [`IndexDb`] it came from is
-/// dropped.
+/// dropped. So does every clone of the reader pool of a writing index.
 pub struct IndexWriter {
     conn: Connection,
     // Declared after the connection, so that it is released after the connection closes.
@@ -117,8 +120,8 @@ impl IndexDb {
         repairs.extend(dir.tighten_index_file_modes()?);
         let path = dir.database_path();
         let conn = open_writer(&path)?;
-        let readers = open_readers(&path)?;
         let lock = Arc::new(lock);
+        let readers = open_readers(&path, Some(Arc::clone(&lock)))?;
         Ok(Self {
             readers,
             writer: Some(IndexWriter {
@@ -153,9 +156,12 @@ impl IndexDb {
         self.writer.take()
     }
 
-    /// The read-only connections.
-    pub fn readers(&self) -> &ReaderPool {
-        &self.readers
+    /// A handle to the read-only connections, which threads share through clones of
+    /// it. It keeps the connections, and the writer lock when this index holds it,
+    /// after this index is dropped: the lock is released once this index, its writer
+    /// and every handle and reader of the pool are dropped.
+    pub fn reader_pool(&self) -> ReaderPool {
+        self.readers.clone()
     }
 }
 
@@ -197,7 +203,7 @@ fn open_read_only(dir: &DataDir) -> Result<ReaderPool, DbError> {
     if !dir.has_database_file()? {
         return Err(DbError::Missing);
     }
-    let readers = open_readers(&dir.database_path())?;
+    let readers = open_readers(&dir.database_path(), None)?;
     require_current_schema(readers.get().connection())?;
     Ok(readers)
 }
@@ -221,12 +227,13 @@ fn require_current_schema(conn: &Connection) -> Result<(), DbError> {
     }
 }
 
-/// Opens the read-only connections, each with its settings.
-fn open_readers(path: &Path) -> Result<ReaderPool, DbError> {
+/// Opens the read-only connections, each with its settings, as a pool that shares
+/// `lock`, the writer lock when this handle holds it.
+fn open_readers(path: &Path, lock: Option<Arc<WriterLock>>) -> Result<ReaderPool, DbError> {
     let readers = (0..READER_COUNT)
         .map(|_| open_reader(path))
         .collect::<Result<_, _>>()?;
-    Ok(ReaderPool::new(readers))
+    Ok(ReaderPool::new(readers, lock))
 }
 
 /// Opens a read-only connection with its settings.

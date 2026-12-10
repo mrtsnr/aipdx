@@ -33,7 +33,7 @@ fn pool() -> ReaderPool {
     let connections = (0..CONNECTIONS)
         .map(|_| Connection::open_in_memory().expect("a database in memory"))
         .collect();
-    ReaderPool::new(connections)
+    ReaderPool::new(connections, None)
 }
 
 fn mark(conn: &Connection) {
@@ -46,7 +46,8 @@ fn is_marked(conn: &Connection) -> bool {
 
 /// How many connections are in the pool now.
 fn idle(pool: &ReaderPool) -> usize {
-    pool.idle
+    pool.shared
+        .idle
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .len()
@@ -57,13 +58,13 @@ fn poison(pool: &ReaderPool) {
     let outcome = thread::scope(|scope| {
         scope
             .spawn(|| {
-                let _idle = pool.idle.lock();
+                let _idle = pool.shared.idle.lock();
                 panic!("a panic while the lock of the pool is held");
             })
             .join()
     });
     assert!(outcome.is_err());
-    assert!(pool.idle.is_poisoned());
+    assert!(pool.shared.idle.is_poisoned());
 }
 
 /// Takes every connection of `pool`, asks for one more in another thread and checks
@@ -90,7 +91,7 @@ fn assert_a_request_waits_for_a_return(pool: &ReaderPool) {
         let late = served.recv_timeout(MUST_HAPPEN);
         // Wakes a request that missed the return, so that a failure ends the test
         // instead of leaving it waiting.
-        pool.returned.notify_all();
+        pool.shared.returned.notify_all();
         assert_eq!(early, Err(RecvTimeoutError::Timeout));
         assert_eq!(late, Ok((true, true)));
     });
@@ -133,7 +134,7 @@ fn a_reader_gives_its_connection_back_while_a_panic_unwinds() {
 
     assert!(outcome.is_err());
     assert_eq!(idle(&pool), CONNECTIONS);
-    assert!(!pool.idle.is_poisoned());
+    assert!(!pool.shared.idle.is_poisoned());
 }
 
 #[test]
@@ -164,8 +165,8 @@ fn both_handles_of_the_index_open_two_readers() {
     let read_only = IndexDb::open(root.path()).expect("open it again");
 
     assert!(read_only.is_readonly());
-    assert_eq!(idle(writing.readers()), INDEX_READERS);
-    assert_eq!(idle(read_only.readers()), INDEX_READERS);
+    assert_eq!(idle(&writing.reader_pool()), INDEX_READERS);
+    assert_eq!(idle(&read_only.reader_pool()), INDEX_READERS);
 }
 
 /// Compiles only for a type that may move to another thread.
@@ -173,6 +174,9 @@ fn assert_send<T: Send>() {}
 
 /// Compiles only for a type that threads may share.
 fn assert_sync<T: Sync>() {}
+
+/// Compiles only for a type that can be cloned.
+fn assert_clone<T: Clone>() {}
 
 /// Implemented once for every type and once more for every type that threads may
 /// share: naming [`AmbiguousIfSync::not_sync`] for such a type is ambiguous and does
@@ -189,8 +193,9 @@ impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
 fn threads_share_the_pool_and_move_a_reader_without_sharing_it() {
     assert_send::<ReaderPool>();
     assert_sync::<ReaderPool>();
-    assert_send::<PooledReader<'static>>();
-    // A connection serves one thread at a time: it is opened without a mutex of SQLite.
-    <PooledReader<'static> as AmbiguousIfSync<_>>::not_sync();
+    assert_clone::<ReaderPool>();
+    assert_send::<PooledReader>();
+    // A connection of rusqlite serves one thread at a time: it is not `Sync`.
+    <PooledReader as AmbiguousIfSync<_>>::not_sync();
     assert_send::<IndexDb>();
 }

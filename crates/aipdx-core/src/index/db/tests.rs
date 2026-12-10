@@ -7,8 +7,8 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -143,6 +143,8 @@ const ATTACH_LIMIT_MESSAGE: &str = "too many attached databases";
 const DROP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Progress handler interval: large enough never to run during the test.
 const PROBE_OPS: i32 = 1_000_000;
+/// How many readers the index opens, as its design gives it.
+const READERS: usize = 2;
 
 /// The writer of a new index in `root`; the lock stays held while it lives.
 fn new_writer(root: &TempDir) -> IndexWriter {
@@ -336,7 +338,7 @@ fn second_open_is_read_only() {
 
     assert!(!first.is_readonly());
     assert!(second.is_readonly());
-    let reader = second.readers().get();
+    let reader = second.reader_pool().get();
     assert_eq!(schema_version(reader.connection()), Ok(SCHEMA_VERSION));
     drop(reader);
     assert!(second.take_writer().is_none());
@@ -382,7 +384,7 @@ fn child_expects_read_only() {
     let db = IndexDb::open(&root).expect("open the index");
 
     assert!(db.is_readonly());
-    check_both_readers(db.readers(), |conn| {
+    check_both_readers(&db.reader_pool(), |conn| {
         assert_eq!(meta_value(conn, PROBE.0).as_deref(), Some(PROBE.1));
     });
 }
@@ -398,11 +400,11 @@ fn read_only_readers_see_what_the_writer_commits_and_change_no_file() {
     let read_only = IndexDb::open(root.path()).expect("open it again");
 
     assert!(read_only.is_readonly());
-    check_both_readers(read_only.readers(), |conn| {
+    check_both_readers(&read_only.reader_pool(), |conn| {
         assert_eq!(meta_value(conn, PROBE.0).as_deref(), Some(PROBE.1));
     });
     assert_eq!(index_files(root.path()), before);
-    let reader = read_only.readers().get();
+    let reader = read_only.reader_pool().get();
     write_meta(&mut writer, LATER);
     assert_eq!(
         meta_value(reader.connection(), LATER.0).as_deref(),
@@ -726,7 +728,7 @@ fn every_reader_has_every_setting() {
 
     let db = IndexDb::open(root.path()).expect("open the index");
 
-    check_both_readers(db.readers(), |conn| {
+    check_both_readers(&db.reader_pool(), |conn| {
         assert_settings(conn, &READER_SETTINGS);
     });
 }
@@ -735,7 +737,7 @@ fn every_reader_has_every_setting() {
 fn a_returned_reader_keeps_its_settings() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
-    let pool = db.readers();
+    let pool = db.reader_pool();
 
     drop(pool.get());
     let again = pool.get();
@@ -757,7 +759,7 @@ fn readers_cannot_write() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
 
-    let reader = db.readers().get();
+    let reader = db.reader_pool().get();
 
     assert_refused_write(reader.connection().execute_batch(WRITE_SQL));
 }
@@ -804,7 +806,7 @@ fn no_connection_can_open_another_database() {
     let copy_path = copy.to_str().expect("a UTF-8 path");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let mut writer = db.take_writer().expect("the writer");
-    let reader = db.readers().get();
+    let reader = db.reader_pool().get();
 
     for conn in [&*writer.connection(), reader.connection()] {
         // A database in memory needs no file: only the limit can refuse to attach it.
@@ -828,7 +830,7 @@ fn double_quoted_strings_are_not_literals() {
     let root = TempDir::new().expect("temporary directory");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let mut writer = db.take_writer().expect("the writer");
-    let reader = db.readers().get();
+    let reader = db.reader_pool().get();
 
     for conn in [&*writer.connection(), reader.connection()] {
         let select = conn.query_row("SELECT \"no_such_column\"", [], |row| {
@@ -1186,7 +1188,7 @@ fn the_connections_of_the_index_close_before_its_lock_is_released() {
     let reader = probed(open_reader_connection, &base, &root, "reader", &held);
     let conn = probed(open_writer_connection, &base, &root, "writer", &held);
     let db = IndexDb {
-        readers: ReaderPool::new(vec![reader]),
+        readers: ReaderPool::new(vec![reader], None),
         writer: Some(IndexWriter {
             conn,
             _lock: Arc::new(writer_lock),
@@ -1200,6 +1202,85 @@ fn the_connections_of_the_index_close_before_its_lock_is_released() {
 
     let reports: Vec<_> = reports.try_iter().collect();
     assert_eq!(reports, [("reader", true), ("writer", true)]);
+}
+
+/// A pool keeps its connections and its share of the lock while a handle or a reader
+/// of it lives, and closes the connections before it releases the lock.
+#[test]
+fn the_connections_of_a_reader_pool_close_before_its_share_of_the_lock_is_released() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    fs::write(base.join(DATABASE_FILE), "").expect("create the database file");
+    let lock = hold_the_lock(root.path());
+    let (held, reports) = mpsc::channel();
+    let reader = probed(open_reader_connection, &base, &root, "reader", &held);
+    let pool = ReaderPool::new(vec![reader], Some(Arc::new(lock)));
+    let taken = pool.get();
+
+    drop(pool);
+    assert_eq!(reports.try_recv(), Err(TryRecvError::Empty));
+    drop(taken);
+
+    let reports: Vec<_> = reports.try_iter().collect();
+    assert_eq!(reports, [("reader", true)]);
+    retry_until_released(|| try_to_hold_the_lock(root.path()));
+}
+
+#[test]
+fn the_reader_pool_keeps_the_writer_lock_until_its_last_handle_and_reader_are_dropped() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let pool = db.reader_pool();
+    let reader = pool.get();
+    drop(db.take_writer());
+    drop(db);
+
+    let again = IndexDb::open(root.path()).expect("open it again");
+    assert!(again.is_readonly(), "a handle of the pool holds the lock");
+    drop((again, pool));
+    let again = IndexDb::open(root.path()).expect("open it again");
+    assert!(again.is_readonly(), "a reader of the pool holds the lock");
+    drop((again, reader));
+
+    retry_until_released(|| {
+        let db = IndexDb::open(root.path()).expect("open it again");
+        (!db.is_readonly()).then_some(db)
+    });
+}
+
+/// Threads that share the index through clones of its reader pool read at once, both
+/// while the index lives and after it is dropped.
+#[test]
+fn threads_read_at_once_through_clones_of_the_reader_pool() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    write_meta(&mut writer, PROBE);
+    let pool = db.reader_pool();
+
+    read_in_threads_at_once(&pool);
+    drop(db);
+    read_in_threads_at_once(&pool);
+}
+
+/// Each of [`READERS`] threads takes a reader from a clone of `pool` and reads the
+/// probe row once every thread holds one. Fails, instead of waiting for ever, when
+/// they cannot hold their readers at once.
+fn read_in_threads_at_once(pool: &ReaderPool) {
+    let all_held = Arc::new(Barrier::new(READERS));
+    let (sender, values) = mpsc::channel();
+    for _ in 0..READERS {
+        let (pool, all_held, sender) = (pool.clone(), Arc::clone(&all_held), sender.clone());
+        thread::spawn(move || {
+            let reader = pool.get();
+            all_held.wait();
+            sender.send(meta_value(reader.connection(), PROBE.0)).ok();
+        });
+    }
+    for _ in 0..READERS {
+        let value = values.recv_timeout(DROP_TIMEOUT);
+        assert_eq!(value, Ok(Some(PROBE.1.to_owned())));
+    }
 }
 
 #[test]
