@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
 use aipdx_core::issue::{IssueCategory, IssueCode};
 use aipdx_core::transcript::{
     FIRST_LINE, Lines, ParseCounters, Record, TitleKind, UserLine, parse_line,
@@ -33,8 +31,7 @@ fn unknown_types_and_keys_are_counted_without_failing() {
     let expected = ParseCounters {
         read: 2,
         unread: 1,
-        unknown_types: BTreeMap::from([(String::from("future-thing"), 1)]),
-        unnamed_unknown_types: 1,
+        unknown_types: 2,
         unknown_fields: 2,
         mismatched_fields: 1,
         ..ParseCounters::default()
@@ -56,10 +53,8 @@ fn unknown_types_and_keys_are_counted_without_failing() {
         user.uuid.as_deref(),
         Some("00000000-0000-4000-8000-000000000032")
     );
-    let Record::Unknown(unnamed) = records[3] else {
-        panic!("expected an unknown record, got {:?}", records[3]);
-    };
-    assert_eq!(unnamed.name(), None);
+    assert!(matches!(records[0], Record::Unknown));
+    assert!(matches!(records[3], Record::Unknown));
 }
 
 #[test]

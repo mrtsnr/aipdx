@@ -11,9 +11,6 @@ use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, Visitor
 use super::envelope::JsonStr;
 use super::records::TitleKind;
 
-/// Longest record type name that is kept for the unknown type counter.
-pub const MAX_TYPE_NAME_LEN: usize = 64;
-
 /// Known record types that this version does not read into a struct. A line of one
 /// of them is counted as known, not as unknown.
 pub const UNREAD_TYPES: [&str; 22] = [
@@ -117,8 +114,9 @@ pub enum RecordKind {
     /// A known type that this version does not read; the name is from
     /// [`UNREAD_TYPES`].
     Unread(&'static str),
-    /// A type that this version does not know.
-    Unknown(UnknownType),
+    /// A type that this version does not know. Only the line is counted: the type
+    /// field can hold any text, so its value is not kept.
+    Unknown,
 }
 
 impl RecordKind {
@@ -135,37 +133,7 @@ impl RecordKind {
                 .iter()
                 .copied()
                 .find(|known| *known == other)
-                .map_or_else(|| Self::Unknown(UnknownType::new(other)), Self::Unread),
+                .map_or(Self::Unknown, Self::Unread),
         }
-    }
-}
-
-/// An unknown record or content block type.
-///
-/// The name is kept for the counters only when it looks like a type name: at most
-/// [`MAX_TYPE_NAME_LEN`] bytes of ASCII letters, digits, `-`, `_` and `.`. Anything
-/// else could be text that was written into the type field by mistake, so it is
-/// dropped and the type is counted without a name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnknownType {
-    name: Option<String>,
-}
-
-impl UnknownType {
-    /// Keeps `name` if it looks like a type name.
-    pub fn new(name: &str) -> Self {
-        let looks_like_a_type = !name.is_empty()
-            && name.len() <= MAX_TYPE_NAME_LEN
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-        Self {
-            name: looks_like_a_type.then(|| name.to_owned()),
-        }
-    }
-
-    /// The type name, when it was kept.
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
     }
 }

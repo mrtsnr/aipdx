@@ -2,13 +2,22 @@
 
 mod common;
 
-use aipdx_core::transcript::{FIRST_LINE, Lines, Record};
+use aipdx_core::transcript::{FIRST_LINE, Lines, ParseCounters, Record, parse_line};
 
 use common::parse_buffer;
 
-/// A marker that stands for transcript text. The space keeps it from passing as a
-/// type name, which the unknown type counter would keep.
+/// A marker that stands for transcript text.
 const CANARY: &str = "secret canary 4b1d";
+
+/// A marker of one word of letters, digits and `_`: the shape of a type name, and
+/// also of many access tokens.
+const WORD_CANARY: &str = "canary_4b1d_OneWord_77";
+
+/// Distinct unknown type names in one pass, far more than any real file has.
+const MANY_TYPE_NAMES: usize = 200_000;
+
+/// Longest debug output that counters of numbers only can print.
+const MAX_COUNTERS_DEBUG_LEN: usize = 1024;
 
 /// Lines that carry the marker in every kind of field, and damaged lines that carry
 /// it where a parser error message would quote it.
@@ -77,11 +86,53 @@ fn sensitive_fields_print_the_placeholder_only() {
             }
             Record::Title(kind, line) => outputs.push(format!("{:?}", line.text(*kind))),
             Record::LastPrompt(line) => outputs.push(format!("{:?}", line.last_prompt)),
-            Record::Unread(_) | Record::Unknown(_) => {}
+            Record::Unread(_) | Record::Unknown => {}
         }
     }
     assert!(outputs.len() >= 7);
     for output in &outputs {
         assert!(!output.contains(CANARY), "leaked: {output}");
     }
+}
+
+#[test]
+fn a_type_or_key_of_one_word_is_counted_but_not_kept() {
+    let buffer = [
+        r#"{"type":"@","payload":1}"#,
+        r#"{"type":"@","@":"@"}"#,
+        r#"{"type":"user","@":1,"message":{"role":"user","@":true,"content":"hi"}}"#,
+        r#"{"type":"assistant","message":{"id":"m","@":1,"usage":{"@":2}}}"#,
+    ]
+    .map(|line| line.replace('@', WORD_CANARY))
+    .join("\n")
+        + "\n";
+    let pass = parse_buffer(buffer.as_bytes());
+    assert_eq!(pass.counters.unknown_types, 2);
+    assert_eq!(pass.counters.read, 2);
+    assert_eq!(pass.counters.unknown_fields, 4);
+    let mut outputs = vec![format!("{:?}", pass.counters)];
+    for (_, outcome) in &pass.outcomes {
+        outputs.push(format!("{outcome:?}"));
+        outputs.push(format!("{outcome:#?}"));
+    }
+    for output in &outputs {
+        assert!(!output.contains(WORD_CANARY), "leaked: {output}");
+    }
+}
+
+#[test]
+fn counters_stay_the_same_size_over_many_distinct_type_names() {
+    let mut counters = ParseCounters::default();
+    for index in 0..MANY_TYPE_NAMES {
+        let line = format!(r#"{{"type":"future-type-{index:06}"}}"#);
+        counters.add(&parse_line(line.as_bytes(), FIRST_LINE));
+    }
+    let expected = ParseCounters {
+        unknown_types: u64::try_from(MANY_TYPE_NAMES).expect("fits"),
+        ..ParseCounters::default()
+    };
+    assert_eq!(counters, expected);
+    let output = format!("{counters:?}");
+    assert!(output.len() <= MAX_COUNTERS_DEBUG_LEN, "{output}");
+    assert!(!output.contains("future-type"), "{output}");
 }

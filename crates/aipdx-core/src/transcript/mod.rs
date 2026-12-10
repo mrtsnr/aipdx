@@ -12,14 +12,13 @@ mod lines;
 mod probe;
 mod records;
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::DeserializeOwned;
 
 pub use envelope::FieldTally;
 pub use lines::{FIRST_LINE, Line, Lines};
-pub use probe::{MAX_TYPE_NAME_LEN, RecordKind, TypeProbe, UNREAD_TYPES, UnknownType};
+pub use probe::{RecordKind, TypeProbe, UNREAD_TYPES};
 pub use records::{
     AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
@@ -39,8 +38,8 @@ pub enum Record {
     LastPrompt(Box<LastPromptLine>),
     /// A known record type that this version does not read.
     Unread(&'static str),
-    /// A record type that this version does not know.
-    Unknown(UnknownType),
+    /// A record type that this version does not know; its name is not kept.
+    Unknown,
 }
 
 impl Record {
@@ -51,7 +50,7 @@ impl Record {
             Self::User(line) => line.field_tally(),
             Self::Title(_, line) => line.field_tally(),
             Self::LastPrompt(line) => line.field_tally(),
-            Self::Unread(_) | Self::Unknown(_) => FieldTally::default(),
+            Self::Unread(_) | Self::Unknown => FieldTally::default(),
         }
     }
 }
@@ -65,7 +64,7 @@ impl fmt::Debug for Record {
             Self::Title(kind, line) => f.debug_tuple("Title").field(kind).field(line).finish(),
             Self::LastPrompt(line) => f.debug_tuple("LastPrompt").field(line).finish(),
             Self::Unread(name) => f.debug_tuple("Unread").field(name).finish(),
-            Self::Unknown(kind) => f.debug_tuple("Unknown").field(kind).finish(),
+            Self::Unknown => f.write_str("Unknown"),
         }
     }
 }
@@ -91,15 +90,15 @@ pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, Parse
         RecordKind::Title(kind) => Record::Title(kind, read(text).map_err(issue)?),
         RecordKind::LastPrompt => Record::LastPrompt(read(text).map_err(issue)?),
         RecordKind::Unread(name) => Record::Unread(name),
-        RecordKind::Unknown(kind) => Record::Unknown(kind),
+        RecordKind::Unknown => Record::Unknown,
     };
     Ok(Some(record))
 }
 
 /// Counts of the outcomes of [`parse_line`] over a file.
 ///
-/// Unknown types are counted by name when [`UnknownType`] kept one and under
-/// `unnamed_unknown_types` otherwise; names are type names, not transcript text.
+/// The counters hold numbers only: no type name or key of a line is kept, since a
+/// line can put any text there, so their size does not grow with the input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParseCounters {
     /// Lines read into a record of a known, read type.
@@ -110,10 +109,8 @@ pub struct ParseCounters {
     pub blank: u64,
     /// Lines that could not be parsed.
     pub issues: u64,
-    /// Lines of an unknown type, by type name.
-    pub unknown_types: BTreeMap<String, u64>,
-    /// Lines of an unknown type whose name was not kept.
-    pub unnamed_unknown_types: u64,
+    /// Lines of a type that this version does not know.
+    pub unknown_types: u64,
     /// Keys that the record types do not know, over all read records.
     pub unknown_fields: u64,
     /// Known keys with a value of an unexpected type, over all read records.
@@ -127,10 +124,7 @@ impl ParseCounters {
             Err(_) => self.issues += 1,
             Ok(None) => self.blank += 1,
             Ok(Some(Record::Unread(_))) => self.unread += 1,
-            Ok(Some(Record::Unknown(kind))) => match kind.name() {
-                Some(name) => *self.unknown_types.entry(name.to_owned()).or_default() += 1,
-                None => self.unnamed_unknown_types += 1,
-            },
+            Ok(Some(Record::Unknown)) => self.unknown_types += 1,
             Ok(Some(record)) => {
                 self.read += 1;
                 self.add_tally(record.field_tally());
