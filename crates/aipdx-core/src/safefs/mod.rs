@@ -29,7 +29,7 @@ mod walk;
 
 use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io;
+use std::io::{self, IoSliceMut, Read};
 use std::path::{Component, Path, PathBuf};
 
 use deny::Patterns;
@@ -108,6 +108,11 @@ impl fmt::Display for SafeFsError {
 impl std::error::Error for SafeFsError {}
 
 /// A file that passed every check, opened for reading.
+///
+/// It is read through [`Read`], by value or, like a [`File`], through a shared
+/// reference; all reads share one position in the file. The gate never hands out the
+/// underlying [`File`]: that handle could also change the permissions, times and
+/// locks of the file, and its debug output shows the path.
 pub struct OpenedFile {
     file: File,
     real_path: PathBuf,
@@ -116,16 +121,6 @@ pub struct OpenedFile {
 }
 
 impl OpenedFile {
-    /// The open file.
-    pub const fn file(&self) -> &File {
-        &self.file
-    }
-
-    /// Takes the open file.
-    pub fn into_file(self) -> File {
-        self.file
-    }
-
     /// The real path of the opened file, for display next to a linked source.
     pub fn real_path(&self) -> &Path {
         &self.real_path
@@ -144,6 +139,42 @@ impl OpenedFile {
     /// Tells whether the requested path reached the file through a symbolic link.
     pub const fn via_symlink(&self) -> bool {
         self.via_symlink
+    }
+}
+
+impl Read for OpenedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        self.file.read_vectored(bufs)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        self.file.read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.file.read_to_string(buf)
+    }
+}
+
+impl Read for &OpenedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.file).read(buf)
+    }
+
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        (&self.file).read_vectored(bufs)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        (&self.file).read_to_end(buf)
+    }
+
+    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
+        (&self.file).read_to_string(buf)
     }
 }
 

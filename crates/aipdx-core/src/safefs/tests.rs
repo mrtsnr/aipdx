@@ -1,8 +1,9 @@
 //! Tests of the file-opening gate on synthetic trees in temporary directories.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, IoSliceMut, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,13 +17,17 @@ use super::deny::{Limits, SYSTEM_DIRS, same_location};
 use super::sys::{self, FileId};
 use super::walk::{MAX_STEPS, Walked, walk};
 use super::{
-    DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, SafeFs,
-    SafeFsError, changed_since_resolution, normalize, read_handle,
+    DEFAULT_MAX_FILE_BYTES, DenyContext, DenyList, MAX_NAME_BYTES, MAX_PATH_BYTES, OpenedFile,
+    SafeFs, SafeFsError, changed_since_resolution, normalize, read_handle,
 };
 
 const CONTENT: &[u8] = b"{\"type\":\"user\"}\n";
 const SECRET: &[u8] = b"secret-canary-6d1e";
 const SESSION: &str = "a.jsonl";
+/// Content of a second transcript, so a read of the wrong file shows.
+const OTHER_CONTENT: &[u8] = b"{\"type\":\"assistant\",\"message\":\"other\"}\n";
+/// Bytes per buffer of the piecewise reads: fewer than any file of the tests holds.
+const READ_PIECE: usize = 4;
 /// Long enough for a blocked open to show up as a failure instead of a hung test.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Where temporary directories go when the one of the environment lies below a
@@ -158,11 +163,55 @@ fn walk_with(gate: &SafeFs, path: &Path) -> Walked {
     walk(path, |location, hop| patterns.denies_hop(location, hop)).expect("resolves")
 }
 
-fn read_all(file: &File) -> Vec<u8> {
+fn read_all(opened: &OpenedFile) -> Vec<u8> {
     let mut content = Vec::new();
-    (&*file).read_to_end(&mut content).expect("readable");
+    let mut shared = opened;
+    shared.read_to_end(&mut content).expect("readable");
     content
 }
+
+/// Reads to the end through `read`, a few bytes at a time.
+fn by_reads(reader: &mut dyn Read) -> Vec<u8> {
+    let mut content = Vec::new();
+    let mut piece = [0; READ_PIECE];
+    loop {
+        let read = reader.read(&mut piece).expect("readable");
+        if read == 0 {
+            return content;
+        }
+        content.extend_from_slice(&piece[..read]);
+    }
+}
+
+/// Reads to the end through `read_vectored`, into two buffers at a time.
+fn by_vectored_reads(reader: &mut dyn Read) -> Vec<u8> {
+    let mut content = Vec::new();
+    loop {
+        let (mut first, mut second) = ([0; READ_PIECE], [0; READ_PIECE]);
+        let mut buffers = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)];
+        let read = reader.read_vectored(&mut buffers).expect("readable");
+        if read == 0 {
+            return content;
+        }
+        content.extend_from_slice(&[first, second].concat()[..read]);
+    }
+}
+
+fn to_end(reader: &mut dyn Read) -> Vec<u8> {
+    let mut content = Vec::new();
+    reader.read_to_end(&mut content).expect("readable");
+    content
+}
+
+fn to_string(reader: &mut dyn Read) -> Vec<u8> {
+    let mut content = String::new();
+    reader.read_to_string(&mut content).expect("readable text");
+    content.into_bytes()
+}
+
+/// Every method of `Read` that the opened file passes on to the file it holds.
+const READ_WAYS: [fn(&mut dyn Read) -> Vec<u8>; 4] =
+    [by_reads, by_vectored_reads, to_end, to_string];
 
 /// The identity of a file, and the one a file that held its inode number before it
 /// had: the same numbers, an earlier birth time.
@@ -203,7 +252,7 @@ fn opens_a_transcript_inside_the_root() {
         .gate()
         .open(&tree.in_project(SESSION))
         .expect("allowed");
-    assert_eq!(read_all(opened.file()), CONTENT);
+    assert_eq!(read_all(&opened), CONTENT);
     assert!(!opened.via_symlink());
     assert_eq!(opened.len(), u64::try_from(CONTENT.len()).expect("small"));
     assert_eq!(opened.real_path(), tree.in_project(SESSION));
@@ -212,6 +261,45 @@ fn opens_a_transcript_inside_the_root() {
         !shown.contains(tree.home.to_str().expect("UTF-8")),
         "path in: {shown}"
     );
+}
+
+#[test]
+fn reads_the_opened_file_by_value_and_through_a_shared_reference() {
+    let tree = Tree::new();
+    let other = tree.in_project("b.jsonl");
+    tree.write(&other, OTHER_CONTENT);
+    let gate = tree.gate();
+    for read in READ_WAYS {
+        let mut owned = gate.open(&other).expect("allowed");
+        assert_eq!(read(&mut owned), OTHER_CONTENT);
+        let shared = gate.open(&other).expect("allowed");
+        assert_eq!(read(&mut &shared), OTHER_CONTENT);
+    }
+}
+
+#[test]
+fn shows_no_part_of_the_requested_or_the_real_path_in_debug_output() {
+    let tree = Tree::new();
+    let real = tree.home.join("outside").join("notes.jsonl");
+    let requested = tree.link("linked.jsonl", &real);
+    let opened = tree.gate().open(&requested).expect("a linked transcript");
+    assert!(opened.via_symlink());
+    // The parts of the temporary directory above the tree are left out: short ones
+    // such as `tmp` could match the debug output by chance.
+    let temp = tree.home.parent().expect("temporary directory");
+    let below = [&requested, &real]
+        .into_iter()
+        .flat_map(|path| path.strip_prefix(temp).expect("in the tree").components());
+    let parts: Vec<&OsStr> = below
+        .map(|part| part.as_os_str())
+        .chain(temp.file_name())
+        .collect();
+    for shown in [format!("{opened:?}"), format!("{opened:#?}")] {
+        for part in &parts {
+            let part = part.to_str().expect("UTF-8");
+            assert!(!shown.contains(part), "{part} in: {shown}");
+        }
+    }
 }
 
 #[test]
@@ -467,7 +555,7 @@ fn follows_links_to_files_that_are_not_denied() {
     let opened = gate.open(&link).expect("a linked source is read");
     assert!(opened.via_symlink());
     assert_eq!(opened.real_path(), target);
-    assert_eq!(read_all(opened.file()), CONTENT);
+    assert_eq!(read_all(&opened), CONTENT);
     let dir_link = tree.link("elsewhere", &tree.home.join("outside"));
     assert!(gate.open(&dir_link.join("notes.jsonl")).is_ok());
 }
@@ -624,7 +712,7 @@ fn bounds_the_steps_of_one_resolution() {
     tree.write(&dir.join("deep").join(SESSION), CONTENT);
     for total in [MAX_STEPS - 1, MAX_STEPS] {
         let opened = gate.open(&chain_of_steps(&dir, total));
-        assert_eq!(read_all(opened.expect("within the limit").file()), CONTENT);
+        assert_eq!(read_all(&opened.expect("within the limit")), CONTENT);
     }
     let over = chain_of_steps(&dir, MAX_STEPS + 1);
     tree.assert_refused(gate.open(&over), SafeFsError::PathTooLong);
@@ -1001,7 +1089,7 @@ fn opens_links_named_like_transcripts_to_files_whose_real_name_ends_in_jsonl() {
         let opened = gate.open(&link).expect("a linked transcript is read");
         assert!(opened.via_symlink());
         assert_eq!(opened.real_path(), target);
-        assert_eq!(read_all(opened.file()), CONTENT);
+        assert_eq!(read_all(&opened), CONTENT);
     }
 }
 
@@ -1040,7 +1128,7 @@ fn opens_transcripts_that_dotfile_managers_link_under_their_own_names() {
     for path in &requested {
         let opened = gate.open(path).expect("a linked transcript is read");
         assert!(opened.via_symlink());
-        assert_eq!(read_all(opened.file()), CONTENT);
+        assert_eq!(read_all(&opened), CONTENT);
     }
 }
 
@@ -1052,7 +1140,7 @@ fn links_from_denied_directories_to_the_home_or_a_whole_transcript_directory_den
     symlink(&tree.root, ssh.join("root")).expect("symbolic link");
     symlink(tree.root.join("projects"), ssh.join("projects")).expect("symbolic link");
     let opened = tree.gate().open(&tree.in_project(SESSION));
-    assert_eq!(read_all(opened.expect("a transcript").file()), CONTENT);
+    assert_eq!(read_all(&opened.expect("a transcript")), CONTENT);
 }
 
 #[test]
@@ -1173,7 +1261,7 @@ fn opens_transcripts_past_the_credential_limit_and_forgets_the_oldest_one_a_know
     // Known limit: the first credential file went unseen longest, its identity was
     // forgotten, and its hard link is read like a transcript.
     let opened = gate.open(&first).expect("a forgotten identity");
-    assert_eq!(read_all(opened.file()), SECRET);
+    assert_eq!(read_all(&opened), SECRET);
 }
 
 #[test]
@@ -1215,7 +1303,7 @@ fn forgets_only_the_removed_store_secret_unseen_longest_past_the_limit_a_known_l
     // Known limit: the removed token went unseen longest, its identity was forgotten,
     // and its hard link is read like a transcript.
     let opened = gate.open(&removed).expect("a forgotten identity");
-    assert_eq!(read_all(opened.file()), SECRET);
+    assert_eq!(read_all(&opened), SECRET);
 }
 
 #[test]
@@ -1451,7 +1539,7 @@ fn opens_a_transcript_that_reuses_the_inode_number_of_a_replaced_credential_file
     let opened = gate
         .open(&path)
         .expect("a new file, not the old credentials");
-    assert_eq!(read_all(opened.file()), CONTENT);
+    assert_eq!(read_all(&opened), CONTENT);
     gate.deny.remember_credential(id);
     tree.assert_refused(gate.open(&path), SafeFsError::Denied);
 }
@@ -1465,7 +1553,7 @@ fn opens_a_transcript_that_reuses_the_inode_number_of_a_removed_key() {
     // A scan found a key that has been removed since.
     gate.deny.remember_store_file(earlier);
     let opened = gate.open(&path).expect("a new file, not the old key");
-    assert_eq!(read_all(opened.file()), CONTENT);
+    assert_eq!(read_all(&opened), CONTENT);
     gate.deny.remember_store_file(id);
     tree.assert_refused(gate.open(&path), SafeFsError::Denied);
 }
