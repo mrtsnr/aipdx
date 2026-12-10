@@ -8,6 +8,6 @@ mod records;
 
 pub use envelope::FieldTally;
 pub use records::{
-    AssistantLine, AssistantMessage, LastPromptLine, Origin, OutputTokensDetails, TitleKind,
-    TitleLine, Usage, UserLine, UserMessage,
+    AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
+    TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };

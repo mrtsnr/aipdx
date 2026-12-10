@@ -78,7 +78,7 @@ macro_rules! lenient_through_serde {
     };
 }
 
-lenient_through_serde!(String, bool, u32, u64, Vec<Box<RawValue>>);
+lenient_through_serde!(String, bool, u32, u64);
 
 impl Lenient for Box<RawValue> {
     fn from_raw(raw: &RawValue) -> Option<Self> {

@@ -52,7 +52,30 @@ fn three_lines_of_one_message_share_the_id_and_only_the_last_is_final() {
         .expect("usage");
     let details = last.output_tokens_details.as_ref().expect("details");
     assert_eq!(details.thinking_tokens, Some(300));
-    assert_eq!(last.iterations.as_ref().map(Vec::len), Some(1));
+    assert_eq!(last.iterations.as_ref().map(|list| list.len()), Some(1));
+}
+
+#[test]
+fn the_iteration_list_of_a_usage_shows_its_length_only() {
+    let line = assistant_with(&format!(
+        r#""usage":{{"iterations":[{{"type":"message","note":"{CANARY}"}}]}}"#
+    ));
+    let message = line.message.as_ref().expect("message");
+    let usage = message.usage.as_ref().expect("usage");
+    let iterations = usage.iterations.as_ref().expect("iterations");
+    assert_eq!((iterations.len(), iterations.is_empty()), (1, false));
+    let outputs = [
+        format!("{line:?}"),
+        format!("{line:#?}"),
+        format!("{message:?}"),
+        format!("{usage:?}"),
+        format!("{usage:#?}"),
+        format!("{iterations:?}"),
+        format!("{iterations:#?}"),
+    ];
+    for output in &outputs {
+        assert!(!output.contains(CANARY), "leaked: {output}");
+    }
 }
 
 #[test]

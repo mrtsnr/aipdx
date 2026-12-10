@@ -6,9 +6,11 @@
 //! person or a model wrote is held in [`Sensitive`]; content blocks and tool results
 //! stay raw JSON until they are shown.
 
+use std::fmt;
+
 use serde_json::value::RawValue;
 
-use super::envelope::{envelope_record, lenient_struct};
+use super::envelope::{Lenient, envelope_record, from_raw_json, lenient_struct};
 use crate::sensitive::Sensitive;
 
 envelope_record! {
@@ -98,8 +100,38 @@ lenient_struct! {
         cache_read_input_tokens: u64 = "cache_read_input_tokens",
         /// Output token details; present on final lines.
         output_tokens_details: OutputTokensDetails = "output_tokens_details",
-        /// Usage of each model call of the response, kept as raw JSON.
-        iterations: Vec<Box<RawValue>> = "iterations",
+        /// Usage of each model call of the response.
+        iterations: Iterations = "iterations",
+    }
+}
+
+/// The `iterations` list of a usage. Its items stay raw JSON inside the crate; outside
+/// it only their number shows, and `Debug` prints that number only.
+pub struct Iterations(Vec<Box<RawValue>>);
+
+impl Iterations {
+    /// The number of items.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the list has no item.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Iterations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Iterations")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl Lenient for Iterations {
+    fn from_raw(raw: &RawValue) -> Option<Self> {
+        from_raw_json(raw).map(Self)
     }
 }
 
