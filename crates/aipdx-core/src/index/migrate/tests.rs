@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, ErrorCode};
 use tempfile::TempDir;
 
@@ -560,6 +561,47 @@ fn a_unique_index_with_another_definition_is_refused_untouched() {
 }
 
 #[test]
+fn the_collation_of_a_unique_index_is_compared() {
+    let refused = [
+        // `A.jsonl` and `a.jsonl` could not both be live.
+        "DROP INDEX files_live; CREATE UNIQUE INDEX files_live \
+         ON files(source_id, rel_path COLLATE NOCASE) WHERE status <> 'superseded';",
+        "DROP INDEX files_live; CREATE UNIQUE INDEX files_live \
+         ON files(source_id COLLATE RTRIM, rel_path) WHERE status <> 'superseded';",
+        "DROP INDEX content_blocks_doc; CREATE UNIQUE INDEX content_blocks_doc \
+         ON content_blocks(doc_id COLLATE NOCASE) WHERE doc_id IS NOT NULL;",
+    ];
+    for sql in refused {
+        let mut conn = memory();
+        migrate(&mut conn).expect("migration");
+        conn.execute_batch(sql)
+            .expect("index with another collation");
+        let before = snapshot(&conn);
+        assert_eq!(
+            migrate(&mut conn),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&conn), before, "{sql}");
+    }
+    // The collation of the schema, named in another letter case.
+    let mut conn = memory();
+    migrate(&mut conn).expect("migration");
+    conn.execute_batch(
+        "DROP INDEX files_live; CREATE UNIQUE INDEX files_live \
+         ON files(source_id COLLATE binary, rel_path COLLATE Binary) WHERE status <> 'superseded';",
+    )
+    .expect("index with the collation named in lower case");
+    assert_eq!(
+        migrate(&mut conn),
+        Ok(MigrationOutcome {
+            from: SCHEMA_VERSION,
+            to: SCHEMA_VERSION
+        })
+    );
+}
+
+#[test]
 fn sqlite_objects_of_maintenance_keep_a_database_current() {
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("index.db");
@@ -575,6 +617,9 @@ fn sqlite_objects_of_maintenance_keep_a_database_current() {
         "PRAGMA optimize;",
         "VACUUM;",
         "PRAGMA incremental_vacuum;",
+        // The counter table of `AUTOINCREMENT` stays after its table is gone.
+        "CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT); \
+         INSERT INTO counted DEFAULT VALUES; DROP TABLE counted;",
     ] {
         conn.execute_batch(sql).expect("maintenance");
         assert_eq!(migrate(&mut conn), current, "{sql}");
@@ -587,9 +632,48 @@ fn sqlite_objects_of_maintenance_keep_a_database_current() {
         )
         .expect("count");
     assert!(stats > 0, "ANALYZE left its tables");
+    assert_eq!(objects_named(&conn, "sqlite_sequence"), 1);
     drop(conn);
     let mut fresh = Connection::open(&path).expect("reopen");
     assert_eq!(migrate(&mut fresh), current);
+}
+
+/// Objects under names that SQLite keeps for its own objects.
+const RESERVED_NAME_OBJECTS: [&str; 5] = [
+    // Would empty `files` behind the back of every writer.
+    "CREATE TRIGGER sqlite_cleanup AFTER INSERT ON sessions BEGIN DELETE FROM files; END;",
+    "CREATE VIEW sqlite_recent AS SELECT id FROM sessions;",
+    "CREATE INDEX sqlite_models ON models (raw_name);",
+    "CREATE TABLE sqlite_notes (body TEXT);",
+    "CREATE TRIGGER SQLITE_STAT1 AFTER INSERT ON models BEGIN DELETE FROM sources; END;",
+];
+
+#[test]
+fn objects_under_names_that_sqlite_keeps_are_refused_untouched() {
+    for sql in RESERVED_NAME_OBJECTS {
+        let dir = TempDir::new().expect("temporary directory");
+        let path = dir.path().join("index.db");
+        let mut conn = Connection::open(&path).expect("open");
+        migrate(&mut conn).expect("migration");
+        // A statement cannot create the name, but a file written while the schema
+        // was writable can hold it.
+        assert!(conn.execute_batch(sql).is_err(), "{sql}");
+        conn.execute_batch("PRAGMA writable_schema = ON;")
+            .expect("writable schema");
+        conn.execute_batch(sql)
+            .expect("object under a reserved name");
+        conn.execute_batch("PRAGMA writable_schema = OFF;")
+            .expect("protected schema");
+        drop(conn);
+        let mut fresh = Connection::open(&path).expect("reopen");
+        let before = snapshot(&fresh);
+        assert_eq!(
+            migrate(&mut fresh),
+            Err(SchemaError::UnknownDatabase),
+            "{sql}"
+        );
+        assert_eq!(snapshot(&fresh), before, "{sql}");
+    }
 }
 
 /// Temporary objects named like objects of the schema: tables, a view and an index,
@@ -727,6 +811,44 @@ fn the_schema_version_is_read_from_the_main_database() {
             conn.execute_batch("DROP TABLE temp.meta;").expect("drop");
         }
     }
+}
+
+#[test]
+fn the_schema_version_is_read_in_one_read_transaction() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("index.db");
+    // In WAL mode another connection can commit while this one reads, and a read
+    // transaction keeps the state that it started with.
+    let mut reader = new_file(&path, true);
+    let mut other = Some(Connection::open(&path).expect("open again"));
+    let migrated = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&migrated);
+    let mut queries = 0;
+    // SQLite asks the authorizer about every statement while it prepares it. Before
+    // the second query, after the first one has read the empty database, the other
+    // connection creates the schema and commits.
+    reader
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Select) {
+                queries += 1;
+                if queries == 2
+                    && let Some(mut other) = other.take()
+                {
+                    migrate(&mut other).expect("the other connection migrates");
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Authorization::Allow
+        }))
+        .expect("authorizer");
+    // Read query by query, the database would have no `meta` table at the first read
+    // and tables at the second, which is how the database of another program looks.
+    assert_eq!(schema_version(&reader), Ok(0));
+    assert!(
+        migrated.load(Ordering::SeqCst),
+        "the other connection committed between the reads"
+    );
+    assert_eq!(schema_version(&reader), Ok(SCHEMA_VERSION));
 }
 
 #[test]

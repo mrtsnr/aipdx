@@ -664,6 +664,29 @@ fn a_left_out_container_that_fits_ends_the_cut_text() {
 }
 
 #[test]
+fn a_left_out_container_that_ends_at_the_limit_keeps_its_line() {
+    // The line of the container ends 3 to 0 bytes before the limit, where the marker
+    // of a later cut could no longer follow it; the field after it does not fit.
+    for length in 4078..=4081 {
+        let filler = "f".repeat(length);
+        let input = json!({"a": filler, "b": nested_leaf(8), "c": LONG_VALUE});
+        let (text, truncated) = flatten_for(OTHER_TOOL, input);
+        assert!(truncated, "{length}");
+        assert_eq!(text, format!("a: {filler}\ninner: {MARKER}"), "{length}");
+        assert_eq!(
+            text.len(),
+            "a: ".len() + length + "\ninner: ".len() + MARKER.len()
+        );
+    }
+    // One byte more and the line of the container no longer fits.
+    let filler = "f".repeat(4082);
+    let input = json!({"a": filler, "b": nested_leaf(8), "c": LONG_VALUE});
+    let (text, truncated) = flatten_for(OTHER_TOOL, input);
+    assert!(truncated);
+    assert_eq!(text, format!("a: {filler}\n{MARKER}"));
+}
+
+#[test]
 fn the_text_limit_counts_every_line() {
     // Two fields that fill the limit exactly are kept whole, without a marker.
     let command = "c".repeat(4096 - "command: ".len() - "\ndescription: d".len());

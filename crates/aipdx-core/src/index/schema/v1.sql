@@ -202,7 +202,8 @@ CREATE TABLE content_blocks (
   doc_id      INTEGER,
   UNIQUE (message_id, block_index)
 );
--- A search document id is never reused: a second block with the same id fails.
+-- No two blocks hold the same search document id at once. The index does not keep an
+-- id from coming back after its block is deleted; that is left to the writer's id counter.
 CREATE UNIQUE INDEX content_blocks_doc     ON content_blocks(doc_id) WHERE doc_id IS NOT NULL;
 CREATE INDEX        content_blocks_pending ON content_blocks(ts, id) WHERE fts_state = 0;
 CREATE INDEX        content_blocks_tool    ON content_blocks(tool_name, ts) WHERE tool_name IS NOT NULL;

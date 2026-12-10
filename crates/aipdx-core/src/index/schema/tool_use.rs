@@ -257,7 +257,8 @@ fn non_empty_string(value: Option<&Value>) -> Option<&str> {
 struct BoundedText {
     text: String,
     limit: usize,
-    /// Where the text ends if a later piece does not fit; the marker follows.
+    /// Where the text ends if a later piece does not fit; the marker follows unless
+    /// the text ends with one there.
     stop: usize,
     /// Start of the line being written.
     line_start: usize,
@@ -334,10 +335,14 @@ impl BoundedText {
         })
     }
 
+    /// Ends the value of the line being written with the marker. A line that ends with
+    /// its marker is whole: a later piece that does not fit cuts the text back to the
+    /// end of this line, even when no further marker would fit after it.
     fn push_marker(&mut self) -> bool {
         let pushed = self.push(TRUNCATION_MARKER);
         if pushed {
-            self.after_marker = Some(self.text.len());
+            self.stop = self.text.len();
+            self.after_marker = Some(self.stop);
         }
         pushed
     }

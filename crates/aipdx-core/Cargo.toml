@@ -21,6 +21,9 @@ unicode-normalization.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# Tests only: the authorizer callback runs test code between two statements of one
+# call. A build of the crate itself keeps the features of [dependencies].
+rusqlite = { workspace = true, features = ["hooks"] }
 tempfile.workspace = true
 
 [features]

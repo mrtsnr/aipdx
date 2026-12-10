@@ -110,12 +110,16 @@ pub struct UniqueIndex {
     pub name: &'static str,
     /// Table that the index belongs to.
     pub table: &'static str,
-    /// Indexed columns in order.
+    /// Indexed columns in order, each compared with [`INDEX_KEY_COLLATION`].
     pub columns: &'static [&'static str],
     /// Whether the index has a `WHERE` condition; the condition itself is stored
     /// only as schema text and is not compared.
     pub partial: bool,
 }
+
+/// Collation of the key columns of the unique indexes: keys compare byte by byte, so
+/// two paths that differ only in letter case are two keys.
+pub const INDEX_KEY_COLLATION: &str = "BINARY";
 
 /// The named unique indexes of the current schema, with the definition that a
 /// database at the current version must have.
@@ -171,9 +175,10 @@ pub type ObjectGroup = (ObjectKind, &'static [&'static str]);
 
 /// Every named object of the current schema, by kind. A database at the current
 /// version that lacks one of them, has an object of another kind under its name, or
-/// has a table, index, view or trigger that is not listed here (SQLite's own
-/// `sqlite_` objects aside) is not an index database; a version that adds a virtual
-/// table lists its shadow tables as well. Names and kinds are compared, and the
+/// has a table, index, view or trigger that is not listed here (aside from what
+/// SQLite creates on its own: `sqlite_sequence`, the `sqlite_stat` tables and the
+/// automatic indexes of constraints) is not an index database; a version that adds a
+/// virtual table lists its shadow tables as well. Names and kinds are compared, and the
 /// indexes of [`UNIQUE_INDEXES`] by what SQLite reports of them, not the stored
 /// schema text, so a changed column, `CHECK` or index condition goes unnoticed:
 /// comparing that text would tie the check to the way each SQLite release writes and
