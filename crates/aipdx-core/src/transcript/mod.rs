@@ -1,16 +1,151 @@
 //! Transcript reading: tolerant parsing, deduplication and linking of session records.
 //!
-//! The record types each read one JSON object. Every field is optional; unknown keys
-//! and values of an unexpected type are counted, not errors. [`Lines`] splits a
-//! buffer into complete lines; the parser opens no file.
+//! A transcript is a JSON Lines file. [`Lines`] splits a buffer into complete lines
+//! and [`parse_line`] turns one line into a [`Record`] in two passes: a
+//! [`TypeProbe`] reads the record type, then the struct of that type reads the
+//! line. Unknown record types and keys are counted, not errors; a line that is not
+//! a JSON object with a string type becomes a [`ParseIssue`], which holds no text.
+//! The parser opens no file: it works on bytes that the caller has read.
 
 mod envelope;
 mod lines;
+mod probe;
 mod records;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::DeserializeOwned;
 
 pub use envelope::FieldTally;
 pub use lines::{FIRST_LINE, Line, Lines};
+pub use probe::{MAX_TYPE_NAME_LEN, RecordKind, TypeProbe, UNREAD_TYPES, UnknownType};
 pub use records::{
     AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };
+
+use crate::issue::ParseIssue;
+
+/// One parsed transcript line.
+pub enum Record {
+    /// An `assistant` line.
+    Assistant(Box<AssistantLine>),
+    /// A `user` line.
+    User(Box<UserLine>),
+    /// A session title record of the given kind.
+    Title(TitleKind, Box<TitleLine>),
+    /// A `last-prompt` record.
+    LastPrompt(Box<LastPromptLine>),
+    /// A known record type that this version does not read.
+    Unread(&'static str),
+    /// A record type that this version does not know.
+    Unknown(UnknownType),
+}
+
+impl Record {
+    /// Unknown and mismatched keys of the record and of its nested objects.
+    pub fn field_tally(&self) -> FieldTally {
+        match self {
+            Self::Assistant(line) => line.field_tally(),
+            Self::User(line) => line.field_tally(),
+            Self::Title(_, line) => line.field_tally(),
+            Self::LastPrompt(line) => line.field_tally(),
+            Self::Unread(_) | Self::Unknown(_) => FieldTally::default(),
+        }
+    }
+}
+
+/// Names the variant; the record types print no field either.
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Assistant(line) => f.debug_tuple("Assistant").field(line).finish(),
+            Self::User(line) => f.debug_tuple("User").field(line).finish(),
+            Self::Title(kind, line) => f.debug_tuple("Title").field(kind).field(line).finish(),
+            Self::LastPrompt(line) => f.debug_tuple("LastPrompt").field(line).finish(),
+            Self::Unread(name) => f.debug_tuple("Unread").field(name).finish(),
+            Self::Unknown(kind) => f.debug_tuple("Unknown").field(kind).finish(),
+        }
+    }
+}
+
+/// Parses one transcript line, given without its line break. `line_number` is the
+/// one-based number that a [`ParseIssue`] reports.
+///
+/// Returns `Ok(None)` for a line of white space only.
+///
+/// # Errors
+///
+/// A [`ParseIssue`] when the line is not JSON, is not an object, or has no string
+/// `type`.
+pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, ParseIssue> {
+    if text.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let issue = |error: serde_json::Error| ParseIssue::from_json_error(&error, line_number);
+    let kind = TypeProbe::parse(text).map_err(issue)?.kind();
+    let record = match kind {
+        RecordKind::Assistant => Record::Assistant(read(text).map_err(issue)?),
+        RecordKind::User => Record::User(read(text).map_err(issue)?),
+        RecordKind::Title(kind) => Record::Title(kind, read(text).map_err(issue)?),
+        RecordKind::LastPrompt => Record::LastPrompt(read(text).map_err(issue)?),
+        RecordKind::Unread(name) => Record::Unread(name),
+        RecordKind::Unknown(kind) => Record::Unknown(kind),
+    };
+    Ok(Some(record))
+}
+
+/// Counts of the outcomes of [`parse_line`] over a file.
+///
+/// Unknown types are counted by name when [`UnknownType`] kept one and under
+/// `unnamed_unknown_types` otherwise; names are type names, not transcript text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParseCounters {
+    /// Lines read into a record of a known, read type.
+    pub read: u64,
+    /// Lines of a known type that this version does not read.
+    pub unread: u64,
+    /// Lines of white space only.
+    pub blank: u64,
+    /// Lines that could not be parsed.
+    pub issues: u64,
+    /// Lines of an unknown type, by type name.
+    pub unknown_types: BTreeMap<String, u64>,
+    /// Lines of an unknown type whose name was not kept.
+    pub unnamed_unknown_types: u64,
+    /// Keys that the record types do not know, over all read records.
+    pub unknown_fields: u64,
+    /// Known keys with a value of an unexpected type, over all read records.
+    pub mismatched_fields: u64,
+}
+
+impl ParseCounters {
+    /// Adds the outcome of one line.
+    pub fn add(&mut self, outcome: &Result<Option<Record>, ParseIssue>) {
+        match outcome {
+            Err(_) => self.issues += 1,
+            Ok(None) => self.blank += 1,
+            Ok(Some(Record::Unread(_))) => self.unread += 1,
+            Ok(Some(Record::Unknown(kind))) => match kind.name() {
+                Some(name) => *self.unknown_types.entry(name.to_owned()).or_default() += 1,
+                None => self.unnamed_unknown_types += 1,
+            },
+            Ok(Some(record)) => {
+                self.read += 1;
+                self.add_tally(record.field_tally());
+            }
+        }
+    }
+
+    /// Adds the key counts of one object.
+    fn add_tally(&mut self, tally: FieldTally) {
+        self.unknown_fields += u64::from(tally.unknown);
+        self.mismatched_fields += u64::from(tally.mismatched);
+    }
+}
+
+/// Reads a record struct from a whole line.
+fn read<T: DeserializeOwned>(text: &[u8]) -> Result<Box<T>, serde_json::Error> {
+    serde_json::from_slice(text).map(Box::new)
+}
