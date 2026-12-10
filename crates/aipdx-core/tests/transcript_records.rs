@@ -68,6 +68,24 @@ fn an_empty_iteration_list_does_not_make_a_line_final() {
 }
 
 #[test]
+fn a_final_marker_of_another_type_does_not_make_a_line_final() {
+    let mismatched = FieldTally {
+        unknown: 0,
+        mismatched: 1,
+    };
+    for fields in [
+        r#""stop_reason":5"#,
+        r#""stop_reason":{"reason":"end_turn"}"#,
+        r#""usage":{"output_tokens_details":5}"#,
+        r#""usage":{"iterations":{"type":"message"}}"#,
+    ] {
+        let line = assistant_with(fields);
+        assert!(!line.is_final(), "final: {fields}");
+        assert_eq!(line.field_tally(), mismatched, "tally: {fields}");
+    }
+}
+
+#[test]
 fn unknown_keys_and_values_of_another_type_are_counted_where_they_occur() {
     let line = read_assistant(
         r#"{"type":"assistant","uuid":"u1","newTopLevel":1,"apiBlockIndex":"two",

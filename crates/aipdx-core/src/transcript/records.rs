@@ -46,7 +46,8 @@ envelope_record! {
 impl AssistantLine {
     /// Whether this line carries the final usage of its message: it has a stop
     /// reason, a non-empty iteration list or output token details. An empty
-    /// iteration list does not make a line final.
+    /// iteration list does not make a line final, and neither does a value of another
+    /// type under one of these keys: it is counted as mismatched instead.
     pub fn is_final(&self) -> bool {
         let Some(message) = &self.message else {
             return false;
