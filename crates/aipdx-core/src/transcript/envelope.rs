@@ -9,7 +9,8 @@
 //! an unexpected type also leaves it `None` and is counted as mismatched; a key that
 //! the struct does not know is skipped and counted as unknown. Neither fails the line:
 //! only text that is not JSON, or JSON that is not an object, fails it. When a key
-//! repeats, its last value wins.
+//! repeats, its last value wins. The error of a failed read names the kind of value
+//! at most, never the value: a line can put any text there.
 //!
 //! The visitor borrows the raw value of each field from the input, so these types can
 //! only be read from a complete line in memory (`serde_json::from_slice`), not from a
@@ -19,13 +20,19 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::AddAssign;
 
-use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, Visitor};
+use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, Unexpected, Visitor};
 use serde_json::value::RawValue;
 
 use crate::sensitive::Sensitive;
 
 /// The JSON text of `null`, as a raw value holds it.
 const NULL: &str = "null";
+
+/// What a record type expects to read, as its errors say.
+const EXPECTED_OBJECT: &str = "a JSON object";
+
+/// The message for a value that could not be read in place.
+const UNREADABLE_VALUE: &str = "a field value could not be read";
 
 /// Counts of the keys of an object that were not read into a field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +103,40 @@ pub(crate) fn read_field<T: Lenient>(raw: &RawValue, tally: &mut FieldTally) -> 
         tally.mismatched = tally.mismatched.saturating_add(1);
     }
     value
+}
+
+/// The error for a value that is not an object; `kind` names its JSON type.
+pub(crate) fn not_an_object<E: Error>(kind: &'static str) -> E {
+    E::invalid_type(Unexpected::Other(kind), &EXPECTED_OBJECT)
+}
+
+/// The error for a field value that could not be borrowed from the input. It
+/// replaces the parser's own error, which quotes the value when the input is a reader
+/// or a `serde_json::Value`.
+pub(crate) fn unreadable_value<E: Error>() -> E {
+    E::custom(UNREADABLE_VALUE)
+}
+
+/// Visitor methods that turn down every JSON value but an object with
+/// [`not_an_object`]; the `serde` defaults for these quote the value.
+macro_rules! reject_all_but_objects {
+    () => {
+        crate::transcript::envelope::reject_all_but_objects! {
+            visit_bool(bool) = "boolean",
+            visit_i64(i64) = "integer",
+            visit_i128(i128) = "integer",
+            visit_u64(u64) = "integer",
+            visit_u128(u128) = "integer",
+            visit_f64(f64) = "floating point number",
+            visit_str(&str) = "string",
+            visit_bytes(&[u8]) = "byte array",
+        }
+    };
+    ($($method:ident($ty:ty) = $kind:literal,)*) => {
+        $(fn $method<E: ::serde::de::Error>(self, _: $ty) -> Result<Self::Value, E> {
+            Err(crate::transcript::envelope::not_an_object($kind))
+        })*
+    };
 }
 
 /// A JSON string (an object key or a type name), borrowed from the input when it
@@ -200,15 +241,19 @@ macro_rules! lenient_struct {
                         f.write_str("a JSON object")
                     }
 
+                    crate::transcript::envelope::reject_all_but_objects!();
+
                     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
                     where
                         A: ::serde::de::MapAccess<'de>,
                     {
-                        use crate::transcript::envelope::{JsonStr, read_field};
+                        use crate::transcript::envelope::{JsonStr, read_field, unreadable_value};
 
                         let mut out = <$name>::default();
                         while let Some(key) = map.next_key::<JsonStr<'de>>()? {
-                            let raw: &'de ::serde_json::value::RawValue = map.next_value()?;
+                            let raw: &'de ::serde_json::value::RawValue = map
+                                .next_value()
+                                .map_err(|_| unreadable_value::<A::Error>())?;
                             match key.as_str() {
                                 $($key => out.$field = read_field(raw, &mut out.tally),)*
                                 other if <$name>::IGNORED_KEYS.contains(&other) => {}
@@ -219,7 +264,9 @@ macro_rules! lenient_struct {
                     }
                 }
 
-                deserializer.deserialize_map(FieldVisitor)
+                // Any, not map: a value of another type then reaches the visitor,
+                // whose error names its type only.
+                deserializer.deserialize_any(FieldVisitor)
             }
         }
     };
@@ -266,3 +313,4 @@ macro_rules! envelope_record {
 
 pub(crate) use envelope_record;
 pub(crate) use lenient_struct;
+pub(crate) use reject_all_but_objects;
