@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
+use std::thread;
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -278,6 +279,26 @@ fn read_only_open_creates_nothing() {
         .map(|entry| entry.expect("an entry").file_name())
         .collect();
     assert_eq!(names, [LOCK_FILE]);
+}
+
+#[test]
+fn read_only_open_leaves_the_database_file_alone() {
+    let root = TempDir::new().expect("temporary directory");
+    let _lock = hold_the_lock(&root);
+    let path = root.path().join(DATABASE_FILE);
+    // Empty: a writer would migrate it and switch it to write-ahead log mode.
+    fs::write(&path, "").expect("create the database file");
+
+    let db = IndexDb::open(root.path()).expect("open the index");
+
+    assert!(db.is_readonly());
+    assert_eq!(fs::metadata(&path).expect("metadata").len(), 0);
+    let mut names: Vec<_> = fs::read_dir(root.path())
+        .expect("list the directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, [LOCK_FILE, DATABASE_FILE]);
 }
 
 #[cfg(unix)]
@@ -664,6 +685,29 @@ fn writer_never_creates_the_database_file() {
         "{error:?}"
     );
     assert!(!path.exists());
+}
+
+/// The bundled SQLite reads a name that begins with `file:` as a URI whatever the
+/// flags say, so no open can tell the URI flag apart: the flags are pinned as a set.
+#[test]
+fn writer_flags_are_read_write_without_mutex_or_links() {
+    let expected = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    assert_eq!(WRITER_FLAGS, expected);
+}
+
+#[test]
+fn the_writer_moves_to_another_thread() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+
+    let version = thread::spawn(move || schema_version(writer.connection()))
+        .join()
+        .expect("the thread ends");
+
+    assert_eq!(version, Ok(SCHEMA_VERSION));
 }
 
 #[test]
