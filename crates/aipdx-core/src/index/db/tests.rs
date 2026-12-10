@@ -610,3 +610,30 @@ fn the_connection_closes_before_the_lock_is_released() {
 
     assert_eq!(result.recv_timeout(DROP_TIMEOUT), Ok(true));
 }
+
+/// Statements of another program that write the first page of a database without
+/// tables, which fixes its auto-vacuum mode.
+const FIRST_PAGE_WRITERS: [&str; 2] = ["PRAGMA journal_mode = WAL", "PRAGMA user_version = 1"];
+
+#[test]
+fn migrates_an_empty_database_another_program_wrote() {
+    for sql in FIRST_PAGE_WRITERS {
+        let root = TempDir::new().expect("temporary directory");
+        let path = root.path().join(DATABASE_FILE);
+        let conn = Connection::open(&path).expect("create a database");
+        conn.execute_batch(sql).expect("write the first page");
+        assert_eq!(pragma_integer(&conn, "auto_vacuum"), 0, "{sql}");
+        drop(conn);
+
+        let mut writer = new_writer(&root);
+
+        let conn = writer.connection();
+        assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION), "{sql}");
+        assert_eq!(
+            pragma_integer(conn, "auto_vacuum"),
+            INCREMENTAL_AUTO_VACUUM,
+            "{sql}"
+        );
+        assert_eq!(settings::verify_writer(conn), Ok(()), "{sql}");
+    }
+}

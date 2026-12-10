@@ -3,8 +3,9 @@
 //! that reads back otherwise fails the open.
 //!
 //! No connection may attach another database: SQL put together at run time could
-//! otherwise open any file. SQLite also runs `VACUUM` by attaching a database, so no
-//! index connection can run it either.
+//! otherwise open any file. SQLite also runs `VACUUM` by attaching a database, so an
+//! index connection runs it only where this module lifts the limit for that one
+//! statement.
 
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use rusqlite::types::FromSql;
 use rusqlite::{Connection, ToSql};
 
 use super::error::{DbError, Setting};
+use crate::index::migrate;
+use crate::index::schema::AUTO_VACUUM_INCREMENTAL;
 
 /// How many databases a connection may attach.
 const ATTACHED_LIMIT: i32 = 0;
@@ -33,6 +36,12 @@ const JOURNAL_SIZE_LIMIT: i64 = 64 * BYTES_PER_MIB;
 const SYNCHRONOUS_NORMAL: i64 = 1;
 /// The reply of `journal_mode` in write-ahead log mode.
 const WAL_MODE: &str = "wal";
+/// The schema version of a database without tables.
+const EMPTY_SCHEMA_VERSION: u32 = 0;
+/// How many databases `VACUUM` attaches: the temporary copy it rebuilds into.
+const VACUUM_ATTACHED_LIMIT: i32 = 1;
+/// Rebuilds the main database.
+const VACUUM_SQL: &str = "VACUUM main";
 
 const BUSY_TIMEOUT_PRAGMA: &str = "busy_timeout";
 const FOREIGN_KEYS_PRAGMA: &str = "foreign_keys";
@@ -42,6 +51,7 @@ const CACHE_SIZE_PRAGMA: &str = "cache_size";
 const MMAP_SIZE_PRAGMA: &str = "mmap_size";
 const JOURNAL_SIZE_LIMIT_PRAGMA: &str = "journal_size_limit";
 const JOURNAL_MODE_PRAGMA: &str = "journal_mode";
+const AUTO_VACUUM_PRAGMA: &str = "auto_vacuum";
 const SYNCHRONOUS_PRAGMA: &str = "synchronous";
 
 /// Both settings that let SQLite read double-quoted text as a string: in schema
@@ -72,12 +82,36 @@ pub(crate) fn apply_writer(conn: &Connection) -> Result<(), DbError> {
 }
 
 /// Switches the writer to write-ahead log mode, then to `synchronous=NORMAL`. Runs
-/// after the migration, which needs the rollback journal for a new database and runs
-/// with full synchronization.
+/// after the migration: the switch writes the first page of a new database, which
+/// fixes its auto-vacuum mode, and the migration runs with full synchronization.
 pub(crate) fn enable_wal(conn: &Connection) -> Result<(), DbError> {
     let mode: String = set_and_read(conn, JOURNAL_MODE_PRAGMA, WAL_MODE)?;
     expect(mode.as_str(), WAL_MODE, Setting::JournalMode)?;
     conn.pragma_update(None, SYNCHRONOUS_PRAGMA, SYNCHRONOUS_NORMAL)?;
+    Ok(())
+}
+
+/// Gives a database without tables the incremental auto-vacuum mode before the
+/// migration, when SQLite has fixed another mode in it already.
+///
+/// SQLite fixes the mode when it writes the first page of the file; afterwards only a
+/// `VACUUM` changes it, and SQLite runs `VACUUM` by attaching a temporary database.
+/// The limit on attached databases is lifted for that one statement and set back
+/// right after it, whatever its outcome. The open of the index never leaves such a
+/// file (the migration writes the first page in its own transaction), so only a file
+/// that another program wrote gets here: one switched to write-ahead log mode, say.
+pub(crate) fn rebuild_empty_database(conn: &Connection) -> Result<(), DbError> {
+    if migrate::schema_version(conn)? != EMPTY_SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.pragma_update(None, AUTO_VACUUM_PRAGMA, AUTO_VACUUM_INCREMENTAL)?;
+    if read::<i64>(conn, AUTO_VACUUM_PRAGMA)? == AUTO_VACUUM_INCREMENTAL {
+        return Ok(());
+    }
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, VACUUM_ATTACHED_LIMIT)?;
+    let rebuilt = conn.execute_batch(VACUUM_SQL);
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, ATTACHED_LIMIT)?;
+    rebuilt?;
     Ok(())
 }
 

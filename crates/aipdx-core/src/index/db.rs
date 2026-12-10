@@ -59,8 +59,9 @@ impl IndexDb {
     /// one, the index opens read-only and creates or changes none of those files.
     ///
     /// The lock holder then opens the writer connection, applies its settings, brings
-    /// the database to the current schema, switches it to write-ahead log mode and
-    /// reads every setting back. Any failure on the way returns an error, and the
+    /// the database to the current schema (rebuilding first a database without tables
+    /// that another program wrote with another auto-vacuum mode), switches it to
+    /// write-ahead log mode and reads every setting back. Any failure on the way returns an error, and the
     /// connection and the lock are released.
     ///
     /// Right after another handle of this process releases the lock, an open may still
@@ -128,6 +129,7 @@ impl IndexWriter {
 fn open_writer(path: &Path) -> Result<Connection, DbError> {
     let mut conn = open_writer_connection(path)?;
     settings::apply_writer(&conn)?;
+    settings::rebuild_empty_database(&conn)?;
     migrate::migrate(&mut conn)?;
     settings::enable_wal(&conn)?;
     settings::verify_writer(&conn)?;

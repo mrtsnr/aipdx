@@ -196,6 +196,10 @@ pub(crate) const CURRENT: Target<'static> = Target {
 ///   temporary view or a trigger on a temporary table among them, are left alone:
 ///   the steps neither read nor write them.
 /// - Only the `main` database is read and migrated; attached databases are ignored.
+/// - A database without tables whose first page is written already (one in WAL mode,
+///   for example) is rebuilt with `VACUUM` to take its auto-vacuum mode. SQLite runs
+///   `VACUUM` by attaching a database, so on a connection that may attach none the
+///   call fails there with a database error and changes nothing.
 pub fn migrate(conn: &mut Connection) -> Result<MigrationOutcome, SchemaError> {
     run(conn, CURRENT)
 }
