@@ -2,6 +2,7 @@
 //! read-only open while another handle holds the writer lock, the writer connection and
 //! its settings, and errors without paths.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::time::Duration;
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, ffi};
 use tempfile::TempDir;
 
 use super::{
@@ -26,7 +27,7 @@ use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
 use crate::index::lock::{LockAttempt, WriterLock};
 use crate::index::migrate::{SchemaError, migrate, schema_version};
 use crate::index::pool::ReaderPool;
-use crate::index::schema::SCHEMA_VERSION;
+use crate::index::schema::{META_SCHEMA_VERSION_KEY, SCHEMA_VERSION};
 use crate::testutil::{child_dir, retry_until_released, run_child};
 #[cfg(unix)]
 use crate::testutil::{mode_of, run_child_without_mask, set_mode};
@@ -97,6 +98,16 @@ const ROLLBACK_JOURNAL: &str = "delete";
 const JOURNAL_FILE: &str = "index.db-journal";
 /// The write-ahead log of the database file.
 const WAL_FILE: &str = "index.db-wal";
+/// The shared memory file of the write-ahead log.
+#[cfg(unix)]
+const SHARED_MEMORY_FILE: &str = "index.db-shm";
+/// A row that the writer commits and readers look for.
+const PROBE: (&str, &str) = ("probe", "kept");
+/// A row that the writer commits while a reader is out.
+const LATER: (&str, &str) = ("later", "seen");
+/// What stands for the mode of a file on a system without modes.
+#[cfg(not(unix))]
+const NO_MODE: u32 = 0;
 /// Starts a transaction that writes far more pages than a cache of the smallest size
 /// holds, and leaves it open.
 const SPILLING_TRANSACTION: &str = "PRAGMA cache_size = 1;
@@ -189,15 +200,67 @@ impl Drop for LockProbe {
 }
 
 /// Takes the writer lock of `root` the way another handle would, without creating
-/// any index file.
-fn hold_the_lock(root: &TempDir) -> WriterLock {
-    let dir = DataDir::prepare(root.path())
+/// any index file; `None` while another handle holds it.
+fn try_to_hold_the_lock(root: &Path) -> Option<WriterLock> {
+    let dir = DataDir::prepare(root)
         .expect("prepare the data directory")
         .0;
     match WriterLock::try_acquire(&dir).expect("try the lock").0 {
-        LockAttempt::Acquired(lock) => lock,
-        LockAttempt::HeldElsewhere => panic!("the lock of a new directory is free"),
+        LockAttempt::Acquired(lock) => Some(lock),
+        LockAttempt::HeldElsewhere => None,
     }
+}
+
+/// Takes the free writer lock of a new directory the way another handle would.
+fn hold_the_lock(root: &Path) -> WriterLock {
+    try_to_hold_the_lock(root).expect("the lock of a new directory is free")
+}
+
+/// The value of `key` in the `meta` table; `None` when it has no such row.
+fn meta_value(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .expect("read the meta table")
+}
+
+/// Commits a row of the `meta` table.
+fn write_meta(writer: &mut IndexWriter, (key, value): (&str, &str)) {
+    writer
+        .connection()
+        .execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            [key, value],
+        )
+        .expect("write a row");
+}
+
+/// The name and the mode of every entry of the data directory `dir`, sorted, with the
+/// bytes of the database file and of its write-ahead log. The bytes of the shared
+/// memory file of the log are left out: every reader of the log writes to it.
+fn index_files(dir: &Path) -> (Vec<(OsString, u32)>, [Vec<u8>; 2]) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .expect("list the directory")
+        .map(|entry| {
+            let path = entry.expect("an entry").path();
+            let name = path.file_name().expect("a name").to_owned();
+            (name, mode_or_none(&path))
+        })
+        .collect();
+    entries.sort();
+    let bytes = [DATABASE_FILE, WAL_FILE].map(|name| read_bytes(&dir.join(name)));
+    (entries, bytes)
+}
+
+#[cfg(unix)]
+fn mode_or_none(path: &Path) -> u32 {
+    mode_of(path)
+}
+
+#[cfg(not(unix))]
+fn mode_or_none(_path: &Path) -> u32 {
+    NO_MODE
 }
 
 #[cfg(unix)]
@@ -255,6 +318,9 @@ fn second_open_is_read_only() {
 
     assert!(!first.is_readonly());
     assert!(second.is_readonly());
+    let reader = second.readers().get();
+    assert_eq!(schema_version(reader.connection()), Ok(SCHEMA_VERSION));
+    drop(reader);
     assert!(second.take_writer().is_none());
     assert!(first.take_writer().is_some());
     assert!(first.take_writer().is_none(), "the writer is taken once");
@@ -277,10 +343,14 @@ fn dropping_the_index_releases_the_writer_lock() {
 #[test]
 fn another_process_opens_read_only() {
     let root = TempDir::new().expect("temporary directory");
-    let db = IndexDb::open(root.path()).expect("open the index");
-    assert!(!db.is_readonly());
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    write_meta(&mut writer, PROBE);
+    let before = index_files(root.path());
 
     run_child(module_path!(), "child_expects_read_only", root.path());
+
+    assert_eq!(index_files(root.path()), before);
 }
 
 /// Runs only in the process started by the test above, which holds the writer lock.
@@ -294,16 +364,111 @@ fn child_expects_read_only() {
     let db = IndexDb::open(&root).expect("open the index");
 
     assert!(db.is_readonly());
+    check_both_readers(db.readers(), |conn| {
+        assert_eq!(meta_value(conn, PROBE.0).as_deref(), Some(PROBE.1));
+    });
+}
+
+#[test]
+fn read_only_readers_see_what_the_writer_commits_and_change_no_file() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    write_meta(&mut writer, PROBE);
+    let before = index_files(root.path());
+
+    let read_only = IndexDb::open(root.path()).expect("open it again");
+
+    assert!(read_only.is_readonly());
+    check_both_readers(read_only.readers(), |conn| {
+        assert_eq!(meta_value(conn, PROBE.0).as_deref(), Some(PROBE.1));
+    });
+    assert_eq!(index_files(root.path()), before);
+    let reader = read_only.readers().get();
+    write_meta(&mut writer, LATER);
+    assert_eq!(
+        meta_value(reader.connection(), LATER.0).as_deref(),
+        Some(LATER.1)
+    );
+}
+
+#[test]
+fn read_only_open_refuses_a_newer_schema() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut db = IndexDb::open(root.path()).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    let newer = SCHEMA_VERSION + 1;
+    writer
+        .connection()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = ?2",
+            (newer.to_string(), META_SCHEMA_VERSION_KEY),
+        )
+        .expect("record a newer version");
+
+    let error = IndexDb::open(root.path()).err();
+
+    let newer_schema = SchemaError::NewerSchema {
+        found: newer,
+        supported: SCHEMA_VERSION,
+    };
+    assert_eq!(error, Some(DbError::Schema(newer_schema)));
+}
+
+#[test]
+fn read_only_open_refuses_the_database_of_another_program_unchanged() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join(DATABASE_FILE);
+    let conn = Connection::open(&path).expect("create a database");
+    conn.execute_batch("CREATE TABLE notes (body TEXT)")
+        .expect("create a table");
+    drop(conn);
+    let before = read_bytes(&path);
+    let _lock = hold_the_lock(root.path());
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(error, Some(DbError::Schema(SchemaError::UnknownDatabase)));
+    assert_eq!(read_bytes(&path), before);
+}
+
+#[test]
+fn read_only_open_refuses_a_directory_in_place_of_the_database() {
+    let root = TempDir::new().expect("temporary directory");
+    fs::create_dir(root.path().join(DATABASE_FILE)).expect("create a directory");
+    let _lock = hold_the_lock(root.path());
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(error, Some(DbError::NotARegularFile(IndexFile::Database)));
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_open_refuses_a_link_in_place_of_the_database() {
+    let root = TempDir::new().expect("temporary directory");
+    let elsewhere = TempDir::new().expect("temporary directory");
+    let target = elsewhere.path().join(DATABASE_FILE);
+    fs::write(&target, "").expect("create a database file");
+    set_mode(&target, READABLE_BY_ALL);
+    std::os::unix::fs::symlink(&target, root.path().join(DATABASE_FILE)).expect("link it");
+    let _lock = hold_the_lock(root.path());
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(error, Some(DbError::NotARegularFile(IndexFile::Database)));
+    assert_eq!(mode_of(&target), READABLE_BY_ALL);
+    assert_eq!(fs::read_dir(elsewhere.path()).expect("list").count(), 1);
 }
 
 #[test]
 fn read_only_open_creates_nothing() {
     let root = TempDir::new().expect("temporary directory");
-    let _lock = hold_the_lock(&root);
+    let _lock = hold_the_lock(root.path());
 
-    let db = IndexDb::open(root.path()).expect("open the index");
+    let error = IndexDb::open(root.path()).err();
 
-    assert!(db.is_readonly());
+    assert_eq!(error, Some(DbError::Missing));
     let names: Vec<_> = fs::read_dir(root.path())
         .expect("list the directory")
         .map(|entry| entry.expect("an entry").file_name())
@@ -314,14 +479,18 @@ fn read_only_open_creates_nothing() {
 #[test]
 fn read_only_open_leaves_the_database_file_alone() {
     let root = TempDir::new().expect("temporary directory");
-    let _lock = hold_the_lock(&root);
+    let _lock = hold_the_lock(root.path());
     let path = root.path().join(DATABASE_FILE);
     // Empty: a writer would migrate it and switch it to write-ahead log mode.
     fs::write(&path, "").expect("create the database file");
 
-    let db = IndexDb::open(root.path()).expect("open the index");
+    let error = IndexDb::open(root.path()).err();
 
-    assert!(db.is_readonly());
+    let not_ready = DbError::NotReady {
+        found: 0,
+        expected: SCHEMA_VERSION,
+    };
+    assert_eq!(error, Some(not_ready));
     assert_eq!(fs::metadata(&path).expect("metadata").len(), 0);
     let mut names: Vec<_> = fs::read_dir(root.path())
         .expect("list the directory")
@@ -335,10 +504,16 @@ fn read_only_open_leaves_the_database_file_alone() {
 #[test]
 fn read_only_open_changes_no_index_file_mode() {
     let root = TempDir::new().expect("temporary directory");
-    let _lock = hold_the_lock(&root);
+    let mut writing = IndexDb::open(root.path()).expect("create the index");
+    write_meta(writing.writer.as_mut().expect("the writer"), PROBE);
+    // The writer, which used the log, closes last and removes the log files.
+    drop(writing);
+    let wal = root.path().join(WAL_FILE);
+    let shared_memory = root.path().join(SHARED_MEMORY_FILE);
+    assert!(!wal.exists() && !shared_memory.exists());
+    let _lock = retry_until_released(|| try_to_hold_the_lock(root.path()));
     let database = root.path().join(DATABASE_FILE);
     let lock_file = root.path().join(LOCK_FILE);
-    fs::write(&database, CONTENT).expect("write the database file");
     set_mode(&database, READABLE_BY_ALL);
     set_mode(&lock_file, READABLE_BY_ALL);
     set_mode(root.path(), OPEN_DIR);
@@ -347,6 +522,9 @@ fn read_only_open_changes_no_index_file_mode() {
 
     assert!(db.is_readonly());
     assert_eq!(mode_of(&database), READABLE_BY_ALL);
+    // SQLite creates the log files that its readers need with the mode of the database.
+    assert_eq!(mode_of(&wal), READABLE_BY_ALL);
+    assert_eq!(mode_of(&shared_memory), READABLE_BY_ALL);
     // The lock file has to be opened to try the lock; it and its directory are set.
     assert_eq!(mode_of(&lock_file), OWNER_ONLY_FILE);
     assert_eq!(mode_of(root.path()), OWNER_ONLY_DIR);
@@ -435,6 +613,12 @@ fn errors_name_no_path() {
     .expect("write the database file");
     let base = canonical_root(&root);
     let missing = base.join(DATABASE_FILE);
+    let absent = root.path().join("absent");
+    let unready = root.path().join("unready");
+    fs::create_dir(&absent).expect("create the directory");
+    fs::create_dir(&unready).expect("create the directory");
+    fs::write(unready.join(DATABASE_FILE), "").expect("create the database file");
+    let _locks = [hold_the_lock(&absent), hold_the_lock(&unready)];
 
     let errors = [
         IndexDb::open(&file).err(),
@@ -443,6 +627,8 @@ fn errors_name_no_path() {
         IndexDb::open(&no_lock).err(),
         IndexDb::open(&not_a_database).err(),
         open_writer_connection(&missing).err(),
+        IndexDb::open(&absent).err(),
+        IndexDb::open(&unready).err(),
     ];
 
     assert_eq!(errors[0], Some(DbError::NotADirectory));
@@ -454,6 +640,8 @@ fn errors_name_no_path() {
     assert!(matches!(errors[3], Some(DbError::File(IndexFile::Lock, _))));
     assert!(matches!(errors[4], Some(DbError::Database(_))));
     assert!(matches!(errors[5], Some(DbError::Database(_))));
+    assert_eq!(errors[6], Some(DbError::Missing));
+    assert!(matches!(errors[7], Some(DbError::NotReady { .. })));
     // The error that SQLite reports through rusqlite names the path.
     let raw = Connection::open_with_flags(&missing, WRITER_FLAGS).expect_err("missing file");
     assert!(
@@ -482,11 +670,6 @@ fn assert_settings(conn: &Connection, settings: &[(&str, i64)]) {
     for (pragma, value) in settings {
         assert_eq!(pragma_integer(conn, pragma), *value, "{pragma}");
     }
-}
-
-/// The readers of an index that has them.
-fn readers_of(db: &IndexDb) -> &ReaderPool {
-    db.readers().expect("the readers")
 }
 
 /// Takes both readers of `pool` at once and runs `check` on each. Fails, instead of
@@ -525,7 +708,7 @@ fn every_reader_has_every_setting() {
 
     let db = IndexDb::open(root.path()).expect("open the index");
 
-    check_both_readers(readers_of(&db), |conn| {
+    check_both_readers(db.readers(), |conn| {
         assert_settings(conn, &READER_SETTINGS);
     });
 }
@@ -534,7 +717,7 @@ fn every_reader_has_every_setting() {
 fn a_returned_reader_keeps_its_settings() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
-    let pool = readers_of(&db);
+    let pool = db.readers();
 
     drop(pool.get());
     let again = pool.get();
@@ -556,7 +739,7 @@ fn readers_cannot_write() {
     let root = TempDir::new().expect("temporary directory");
     let db = IndexDb::open(root.path()).expect("open the index");
 
-    let reader = readers_of(&db).get();
+    let reader = db.readers().get();
 
     assert_refused_write(reader.connection().execute_batch(WRITE_SQL));
 }
@@ -603,7 +786,7 @@ fn no_connection_can_open_another_database() {
     let copy_path = copy.to_str().expect("a UTF-8 path");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let mut writer = db.take_writer().expect("the writer");
-    let reader = readers_of(&db).get();
+    let reader = db.readers().get();
 
     for conn in [&*writer.connection(), reader.connection()] {
         // A database in memory needs no file: only the limit can refuse to attach it.
@@ -627,7 +810,7 @@ fn double_quoted_strings_are_not_literals() {
     let root = TempDir::new().expect("temporary directory");
     let mut db = IndexDb::open(root.path()).expect("open the index");
     let mut writer = db.take_writer().expect("the writer");
-    let reader = readers_of(&db).get();
+    let reader = db.readers().get();
 
     for conn in [&*writer.connection(), reader.connection()] {
         let select = conn.query_row("SELECT \"no_such_column\"", [], |row| {
@@ -976,16 +1159,16 @@ fn the_connections_of_the_index_close_before_its_lock_is_released() {
     let root = TempDir::new().expect("temporary directory");
     let base = canonical_root(&root);
     fs::write(base.join(DATABASE_FILE), "").expect("create the database file");
-    let lock = hold_the_lock(&root);
+    let lock = hold_the_lock(root.path());
     // The writer holds a share of the lock of another directory, so that only the
     // order of the fields of the index decides when the lock of `root` is released.
     let other = TempDir::new().expect("temporary directory");
-    let writer_lock = hold_the_lock(&other);
+    let writer_lock = hold_the_lock(other.path());
     let (held, reports) = mpsc::channel();
     let reader = probed(open_reader_connection, &base, &root, "reader", &held);
     let conn = probed(open_writer_connection, &base, &root, "writer", &held);
     let db = IndexDb {
-        readers: Some(ReaderPool::new(vec![reader])),
+        readers: ReaderPool::new(vec![reader]),
         writer: Some(IndexWriter {
             conn,
             _lock: Arc::new(writer_lock),

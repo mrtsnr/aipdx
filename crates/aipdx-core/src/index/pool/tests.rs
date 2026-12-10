@@ -157,13 +157,15 @@ fn a_request_waits_for_a_return_after_the_lock_was_poisoned() {
 }
 
 #[test]
-fn the_index_opens_two_readers() {
+fn both_handles_of_the_index_open_two_readers() {
     let root = TempDir::new().expect("temporary directory");
 
-    let db = IndexDb::open(root.path()).expect("open the index");
+    let writing = IndexDb::open(root.path()).expect("open the index");
+    let read_only = IndexDb::open(root.path()).expect("open it again");
 
-    let readers = db.readers().expect("the readers of the writing handle");
-    assert_eq!(idle(readers), INDEX_READERS);
+    assert!(read_only.is_readonly());
+    assert_eq!(idle(writing.readers()), INDEX_READERS);
+    assert_eq!(idle(read_only.readers()), INDEX_READERS);
 }
 
 /// Compiles only for a type that may move to another thread.

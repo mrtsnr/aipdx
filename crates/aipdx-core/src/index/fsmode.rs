@@ -160,6 +160,18 @@ impl DataDir {
         }
     }
 
+    /// Whether the database file exists, looking at the entry only: it is neither
+    /// followed nor opened. A link, a directory or another entry that is not a regular
+    /// file in its place fails.
+    pub(crate) fn has_database_file(&self) -> Result<bool, DbError> {
+        match fs::symlink_metadata(self.database_path()) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(DbError::NotARegularFile(IndexFile::Database)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(DbError::File(IndexFile::Database, error.kind())),
+        }
+    }
+
     /// Opens the writer lock file, creating it with an owner-only mode when it is
     /// missing, and replaces any other mode through the open file. A link in its place
     /// is not followed.

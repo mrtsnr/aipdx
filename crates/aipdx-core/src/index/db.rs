@@ -2,14 +2,16 @@
 //!
 //! [`IndexDb::open`] prepares the data directory, takes the writer lock and only then,
 //! as the lock holder, prepares the database file with an owner-only mode and opens
-//! the writer connection and the read-only connections. This is the only module that
-//! opens the database file.
+//! the writer connection. Every handle opens read-only connections, also one that
+//! another handle holds the lock against. This is the only module that opens the
+//! database file.
 
 mod error;
 mod settings;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,8 +21,9 @@ pub use error::{DbError, Setting};
 
 use super::fsmode::{DataDir, ModeRepair};
 use super::lock::{LockAttempt, WriterLock};
-use super::migrate;
+use super::migrate::{self, SchemaError};
 use super::pool::ReaderPool;
+use super::schema::SCHEMA_VERSION;
 
 /// How the writer opens the database file: for reading and writing, without creating
 /// it (it exists with an owner-only mode by then) and, on Unix, without following a
@@ -41,14 +44,14 @@ const READER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
 /// How many read-only connections the index opens.
 const READER_COUNT: usize = 2;
 
-/// The index of one data directory: when this handle holds the writer lock, the writer
-/// and read-only connections.
+/// The index of one data directory: read-only connections, and the writer when this
+/// handle holds the writer lock.
 pub struct IndexDb {
     // Fields are dropped in the order they are declared. The readers close before the
     // writer, so that the writer, when it closes last, can copy the write-ahead log
     // into the database file and remove it. The lock comes last, so it is released
     // only after every connection of this handle has closed.
-    readers: Option<ReaderPool>,
+    readers: ReaderPool,
     writer: Option<IndexWriter>,
     dir: DataDir,
     repairs: Vec<ModeRepair>,
@@ -72,8 +75,17 @@ impl IndexDb {
     /// and on the lock file when they have another one: the lock file has to be opened
     /// to try the lock. Only the lock holder creates a missing database file and sets
     /// the owner-only mode on the index files, the ones whose name starts with
-    /// `index.db`. When another handle holds the lock, in this process or in another
-    /// one, the index opens read-only and creates or changes none of those files.
+    /// `index.db`.
+    ///
+    /// When another handle holds the lock, in this process or in another one, the index
+    /// opens read-only: it opens two read-only connections, reads their settings back
+    /// and checks the version of the SQLite library and of the schema, but migrates
+    /// nothing and creates, writes or changes the mode of no index file itself. It fails
+    /// with [`DbError::Missing`] while there is no database file, and with
+    /// [`DbError::NotReady`] while the database is older than the schema of this build
+    /// or new and empty. SQLite itself, when it reads a database in write-ahead log
+    /// mode, creates the log and its shared memory file with the mode of the database
+    /// file if the writer has not yet, and writes to the shared memory file.
     ///
     /// The lock holder then opens the writer connection, applies its settings, brings
     /// the database to the current schema, switches it to write-ahead log mode and
@@ -94,7 +106,7 @@ impl IndexDb {
         let mut repairs: Vec<ModeRepair> = dir_repair.into_iter().chain(lock_repair).collect();
         let LockAttempt::Acquired(lock) = attempt else {
             return Ok(Self {
-                readers: None,
+                readers: open_read_only(&dir)?,
                 writer: None,
                 dir,
                 repairs,
@@ -108,7 +120,7 @@ impl IndexDb {
         let readers = open_readers(&path)?;
         let lock = Arc::new(lock);
         Ok(Self {
-            readers: Some(readers),
+            readers,
             writer: Some(IndexWriter {
                 conn,
                 _lock: Arc::clone(&lock),
@@ -141,9 +153,9 @@ impl IndexDb {
         self.writer.take()
     }
 
-    /// The read-only connections; `None` when the index is read-only.
-    pub fn readers(&self) -> Option<&ReaderPool> {
-        self.readers.as_ref()
+    /// The read-only connections.
+    pub fn readers(&self) -> &ReaderPool {
+        &self.readers
     }
 }
 
@@ -176,6 +188,37 @@ fn set_up_writer(conn: &mut Connection) -> Result<(), DbError> {
     migrate::migrate(conn)?;
     settings::enable_wal(conn)?;
     settings::verify_writer(conn)
+}
+
+/// Opens the read-only connections to a database that another handle writes, after
+/// checking that the database file exists and that the database is at the schema of
+/// this build. Changes nothing.
+fn open_read_only(dir: &DataDir) -> Result<ReaderPool, DbError> {
+    if !dir.has_database_file()? {
+        return Err(DbError::Missing);
+    }
+    let readers = open_readers(&dir.database_path())?;
+    require_current_schema(readers.get().connection())?;
+    Ok(readers)
+}
+
+/// Checks, without changing anything, that the SQLite library can read the schema and
+/// that the database is at the schema version of this build.
+fn require_current_schema(conn: &Connection) -> Result<(), DbError> {
+    migrate::check_sqlite_version(conn)?;
+    let found = migrate::schema_version(conn)?;
+    match found.cmp(&SCHEMA_VERSION) {
+        Ordering::Equal => Ok(()),
+        Ordering::Less => Err(DbError::NotReady {
+            found,
+            expected: SCHEMA_VERSION,
+        }),
+        Ordering::Greater => Err(SchemaError::NewerSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        }
+        .into()),
+    }
 }
 
 /// Opens the read-only connections, each with its settings.

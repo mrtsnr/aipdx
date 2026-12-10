@@ -21,6 +21,16 @@ pub enum DbError {
     File(IndexFile, io::ErrorKind),
     /// The writer lock could not be taken for a reason other than another holder.
     Lock(io::ErrorKind),
+    /// Another handle holds the writer lock and has not created the database file yet.
+    Missing,
+    /// Another handle holds the writer lock and has not brought the database to the
+    /// schema version of this build yet: the database is older, or new and empty.
+    NotReady {
+        /// The schema version of the database; 0 for a new, empty database.
+        found: u32,
+        /// The schema version of this build.
+        expected: u32,
+    },
     /// The SQLite library or the schema of the database refused the database.
     Schema(SchemaError),
     /// The database file holds no table, index, view or trigger, but another program
@@ -76,6 +86,11 @@ impl fmt::Display for DbError {
             Self::Lock(kind) => {
                 write!(f, "the writer lock of the index could not be taken: {kind}")
             }
+            Self::Missing => f.write_str("the index database does not exist yet"),
+            Self::NotReady { found, expected } => write!(
+                f,
+                "the index database is at schema version {found}, not yet at {expected}"
+            ),
             Self::Schema(_) => f.write_str("the index database could not be used"),
             Self::EmptyDatabaseOfAnotherProgram => f.write_str(
                 "the index database file holds no data but was set up by another program; \
