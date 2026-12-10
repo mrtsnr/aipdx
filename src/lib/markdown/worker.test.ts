@@ -1,16 +1,24 @@
-import { beforeAll, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NO_HIGHLIGHT_LIMIT, type WorkerMessage } from './protocol'
 
 // The worker entry talks to its global scope; stand-ins record what it does.
 type MessageListener = (event: { data: unknown }) => void
 type EventListener = (event: Event) => void
 
-let onMessage: MessageListener | undefined
-let listenerCount = 0
-const scopeListeners = new Map<string, EventListener>()
-const posted: WorkerMessage[] = []
+// The entry starts once per scope and marks the scope under this registered key.
+const STARTED = Symbol.for('aipdx.markdown-worker.started')
 
-beforeAll(async () => {
+let onMessage: MessageListener | undefined
+let listenerCount: number
+let scopeListeners: Map<string, EventListener>
+let posted: WorkerMessage[]
+
+// Each test talks to a worker started for it, so a grammar one test prepares is not prepared in another.
+beforeEach(async () => {
+  onMessage = undefined
+  listenerCount = 0
+  scopeListeners = new Map()
+  posted = []
   vi.stubGlobal('addEventListener', (type: string, listener: MessageListener & EventListener) => {
     listenerCount += 1
     if (type === 'message') onMessage = listener
@@ -19,8 +27,14 @@ beforeAll(async () => {
   vi.stubGlobal('postMessage', (message: WorkerMessage) => {
     posted.push(message)
   })
+  vi.resetModules()
   await import('./worker')
   await vi.waitFor(() => expect(posted).toHaveLength(1))
+})
+
+afterEach(() => {
+  Reflect.deleteProperty(globalThis, STARTED)
+  vi.unstubAllGlobals()
 })
 
 const highlightLimit = NO_HIGHLIGHT_LIMIT
@@ -60,6 +74,8 @@ it('renders a language plain until it is prepared, then highlighted', async () =
 
 it('leaves code past the limit of the request plain, even in a prepared language', async () => {
   const markdown = '```json\n{"a": 1}\n```'
+  send({ type: 'prepare', id: 17, language: 'json' })
+  await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 17, ready: true }))
   send({ type: 'render', id: 14, markdown, highlightLimit: { lines: 1, length: '{"a": 1}\n'.length } })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 14 }))
   expect(posted.at(-1)).toMatchObject({ type: 'result', oversizedCode: 0, html: expect.stringMatching(/^<pre class="shiki /u) })
