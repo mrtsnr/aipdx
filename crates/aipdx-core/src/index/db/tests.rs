@@ -3,13 +3,14 @@
 //! its settings, and errors without paths.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use tempfile::TempDir;
 
 use super::{
@@ -19,7 +20,7 @@ use super::{
 use crate::index::fsmode::ModeRepair;
 use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
 use crate::index::lock::{LockAttempt, WriterLock};
-use crate::index::migrate::{migrate, schema_version};
+use crate::index::migrate::{SchemaError, migrate, schema_version};
 use crate::index::schema::SCHEMA_VERSION;
 use crate::testutil::{child_dir, retry_until_released, run_child};
 #[cfg(unix)]
@@ -56,10 +57,28 @@ const WRITER_SETTINGS: [(&str, i64); 8] = [
     ("journal_size_limit", 67_108_864),
     ("synchronous", 1),
 ];
+/// `PRAGMA auto_vacuum` in full mode.
+const FULL_AUTO_VACUUM: i64 = 1;
 /// `PRAGMA auto_vacuum` in incremental mode.
 const INCREMENTAL_AUTO_VACUUM: i64 = 2;
 /// The reply of `PRAGMA journal_mode` in write-ahead log mode.
 const WAL: &str = "wal";
+/// The reply of `PRAGMA journal_mode` in the default rollback journal mode.
+const ROLLBACK_JOURNAL: &str = "delete";
+/// The rollback journal of the database file.
+const JOURNAL_FILE: &str = "index.db-journal";
+/// Starts a transaction that writes far more pages than a cache of the smallest size
+/// holds, and leaves it open.
+const SPILLING_TRANSACTION: &str = "PRAGMA cache_size = 1;
+    BEGIN IMMEDIATE;
+    CREATE TABLE filler (body BLOB);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+    INSERT INTO filler SELECT zeroblob(1000) FROM n;";
+/// Opens a database file without writing it.
+const READ_ONLY_FLAGS: OpenFlags =
+    OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+/// Reads the schema, which needs a consistent database file.
+const COUNT_SCHEMA_SQL: &str = "SELECT count(*) FROM sqlite_master";
 /// How long a test waits for a value that a drop sends.
 const DROP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Progress handler interval: large enough never to run during the test.
@@ -81,6 +100,18 @@ fn pragma_integer(conn: &Connection, pragma: &str) -> i64 {
 fn pragma_text(conn: &Connection, pragma: &str) -> String {
     conn.pragma_query_value(None, pragma, |row| row.get(0))
         .expect("read a pragma")
+}
+
+/// Every byte of a test file. The shortcuts that read a whole file are off limits in
+/// the crate, tests included.
+fn read_bytes(path: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .expect("read a test file");
+    bytes
 }
 
 /// Sends whether the writer lock of `dir` is held by another handle when it is
@@ -622,11 +653,11 @@ fn the_connection_closes_before_the_lock_is_released() {
 }
 
 /// Statements of another program that write the first page of a database without
-/// tables, which fixes its auto-vacuum mode.
+/// any table, index, view or trigger, which fixes its auto-vacuum mode.
 const FIRST_PAGE_WRITERS: [&str; 2] = ["PRAGMA journal_mode = WAL", "PRAGMA user_version = 1"];
 
 #[test]
-fn migrates_an_empty_database_another_program_wrote() {
+fn refuses_an_empty_database_another_program_wrote() {
     for sql in FIRST_PAGE_WRITERS {
         let root = TempDir::new().expect("temporary directory");
         let path = root.path().join(DATABASE_FILE);
@@ -634,16 +665,166 @@ fn migrates_an_empty_database_another_program_wrote() {
         conn.execute_batch(sql).expect("write the first page");
         assert_eq!(pragma_integer(&conn, "auto_vacuum"), 0, "{sql}");
         drop(conn);
+        let before = read_bytes(&path);
 
-        let mut writer = new_writer(&root);
+        let error = IndexDb::open(root.path()).err();
 
-        let conn = writer.connection();
-        assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION), "{sql}");
-        assert_eq!(
-            pragma_integer(conn, "auto_vacuum"),
-            INCREMENTAL_AUTO_VACUUM,
-            "{sql}"
-        );
-        assert_eq!(settings::verify_writer(conn), Ok(()), "{sql}");
+        assert_eq!(error, Some(DbError::EmptyDatabaseOfAnotherProgram), "{sql}");
+        assert_eq!(read_bytes(&path), before, "{sql}");
     }
+}
+
+#[test]
+fn migrates_an_empty_database_whose_auto_vacuum_mode_can_change() {
+    let root = TempDir::new().expect("temporary directory");
+    let conn = Connection::open(root.path().join(DATABASE_FILE)).expect("create a database");
+    conn.execute_batch("PRAGMA auto_vacuum = FULL; PRAGMA user_version = 1")
+        .expect("write the first page");
+    assert_eq!(pragma_integer(&conn, "auto_vacuum"), FULL_AUTO_VACUUM);
+    drop(conn);
+
+    let mut writer = new_writer(&root);
+
+    let conn = writer.connection();
+    assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
+    assert_eq!(pragma_integer(conn, "auto_vacuum"), INCREMENTAL_AUTO_VACUUM);
+}
+
+#[test]
+fn refuses_the_database_of_another_program_unchanged() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join(DATABASE_FILE);
+    let conn = Connection::open(&path).expect("create a database");
+    conn.execute_batch("CREATE TABLE notes (body TEXT)")
+        .expect("create a table");
+    drop(conn);
+    let before = read_bytes(&path);
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(
+        error,
+        Some(DbError::Schema(SchemaError::UnknownDatabase)),
+        "{error:?}"
+    );
+    assert_eq!(read_bytes(&path), before);
+}
+
+/// The data directory `root` resolved, so that a path below it has no link on any
+/// platform: a writer connection refuses a link in any component.
+fn canonical_root(root: &TempDir) -> PathBuf {
+    fs::canonicalize(root.path()).expect("resolve the temporary directory")
+}
+
+/// Opens the index in `root` and checks that it is writable, at the current schema
+/// and in write-ahead log mode.
+fn assert_opens_and_migrates(root: &Path) {
+    let mut db = IndexDb::open(root).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    let conn = writer.connection();
+    assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
+    assert_eq!(pragma_integer(conn, "auto_vacuum"), INCREMENTAL_AUTO_VACUUM);
+    assert_eq!(pragma_text(conn, "journal_mode"), WAL);
+}
+
+/// Leaves the database file in `root` as an open of the index that stopped right
+/// before the migration leaves it.
+fn stop_before_the_migration(root: &Path) -> Connection {
+    let conn = open_writer_connection(&root.join(DATABASE_FILE)).expect("open the file");
+    settings::apply_writer(&conn).expect("apply the settings");
+    settings::require_incremental_auto_vacuum(&conn).expect("set the auto-vacuum mode");
+    conn
+}
+
+#[test]
+fn opens_an_empty_database_file() {
+    let root = TempDir::new().expect("temporary directory");
+    fs::write(root.path().join(DATABASE_FILE), "").expect("create the database file");
+
+    assert_opens_and_migrates(root.path());
+}
+
+#[test]
+fn opens_after_a_first_open_stopped_before_the_migration() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    let path = base.join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    drop(stop_before_the_migration(&base));
+    // The auto-vacuum setting wrote the first page: SQLite has fixed the mode.
+    let written = fs::metadata(&path).expect("metadata").len();
+    assert!(written > 0, "{written}");
+
+    assert_opens_and_migrates(&base);
+}
+
+#[test]
+fn opens_after_a_first_open_stopped_inside_the_migration() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    let path = base.join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let conn = stop_before_the_migration(&base);
+    let before = read_bytes(&path);
+    // A transaction that writes more pages than its cache holds, so that SQLite
+    // writes the database file before the commit: a copy taken now is what a process
+    // that stops here leaves, with a journal to roll back.
+    conn.execute_batch(SPILLING_TRANSACTION)
+        .expect("write without a commit");
+    let crashed = TempDir::new().expect("temporary directory");
+    let copied = canonical_root(&crashed);
+    for name in [DATABASE_FILE, JOURNAL_FILE] {
+        fs::copy(base.join(name), copied.join(name)).expect("copy a file");
+    }
+    conn.execute_batch("ROLLBACK").expect("roll back");
+    // Pages of the transaction reached the copied file, and SQLite finds a journal it
+    // has to roll back first, which a read-only connection cannot do.
+    let copy = read_bytes(&copied.join(DATABASE_FILE));
+    assert!(copy.len() > before.len(), "{} {}", copy.len(), before.len());
+    let probe = Connection::open_with_flags(copied.join(DATABASE_FILE), READ_ONLY_FLAGS)
+        .expect("open the copy read-only");
+    let read = probe.query_row(COUNT_SCHEMA_SQL, [], |row| row.get::<_, i64>(0));
+    assert!(
+        matches!(&read, Err(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.extended_code == ffi::SQLITE_READONLY_ROLLBACK),
+        "{read:?}"
+    );
+    drop(probe);
+
+    assert_opens_and_migrates(&copied);
+    assert!(!copied.join(JOURNAL_FILE).exists());
+}
+
+#[test]
+fn opens_after_a_first_open_stopped_before_the_log_mode_switch() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    fs::write(base.join(DATABASE_FILE), "").expect("create the database file");
+    let mut conn = stop_before_the_migration(&base);
+    migrate(&mut conn).expect("migrate");
+    assert_eq!(pragma_text(&conn, "journal_mode"), ROLLBACK_JOURNAL);
+    drop(conn);
+
+    assert_opens_and_migrates(&base);
+}
+
+/// The sources of the connection layer of the index.
+const CONNECTION_SOURCES: [&str; 3] = [
+    include_str!("../db.rs"),
+    include_str!("settings.rs"),
+    include_str!("error.rs"),
+];
+/// A call that changes a limit of a connection, such as the one on attached databases.
+const SET_LIMIT_CALL: &str = ".set_limit(";
+
+/// The limit on attached databases is set once, before any statement, and nothing in
+/// the connection layer raises it again.
+#[test]
+fn the_connection_layer_sets_a_limit_in_one_place() {
+    let calls: usize = CONNECTION_SOURCES
+        .iter()
+        .map(|source| source.matches(SET_LIMIT_CALL).count())
+        .sum();
+
+    assert_eq!(calls, 1);
 }

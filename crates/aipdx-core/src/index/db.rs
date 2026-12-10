@@ -59,10 +59,13 @@ impl IndexDb {
     /// one, the index opens read-only and creates or changes none of those files.
     ///
     /// The lock holder then opens the writer connection, applies its settings, brings
-    /// the database to the current schema (rebuilding first a database without tables
-    /// that another program wrote with another auto-vacuum mode), switches it to
-    /// write-ahead log mode and reads every setting back. Any failure on the way returns an error, and the
-    /// connection and the lock are released.
+    /// the database to the current schema, switches it to write-ahead log mode and
+    /// reads every setting back. Any failure on the way returns an error, and the
+    /// connection and the lock are released. A database file that another program set
+    /// up without any table, index, view or trigger, but with an auto-vacuum mode that
+    /// only a rebuild could change, fails with
+    /// [`DbError::EmptyDatabaseOfAnotherProgram`] and is left unchanged: the migration
+    /// never gets to rebuild it.
     ///
     /// Right after another handle of this process releases the lock, an open may still
     /// find it held for a moment, and open read-only, when another thread is starting
@@ -129,7 +132,7 @@ impl IndexWriter {
 fn open_writer(path: &Path) -> Result<Connection, DbError> {
     let mut conn = open_writer_connection(path)?;
     settings::apply_writer(&conn)?;
-    settings::rebuild_empty_database(&conn)?;
+    settings::require_incremental_auto_vacuum(&conn)?;
     migrate::migrate(&mut conn)?;
     settings::enable_wal(&conn)?;
     settings::verify_writer(&conn)?;

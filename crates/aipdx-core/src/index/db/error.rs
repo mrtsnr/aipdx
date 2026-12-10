@@ -23,6 +23,12 @@ pub enum DbError {
     Lock(io::ErrorKind),
     /// The SQLite library or the schema of the database refused the database.
     Schema(SchemaError),
+    /// The database file holds no table, index, view or trigger, but another program
+    /// has already fixed in it an auto-vacuum mode that the index cannot use. Only a
+    /// rebuild changes that mode, and SQLite rebuilds a database by attaching another
+    /// one, which no index connection may do. The file is left unchanged. It holds no
+    /// data of the index: removing it lets the next open create the index anew.
+    EmptyDatabaseOfAnotherProgram,
     /// SQLite reported an error while opening or setting up a connection.
     Database(DatabaseFailure),
     /// A connection setting did not take effect.
@@ -69,6 +75,10 @@ impl fmt::Display for DbError {
                 write!(f, "the writer lock of the index could not be taken: {kind}")
             }
             Self::Schema(_) => f.write_str("the index database could not be used"),
+            Self::EmptyDatabaseOfAnotherProgram => f.write_str(
+                "the index database file holds no data but was set up by another program; \
+                 removing it lets the index be created anew",
+            ),
             Self::Database(failure) => {
                 write!(f, "the index database could not be opened: {failure}")
             }

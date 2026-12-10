@@ -3,9 +3,9 @@
 //! that reads back otherwise fails the open.
 //!
 //! No connection may attach another database: SQL put together at run time could
-//! otherwise open any file. SQLite also runs `VACUUM` by attaching a database, so an
-//! index connection runs it only where this module lifts the limit for that one
-//! statement.
+//! otherwise open any file. The limit is set once and never lifted. SQLite also runs
+//! `VACUUM` by attaching a database, so no index connection can run it; the open
+//! refuses the one kind of database that would need it.
 
 use std::time::Duration;
 
@@ -36,12 +36,8 @@ const JOURNAL_SIZE_LIMIT: i64 = 64 * BYTES_PER_MIB;
 const SYNCHRONOUS_NORMAL: i64 = 1;
 /// The reply of `journal_mode` in write-ahead log mode.
 const WAL_MODE: &str = "wal";
-/// The schema version of a database without tables.
+/// The schema version of a database without any table, index, view or trigger.
 const EMPTY_SCHEMA_VERSION: u32 = 0;
-/// How many databases `VACUUM` attaches: the temporary copy it rebuilds into.
-const VACUUM_ATTACHED_LIMIT: i32 = 1;
-/// Rebuilds the main database.
-const VACUUM_SQL: &str = "VACUUM main";
 
 const BUSY_TIMEOUT_PRAGMA: &str = "busy_timeout";
 const FOREIGN_KEYS_PRAGMA: &str = "foreign_keys";
@@ -91,16 +87,18 @@ pub(crate) fn enable_wal(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Gives a database without tables the incremental auto-vacuum mode before the
-/// migration, when SQLite has fixed another mode in it already.
+/// Gives a database without any table, index, view or trigger the incremental
+/// auto-vacuum mode before the migration, and fails with
+/// [`DbError::EmptyDatabaseOfAnotherProgram`] when SQLite has fixed another mode in it
+/// already.
 ///
-/// SQLite fixes the mode when it writes the first page of the file; afterwards only a
-/// `VACUUM` changes it, and SQLite runs `VACUUM` by attaching a temporary database.
-/// The limit on attached databases is lifted for that one statement and set back
-/// right after it, whatever its outcome. The open of the index never leaves such a
-/// file (the migration writes the first page in its own transaction), so only a file
-/// that another program wrote gets here: one switched to write-ahead log mode, say.
-pub(crate) fn rebuild_empty_database(conn: &Connection) -> Result<(), DbError> {
+/// SQLite fixes the mode when it first writes the first page of the file; afterwards
+/// only `VACUUM` changes it, and SQLite runs `VACUUM` by attaching a database, which
+/// no index connection may do. Here, on a new file, the setting writes the first page
+/// with the incremental mode, so no open of the index leaves a file that fails: only
+/// another program does, one that switched the file to write-ahead log mode, say. In
+/// such a file the setting changes nothing.
+pub(crate) fn require_incremental_auto_vacuum(conn: &Connection) -> Result<(), DbError> {
     if migrate::schema_version(conn)? != EMPTY_SCHEMA_VERSION {
         return Ok(());
     }
@@ -108,11 +106,7 @@ pub(crate) fn rebuild_empty_database(conn: &Connection) -> Result<(), DbError> {
     if read::<i64>(conn, AUTO_VACUUM_PRAGMA)? == AUTO_VACUUM_INCREMENTAL {
         return Ok(());
     }
-    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, VACUUM_ATTACHED_LIMIT)?;
-    let rebuilt = conn.execute_batch(VACUUM_SQL);
-    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, ATTACHED_LIMIT)?;
-    rebuilt?;
-    Ok(())
+    Err(DbError::EmptyDatabaseOfAnotherProgram)
 }
 
 /// Reads every setting of the writer back; the first that differs fails.
@@ -135,6 +129,7 @@ pub(crate) fn verify_writer(conn: &Connection) -> Result<(), DbError> {
 
 /// Applies the settings every connection has, the limit on attached databases first.
 fn apply(conn: &Connection, profile: &Profile) -> Result<(), DbError> {
+    // The only place in the crate that sets a limit of a connection.
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, ATTACHED_LIMIT)?;
     for config in DOUBLE_QUOTED_STRINGS {
         conn.set_db_config(config, false)?;
