@@ -8,7 +8,9 @@
 #   attributes, includes and the other rules still apply;
 # - database: opening the database file with rusqlite, nothing else;
 # - limits: naming the run-time limits of the database connections, to set them and
-#   read them back, nothing else.
+#   read them back, nothing else. The check cannot see whether such a file hands
+#   other code a limit value, or a function or macro that sets a limit to a value
+#   its caller gives, so each change to it needs a review for both.
 # A path may have one entry only: the check stops with a usage error at a repeated one.
 # Where a directory entry and the entry of a path below it both cover a file, the
 # longest path decides the kind of the file.
@@ -21,7 +23,8 @@ safefs/ gate
 
 # The settings of the index connections: the one place that sets the limit on
 # attached databases of each connection to 0 and reads it back. It opens no
-# database and keeps its limit values to itself.
+# database, sets the limit only to its own value, and hands other code neither a
+# limit value nor a function or macro that sets a limit to a value its caller gives.
 index/db/settings.rs limits
 
 # The data directory of the index: creates it and the database file with owner-only

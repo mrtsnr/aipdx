@@ -114,11 +114,15 @@
 #   and test that both statements then fail. A connection opened in memory, which
 #   every file may open, starts with the SQLite default of 10 attached databases, so
 #   SQL run on it can attach a database file;
-# - a connection limit reached without its name: a limit value that a `limits` file
-#   hands to other code, as a constant, the result of a function or a conversion,
-#   lets the other code raise the limit, so such a file keeps its limit values to
-#   itself; and the gate entry, which may hold foreign and unsafe code, can make a
-#   limit from a number or bind the C function under another name;
+# - a connection limit reached without its name: a `limits` file can hand other code
+#   a limit value (a constant, the result of a function or a conversion) or a
+#   function or macro that sets a limit to a value its caller gives, and that code
+#   can then raise the limit without naming it. The check cannot tell either from a
+#   limit the file keeps to itself, so every change to a `limits` file needs a
+#   review for both. The gate entry, which may hold foreign and unsafe code, can
+#   make a limit from a number or bind the C function under another name, and an
+#   identifier that a macro of another crate puts together from parts (`paste`) is
+#   not seen;
 # - code of other crates, such as a new workspace crate or a path dependency: only the
 #   source directory of the core crate is read;
 # - sockets, which are not files: clippy's disallowed types and methods forbid them in
