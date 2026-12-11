@@ -86,7 +86,7 @@ put() {
 # that character, so that this script itself stays in ASCII.
 put_unicode() {
     mkdir -p "$(dirname -- "$1")"
-    perl -CSD -pe 's/<U\+([0-9A-F]{4})>/chr hex $1/ge' >"$1"
+    perl -CSD -pe 's/<U\+([0-9A-F]{4,6})>/chr hex $1/ge' >"$1"
 }
 
 # Sets the reason that the next case must give, or a part of its message.
@@ -2008,6 +2008,10 @@ because "$OUTSIDE_ASCII (U+00E9)"
 unicode_case name-with-a-letter-outside-ascii "$FAIL" <<'RS'
 pub fn caf<U+00E9>() {}
 RS
+because "$OUTSIDE_ASCII (U+10400)"
+unicode_case name-with-a-letter-outside-the-basic-plane "$FAIL" <<'RS'
+pub fn caf<U+10400>() {}
+RS
 because "lib.rs:1: $OUTSIDE_ASCII (U+FEFF)"
 unicode_case byte-order-mark "$FAIL" <<'RS'
 <U+FEFF>pub fn f() {}
@@ -2017,7 +2021,7 @@ unicode_case characters-outside-ascii-in-comments-and-literals "$PASS" <<'RS'
 /// Doc comment <U+011F> std::process::Command <U+2028>.
 pub const A: &str = "<U+00E9> <U+200E> std::process::Command";
 pub const B: &str = r#"say "<U+011F>" and <U+2029> here"#;
-pub const C: &[u8] = br"\ <U+00B7>";
+pub const C: &[u8] = "<U+00B7>".as_bytes();
 pub const D: char = '<U+00E7>';
 pub const E: char = '<U+200E>';
 pub const F: &std::ffi::CStr = c"<U+00E9>";
@@ -2401,6 +2405,14 @@ RS
 because "$MACRO_IMPORT"
 lib_case macro-variable-in-a-use-group-of-the-crate "$FAIL" <<'RS'
 macro_rules! m { ($name:ident) => { use crate::{$name}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-of-the-root "$FAIL" <<'RS'
+macro_rules! m { ($b:path) => { use{$b as p}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-after-white-space "$FAIL" <<'RS'
+macro_rules! m { ($b:ident $u:tt) => { $u std:: {$b as p}; } }
 RS
 because "$MACRO_PATH"
 lib_case path-joined-by-a-macro-repetition "$FAIL" <<'RS'
