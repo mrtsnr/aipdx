@@ -69,7 +69,10 @@ impl fmt::Debug for ListedFile {
 /// What one directory holds, names in byte order.
 pub struct Listing {
     /// Identity of the directory, read from the handle the gate opened it with: the
-    /// directory whose entries these are.
+    /// directory whose entries these are. Where the directory is read by its path
+    /// (Unix systems other than Linux), a directory swapped in and back while it is
+    /// read goes unseen and its entries come back under this key; see the module
+    /// notes.
     pub key: FileKey,
     /// Names of the directories in it that are not links.
     pub dirs: Vec<String>,
