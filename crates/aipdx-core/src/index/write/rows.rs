@@ -2,15 +2,18 @@
 //! reader hands out. Nothing here reads a file or writes the database.
 //!
 //! Every line keeps its place in the file ([`LinePosition`]). A `user` or `assistant`
-//! line becomes a [`MessageRow`]; a line that cannot be parsed and a line too long to
-//! read become an [`IssueRow`], which holds no text. Other lines are only counted.
+//! line and a title record become a [`MessageRow`]; a line that cannot be parsed and
+//! a line too long to read become an [`IssueRow`], which holds no text. Other lines
+//! are only counted.
 
 use super::time::unix_ms;
 use crate::index::hash::xxh3;
 use crate::index::scan::{Chunk, Piece};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
+use crate::sensitive::Sensitive;
 use crate::transcript::{
-    AssistantLine, Checked, Lines, ParseCounters, Record, UserLine, parse_line,
+    AssistantLine, Checked, Lines, ParseCounters, Record, TitleKind, TitleLine, UserLine,
+    parse_line,
 };
 
 /// Column of an issue that has no position within its line.
@@ -62,6 +65,8 @@ pub(super) enum RecordFields {
     User(UserFields),
     /// An `assistant` line.
     Assistant(AssistantFields),
+    /// A title record and its text, which the session title is taken from.
+    Title(TitleKind, Option<Sensitive<String>>),
 }
 
 impl RecordFields {
@@ -70,14 +75,18 @@ impl RecordFields {
         match self {
             Self::User(_) => "user",
             Self::Assistant(_) => "assistant",
+            Self::Title(TitleKind::Ai, _) => "ai-title",
+            Self::Title(TitleKind::Custom, _) => "custom-title",
+            Self::Title(TitleKind::AgentName, _) => "agent-name",
         }
     }
 
-    /// The `role` column.
-    pub(super) const fn role(&self) -> &'static str {
+    /// The `role` column; a title record has none.
+    pub(super) const fn role(&self) -> Option<&'static str> {
         match self {
-            Self::User(_) => "user",
-            Self::Assistant(_) => "assistant",
+            Self::User(_) => Some("user"),
+            Self::Assistant(_) => Some("assistant"),
+            Self::Title(..) => None,
         }
     }
 }
@@ -207,12 +216,8 @@ impl RowMapper {
         match outcome {
             Ok(Some(Record::User(line))) => Some(self.user_row(position, *line)),
             Ok(Some(Record::Assistant(line))) => Some(self.assistant_row(position, *line)),
-            Ok(
-                None
-                | Some(
-                    Record::Title(..) | Record::LastPrompt(_) | Record::Unread(_) | Record::Unknown,
-                ),
-            ) => None,
+            Ok(Some(Record::Title(kind, line))) => Some(title_row(position, kind, &line)),
+            Ok(None | Some(Record::LastPrompt(_) | Record::Unread(_) | Record::Unknown)) => None,
             Err(issue) => Some(self.issue_row(position.byte_offset, issue)),
         }
     }
@@ -282,6 +287,18 @@ impl RowMapper {
             version: self.version.clone(),
         })
     }
+}
+
+/// The row of a title record, which has no envelope fields.
+fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineRow {
+    LineRow::Message(Box::new(MessageRow {
+        position,
+        uuid: None,
+        parent_uuid: None,
+        is_sidechain: false,
+        ts: None,
+        record: RecordFields::Title(kind, line.text(kind).cloned()),
+    }))
 }
 
 /// Whether a flag holds `true`; a value of another type does not set it.

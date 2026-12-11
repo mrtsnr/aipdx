@@ -9,7 +9,7 @@ use super::{
 use crate::index::hash::xxh3;
 use crate::index::scan::{Chunk, Piece};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
-use crate::transcript::{FIRST_LINE, ParseCounters};
+use crate::transcript::{FIRST_LINE, ParseCounters, RecordKind, TitleKind};
 
 /// Lines 1 to 5: a user line with a byte order mark and a carriage return, an empty
 /// line, an assistant line, a line of a carriage return only, a user line with a
@@ -157,7 +157,7 @@ fn user_line_fills_its_columns() {
         r#"{"type":"user","uuid":"uuid-a","parentUuid":"parent-b","isSidechain":true,"timestamp":"2026-01-02T16:00:01.250Z","isMeta":false,"isCompactSummary":true,"origin":{"kind":"peer"}}"#,
     );
     assert_eq!(row.record.type_name(), "user");
-    assert_eq!(row.record.role(), "user");
+    assert_eq!(row.record.role(), Some("user"));
     assert_eq!(row.uuid.as_deref(), Some("uuid-a"));
     assert_eq!(row.parent_uuid.as_deref(), Some("parent-b"));
     assert!(row.is_sidechain);
@@ -186,7 +186,7 @@ fn assistant_line_fills_its_columns() {
         r#"{"type":"assistant","uuid":"uuid-d","parentUuid":"parent-e","isSidechain":true,"timestamp":"2025-06-30T23:59:59.999Z","requestId":"req-f","effort":"high","perTurnEffort":"low","message":{"id":"msg-g","model":"model-h","stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":22,"cache_creation_input_tokens":33,"cache_read_input_tokens":44}}}"#,
     );
     assert_eq!(row.record.type_name(), "assistant");
-    assert_eq!(row.record.role(), "assistant");
+    assert_eq!(row.record.role(), Some("assistant"));
     assert_eq!(row.uuid.as_deref(), Some("uuid-d"));
     assert_eq!(row.parent_uuid.as_deref(), Some("parent-e"));
     assert!(row.is_sidechain);
@@ -378,6 +378,43 @@ fn record_times_become_unix_milliseconds() {
 }
 
 #[test]
+fn title_records_become_message_rows_without_time() {
+    let text = [
+        r#"{"type":"ai-title","sessionId":"s-1","aiTitle":"First title","uuid":"u","isSidechain":true,"timestamp":"2026-01-02T16:00:01.250Z"}"#,
+        r#"{"type":"custom-title","customTitle":"Chosen title"}"#,
+        r#"{"type":"agent-name","agentName":"helper"}"#,
+        r#"{"type":"ai-title","customTitle":"under another key"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    let expected = [
+        ("ai-title", TitleKind::Ai, Some("First title")),
+        ("custom-title", TitleKind::Custom, Some("Chosen title")),
+        ("agent-name", TitleKind::AgentName, Some("helper")),
+        ("ai-title", TitleKind::Ai, None),
+    ];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (type_name, kind, text)) in rows.iter().zip(expected) {
+        let row = message(row);
+        assert_eq!(row.record.type_name(), type_name);
+        assert_eq!(RecordKind::from_name(type_name), RecordKind::Title(kind));
+        assert_eq!(row.record.role(), None);
+        assert_eq!((&row.uuid, &row.parent_uuid), (&None, &None));
+        assert!(!row.is_sidechain);
+        assert_eq!(row.ts, None);
+        let RecordFields::Title(found, title) = &row.record else {
+            panic!("not a title row");
+        };
+        assert_eq!(*found, kind);
+        assert_eq!(title.as_ref().map(|title| title.expose().as_str()), text);
+    }
+    assert_eq!(mapper.parsed.read, 4);
+    assert_eq!(mapper.unparsed_times, 0);
+    let lines: Vec<_> = positions(&rows).iter().map(|at| at.line_no).collect();
+    assert_eq!(lines, [1, 2, 3, 4]);
+}
+
+#[test]
 fn every_line_outcome_is_counted() {
     let text = [
         r#"{"type":"user","zzz":1}"#,
@@ -413,7 +450,7 @@ fn every_line_outcome_is_counted() {
             LineRow::Issue(_) => "issue",
         })
         .collect();
-    assert_eq!(kinds, ["user", "assistant", "issue", "issue"]);
+    assert_eq!(kinds, ["user", "assistant", "ai-title", "issue", "issue"]);
 }
 
 #[test]
