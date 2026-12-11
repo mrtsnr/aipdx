@@ -13,6 +13,8 @@
 #   raw identifier nor a macro argument can reach the module without it;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
 #   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
+#   and every macro meta-variable expression (`${concat(...)}`, `${count(...)}`),
+#   which can put a name, such as that of a connection limit, together from parts;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
 #   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
 #   definition (`macro_rules!`) every include fails, as the compiler takes the file
@@ -570,6 +572,7 @@ sub check_file {
     my @rules = (
         [qr/::\s*process\b|\bprocess\s*::/, "running a program"],
         [qr/\$\s*\w+\s*::|::\s*\$/, "a path taken from a macro variable can name any module"],
+        [qr/\$\s*\{/, "a macro expression can put a name together from parts"],
         [qr/\bextern\s+crate\b/, "a renamed crate hides from this check"],
     );
     # What only the file-opening gate may do.

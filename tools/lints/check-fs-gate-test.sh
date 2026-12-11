@@ -28,6 +28,7 @@ readonly LINT_LIFTED="lifting the ban on unsafe code lets code call the system d
 readonly FILE_FUNCTION="a function of a dependency reads or writes a file"
 readonly PROGRAM="running a program"
 readonly MACRO_PATH="a path taken from a macro variable can name any module"
+readonly MACRO_EXPRESSION="a macro expression can put a name together from parts"
 readonly RENAMED_CRATE="a renamed crate hides from this check"
 readonly OPEN_DATABASE="a database connection opens a file"
 readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
@@ -1563,6 +1564,29 @@ because "$CONNECTION_LIMIT"
 lib_case connection-limit-in-a-macro-argument "$FAIL" <<'RS'
 macro_rules! raise { ($c:expr, $l:ident) => { $c.set_limit(rusqlite::limits::Limit::$l, 10) } }
 pub fn f(c: &rusqlite::Connection) { let _ = raise!(c, SQLITE_LIMIT_ATTACHED); }
+RS
+# A macro meta-variable expression can put the name of a limit together from parts
+# that are not the name; no entry lifts the rule, not even the gate one.
+because "$MACRO_EXPRESSION"
+lib_case connection-limit-put-together-by-a-macro-expression "$FAIL" <<'RS'
+use rusqlite::limits::Limit::*;
+macro_rules! join { ($a:ident, $b:ident) => { ${concat($a, $b)} } }
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(join!(SQLITE_LIMIT, _ATTACHED), 10); }
+RS
+because "$MACRO_EXPRESSION"
+kind_case macro-expression-spaced-out-in-the-gate "$FAIL" gate <<'RS'
+macro_rules! each { ($($x:expr),*) => { [$($x + $ { index() }),*] } }
+pub const A: [usize; 2] = each!(1, 2);
+RS
+# `${` in strings, format strings, comments and after a character literal is no
+# macro expression.
+lib_case dollar-and-brace-outside-macro-expressions "$PASS" <<'RS'
+// ${concat(a, b)} in a comment.
+pub const HOME: &str = "${HOME}";
+pub const RAW: &str = r"${concat(SQLITE_LIMIT, _ATTACHED)}";
+pub fn shown(x: u8) -> String { format!("${x}") }
+pub fn is_dollar(c: char) -> bool { if c == '$' { true } else { false } }
+pub fn is_dollar_byte(b: u8) -> bool { if b == b'$' { true } else { false } }
 RS
 because "$CONNECTION_LIMIT"
 kind_case connection-limit-through-the-c-function-in-the-gate "$FAIL" gate <<'RS'
