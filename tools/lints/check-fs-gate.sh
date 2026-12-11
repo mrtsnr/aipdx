@@ -18,9 +18,13 @@
 #   of this check see neither, so a path, a macro call or a keyword split by one of
 #   them would pass every other rule;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
-#   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
-#   and every macro meta-variable expression (`${concat(...)}`, `${count(...)}`),
-#   which can put a name, such as that of a connection limit, together from parts.
+#   macro variable (`$name::`, `::$name`, a repetition joined by `::` as in
+#   `$($name)::*`), which a macro could fill with anything; a macro variable or
+#   repetition anywhere in a `use` item or in a group of paths (`::{...}`), which
+#   can import anything under a new name, also where a macro variable holds the
+#   keyword `use`; and every macro meta-variable expression (`${concat(...)}`,
+#   `${count(...)}`), which can put a name, such as that of a connection limit,
+#   together from parts.
 #   Where the allow list lifts the file system rules (a `gate` entry), one call of the
 #   process module stays allowed: the file creation mask by its whole path, written
 #   without white space right before its arguments (`rustix::process::umask(mask)`),
@@ -209,7 +213,11 @@
 # - a character outside ASCII anywhere in code, such as a name with an accented
 #   letter or a byte order mark at the start of a file. Comments, strings and
 #   character literals may hold any character; a name in ASCII, and a file saved
-#   without the mark, is the way out.
+#   without the mark, is the way out;
+# - a macro variable or repetition in a `use` item or a group of paths even where it
+#   only names an item of the crate (`use crate::{$name};`), and a repetition joined
+#   by `::` even in the pattern of a macro (`($($part:ident)::*)`). Writing the import
+#   or the path outside the macro is the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -619,9 +627,11 @@ sub check_file {
     while ($code =~ /$OUTSIDE_ASCII/g) {
         $at->($-[0], sprintf("a character outside ASCII in code, which this check cannot read as the compiler does (U+%04X)", ord $&));
     }
+    # A repetition joined by `::` (`$($part)::*`) puts a path together from macro
+    # variables too.
     my @rules = (
         [qr/::\s*process\b|\bprocess\s*::/, "running a program"],
-        [qr/\$\s*\w+\s*::|::\s*\$/, "a path taken from a macro variable can name any module"],
+        [qr/\$\s*\w+\s*::|::\s*\$|\)\s*::\s*[*+]/, "a path taken from a macro variable can name any module"],
         [qr/\$\s*\{/, "a macro expression can put a name together from parts"],
         [qr/\bextern\s+crate\b/, "a renamed crate hides from this check"],
     );
@@ -664,6 +674,22 @@ sub check_file {
             if !lifts($kind, "database") && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
         $at->($offset, "a renamed connection limit hides from this check")
             if $span =~ /$CONNECTION_LIMIT\s*as\s+(?!_\W)/;
+    }
+    # A `use` item, or a group of paths (`::{`), that holds a macro variable or
+    # repetition anywhere before the `;` that ends it: the macro can import anything
+    # under a new name. The group also shows where a macro variable holds the keyword
+    # `use` itself. An item with a path segment from a macro variable (`use std::$b;`)
+    # gives the reason of that rule too.
+    my $import;
+    while ($code =~ /(?<![\$\#])\buse\b|::\s*\{|[;\$]/g) {
+        if ($& eq ";") {
+            undef $import;
+        } elsif ($& ne "\$") {
+            $import //= $-[0];
+        } elsif (defined $import) {
+            $at->($import, "an import built from a macro variable can bring in anything");
+            undef $import;
+        }
     }
     my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {

@@ -29,6 +29,7 @@ readonly FILE_FUNCTION="a function of a dependency reads or writes a file"
 readonly PROGRAM="running a program"
 readonly MACRO_PATH="a path taken from a macro variable can name any module"
 readonly MACRO_EXPRESSION="a macro expression can put a name together from parts"
+readonly MACRO_IMPORT="an import built from a macro variable can bring in anything"
 readonly OUTSIDE_ASCII="a character outside ASCII in code, which this check cannot read as the compiler does"
 readonly RENAMED_CRATE="a renamed crate hides from this check"
 readonly OPEN_DATABASE="a database connection opens a file"
@@ -2041,6 +2042,85 @@ put_unicode "$dir/tests.rs" <<'RS'
 fn caf<U+00E9>() {}
 RS
 expect character-outside-ascii-in-a-tests-file "$PASS" "$dir"
+
+# Imports and paths that a macro builds from its variables: the call site names the
+# module without `::` next to it (`m!(process)`), so only the macro shows the import.
+because "lib.rs:1: $MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => { use std::{$b as p}; } }
+m!(process);
+pub fn f() { let _ = p::Command::new("true").spawn(); }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-after-a-comma-in-a-use-group "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => { use std::{io, $b as p}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-after-a-nested-use-group "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => { use std::{io::{self, Read}, $b as p}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-as-a-whole-use-path "$FAIL" <<'RS'
+macro_rules! m { ($b:path) => { use $b as p; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-repetition-in-a-use-group "$FAIL" <<'RS'
+macro_rules! m { ($($b:ident),*) => { use std::{$($b),*}; } }
+RS
+because "lib.rs:2: $MACRO_IMPORT"
+lib_case macro-variable-in-a-use-item-across-lines "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => {
+    use std::{
+        io,
+        $b as p,
+    };
+} }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-item-of-a-declarative-macro "$FAIL" <<'RS'
+pub macro m($b:ident) { use std::{$b as p}; }
+RS
+# The keyword `use` itself may come from a macro variable; the group of paths shows.
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-of-a-keyword-from-a-macro-variable "$FAIL" <<'RS'
+macro_rules! m { ($b:ident $u:tt) => { $u std::{$b as p}; } }
+m!(process use);
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-of-the-crate "$FAIL" <<'RS'
+macro_rules! m { ($name:ident) => { use crate::{$name}; } }
+RS
+because "$MACRO_PATH"
+lib_case path-joined-by-a-macro-repetition "$FAIL" <<'RS'
+macro_rules! m { ($($a:ident)*) => { $($a)::*::Command::new("true").spawn() } }
+pub fn f() { let _ = m!(std process); }
+RS
+because "$MACRO_PATH"
+lib_case path-joined-by-a-macro-repetition-of-one-or-more "$FAIL" <<'RS'
+macro_rules! m { ($($a:ident)*) => { $($a) :: +::Command::new("true") } }
+RS
+because "$MACRO_PATH"
+lib_case path-joined-by-a-macro-repetition-in-a-pattern "$FAIL" <<'RS'
+macro_rules! m { ($($part:ident)::*) => {} }
+RS
+lib_case macro-variables-outside-use-items "$PASS" <<'RS'
+use std::io::{self, Read};
+macro_rules! make {
+    ($name:ident, $t:ty, $e:expr) => {
+        pub fn $name(x: $t) -> $t { let _ = $e; x }
+    };
+}
+macro_rules! list { ($($x:expr),* $(,)?) => { vec![$($x),*] } }
+macro_rules! imports { () => { use std::{fmt, io::Write}; }; ($x:expr) => { $x } }
+macro_rules! raw { ($x:expr) => { r#use($x) } }
+pub fn r#use(x: u8) -> u8 { x }
+pub fn f(r: &mut dyn Read) -> io::Result<usize> { r.read(&mut [0; 1]) }
+RS
+# Many groups of paths without a `;`: the rule on imports takes time in proportion to
+# the code, not to the code after each group.
+dir=$(new_case many-path-groups-without-a-semicolon)
+perl -e 'print "pub fn f() { m!(", "a::{b} " x 40000, "); }\n"' >"$dir/lib.rs"
+expect many-path-groups-without-a-semicolon "$PASS" "$dir"
 
 # Usage errors.
 dir=$(new_case usage)
