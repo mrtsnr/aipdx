@@ -193,3 +193,23 @@ fn whole_text_is_stored_as_it_is() {
     assert_nothing(&StoredText::whole(String::new(), false));
     assert_nothing(&StoredText::NONE);
 }
+
+#[test]
+fn stored_text_holds_no_memory_beyond_the_limit() {
+    // The allocator may round a request up, but the capacity a `String` reports is
+    // what it asked for; the limit is a bound that holds either way.
+    const LARGE: usize = 2 << 20;
+    let capacity = |stored: StoredText| {
+        stored
+            .text
+            .map(|text| text.into_inner().capacity())
+            .unwrap_or_default()
+    };
+    let cut = stored_text(&format!("{}{}", "q".repeat(LARGE), reminder("r")));
+    assert!(capacity(cut) <= LIMIT);
+    let dropped = stored_text(&format!("short{}", reminder(&"r".repeat(LARGE))));
+    assert!(capacity(dropped) <= LIMIT);
+    let mut given = String::with_capacity(LARGE);
+    given.push_str("command: x");
+    assert!(capacity(StoredText::whole(given, false)) <= LIMIT);
+}

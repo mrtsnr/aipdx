@@ -43,11 +43,13 @@ impl StoredText {
         Self::kept(text, len, truncated)
     }
 
-    /// Stores `text`, cut from `len` bytes; empty text stores nothing.
-    fn kept(text: String, len: usize, truncated: bool) -> Self {
+    /// Stores `text`, cut from `len` bytes; empty text stores nothing. Memory beyond
+    /// the text is given back, so a cut text holds no more than it stores.
+    fn kept(mut text: String, len: usize, truncated: bool) -> Self {
         if text.is_empty() {
             return Self::NONE;
         }
+        text.shrink_to_fit();
         let hash = xxh3(text.as_bytes());
         Self {
             text: Some(Sensitive::new(text)),
