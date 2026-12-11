@@ -35,6 +35,9 @@ libc = "0.2.191"
 # which needs both features; the process module of rustix runs no program.
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde_json = "1.0.157"
+# xxh3 hashes of transcript bytes. Without the default features it pulls in no other
+# crate (the default `random` feature would bring a random number generator).
+twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash3_64"] }
 # Unicode normalization (NFC) of paths before they are matched against the deny list.
 unicode-normalization = "0.1.26"
 # A workspace entry does not limit it to tests; today only [dev-dependencies] use it.
