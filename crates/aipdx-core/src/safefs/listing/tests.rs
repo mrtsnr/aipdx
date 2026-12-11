@@ -1025,7 +1025,7 @@ fn reads_the_opened_directory_after_its_path_was_swapped() {
         patterns.denies_hop(location, hop)
     })
     .expect("resolves");
-    let handle = open_dir(&walked).expect("opened");
+    let (handle, _) = open_dir(&walked).expect("opened");
     // Another directory with another transcript takes the name after the opening.
     fs::rename(&fixture.project, fixture.projects.join("moved")).expect("move away");
     fs::create_dir(&fixture.project).expect("another directory");

@@ -67,8 +67,10 @@ impl fmt::Debug for ListedFile {
 }
 
 /// What one directory holds, names in byte order.
-#[derive(Default)]
 pub struct Listing {
+    /// Identity of the directory, read from the handle the gate opened it with: the
+    /// directory whose entries these are.
+    pub key: FileKey,
     /// Names of the directories in it that are not links.
     pub dirs: Vec<String>,
     /// Regular files named like a source of the kind.
@@ -92,6 +94,7 @@ pub struct Listing {
 impl fmt::Debug for Listing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Listing")
+            .field("key", &self.key)
             .field("dirs", &self.dirs.len())
             .field("files", &self.files.len())
             .field("links", &self.links)
@@ -226,10 +229,10 @@ impl SafeFs {
         self.deny.observe_credentials();
         let patterns = self.deny.resolve();
         let walked = self.reach_dir(kind, dir, &patterns)?;
-        let handle = open_dir(&walked)?;
+        let (handle, key) = open_dir(&walked)?;
         let read = || {
             let entries = sys::read_dir(&handle, &walked.path).map_err(changed_since_resolution)?;
-            self.add_entries(kind, &walked.path, &patterns, entries, limit)
+            self.add_entries(kind, &walked.path, &patterns, entries, limit, key)
         };
         let mut listing = if cfg!(target_os = "linux") {
             read()?
@@ -244,8 +247,8 @@ impl SafeFs {
         Ok(listing)
     }
 
-    /// Sorts the entries of the directory at the real path `dir` into a listing, no
-    /// more than `limit` of them.
+    /// Sorts the entries of the directory at the real path `dir`, whose identity is
+    /// `key`, into a listing, no more than `limit` of them.
     fn add_entries(
         &self,
         kind: SourceKind,
@@ -253,8 +256,19 @@ impl SafeFs {
         patterns: &Patterns,
         entries: ReadDir,
         limit: usize,
+        key: FileKey,
     ) -> Result<Listing, SafeFsError> {
-        let mut listing = Listing::default();
+        let mut listing = Listing {
+            key,
+            dirs: Vec::new(),
+            files: Vec::new(),
+            links: 0,
+            denied: 0,
+            other: 0,
+            non_utf8: 0,
+            vanished: 0,
+            truncated: false,
+        };
         for (index, entry) in entries.enumerate() {
             if index == limit {
                 listing.truncated = true;
@@ -375,22 +389,23 @@ fn walk_to_dir(logical: &Path, patterns: &Patterns) -> Result<Walked, SafeFsErro
 
 /// Opens the directory a resolution ended at without following a link in its last
 /// component, and checks that the handle is the directory the resolution found, at
-/// the real path it checked.
-fn open_dir(walked: &Walked) -> Result<File, SafeFsError> {
+/// the real path it checked. Returns the handle and the identity read from it.
+fn open_dir(walked: &Walked) -> Result<(File, FileKey), SafeFsError> {
     if !walked.meta.is_dir() {
         return Err(SafeFsError::Io(io::ErrorKind::NotADirectory));
     }
     let expected = sys::facts(&walked.meta).map_err(from_io)?;
     let handle = sys::open_handle(&walked.path).map_err(changed_since_resolution)?;
     let meta = handle.metadata().map_err(from_io)?;
-    if !meta.is_dir() || sys::facts(&meta).map_err(from_io)?.id != expected.id {
+    let opened = sys::facts(&meta).map_err(from_io)?.id;
+    if !meta.is_dir() || opened != expected.id {
         return Err(SafeFsError::Changed);
     }
     let real_path = sys::real_path(&handle, &walked.path).map_err(changed_since_resolution)?;
     if !same_location(&real_path, &walked.path) {
         return Err(SafeFsError::Changed);
     }
-    Ok(handle)
+    Ok((handle, FileKey::of(opened)))
 }
 
 /// Runs `read` between two looks at what the path of a directory names, and keeps
