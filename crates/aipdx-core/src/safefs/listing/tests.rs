@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 use super::super::sys::FileId;
-use super::super::tests::temp_dir;
+use super::super::tests::{make_fifo, temp_dir};
 use super::super::walk::walk;
 use super::{DirState, Listing, named_id, open_dir, read_between_looks, resolve_root};
 use crate::safefs::{DenyContext, DenyList, FileKey, SafeFs, SafeFsError, SourceKind};
@@ -297,6 +297,19 @@ fn counts_the_entries_named_like_a_source_that_it_does_not_return() {
         .expect("listed");
     assert_eq!(projects.dirs, [PROJECT]);
     assert_eq!((projects.denied, projects.withheld), (1, 1));
+}
+
+#[test]
+fn counts_a_named_pipe_named_like_a_source_as_withheld() {
+    let fixture = Fixture::new();
+    // Both pipes are other entries; only the one named like a source is held back. The
+    // listing looks at the entries without opening them, so no pipe blocks it.
+    make_fifo(&fixture.project.join("pipe.jsonl"));
+    make_fifo(&fixture.project.join("pipe"));
+    let project = fixture.list(&fixture.project);
+    assert_eq!(names(&project), [SESSION]);
+    assert!(project.dirs.is_empty());
+    assert_eq!((project.other, project.withheld), (2, 1));
 }
 
 #[test]
