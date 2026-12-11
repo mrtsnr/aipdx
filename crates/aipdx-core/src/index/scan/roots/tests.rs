@@ -256,9 +256,10 @@ mod on_disk {
     }
 
     #[test]
-    fn linked_root_is_denied_by_its_real_path() {
+    fn linked_root_is_judged_by_its_real_path() {
         let home = Home::new();
         make_root(&home.default_root());
+        // A link to a root inside a key store is refused.
         let in_store = home.home.join(".ssh").join("claude");
         make_root(&in_store);
         let linked = home.home.join("claude-link");
@@ -271,6 +272,32 @@ mod on_disk {
                 Seen::Missing
             ]
         );
+        // A link whose text passes through the key store to a root outside it is
+        // accepted, and the gate built from the accepted roots lists that root.
+        let outside = home.home.join("outside");
+        make_root(&outside);
+        let passing = home.home.join("passing-link");
+        symlink(home.home.join(".ssh").join("..").join("outside"), &passing).expect("link");
+        let reports = home.resolve(Some(&passing));
+        assert_eq!(
+            seen(&reports),
+            [
+                Seen::Accepted { is_link: false },
+                Seen::Accepted { is_link: true },
+                Seen::Missing
+            ]
+        );
+        let real_paths: Vec<PathBuf> = reports
+            .iter()
+            .filter_map(|report| match &report.state {
+                RootState::Accepted(root) => Some(root.real_path().to_path_buf()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(real_paths, [home.default_root(), outside.clone()]);
+        let gate = SafeFs::new(&real_paths, home.deny(Some(&passing))).expect("valid");
+        let listed = gate.list_dir(SourceKind::Transcript, &outside.join("projects"));
+        assert_eq!(listed.expect("listed").dirs, [PROJECT]);
     }
 
     #[test]
