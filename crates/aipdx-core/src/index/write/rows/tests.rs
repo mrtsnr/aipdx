@@ -186,7 +186,7 @@ fn user_line_fills_its_columns() {
 #[test]
 fn assistant_line_fills_its_columns() {
     let row = one_message(
-        r#"{"type":"assistant","uuid":"uuid-d","parentUuid":"parent-e","isSidechain":true,"timestamp":"2025-06-30T23:59:59.999Z","requestId":"req-f","effort":"high","perTurnEffort":"low","message":{"id":"msg-g","model":"model-h","stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":22,"cache_creation_input_tokens":33,"cache_read_input_tokens":44}}}"#,
+        r#"{"type":"assistant","uuid":"uuid-d","parentUuid":"parent-e","isSidechain":true,"timestamp":"2025-06-30T23:59:59.999Z","requestId":"req-f","effort":"high","perTurnEffort":"low","requestedModel":"requested-z","message":{"id":"msg-g","model":"model-h","stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":22,"cache_creation_input_tokens":33,"cache_read_input_tokens":44}}}"#,
     );
     assert_eq!(row.record.type_name(), "assistant");
     assert_eq!(row.record.role(), Some("assistant"));
@@ -217,6 +217,12 @@ fn assistant_line_fills_its_columns() {
     assert_eq!((&fields.effort, &fields.request_id), (&None, &None));
     assert_eq!(fields.stop_reason, None);
     assert!(!fields.is_final);
+
+    // The requested model is not the model that answered, and does not stand in for it.
+    let row = one_message(
+        r#"{"type":"assistant","requestedModel":"requested-x","message":{"id":"msg-l"}}"#,
+    );
+    assert_eq!(assistant(&row).model, None);
 }
 
 #[test]
