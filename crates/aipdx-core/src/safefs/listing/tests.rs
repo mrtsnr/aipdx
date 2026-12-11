@@ -1107,3 +1107,24 @@ fn reads_the_opened_directory_after_its_path_was_swapped() {
         .collect();
     assert_eq!(names, [SESSION]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lists_the_opened_directory_and_its_key_after_its_path_was_swapped() {
+    let fixture = Fixture::new();
+    let gate = fixture.gate();
+    let checked = key_of(&fixture.project);
+    let opened = gate
+        .open_listed_dir(SourceKind::Transcript, &fixture.project)
+        .expect("opened");
+    // Another directory with another transcript takes the name after the opening.
+    fs::rename(&fixture.project, fixture.projects.join("moved")).expect("move away");
+    fs::create_dir(&fixture.project).expect("another directory");
+    write(&fixture.project.join("b.jsonl"), CONTENT);
+    assert_ne!(key_of(&fixture.project), checked);
+    let listing = gate
+        .list_opened(SourceKind::Transcript, opened, super::MAX_LIST_ENTRIES)
+        .expect("listed");
+    assert_eq!(names(&listing), [SESSION]);
+    assert_eq!(listing.key.to_string(), checked);
+}
