@@ -108,7 +108,8 @@ pub(super) struct UserFields {
 }
 
 /// The columns of an `assistant` line. The token counts are those of the line's
-/// usage, as written.
+/// usage; a count past the largest value of the columns' signed 64-bit integer is
+/// left out rather than cut to it.
 pub(super) struct AssistantFields {
     /// Name of the model as written; `model_id` refers to it.
     pub(super) model: Option<String>,
@@ -121,13 +122,13 @@ pub(super) struct AssistantFields {
     /// Why the response stopped.
     pub(super) stop_reason: Option<String>,
     /// Input tokens.
-    pub(super) in_tok: Option<u64>,
+    pub(super) in_tok: Option<i64>,
     /// Output tokens.
-    pub(super) out_tok: Option<u64>,
+    pub(super) out_tok: Option<i64>,
     /// Input tokens written to the prompt cache.
-    pub(super) cw_tok: Option<u64>,
+    pub(super) cw_tok: Option<i64>,
     /// Input tokens read from the prompt cache.
-    pub(super) cr_tok: Option<u64>,
+    pub(super) cr_tok: Option<i64>,
     /// Whether the line carries the final usage of its message
     /// ([`AssistantLine::is_final`]).
     pub(super) is_final: bool,
@@ -253,10 +254,10 @@ impl RowMapper {
             api_message_id: message.id,
             request_id: line.request_id,
             stop_reason: message.stop_reason,
-            in_tok: usage.input_tokens,
-            out_tok: usage.output_tokens,
-            cw_tok: usage.cache_creation_input_tokens,
-            cr_tok: usage.cache_read_input_tokens,
+            in_tok: column_int(usage.input_tokens),
+            out_tok: column_int(usage.output_tokens),
+            cw_tok: column_int(usage.cache_creation_input_tokens),
+            cr_tok: column_int(usage.cache_read_input_tokens),
             is_final,
         });
         self.message_row(position, envelope!(line), record)
@@ -322,6 +323,11 @@ fn is_storable_version(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || VERSION_PUNCTUATION.contains(&byte))
+}
+
+/// A count as an index integer; `None` when it does not fit.
+fn column_int(count: Option<u64>) -> Option<i64> {
+    count.and_then(|count| i64::try_from(count).ok())
 }
 
 /// A byte count as a file offset: `usize` is at most 64 bits wide.

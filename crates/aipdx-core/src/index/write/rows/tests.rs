@@ -294,10 +294,11 @@ fn effort_of_the_turn_comes_before_that_of_the_session() {
 }
 
 #[test]
-fn token_counts_are_kept_as_written() {
-    type Tokens = (Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+fn token_counts_are_kept_when_they_fit_the_column() {
+    type Tokens = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
     const NONE: Tokens = (None, None, None, None);
-    let cases: [(&str, Tokens); 8] = [
+    const MAX: Option<i64> = Some(i64::MAX);
+    let cases: [(&str, Tokens); 11] = [
         ("", NONE),
         (r#","message":{}"#, NONE),
         (r#","message":{"usage":{}}"#, NONE),
@@ -307,12 +308,19 @@ fn token_counts_are_kept_as_written() {
         ),
         (
             r#","message":{"usage":{"input_tokens":18446744073709551615,"output_tokens":9223372036854775808,"cache_creation_input_tokens":4294967296,"cache_read_input_tokens":9223372036854775807}}"#,
-            (
-                Some(u64::MAX),
-                Some(1 << 63),
-                Some(1 << 32),
-                Some(i64::MAX.cast_unsigned()),
-            ),
+            (None, None, Some(1 << 32), MAX),
+        ),
+        (
+            r#","message":{"usage":{"input_tokens":4294967296,"output_tokens":9223372036854775807,"cache_creation_input_tokens":18446744073709551615,"cache_read_input_tokens":9223372036854775808}}"#,
+            (Some(1 << 32), MAX, None, None),
+        ),
+        (
+            r#","message":{"usage":{"input_tokens":9223372036854775807,"output_tokens":9223372036854775807,"cache_creation_input_tokens":9223372036854775807,"cache_read_input_tokens":9223372036854775807}}"#,
+            (MAX, MAX, MAX, MAX),
+        ),
+        (
+            r#","message":{"usage":{"input_tokens":9223372036854775808,"output_tokens":9223372036854775808,"cache_creation_input_tokens":9223372036854775808,"cache_read_input_tokens":9223372036854775808}}"#,
+            NONE,
         ),
         (
             r#","message":{"usage":{"cache_read_input_tokens":7}}"#,
