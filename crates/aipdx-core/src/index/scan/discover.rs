@@ -37,6 +37,11 @@ pub enum ListingState {
     TranscriptDirMissing,
     /// The transcript directory could not be listed, or it is no longer the directory
     /// the root was accepted with ([`SafeFsError::Changed`]); nothing was listed.
+    ///
+    /// A transcript directory the root did not hold when it was accepted, or one
+    /// removed and created again since, stays [`SafeFsError::Changed`] on every pass
+    /// with the same roots; it is listed once the roots are resolved again and its
+    /// root is accepted.
     Unavailable(SafeFsError),
     /// Some entries of the transcript directory went unseen or unnamed: too many
     /// entries, links, denied entries, or entries that went away while it was listed.
@@ -157,6 +162,13 @@ pub struct Discovery {
 /// one its root was accepted with is not listed. The gate scans its denied
 /// directories once first, so a secret moved next to the transcripts since it was
 /// last seen is still recognised.
+///
+/// The roots hold for one pass: resolve them again with
+/// [`resolve_roots`](super::resolve_roots) before every pass, and build the gate from
+/// the roots accepted then. A transcript directory that appeared, or was removed and
+/// created again or replaced, after the roots were resolved is reported
+/// [`ListingState::Unavailable`] with [`SafeFsError::Changed`] on every pass until
+/// the roots are resolved again, which accepts or refuses its root afresh.
 ///
 /// # Errors
 /// [`ScanError::Unsupported`] where the gate cannot tell files apart.
