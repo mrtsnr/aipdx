@@ -31,6 +31,9 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "o
 # Only the constants of `libc` are used (open flags, error numbers); its system calls
 # need unsafe code, which the core crate does not allow on Linux.
 libc = "0.2.191"
+# The core crate sets the file creation mask on Unix with `rustix::process::umask`,
+# which needs both features; the process module of rustix runs no program.
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde_json = "1.0.157"
 # Unicode normalization (NFC) of paths before they are matched against the deny list.
 unicode-normalization = "0.1.26"

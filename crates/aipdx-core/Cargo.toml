@@ -20,6 +20,7 @@ unicode-normalization.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 # Tests only: the authorizer callback runs test code between two statements of one
