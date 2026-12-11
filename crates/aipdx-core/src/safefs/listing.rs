@@ -29,6 +29,9 @@ use super::{
     normalize, sys,
 };
 
+#[cfg(all(test, unix))]
+mod tests;
+
 /// Most entries looked at in one directory; past it the listing says it is incomplete.
 pub const MAX_LIST_ENTRIES: usize = 1 << 16;
 
