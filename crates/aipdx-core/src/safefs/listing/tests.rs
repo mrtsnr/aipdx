@@ -33,6 +33,15 @@ const INODE: u64 = 42;
 /// Most times a file is created again while waiting for the clock that stamps birth
 /// times to move on; it moves within a few milliseconds.
 const MAX_RECREATIONS: u32 = 1 << 20;
+/// Directory names that the deny list reserves for files: a certificate, a private
+/// key, the prompt history, a backup of the credential file and a key in upper case.
+const NAMED_LIKE_SECRETS: &[&str] = &[
+    "certs.pem",
+    "id_project",
+    "history.jsonl",
+    ".credentials.json.d",
+    "SERVER.KEY",
+];
 
 /// A home directory with a Claude configuration root, a project, secrets and a data
 /// directory.
@@ -721,4 +730,73 @@ fn keeps_what_it_read_by_path_only_when_the_directory_stayed_in_place() {
     fs::remove_file(&fixture.project).expect("remove the link");
     move_back();
     assert_eq!(read_while(&move_away), Err(SafeFsError::Changed));
+}
+
+#[test]
+fn every_directory_a_listing_returns_can_be_listed() {
+    let fixture = Fixture::new();
+    for name in NAMED_LIKE_SECRETS {
+        let dir = fixture.projects.join(name);
+        fs::create_dir_all(dir.join(name)).expect("directories");
+        write(&dir.join(SESSION), CONTENT);
+    }
+    let gate = fixture.gate();
+    let mut pending = vec![fixture.projects.clone()];
+    let mut listed = 0;
+    while let Some(dir) = pending.pop() {
+        let listing = gate
+            .list_dir(SourceKind::Transcript, &dir)
+            .unwrap_or_else(|error| panic!("{}: {error:?}", dir.display()));
+        assert_eq!(listing.denied, 0, "{}", dir.display());
+        pending.extend(listing.dirs.iter().map(|name| dir.join(name)));
+        listed += 1;
+    }
+    // The transcript directory, the project, and each named directory with the one
+    // inside it.
+    assert_eq!(listed, 2 + 2 * NAMED_LIKE_SECRETS.len());
+    for name in NAMED_LIKE_SECRETS {
+        let dir = fixture.projects.join(name);
+        let listing = fixture.list(&dir);
+        assert_eq!(names(&listing), [SESSION]);
+        let key = listing.files.first().expect("one file").key;
+        assert_eq!(gate.open(&dir.join(SESSION)).expect("allowed").key(), key);
+    }
+}
+
+#[test]
+fn judges_files_and_links_by_their_names_in_a_directory_named_like_a_secret() {
+    let fixture = Fixture::new();
+    let gate = fixture.gate();
+    let dir = fixture.projects.join("certs.pem");
+    fs::create_dir(&dir).expect("directory");
+    let secrets = ["certs.pem", "id_rsa", "history.jsonl"];
+    for name in secrets {
+        write(&dir.join(name), SECRET);
+    }
+    let listing = fixture.list(&dir);
+    assert!(listing.files.is_empty());
+    assert_eq!((listing.denied, listing.other), (1, 2));
+    for name in secrets {
+        let path = dir.join(name);
+        assert_eq!(gate.open(&path).err(), Some(SafeFsError::Denied), "{name}");
+        assert_eq!(
+            gate.list_dir(SourceKind::Transcript, &path).err(),
+            Some(SafeFsError::Io(io::ErrorKind::NotADirectory)),
+            "{name}"
+        );
+    }
+    // A plain name that links to a file of a denied name is refused at its end.
+    let plain = fixture.project.join("b.jsonl");
+    symlink(dir.join("history.jsonl"), &plain).expect("link");
+    assert_eq!(gate.open(&plain).err(), Some(SafeFsError::Denied));
+    // A link in the last place of a requested directory is judged by its own name.
+    let link = fixture.projects.join("id_link");
+    symlink(&fixture.project, &link).expect("link");
+    assert_eq!(
+        gate.list_dir(SourceKind::Transcript, &link).err(),
+        Some(SafeFsError::Denied)
+    );
+    let projects = fixture.list(&fixture.projects);
+    assert_eq!(projects.dirs, [PROJECT, "certs.pem"]);
+    assert_eq!((projects.links, projects.denied), (1, 0));
 }
