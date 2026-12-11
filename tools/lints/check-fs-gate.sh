@@ -178,7 +178,7 @@
 #   sees side by side (`std $sep process $sep Command`, `$kw rusqlite::Connection as
 #   C;`). It reads like a macro that joins two expressions with an operator
 #   (`$a $op $b`), so the check cannot tell them apart, and each macro of the crate
-#   needs a review for it.
+#   must be read by hand for it.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
