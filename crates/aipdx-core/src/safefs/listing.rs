@@ -235,10 +235,39 @@ impl SafeFs {
         dir: &Path,
         limit: usize,
     ) -> Result<Listing, SafeFsError> {
+        let opened = self.open_listed_dir(kind, dir)?;
+        self.list_opened(kind, opened, limit)
+    }
+
+    /// Resolves a requested directory like [`Self::list_dir`] and opens it, checked to
+    /// be the directory the resolution found.
+    fn open_listed_dir(&self, kind: SourceKind, dir: &Path) -> Result<OpenedDir, SafeFsError> {
         self.deny.observe_credentials();
         let patterns = self.deny.resolve();
         let walked = self.reach_dir(kind, dir, &patterns)?;
         let (handle, key) = open_dir(&walked)?;
+        Ok(OpenedDir {
+            walked,
+            patterns,
+            handle,
+            key,
+        })
+    }
+
+    /// Lists an opened directory, no more than `limit` entries. Linux reads the
+    /// entries from its handle, whatever its path names now.
+    fn list_opened(
+        &self,
+        kind: SourceKind,
+        opened: OpenedDir,
+        limit: usize,
+    ) -> Result<Listing, SafeFsError> {
+        let OpenedDir {
+            walked,
+            patterns,
+            handle,
+            key,
+        } = opened;
         let read = || {
             let entries = sys::read_dir(&handle, &walked.path).map_err(changed_since_resolution)?;
             self.add_entries(kind, &walked.path, &patterns, entries, limit, key)
@@ -386,6 +415,16 @@ impl SafeFs {
         });
         Ok(())
     }
+}
+
+/// A directory reached for a listing and opened: the handle, checked to be the
+/// directory the resolution found, with its identity, and what the resolution found
+/// and judged on the way. It has no `Debug`, so no path can show.
+struct OpenedDir {
+    walked: Walked,
+    patterns: Patterns,
+    handle: File,
+    key: FileKey,
 }
 
 /// Resolves a requested directory, a checked absolute path, with the deny list applied
