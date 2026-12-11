@@ -48,6 +48,10 @@ impl fmt::Debug for RootCandidate {
 /// directory when it is set and not empty, and the root of older versions in the home
 /// directory. The caller reads the home and configuration directories from the
 /// environment; nothing here does. No path is checked yet: resolving the roots does.
+///
+/// Build the deny list context from the same home and configuration directories, with
+/// every candidate among its configuration roots: only then does [`resolve_roots`]
+/// refuse a root where the gate does (see there).
 pub fn default_candidates(home: &Path, config_dir: Option<&OsStr>) -> Vec<RootCandidate> {
     let mut candidates = vec![RootCandidate {
         path: home.join(DEFAULT_ROOT),
@@ -136,6 +140,17 @@ impl AcceptedRoot {
 /// every pass, and build the gate from the roots accepted then. A root or transcript
 /// directory created, removed or replaced since the last resolution is seen only by
 /// the next one.
+///
+/// A candidate is refused where the gate would refuse it on one condition: `deny`
+/// comes from a context that names every candidate among its configuration roots
+/// ([`crate::safefs::DenyContext::claude_config_dirs`]), as when both are built from
+/// the same home and configuration directories. Then the gate can be built from the
+/// accepted roots with that deny list. The gate adds the roots it is built from to
+/// the configuration roots of its deny list and denies their secret directories (such
+/// as `state`), which this resolution does not: if the context leaves out a root that
+/// is accepted, a root whose transcript directory leads into a secret directory of
+/// that root, its own included, is accepted too, and the gate built from the accepted
+/// roots then refuses every root, so nothing is read.
 pub fn resolve_roots(candidates: &[RootCandidate], deny: &DenyList) -> Vec<RootReport> {
     let resolved: Vec<Result<ResolvedRoot, RootState>> = candidates
         .iter()
@@ -210,9 +225,10 @@ fn mark_duplicates(keys: &[Option<RootKeys>]) -> Vec<Option<usize>> {
     marks
 }
 
-/// Resolves one candidate and refuses it where the gate would: where a gate built from
-/// its real path would be refused, or would refuse to list its transcript directory
-/// for a denied location on the way.
+/// Resolves one candidate and refuses it where the gate would, given a deny list that
+/// names every candidate (see [`resolve_roots`]): where a gate built from its real path
+/// would be refused, or would refuse to list its transcript directory for a denied
+/// location on the way.
 fn resolve_candidate(path: &Path, deny: &DenyList) -> Result<ResolvedRoot, RootState> {
     let root = resolve_root(path).map_err(refused)?;
     if refuses_root(deny, &root.real_path) {
