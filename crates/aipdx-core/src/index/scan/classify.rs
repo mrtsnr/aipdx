@@ -17,6 +17,9 @@ use super::{
 use crate::index::schema::live_file_condition;
 use crate::safefs::{SafeFs, SourceKind};
 
+#[cfg(test)]
+mod tests;
+
 /// The live rows of the main transcripts of one source; `?1` is the source id. The
 /// condition of the live rows is the one of the schema word for word, so that SQLite
 /// can use the indexes on `(source_id, rel_path)`.
@@ -152,7 +155,7 @@ pub fn plan(gate: &SafeFs, conn: &Connection, roots: &[ScanRoot]) -> Result<Scan
 }
 
 /// The row of `files` that the index keeps for a transcript path.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct FileRow {
     pub(crate) id: i64,
     pub(crate) rel_path: String,
