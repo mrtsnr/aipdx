@@ -231,6 +231,59 @@ fn each_typed_prompt_condition_rules_a_line_out_on_its_own() {
 }
 
 #[test]
+fn a_compaction_summary_is_not_a_typed_prompt() {
+    let list = r#"[{"type":"text","text":"Hello"}]"#;
+    for content in [r#""Hello""#, list] {
+        let with_flag = |flag: &str| -> UserLine {
+            serde_json::from_str(&format!(
+                r#"{{"type":"user","message":{{"role":"user","content":{content}}}{flag}}}"#
+            ))
+            .expect("an object")
+        };
+        let summary = with_flag(r#","isCompactSummary":true"#);
+        assert!(summary.prompt_text().is_some(), "{content}");
+        assert!(!summary.is_human_prompt(), "{content}");
+        for flag in [
+            "",
+            r#","isCompactSummary":false"#,
+            r#","isCompactSummary":null"#,
+        ] {
+            assert!(with_flag(flag).is_human_prompt(), "{content}{flag}");
+        }
+        // The flag keeps no value of another type, so such a value reads as missing.
+        for flag in [r#","isCompactSummary":"true""#, r#","isCompactSummary":1"#] {
+            let line = with_flag(flag);
+            assert!(line.is_human_prompt(), "{content}{flag}");
+            assert_eq!(line.field_tally().mismatched, 1, "{content}{flag}");
+        }
+    }
+}
+
+#[test]
+fn the_marker_of_an_interrupted_request_is_not_a_typed_prompt() {
+    let cases = [
+        ("[Request interrupted by user]", false),
+        ("[Request interrupted by user for tool use]", false),
+        (" \n[Request interrupted by user]", false),
+        ("Why did [Request interrupted by user] show up?", true),
+        ("[request interrupted by user]", true),
+        ("[Request interrupted by used car]", true),
+        ("[Request interrupted]", true),
+    ];
+    for (text, typed) in cases {
+        let text = serde_json::to_string(text).expect("a string");
+        for content in [
+            text.clone(),
+            format!(r#"[{{"type":"text","text":{text}}}]"#),
+        ] {
+            let line = user_with_content(&content);
+            assert!(line.prompt_text().is_some(), "{content}");
+            assert_eq!(line.is_human_prompt(), typed, "{content}");
+        }
+    }
+}
+
+#[test]
 fn prompt_text_of_white_space_only_is_not_a_typed_prompt() {
     for content in [
         r#""""#,
