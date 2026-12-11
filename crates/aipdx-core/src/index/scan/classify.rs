@@ -145,11 +145,11 @@ pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, Sc
     Ok(plan)
 }
 
-/// Discovers the transcripts of the roots and classifies them: [`discover`], then
-/// [`classify`]. Writes nothing.
+/// Discovers the transcripts of the roots and classifies them: [`discover()`], then
+/// [`classify()`]. Writes nothing.
 ///
 /// # Errors
-/// Those of [`discover`] and [`classify`].
+/// Those of [`discover()`] and [`classify()`].
 pub fn plan(gate: &SafeFs, conn: &Connection, roots: &[ScanRoot]) -> Result<ScanPlan, ScanError> {
     classify(conn, &discover(gate, roots)?)
 }
