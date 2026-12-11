@@ -153,6 +153,22 @@ const MAX_CREDENTIAL_IDENTITIES: usize = 4096;
 /// times over.
 const STORE_SCANS_KEPT: usize = 16;
 /// Bounds of the identity sets.
+///
+/// A set records every identity an observation finds before it forgets those past its
+/// bound, so for a moment it holds up to one observation more. The hash map behind a
+/// set never gives back the room it has grown. The set of the secret stores is the
+/// largest: 14 stores of up to 512 files each, kept for 16 scans, make 114 688
+/// identities, exactly what a table of 2^17 slots holds, so the first observation past
+/// the bound doubles the table. Entries removed later leave marks that use up its room,
+/// and as the set fills more than half of that table, files that keep changing make
+/// it double once more instead of being cleaned in place. In a table of 2^19 slots the
+/// set fills less than half, so it grows no further. A slot takes 56 bytes and a
+/// control byte on 64-bit Linux: about 15 MB after the first doubling and about 30 MB
+/// after the second for this set, kept until the application stops. While a table
+/// doubles, the old one stays beside the new one for a moment: about 45 MB at the
+/// second doubling. These figures follow from how the hash map of the standard
+/// library grows today, which it does not promise; the tests of the bounds fail when
+/// that changes.
 const LIMITS: Limits = Limits {
     credentials: MAX_CREDENTIAL_IDENTITIES,
     per_store: MAX_SCAN_ENTRIES * STORE_SCANS_KEPT,
@@ -311,7 +327,10 @@ impl DenyList {
     /// source. A source directory counts at its real path too, as when it is a link to
     /// a store. A link to a file or a directory inside a source directory is followed
     /// like any other: what a denied directory links to is taken for a secret, even
-    /// where sources live.
+    /// where sources live. The identities of the files it leads to are recorded and
+    /// outlive the link: once the link is removed its target is no longer denied by
+    /// path, but those files stay refused, as long as they keep their identity, until
+    /// their set forgets them or the application starts again.
     pub(super) fn observe_denied_files(&self) {
         let sources: Vec<PathBuf> = self
             .config_dirs
@@ -625,11 +644,15 @@ fn resolve_child(joined: PathBuf, parent_exists: bool) -> Resolved {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::ops::Range;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::time::{Instant, SystemTime};
 
     use tempfile::TempDir;
 
+    use super::super::identity::{ENTRY_BYTES, Identities};
+    use super::super::sys::FileId;
     use super::{
         CONFIG_SECRET_DIRS, DenyContext, DenyList, HOME_BROWSER_PROFILES, HOME_KEY_STORES,
         HOME_TOKEN_STORES, MAX_SCAN_ENTRIES, SECRET_NAME_PREFIXES, SECRET_NAME_SUFFIXES,
@@ -1105,6 +1128,56 @@ mod tests {
         let [_, _, changing_limit] = deny.identity_limits();
         let more = CONFIG_SECRET_DIRS.len() * MAX_SCAN_ENTRIES;
         assert_eq!(changing_limit, expected[2] + more);
+    }
+
+    /// Slots of the hash table that the bound of the store set fills exactly: a table
+    /// has a power of two of them and holds seven eighths as many identities.
+    const STORE_TABLE_SLOTS: usize = 1 << 17;
+    /// Identities a table of so many slots holds before it grows.
+    const STORE_TABLE_CAPACITY: usize = STORE_TABLE_SLOTS / 8 * 7;
+    /// Most bytes one identity takes, besides its control byte, on 64-bit Linux.
+    const MAX_ENTRY_BYTES: usize = 56;
+    /// Bytes of a slot: an identity and its control byte. The few control bytes past
+    /// the last slot are left out.
+    const SLOT_BYTES: usize = MAX_ENTRY_BYTES + 1;
+    /// What the documentation of the bounds gives for the table of the store set after
+    /// it doubled once.
+    const STORE_TABLE_BYTES_GROWN_ONCE: usize = 15_000_000;
+    /// What the documentation of the bounds gives for the table of the store set at
+    /// most, after it doubled twice.
+    const STORE_TABLE_BYTES_GROWN_TWICE: usize = 30_000_000;
+    /// Observations, each bringing as many new files to every store as a scan reaches.
+    /// The grown table has room for fifteen of them beyond the bound, and the marks of
+    /// removed entries take at most one observation's worth of it per observation, so
+    /// four cannot make the table grow again, whatever the hashes.
+    const STORE_CHURN_ROUNDS: u64 = 4;
+
+    #[test]
+    fn the_store_set_doubles_its_table_on_the_first_observation_past_its_bound() {
+        let fixture = Home::new();
+        let [_, limit, _] = fixture.deny().identity_limits();
+        assert_eq!(limit, STORE_TABLE_CAPACITY);
+        let stores = HOME_KEY_STORES.len() + HOME_TOKEN_STORES.len() + 1;
+        let per_observation = u64::try_from(stores * MAX_SCAN_ENTRIES).expect("small");
+        let filled = u64::try_from(limit).expect("small");
+        let born = Some(SystemTime::UNIX_EPOCH);
+        let ids = |inodes: Range<u64>| inodes.map(move |inode| FileId::made_up(0, inode, born));
+        let mut set = Identities::new(limit);
+        let now = Instant::now();
+        set.record(ids(0..filled), now);
+        assert_eq!(set.capacity(), STORE_TABLE_CAPACITY);
+        for round in 0..STORE_CHURN_ROUNDS {
+            let first = filled + round * per_observation;
+            set.record(ids(first..first + per_observation), now);
+            assert_eq!(set.len(), limit);
+            let capacity = set.capacity();
+            assert!(capacity > STORE_TABLE_CAPACITY, "{capacity}");
+            assert!(capacity <= 2 * STORE_TABLE_CAPACITY, "{capacity}");
+        }
+        // The sizes the documentation gives, checked when the tests are built.
+        const { assert!(ENTRY_BYTES <= MAX_ENTRY_BYTES) };
+        const { assert!(2 * STORE_TABLE_SLOTS * SLOT_BYTES <= STORE_TABLE_BYTES_GROWN_ONCE) };
+        const { assert!(4 * STORE_TABLE_SLOTS * SLOT_BYTES <= STORE_TABLE_BYTES_GROWN_TWICE) };
     }
 
     #[test]

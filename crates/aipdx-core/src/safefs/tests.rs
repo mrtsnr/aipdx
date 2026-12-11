@@ -1163,6 +1163,34 @@ fn refuses_what_denied_directories_link_to_inside_the_transcript_directory() {
 }
 
 #[test]
+fn keeps_refusing_a_file_that_a_removed_link_led_to_until_the_gate_is_built_again() {
+    let tree = Tree::new();
+    let shared = tree.project.join("shared");
+    fs::create_dir_all(&shared).expect("directory");
+    let kept = shared.join("kept.jsonl");
+    tree.write(&kept, SECRET);
+    let identity = |path: &Path| sys::facts(&fs::metadata(path).expect("metadata")).expect("facts");
+    let before = identity(&kept).id;
+    let link = tree.home.join(".ssh").join("shared");
+    symlink(&shared, &link).expect("symbolic link");
+    let gate = tree.gate();
+    tree.assert_refused(gate.open(&kept), SafeFsError::Denied);
+    fs::remove_file(&link).expect("remove the link");
+    gate.observe_denied_files();
+    // The file stays in place with the same identity, which the gate still knows.
+    assert_eq!(identity(&kept).id, before);
+    tree.assert_refused(gate.open(&kept), SafeFsError::Denied);
+    // The directory is no longer denied by path: a file created there since is read.
+    let created = shared.join("created.jsonl");
+    tree.write(&created, CONTENT);
+    let opened = gate.open(&created).expect("no link leads here any more");
+    assert_eq!(read_all(&opened), CONTENT);
+    // A gate built again, as when the application starts again, has forgotten it.
+    let rebuilt = tree.gate().open(&kept).expect("forgotten by a new gate");
+    assert_eq!(read_all(&rebuilt), SECRET);
+}
+
+#[test]
 fn refuses_what_denied_directories_link_to_inside_a_linked_transcript_directory() {
     let tree = Tree::new();
     let sync = tree.home.join("sync");

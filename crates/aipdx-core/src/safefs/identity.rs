@@ -30,6 +30,9 @@ use super::sys::FileId;
 
 /// How long an identity without a birth time is kept after it was last seen.
 pub(super) const UNBORN_LIFETIME: Duration = Duration::from_secs(60 * 60);
+/// Bytes one identity takes in the table of a set, besides its control byte.
+#[cfg(all(test, unix))]
+pub(super) const ENTRY_BYTES: usize = size_of::<((u64, u64), Seen)>();
 
 /// A bounded set of file identities.
 pub(super) struct Identities {
@@ -103,6 +106,12 @@ impl Identities {
     #[cfg(all(test, unix))]
     pub(super) const fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// Identities the table of the set holds without growing.
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.seen.capacity()
     }
 
     fn expire(&mut self, now: Instant) {
@@ -248,6 +257,43 @@ mod tests {
         assert!(!set.contains(id(1, born(1))));
         assert!(set.contains(id(2, born(2))));
         assert!(set.contains(id(3, born(3))));
+    }
+
+    /// Slots of the table that a set bounded at [`FILLING`] identities fills: a table
+    /// has a power of two of them and holds seven eighths as many identities.
+    const TABLE_SLOTS: usize = 1 << 10;
+    /// A bound that fills its table exactly, as the bound of the secret stores does.
+    const FILLING: usize = TABLE_SLOTS / 8 * 7;
+    /// New identities per observation, a sixteenth of the bound as for the stores.
+    const CHURN: usize = FILLING / 16;
+    /// Observations of the churn: many times as many as it takes the marks that
+    /// removed entries leave to use up the room of the grown table.
+    const CHURN_ROUNDS: u64 = 2000;
+    /// Identities a table holds after doubling twice. A full table that must take one
+    /// more identity is cleaned in place if the set fills at most half of it, and
+    /// replaced by one of twice the slots otherwise. A bound that fills its first table
+    /// fills more than half of the second, but at most half of the third even with
+    /// one observation more, so the table doubles at most twice.
+    const TWICE_GROWN: usize = 4 * FILLING;
+
+    /// `count` identities with numbers from `first` on.
+    fn identities(first: u64, count: usize) -> impl Iterator<Item = FileId> {
+        (first..).take(count).map(|inode| id(inode, born(1)))
+    }
+
+    #[test]
+    fn a_set_that_fills_its_table_grows_it_at_most_twice_however_long_it_churns() {
+        let filled = u64::try_from(FILLING).expect("small");
+        let churn = u64::try_from(CHURN).expect("small");
+        let mut set = Identities::new(FILLING);
+        let now = Instant::now();
+        set.record(identities(0, FILLING), now);
+        assert_eq!(set.capacity(), FILLING);
+        for round in 0..CHURN_ROUNDS {
+            set.record(identities(filled + round * churn, CHURN), now);
+            assert_eq!(set.len(), FILLING);
+            assert!(set.capacity() <= TWICE_GROWN, "{}", set.capacity());
+        }
     }
 
     #[test]
