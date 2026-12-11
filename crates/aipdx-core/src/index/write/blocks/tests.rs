@@ -119,6 +119,22 @@ fn content_that_is_no_string_or_list_has_no_blocks() {
 }
 
 #[test]
+fn string_content_whose_text_cannot_be_read_is_one_block_without_text() {
+    // An unpaired surrogate escape passes the line parser but is no Rust string.
+    for content in [r#""a\ud800b""#, r#""\udc00""#, r#""x\ud83d""#] {
+        let (rows, counters) = rows_and_counters(content);
+        assert_eq!(rows.len(), 1, "{content}");
+        assert_eq!((rows[0].block_index, rows[0].kind), (0, BlockKind::Text));
+        assert_no_text(&rows[0]);
+        assert_no_tool_columns(&rows[0]);
+        assert_eq!(counters, ParseCounters::default(), "{content}");
+    }
+    // A string with a paired surrogate escape reads as usual.
+    let rows = rows_of(r#""a😀b""#);
+    assert_text(&rows[0], "a\u{1F600}b", 6, false);
+}
+
+#[test]
 fn the_blocks_of_a_list_are_counted() {
     let content = json!([
         {"type": "text", "text": "a", "zzz": 1},

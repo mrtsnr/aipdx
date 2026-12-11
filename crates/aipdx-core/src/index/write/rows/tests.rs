@@ -512,6 +512,11 @@ fn message_lines_carry_their_content_blocks() {
     assert_eq!(block_kinds(&row), [BlockKind::Text]);
     assert_eq!(block_text(&row.blocks[0]), Some("a prompt"));
 
+    // String content with an unpaired surrogate escape keeps its block, without text.
+    let row = one_message(r#"{"type":"user","message":{"content":"a\ud800b"}}"#);
+    assert_eq!(block_kinds(&row), [BlockKind::Text]);
+    assert_eq!(block_text(&row.blocks[0]), None);
+
     let row = one_message(
         r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu-u"},{"type":"text","text":"user text"}]}}"#,
     );
