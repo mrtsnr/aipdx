@@ -2,11 +2,14 @@
 //! offsets and times were computed by hand or with other tools, not with the code
 //! under test.
 
+use rusqlite::{Connection, params};
+
 use super::{
     AssistantFields, IssueRow, LinePosition, LineRow, MessageRow, RecordFields, RowMapper,
     UserFields,
 };
 use crate::index::hash::xxh3;
+use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use crate::transcript::{FIRST_LINE, ParseCounters, RecordKind, TitleKind};
@@ -544,4 +547,142 @@ fn issue_rows_carry_the_last_version_named() {
     let mut fresh = RowMapper::default();
     let rows = map(&mut fresh, &[chunk(b"bad\n", 2100, 13)]);
     assert_eq!(issue(&rows[0]).version, None);
+}
+
+/// The longest version that `parse_errors.version` takes, written out here.
+const VERSION_LIMIT: usize = 64;
+
+/// The version that an issue row gets after a line naming `version`, itself after a
+/// line naming a valid one.
+fn version_after(version: &str) -> Option<String> {
+    let named = serde_json::to_string(version).expect("a JSON string");
+    let text = format!(
+        "{{\"type\":\"user\",\"version\":\"1.0\"}}\n{{\"type\":\"assistant\",\"version\":{named}}}\nbad\n"
+    );
+    let (_, rows) = map_text(&text);
+    issue(&rows[2]).version.clone()
+}
+
+/// A database with the index schema, a source and a file, for its CHECKs.
+fn schema() -> Connection {
+    let mut conn = Connection::open_in_memory().expect("in-memory database");
+    migrate(&mut conn).expect("migration");
+    conn.execute(
+        "INSERT INTO sources (root_path, origin, added_at) VALUES ('/r', 'default', 0)",
+        [],
+    )
+    .expect("source");
+    conn.execute(
+        "INSERT INTO files (source_id, rel_path, kind) VALUES (1, 'a.jsonl', 'main')",
+        [],
+    )
+    .expect("file");
+    conn
+}
+
+/// Whether the schema takes `version` into `parse_errors.version`.
+fn schema_takes(conn: &Connection, version: &str) -> bool {
+    conn.execute(
+        "INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code, version) \
+         VALUES (1, (SELECT count(*) FROM parse_errors), 'syntax', 1, 1, 'invalid_json', ?1)",
+        params![version],
+    )
+    .is_ok()
+}
+
+#[test]
+fn a_version_is_kept_only_as_the_schema_takes_it() {
+    let longest = "9".repeat(VERSION_LIMIT);
+    let too_long = "9".repeat(VERSION_LIMIT + 1);
+    let kept = [
+        "2.1.300",
+        "0123456789",
+        "ABCXYZ",
+        "abcxyz",
+        ".",
+        "+",
+        "-",
+        "1.0.0-rc.1+build",
+    ];
+    let dropped = [
+        "",
+        " ",
+        "2.1 beta",
+        "2.1\t0",
+        "2.1_0",
+        "2/1",
+        "\0",
+        "2.1\0x",
+        "\u{e9}",
+        "2.\u{ff11}",
+    ];
+    let conn = schema();
+    for version in kept.iter().copied().chain([longest.as_str()]) {
+        assert_eq!(
+            version_after(version).as_deref(),
+            Some(version),
+            "{version:?}"
+        );
+        assert!(schema_takes(&conn, version), "{version:?}");
+    }
+    for version in dropped.iter().copied().chain([too_long.as_str()]) {
+        assert_eq!(version_after(version), None, "{version:?}");
+        assert!(!schema_takes(&conn, version), "{version:?}");
+    }
+    for byte in 0..=0x7f_u8 {
+        let version = format!("2{}1", char::from(byte));
+        let expected = schema_takes(&conn, &version).then(|| version.clone());
+        assert_eq!(version_after(&version), expected, "{byte:#04x}");
+    }
+}
+
+#[test]
+fn a_version_that_cannot_be_kept_leaves_none() {
+    let long = "a".repeat(32 * 1024);
+    let text = [
+        r#"{"type":"user","version":"2.1.300"}"#.to_owned(),
+        format!(r#"{{"type":"assistant","version":"{long}"}}"#),
+        "bad".to_owned(),
+        r#"{"type":"user"}"#.to_owned(),
+        "bad".to_owned(),
+        r#"{"type":"user","version":"2.1.301"}"#.to_owned(),
+        "bad".to_owned(),
+        r#"{"type":"user","version":"2.1 beta"}"#.to_owned(),
+        "bad".to_owned(),
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let versions: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            LineRow::Issue(issue) => Some(issue.version.as_deref()),
+            LineRow::Message(_) => None,
+        })
+        .collect();
+    assert_eq!(versions, [None, None, Some("2.1.301"), None]);
+}
+
+#[test]
+fn issue_rows_hold_at_most_the_longest_version_each() {
+    const BAD_LINES: usize = 1000;
+    for version in ["7".repeat(VERSION_LIMIT), "7".repeat(32 * 1024)] {
+        let text = format!(
+            "{{\"type\":\"user\",\"version\":\"{version}\"}}\n{}",
+            "bad\n".repeat(BAD_LINES)
+        );
+        let (_, rows) = map_text(&text);
+        let issues: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                LineRow::Issue(issue) => Some(issue),
+                LineRow::Message(_) => None,
+            })
+            .collect();
+        assert_eq!(issues.len(), BAD_LINES);
+        let held: usize = issues
+            .iter()
+            .map(|issue| issue.version.as_ref().map_or(0, String::capacity))
+            .sum();
+        assert!(held <= VERSION_LIMIT * BAD_LINES, "{held}");
+    }
 }

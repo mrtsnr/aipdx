@@ -18,6 +18,12 @@ use crate::transcript::{
 
 /// Column of an issue that has no position within its line.
 const NO_COLUMN: u64 = 0;
+/// Most bytes of a version that `parse_errors.version` takes; its CHECK in
+/// `index/schema/v1.sql` sets the length to 1 to 64 bytes.
+const MAX_VERSION_BYTES: usize = 64;
+/// The characters besides ASCII letters and digits that the same CHECK lets into a
+/// version.
+const VERSION_PUNCTUATION: &[u8] = b".+-";
 
 /// Where a line is in its file. Its bytes run from its first byte up to its line
 /// feed, which they leave out; a carriage return before the line feed and the byte
@@ -134,7 +140,9 @@ pub(super) struct IssueRow {
     /// What went wrong, and where.
     pub(super) issue: ParseIssue,
     /// Version of Claude Code named by the last `user` or `assistant` line before this
-    /// one that names a version; `None` until a line of the reading does.
+    /// one that names a version, when `parse_errors.version` takes that text
+    /// ([`is_storable_version`]); `None` when it does not, or until a line of the
+    /// reading names a version.
     pub(super) version: Option<String>,
 }
 
@@ -255,15 +263,15 @@ impl RowMapper {
     }
 
     /// The row of a `user` or `assistant` line. A version that the line names is the
-    /// one that the following issue rows get.
+    /// one that the following issue rows get, or none when it cannot be stored.
     fn message_row(
         &mut self,
         position: LinePosition,
         envelope: Envelope,
         record: RecordFields,
     ) -> LineRow {
-        if envelope.version.is_some() {
-            self.version = envelope.version;
+        if let Some(version) = envelope.version {
+            self.version = is_storable_version(&version).then_some(version);
         }
         let ts = envelope.timestamp.and_then(|text| {
             let ts = unix_ms(&text);
@@ -304,6 +312,16 @@ fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineR
 /// Whether a flag holds `true`; a value of another type does not set it.
 fn is_set(flag: Option<Checked<bool>>) -> bool {
     matches!(flag, Some(Checked::Valid(true)))
+}
+
+/// Whether `parse_errors.version` takes `text`: 1 to [`MAX_VERSION_BYTES`] ASCII
+/// letters, digits and [`VERSION_PUNCTUATION`], as its CHECK in `index/schema/v1.sql`
+/// says, so a version kept for issue rows holds at most that many bytes.
+fn is_storable_version(text: &str) -> bool {
+    (1..=MAX_VERSION_BYTES).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || VERSION_PUNCTUATION.contains(&byte))
 }
 
 /// A byte count as a file offset: `usize` is at most 64 bits wide.
