@@ -2538,6 +2538,13 @@ because "$MACRO_PATH"
 lib_case path-joined-by-a-macro-repetition-in-a-pattern "$FAIL" <<'RS'
 macro_rules! m { ($($part:ident)::*) => {} }
 RS
+# The token `use` before a macro variable in the pattern of a macro imports nothing,
+# but fails as an import too.
+because "lib.rs:1: $MACRO_IMPORT"
+lib_case use-token-before-a-macro-variable-in-a-pattern "$FAIL" <<'RS'
+macro_rules! m { (use $x:ident) => { pub fn $x() {} }; }
+m!(use f);
+RS
 lib_case macro-variables-outside-use-items "$PASS" <<'RS'
 use std::io::{self, Read};
 macro_rules! make {
