@@ -5,7 +5,9 @@
 //! blocks included, so lines written twice leave the tables as they were. A write that
 //! fails leaves the rows written before it in the transaction: the caller rolls the
 //! transaction back, drops the writer and forgets the model ids of the pass
-//! ([`ModelIds::forget`]), which may name rows that the rollback removed.
+//! ([`ModelIds::forget`]). An id kept past the rollback may name no row, and the next
+//! write fails, or a row that another model name got since, and the next line of the
+//! kept name is stored with that model without an error.
 
 use std::collections::HashMap;
 
@@ -61,7 +63,8 @@ pub(super) fn int(value: u64) -> Result<i64, Halt> {
     i64::try_from(value).map_err(|_| Halt::OutOfRange)
 }
 
-/// The ids of the model names that a pass has looked up.
+/// The ids of the model names that a pass has looked up. They hold only while the
+/// transactions that added them stand: see [`ModelIds::forget`].
 #[derive(Default)]
 pub(crate) struct ModelIds {
     ids: HashMap<String, i64>,
@@ -90,7 +93,8 @@ impl ModelIds {
         Ok(id)
     }
 
-    /// Forgets every id, for when a transaction that may have added one rolls back.
+    /// Forgets every id. Called whenever a transaction rolls back: a kept id of a row
+    /// that the rollback removed can later name the row of another model.
     pub(crate) fn forget(&mut self) {
         self.ids.clear();
     }
@@ -111,7 +115,8 @@ pub(super) struct LineCounts {
 
 /// Writes the rows of the lines of one transcript file. The session row is opened with
 /// the first message row. A writer whose transaction rolled back is not used again:
-/// its session and counts may name rows that are gone.
+/// its session may name a row that is gone, or one that another writer opened since,
+/// whose session would then silently get the lines; nothing in the types prevents it.
 pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,

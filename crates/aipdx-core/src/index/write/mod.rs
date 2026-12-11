@@ -9,7 +9,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the database writer that calls it is not in the crate yet"
+        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
     )
 )]
 mod blocks;
@@ -26,7 +26,7 @@ mod lines;
     not(test),
     expect(
         dead_code,
-        reason = "the database writer that calls it is not in the crate yet"
+        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
     )
 )]
 mod rows;
@@ -34,7 +34,7 @@ mod rows;
     not(test),
     expect(
         dead_code,
-        reason = "the indexing pass that calls it is not in the crate yet"
+        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
     )
 )]
 mod session;
@@ -42,7 +42,7 @@ mod session;
     not(test),
     expect(
         dead_code,
-        reason = "the database writer that calls it is not in the crate yet"
+        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
     )
 )]
 mod text;
@@ -50,7 +50,7 @@ mod text;
     not(test),
     expect(
         dead_code,
-        reason = "the database writer that calls it is not in the crate yet"
+        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
     )
 )]
 mod time;
