@@ -2082,11 +2082,30 @@ pub const F: &std::ffi::CStr = c"<U+00E9>";
 #[doc = "attribute doc <U+00E9>"]
 pub fn g() {}
 RS
-unicode_case character-outside-ascii-in-a-test-module "$PASS" <<'RS'
+# A test module is found in the masked code, so the characters that could make the
+# masking differ from the compiler fail inside it too.
+because "lib.rs:4: $OUTSIDE_ASCII (U+00E9)"
+unicode_case character-outside-ascii-in-a-test-module "$FAIL" <<'RS'
 pub fn f() {}
 #[cfg(test)]
 mod tests {
     fn caf<U+00E9>() {}
+}
+RS
+because "lib.rs:3: $OUTSIDE_ASCII (U+2028)"
+unicode_case white-space-outside-ascii-in-a-test-module "$FAIL" <<'RS'
+#[cfg(test)]
+mod tests {
+    fn f() {<U+2028>}
+}
+RS
+unicode_case characters-outside-ascii-in-comments-and-literals-of-a-test-module "$PASS" <<'RS'
+#[cfg(test)]
+mod tests {
+    // Line comment <U+00E9> <U+200E>
+    /* Block comment <U+2028> */
+    const A: &str = "<U+00E9> <U+0085>";
+    const C: char = '<U+2029>';
 }
 RS
 dir=$(new_case character-outside-ascii-in-a-tests-file)

@@ -658,8 +658,8 @@ sub check_file {
     my @lines = split /\n/, $source->{text}, -1;
     my @strings = @{ $source->{strings} };
     my $code = $source->{code};
-    substr($code, $_->[0], $_->[1]) = blank(substr($code, $_->[0], $_->[1])) for @{ $source->{exempt} };
-    $code = without_creation_mask_calls($code) if lifts($kind, "file_system");
+    # Blanking keeps every offset and line break, so one way to find the line of an
+    # offset serves the code before and after it.
     my $at = sub {
         my ($offset, $reason) = @_;
         my $line = 1 + (substr($code, 0, $offset) =~ tr/\n//);
@@ -667,9 +667,14 @@ sub check_file {
     };
     report($path, 1, "a shebang line, which the compiler skips, can hide the code after it from this check", $lines[0])
         if $source->{text} =~ $SHEBANG;
+    # Characters outside ASCII fail in exempt test modules too: the span of such a
+    # module comes from the masked code, which only they could make differ from the
+    # code that the compiler reads.
     while ($code =~ /$OUTSIDE_ASCII/g) {
         $at->($-[0], sprintf("a character outside ASCII in code, which this check cannot read as the compiler does (U+%04X)", ord $&));
     }
+    substr($code, $_->[0], $_->[1]) = blank(substr($code, $_->[0], $_->[1])) for @{ $source->{exempt} };
+    $code = without_creation_mask_calls($code) if lifts($kind, "file_system");
     # A repetition joined by `::` (`$($part)::*`) puts a path together from macro
     # variables too.
     my @rules = (
