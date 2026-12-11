@@ -209,7 +209,7 @@ impl RowMapper {
             let bytes = &chunk.bytes[start..line.end - 1];
             let position = LinePosition {
                 line_no: line.number,
-                byte_offset: chunk.offset + widen(start),
+                byte_offset: chunk.offset.saturating_add(widen(start)),
                 byte_len: widen(bytes.len()),
                 line_hash: xxh3(bytes),
             };
