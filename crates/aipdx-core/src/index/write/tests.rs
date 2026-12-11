@@ -178,7 +178,7 @@ fn table(conn: &Connection, sql: &str) -> Vec<String> {
 }
 
 /// The rows of every table that the writer fills, ids replaced by what they lead to.
-fn dump(conn: &Connection) -> [Vec<String>; 7] {
+fn dump(conn: &Connection) -> [Vec<String>; 8] {
     [
         table(conn, MESSAGE_ROWS_SQL),
         table(conn, BLOCK_ROWS_SQL),
@@ -187,6 +187,7 @@ fn dump(conn: &Connection) -> [Vec<String>; 7] {
         table(conn, PROJECT_ROWS_SQL),
         table(conn, SESSION_PROJECTS_SQL),
         table(conn, SESSION_TIMES_SQL),
+        table(conn, SESSION_TITLES_SQL),
     ]
 }
 
@@ -1383,4 +1384,195 @@ fn times_only_widen_across_batches_files_and_passes() {
         &[&refs(&[ts_line("1970-01-01T00:00:00.1Z")])],
     );
     assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 100 3000"]);
+}
+
+const SESSION_TITLES_SQL: &str =
+    "SELECT session_uuid, title, title_source FROM sessions ORDER BY id";
+
+/// A title record of the type `kind`, with `text` under its key when given.
+fn title_line(kind: &str, text: Option<&str>) -> String {
+    let key = match kind {
+        "ai-title" => "aiTitle",
+        "custom-title" => "customTitle",
+        _ => "agentName",
+    };
+    let mut line = json!({ "type": kind });
+    if let Some(text) = text {
+        line[key] = json!(text);
+    }
+    line.to_string()
+}
+
+fn ai(text: &str) -> String {
+    title_line("ai-title", Some(text))
+}
+
+fn custom(text: &str) -> String {
+    title_line("custom-title", Some(text))
+}
+
+/// Writes each of `sessions`, batch by batch, to a file and a session of its own,
+/// `s-1` in `1.jsonl` on; returns the title and title source of each session.
+fn titles_of(sessions: &[&[&[String]]]) -> Vec<String> {
+    let files: Vec<_> = (1..=sessions.len()).map(|n| format!("{n}.jsonl")).collect();
+    let mut conn = indexed_db(&refs(&files));
+    for (file_id, batches) in (1..).zip(sessions) {
+        let uuid = format!("s-{file_id}");
+        let lines: Vec<_> = batches.iter().map(|batch| refs(batch)).collect();
+        let lines: Vec<_> = lines.iter().map(Vec::as_slice).collect();
+        write_batches(&mut conn, (file_id, &uuid), &lines);
+    }
+    let titles = "SELECT title, title_source FROM sessions ORDER BY id";
+    table(&conn, titles)
+}
+
+#[test]
+fn title_prefers_the_last_custom_title_then_the_last_ai_title() {
+    let sessions: [&[&[String]]; 8] = [
+        &[&[plain_line(), ai("A")]],
+        &[&[custom("C")]],
+        &[&[ai("A"), custom("C")]],
+        &[&[custom("C"), ai("A")]],
+        &[&[custom("C1"), plain_line(), custom("C2")]],
+        &[&[ai("A1"), ai("A2")]],
+        &[&[ai("A1"), custom("C"), ai("A2")]],
+        &[&[plain_line()]],
+    ];
+    let expected = [
+        "'A' 'ai'",
+        "'C' 'custom'",
+        "'C' 'custom'",
+        "'C' 'custom'",
+        "'C2' 'custom'",
+        "'A2' 'ai'",
+        "'C' 'custom'",
+        "NULL NULL",
+    ];
+    assert_eq!(titles_of(&sessions), expected);
+}
+
+#[test]
+fn title_rules_hold_across_batches_and_passes() {
+    let sessions: [&[&[String]]; 6] = [
+        &[&[custom("C")], &[ai("A")]],
+        &[&[ai("A")], &[custom("C")]],
+        &[&[custom("C1")], &[plain_line()], &[custom("C2")]],
+        &[&[ai("A1")], &[ai("A2")]],
+        &[&[ai("A1"), custom("C")], &[ai("A2")]],
+        &[&[ai("A")], &[plain_line()]],
+    ];
+    let expected = [
+        "'C' 'custom'",
+        "'C' 'custom'",
+        "'C2' 'custom'",
+        "'A2' 'ai'",
+        "'C' 'custom'",
+        "'A' 'ai'",
+    ];
+    assert_eq!(titles_of(&sessions), expected);
+    // A later pass that reads the file again from its start.
+    let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
+    write_batches(&mut conn, (1, "s-1"), &[&refs(&[custom("C")])]);
+    write_batches(&mut conn, (2, "s-2"), &[&refs(&[ai("A1")])]);
+    write_batches(&mut conn, (1, "s-1"), &[&refs(&[custom("C"), ai("A")])]);
+    write_batches(&mut conn, (2, "s-2"), &[&refs(&[ai("A1"), ai("A2")])]);
+    let titles = ["'s-1' 'C' 'custom'", "'s-2' 'A2' 'ai'"];
+    assert_eq!(table(&conn, SESSION_TITLES_SQL), titles);
+    // Stored lines, or other titles in their places, change nothing.
+    let before = dump(&conn);
+    write_batches(&mut conn, (2, "s-2"), &[&refs(&[ai("A1")])]);
+    write_batches(&mut conn, (2, "s-2"), &[&refs(&[ai("B1"), ai("B2")])]);
+    assert_eq!(dump(&conn), before);
+}
+
+#[test]
+fn agent_names_and_empty_titles_leave_the_title_alone() {
+    let sessions: [&[&[String]]; 4] = [
+        &[&[
+            ai("A"),
+            title_line("agent-name", Some("helper")),
+            custom(""),
+            title_line("custom-title", None),
+            ai(""),
+            title_line("ai-title", None),
+        ]],
+        &[&[title_line("agent-name", Some("helper"))]],
+        &[&[ai("A"), custom("  ")]],
+        &[&[custom("C"), ai(" ")]],
+    ];
+    let expected = ["'A' 'ai'", "NULL NULL", "'  ' 'custom'", "'C' 'custom'"];
+    assert_eq!(titles_of(&sessions), expected);
+}
+
+#[test]
+fn long_titles_are_cut_on_a_character_boundary() {
+    let limit = STORED_LIMIT;
+    let across = format!("{}\u{1F600}tail", "a".repeat(limit - 2));
+    let whole = "b".repeat(limit);
+    let over = "c".repeat(limit + 1);
+    let mut conn = indexed_db(&["1.jsonl", "2.jsonl", "3.jsonl", "4.jsonl"]);
+    let titles = [custom(&across), ai(&whole), custom(&over), ai("x\u{0}y")];
+    for (file_id, line) in (1..).zip(titles) {
+        let uuid = format!("s-{file_id}");
+        write_batches(&mut conn, (file_id, &uuid), &[&[line.as_str()]]);
+    }
+    let mut stmt = conn
+        .prepare("SELECT title FROM sessions ORDER BY id")
+        .expect("query");
+    let stored: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("titles");
+    let expected = [
+        "a".repeat(limit - 2),
+        whole,
+        "c".repeat(limit),
+        "x\u{0}y".to_owned(),
+    ];
+    assert_eq!(stored, expected);
+}
+
+#[test]
+fn title_sources_are_the_ones_the_schema_takes() {
+    let sessions: [&[&[String]]; 2] = [&[&[ai("A")]], &[&[custom("C")]]];
+    assert_eq!(titles_of(&sessions), ["'A' 'ai'", "'C' 'custom'"]);
+    let conn = indexed_db(&[]);
+    conn.execute("INSERT INTO sessions (session_uuid) VALUES ('s')", [])
+        .expect("session");
+    for source in ["custom", "ai"] {
+        let set = "UPDATE sessions SET title_source = ?1";
+        assert_eq!(conn.execute(set, [source]), Ok(1));
+    }
+    let refused = conn.execute("UPDATE sessions SET title_source = 'ai-title'", []);
+    assert!(refused.is_err(), "the schema checks the title source");
+}
+
+#[test]
+fn a_session_in_two_files_takes_the_rules_from_both() {
+    let mut conn = indexed_db(&[FILE, "copy.jsonl", "3.jsonl", "4.jsonl"]);
+    let first = [
+        message_line("user", Some("/a"), Some("1970-01-01T00:00:10Z")),
+        custom("C"),
+        message_line("assistant", Some("/a"), Some("1970-01-01T00:00:20Z")),
+    ];
+    let second = [
+        message_line("user", Some("/b"), Some("1970-01-01T00:00:05Z")),
+        ai("A"),
+        message_line("assistant", Some("/b"), Some("1970-01-01T00:00:30Z")),
+    ];
+    write_batches(&mut conn, (1, SESSION), &[&refs(&first)]);
+    write_batches(&mut conn, (2, SESSION), &[&refs(&second)]);
+    // Generated titles in two files: the file written last wins.
+    write_batches(&mut conn, (3, "s-2"), &[&refs(&[ai("late")])]);
+    write_batches(&mut conn, (4, "s-2"), &[&refs(&[ai("early")])]);
+    let rules = "SELECT s.session_uuid, f.rel_path, p.cwd, s.cwd, s.first_ts, s.last_ts, \
+                 s.title, s.title_source FROM sessions s JOIN files f ON f.id = s.file_id \
+                 LEFT JOIN projects p ON p.id = s.project_id ORDER BY s.id";
+    let expected = [
+        "'s-main' 'a.jsonl' '/a' '/a' 5000 30000 'C' 'custom'",
+        "'s-2' '3.jsonl' NULL NULL NULL NULL 'early' 'ai'",
+    ];
+    assert_eq!(table(&conn, rules), expected);
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), ["1 '/a' NULL 'a'"]);
 }

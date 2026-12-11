@@ -165,8 +165,8 @@ impl<'f> LineWriter<'f> {
         }
     }
 
-    /// Writes to the session row the earliest and latest time of the rows added since
-    /// the last call. Called before each commit of the transaction.
+    /// Writes to the session row the earliest and latest time and the title of the rows
+    /// added since the last call. Called before each commit of the transaction.
     ///
     /// # Errors
     /// The database refused a statement; the transaction stays open.
@@ -246,6 +246,9 @@ impl<'f> LineWriter<'f> {
             self.session = Some(session);
         }
         self.delta.add_time(row.ts);
+        if let RecordFields::Title(kind, text) = row.record {
+            self.delta.add_title(kind, text);
+        }
         let mut insert = conn.prepare_cached(BLOCK_SQL)?;
         for block in row.blocks {
             let text = block.text.as_ref().map(|text| text.expose().as_str());
