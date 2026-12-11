@@ -257,6 +257,7 @@ exec perl - "$source_dir" "$allow_file" <<'PERL'
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use Encode qw(decode);
 use File::Find;
 use List::Util qw(min);
 
@@ -883,14 +884,16 @@ sub strip {
             $out .= literal(substr($text, $i + 1, $j - $i - 1), $strings);
             $i = $j + 1;
         } elsif (substr($text, $i, 1) eq "'") {
+            # The bytes of the one character after the quote.
+            my $char = substr($text, $i + 1, 4) =~ /\A[\x80-\xFF][\x80-\xBF]*/ ? length $& : 1;
             if (substr($text, $i + 1, 1) eq "\\") {
                 my $end = index($text, "'", $i + 3);
                 $end = $n - 1 if $end < 0;
                 $out .= "' '";
                 $i = $end + 1;
-            } elsif (substr($text, $i + 2, 1) eq "'") {
+            } elsif (substr($text, $i + 1 + $char, 1) eq "'") {
                 $out .= "' '";
-                $i += 3;
+                $i += 2 + $char;
             } else {
                 $out .= "'";
                 $i++;
@@ -923,12 +926,17 @@ sub blank {
 # modules and the spans of the inline test modules.
 sub parse_source {
     my ($path) = @_;
-    open(my $in, "<:encoding(UTF-8)", $path) or die "error: cannot read $path: $!\n";
-    my $text = do { local $/; <$in> };
+    open(my $in, "<:raw", $path) or die "error: cannot read $path: $!\n";
+    my $bytes = do { local $/; <$in> };
     close($in);
     my @strings;
-    my $code = strip($text, \@strings);
-    my %source = (text => $text, code => $code, strings => \@strings, declarations => [], loose => [], exempt => []);
+    # Strings and comments are masked on the bytes of the file: every character that
+    # starts or ends one is in ASCII, and no byte of a UTF-8 character outside ASCII is.
+    # Masking characters instead takes time that grows with the square of a large file
+    # that holds a few characters outside ASCII.
+    my $code = strip($bytes, \@strings);
+    $_ = utf8_text($_) for $code, @strings;
+    my %source = (text => utf8_text($bytes), code => $code, strings => \@strings, declarations => [], loose => [], exempt => []);
     my (@open, $pending);
     while ($code =~ /(?<![\w\#\$])mod\b|[{}()\[\]]/g) {
         my ($token, $offset) = ($&, $-[0]);
@@ -959,6 +967,13 @@ sub parse_source {
         }
     }
     return \%source;
+}
+
+# The characters of UTF-8 bytes, a byte that is no UTF-8 taken for U+FFFD; a text in
+# ASCII stays as it is.
+sub utf8_text {
+    my ($bytes) = @_;
+    return $bytes =~ /[^\x00-\x7F]/ ? decode("UTF-8", $bytes) : $bytes;
 }
 
 # The outer attributes and visibility right before the offset of a `mod`, and where

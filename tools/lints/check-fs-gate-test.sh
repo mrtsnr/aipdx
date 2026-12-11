@@ -2042,6 +2042,11 @@ put_unicode "$dir/tests.rs" <<'RS'
 fn caf<U+00E9>() {}
 RS
 expect character-outside-ascii-in-a-tests-file "$PASS" "$dir"
+# A large file with one character outside ASCII, in a comment at its end: the check
+# must mask strings and comments in time in proportion to the file.
+dir=$(new_case large-file-with-a-character-outside-ascii-in-a-comment)
+perl -e 'print "pub fn f() {\n", "    let _ = 1;\n" x 20000, "}\n// \xC3\xA9\n"' >"$dir/lib.rs"
+expect large-file-with-a-character-outside-ascii-in-a-comment "$PASS" "$dir"
 
 # Imports and paths that a macro builds from its variables: the call site names the
 # module without `::` next to it (`m!(process)`), so only the macro shows the import.
