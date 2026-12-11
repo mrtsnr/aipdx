@@ -16,10 +16,14 @@
 //!   handle, not a path looked up earlier, closes the window in which a path could be
 //!   swapped for a link to a secret.
 //!
+//! A directory of sources is listed ([`SafeFs::list_dir`]) under the same rules: it is
+//! reached like a file, and the links in it are counted, not followed.
+//!
 //! Errors and debug output carry no path and no file content.
 
 mod deny;
 mod identity;
+mod listing;
 mod scan;
 mod source;
 mod sys;
@@ -35,6 +39,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use deny::Patterns;
 pub use deny::{DenyContext, DenyList};
+pub use listing::{ListedFile, Listing, MAX_LIST_ENTRIES};
 pub use source::SourceKind;
 use walk::{Walked, ends_as_directory, walk};
 

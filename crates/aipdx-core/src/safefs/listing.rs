@@ -1,0 +1,308 @@
+//! Listing of a source directory.
+//!
+//! A listing tells what one directory holds without following the links in it: a
+//! link is counted, never entered or described. The directory itself is reached like
+//! a file the gate opens: its path is resolved one component at a time with the deny
+//! list applied to every location on the way, and the directory opened must be the
+//! one that resolution found. Entries the gate refuses are counted, not named (see
+//! [`Listing`]). Only regular files named like a source of the kind are looked at
+//! more closely.
+//!
+//! Linux reads the entries from the checked handle, so a swap of the path after the
+//! opening changes nothing. Other Unix systems read the directory by its path again,
+//! and the listing counts only when that path, its last link not followed, named the
+//! checked directory both before and after the reading. A directory swapped in and
+//! back while it is read goes unseen: the names of its subdirectories and the names,
+//! sizes, times and keys of its files named like a source can come back, those of a
+//! denied directory too, because the deny rules for the entries are applied to the
+//! checked path, not to the directory actually read. No file is opened.
+
+use std::fmt;
+use std::fs::{self, DirEntry, File, ReadDir};
+use std::io;
+use std::path::Path;
+
+use super::deny::{Patterns, same_location};
+use super::walk::{Hop, Walked, walk};
+use super::{
+    FileKey, SafeFs, SafeFsError, SourceKind, changed_since_resolution, from_io, modified_ns,
+    normalize, sys,
+};
+
+/// Most entries looked at in one directory; past it the listing says it is incomplete.
+pub const MAX_LIST_ENTRIES: usize = 1 << 16;
+
+/// A source file found by a listing, links not followed.
+#[derive(Clone)]
+pub struct ListedFile {
+    /// The name of the file in its directory.
+    pub name: String,
+    /// Size in bytes when the directory was listed.
+    pub len: u64,
+    /// Modification time when the directory was listed, in nanoseconds since the Unix
+    /// epoch; `None` when the platform reports none, or for a time before the epoch or
+    /// too far after it for 64 bits.
+    pub modified_ns: Option<i64>,
+    /// Identity of the file: an opened file with another key is not this one.
+    pub key: FileKey,
+}
+
+impl fmt::Debug for ListedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListedFile")
+            .field("len", &self.len)
+            .field("modified_ns", &self.modified_ns)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What one directory holds, names in byte order.
+#[derive(Default)]
+pub struct Listing {
+    /// Names of the directories in it that are not links.
+    pub dirs: Vec<String>,
+    /// Regular files named like a source of the kind.
+    pub files: Vec<ListedFile>,
+    /// Symbolic links, which are not followed, those to a denied location included.
+    pub links: u32,
+    /// Directories in a denied location, and files named like a source of the kind
+    /// that the gate would not open: denied by name or by identity, or with more than
+    /// one name (hard links).
+    pub denied: u32,
+    /// Files of other names, denied names among them, and FIFOs, sockets and devices.
+    pub other: u32,
+    /// Entries whose names are not valid UTF-8.
+    pub non_utf8: u32,
+    /// Entries that went away or could not be read while the directory was listed.
+    pub vanished: u32,
+    /// The directory holds more than [`MAX_LIST_ENTRIES`] entries; the rest went unseen.
+    pub truncated: bool,
+}
+
+impl fmt::Debug for Listing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Listing")
+            .field("dirs", &self.dirs.len())
+            .field("files", &self.files.len())
+            .field("links", &self.links)
+            .field("denied", &self.denied)
+            .field("other", &self.other)
+            .field("non_utf8", &self.non_utf8)
+            .field("vanished", &self.vanished)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+impl SafeFs {
+    /// Lists a directory inside the directory of a source kind of one of the roots, the
+    /// kind's directory itself included. The path is resolved like the path of a file
+    /// the gate opens, the deny list applied to every location on the way, and must
+    /// stay inside that directory with its links followed; links inside the listed
+    /// directory are counted, not followed.
+    ///
+    /// # Errors
+    /// The path form errors of [`Self::open_source`]; [`SafeFsError::NotAllowed`]
+    /// outside the directories of the kind, also when a link leads out of them;
+    /// [`SafeFsError::Denied`];
+    /// [`SafeFsError::NotFound`]; [`SafeFsError::PermissionDenied`];
+    /// [`SafeFsError::SymlinkLoop`]; [`SafeFsError::Changed`] when the path changed
+    /// while it was being opened, or, where the directory is read by its path, while
+    /// it was being read; [`SafeFsError::Io`] with
+    /// [`io::ErrorKind::NotADirectory`]; [`SafeFsError::Unsupported`] where the
+    /// platform reports no file identities.
+    pub fn list_dir(&self, kind: SourceKind, dir: &Path) -> Result<Listing, SafeFsError> {
+        self.list_bounded(kind, dir, MAX_LIST_ENTRIES)
+    }
+
+    /// [`Self::list_dir`] that looks at no more than `limit` entries.
+    fn list_bounded(
+        &self,
+        kind: SourceKind,
+        dir: &Path,
+        limit: usize,
+    ) -> Result<Listing, SafeFsError> {
+        self.deny.observe_credentials();
+        let patterns = self.deny.resolve();
+        let walked = self.reach_dir(kind, dir, &patterns)?;
+        let handle = open_dir(&walked)?;
+        let read = || {
+            let entries = sys::read_dir(&handle, &walked.path).map_err(changed_since_resolution)?;
+            self.add_entries(kind, &walked.path, &patterns, entries, limit)
+        };
+        let mut listing = if cfg!(target_os = "linux") {
+            read()?
+        } else {
+            let checked = sys::facts(&walked.meta).map_err(from_io)?.id;
+            read_between_looks(checked, || named_id(&walked.path), read)?
+        };
+        listing.dirs.sort_unstable();
+        listing
+            .files
+            .sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        Ok(listing)
+    }
+
+    /// Sorts the entries of the directory at the real path `dir` into a listing, no
+    /// more than `limit` of them.
+    fn add_entries(
+        &self,
+        kind: SourceKind,
+        dir: &Path,
+        patterns: &Patterns,
+        entries: ReadDir,
+        limit: usize,
+    ) -> Result<Listing, SafeFsError> {
+        let mut listing = Listing::default();
+        for (index, entry) in entries.enumerate() {
+            if index == limit {
+                listing.truncated = true;
+                break;
+            }
+            match entry {
+                Ok(entry) => self.add_entry(kind, dir, patterns, &entry, &mut listing)?,
+                Err(_) => listing.vanished += 1,
+            }
+        }
+        Ok(listing)
+    }
+
+    /// Resolves a requested directory. It must lie in the directory of the kind of a
+    /// root, both as requested and with its links followed: a link on the way may lead
+    /// to the real place of that directory, as when the directory of the kind is a
+    /// link, but not out of it.
+    fn reach_dir(
+        &self,
+        kind: SourceKind,
+        dir: &Path,
+        patterns: &Patterns,
+    ) -> Result<Walked, SafeFsError> {
+        let logical = normalize(dir)?;
+        let kind_dir = self
+            .roots
+            .iter()
+            .map(|root| root.join(kind.dir()))
+            .find(|kind_dir| logical.starts_with(kind_dir))
+            .ok_or(SafeFsError::NotAllowed)?;
+        if patterns.denies(&logical) {
+            return Err(SafeFsError::Denied);
+        }
+        let denied = |location: &Path, hop| patterns.denies_hop(location, hop);
+        let walked = walk(&logical, denied)?;
+        if !walked.path.starts_with(walk(&kind_dir, denied)?.path) {
+            return Err(SafeFsError::NotAllowed);
+        }
+        Ok(walked)
+    }
+
+    /// Sorts one entry of the directory at the real path `dir` into the listing.
+    fn add_entry(
+        &self,
+        kind: SourceKind,
+        dir: &Path,
+        patterns: &Patterns,
+        entry: &DirEntry,
+        listing: &mut Listing,
+    ) -> Result<(), SafeFsError> {
+        let Ok(name) = entry.file_name().into_string() else {
+            listing.non_utf8 += 1;
+            return Ok(());
+        };
+        let Ok(file_type) = entry.file_type() else {
+            listing.vanished += 1;
+            return Ok(());
+        };
+        let path = dir.join(&name);
+        if file_type.is_symlink() {
+            listing.links += 1;
+        } else if file_type.is_dir() {
+            if patterns.denies_hop(&path, Hop::Directory) {
+                listing.denied += 1;
+            } else {
+                listing.dirs.push(name);
+            }
+        } else if !file_type.is_file() || !kind.accepts(&path) {
+            listing.other += 1;
+        } else if patterns.denies(&path) {
+            listing.denied += 1;
+        } else {
+            self.add_file(name, entry, listing)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a regular file named like a source, unless the gate would refuse to open
+    /// it for its identity or for its hard links.
+    fn add_file(
+        &self,
+        name: String,
+        entry: &DirEntry,
+        listing: &mut Listing,
+    ) -> Result<(), SafeFsError> {
+        // Taken without following links; a name that no longer holds a regular file
+        // changed since the directory was read.
+        let meta = match entry.metadata() {
+            Ok(meta) if meta.is_file() => meta,
+            _ => {
+                listing.vanished += 1;
+                return Ok(());
+            }
+        };
+        let facts = sys::facts(&meta).map_err(from_io)?;
+        if facts.links > 1 || self.deny.denies_identity(facts.id) {
+            listing.denied += 1;
+            return Ok(());
+        }
+        listing.files.push(ListedFile {
+            name,
+            len: meta.len(),
+            modified_ns: modified_ns(&meta),
+            key: FileKey::of(facts.id),
+        });
+        Ok(())
+    }
+}
+
+/// Opens the directory a resolution ended at without following a link in its last
+/// component, and checks that the handle is the directory the resolution found, at
+/// the real path it checked.
+fn open_dir(walked: &Walked) -> Result<File, SafeFsError> {
+    if !walked.meta.is_dir() {
+        return Err(SafeFsError::Io(io::ErrorKind::NotADirectory));
+    }
+    let expected = sys::facts(&walked.meta).map_err(from_io)?;
+    let handle = sys::open_handle(&walked.path).map_err(changed_since_resolution)?;
+    let meta = handle.metadata().map_err(from_io)?;
+    if !meta.is_dir() || sys::facts(&meta).map_err(from_io)?.id != expected.id {
+        return Err(SafeFsError::Changed);
+    }
+    let real_path = sys::real_path(&handle, &walked.path).map_err(changed_since_resolution)?;
+    if !same_location(&real_path, &walked.path) {
+        return Err(SafeFsError::Changed);
+    }
+    Ok(handle)
+}
+
+/// Runs `read` between two looks at what the path of a directory names, and keeps
+/// what it read only when both looks found the directory the checks were made on.
+fn read_between_looks<T>(
+    checked: sys::FileId,
+    look: impl Fn() -> Result<sys::FileId, SafeFsError>,
+    read: impl FnOnce() -> Result<T, SafeFsError>,
+) -> Result<T, SafeFsError> {
+    if look()? != checked {
+        return Err(SafeFsError::Changed);
+    }
+    let read = read()?;
+    if look()? != checked {
+        return Err(SafeFsError::Changed);
+    }
+    Ok(read)
+}
+
+/// Identity of what a path names now, a link in its last component not followed.
+fn named_id(path: &Path) -> Result<sys::FileId, SafeFsError> {
+    let meta = fs::symlink_metadata(path).map_err(changed_since_resolution)?;
+    Ok(sys::facts(&meta).map_err(from_io)?.id)
+}

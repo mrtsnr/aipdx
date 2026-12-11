@@ -1,15 +1,20 @@
-//! Platform part of the gate: opening a handle, file identity and the real path of an
-//! opened file.
+//! Platform part of the gate: opening a handle, file identity, the real path of an
+//! opened file and the entries of an opened directory.
 //!
 //! Linux first opens a path-only handle (`O_PATH | O_NOFOLLOW`): nothing happens to a
 //! FIFO or a device, and a link in the last component is not followed. Only a handle
 //! that names a regular file is opened for reading, through `/proc/self/fd`, which
-//! also gives its real path. Other Unix systems open with `O_NOFOLLOW` and resolve
-//! the opened name again; the caller compares the identity of what that path names
-//! with the opened file, so a swap in between is still caught. On other systems the
-//! gate refuses every file until a handle-based lookup is added.
+//! also gives its real path; a directory is listed through it too. Other Unix systems
+//! open with `O_NOFOLLOW` and resolve the opened name again; the caller compares the
+//! identity of what that path names with the opened file, so a swap in between is
+//! still caught. A directory is listed there by its path again; the caller checks
+//! what that path names before and after the reading, which leaves unseen only a
+//! directory swapped in and back while it is read. On other systems the gate refuses
+//! every file until a handle-based lookup is added.
 
-pub(crate) use imp::{facts, is_symlink_loop, open_handle, real_path, reopen_for_reading};
+pub(crate) use imp::{
+    facts, is_symlink_loop, open_handle, read_dir, real_path, reopen_for_reading,
+};
 
 use std::time::SystemTime;
 
@@ -68,7 +73,7 @@ mod imp {
 
     use super::{FileFacts, FileId};
 
-    pub(crate) use platform::{open_handle, real_path, reopen_for_reading};
+    pub(crate) use platform::{open_handle, read_dir, real_path, reopen_for_reading};
 
     /// Identity and link count of a file. Linux reports the birth time through
     /// `statx`; a file system without one leaves it out.
@@ -90,7 +95,7 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     mod platform {
-        use std::fs::{File, OpenOptions};
+        use std::fs::{File, OpenOptions, ReadDir};
         use std::io;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -120,6 +125,11 @@ mod imp {
         /// The path of the opened file, with every link resolved.
         pub(crate) fn real_path(file: &File, _opened: &Path) -> io::Result<PathBuf> {
             std::fs::read_link(fd_path(file)).map_err(without_proc)
+        }
+
+        /// Lists the directory behind a checked handle, whatever its path names now.
+        pub(crate) fn read_dir(handle: &File, _opened: &Path) -> io::Result<ReadDir> {
+            std::fs::read_dir(fd_path(handle)).map_err(without_proc)
         }
 
         fn fd_path(file: &File) -> PathBuf {
@@ -165,7 +175,7 @@ mod imp {
 
     #[cfg(not(target_os = "linux"))]
     mod platform {
-        use std::fs::{File, OpenOptions};
+        use std::fs::{File, OpenOptions, ReadDir};
         use std::io;
         use std::os::unix::fs::OpenOptionsExt;
         use std::path::{Path, PathBuf};
@@ -189,13 +199,20 @@ mod imp {
         pub(crate) fn real_path(_file: &File, opened: &Path) -> io::Result<PathBuf> {
             std::fs::canonicalize(opened)
         }
+
+        /// Lists the directory by its path again: without a handle-based lookup, a
+        /// link swapped in after the checks would be followed. The caller keeps the
+        /// entries only when the path named the checked directory before and after.
+        pub(crate) fn read_dir(_handle: &File, opened: &Path) -> io::Result<ReadDir> {
+            std::fs::read_dir(opened)
+        }
     }
 }
 
 /// Without file identities the gate refuses every file before it opens one.
 #[cfg(not(unix))]
 mod imp {
-    use std::fs::{File, Metadata, OpenOptions};
+    use std::fs::{File, Metadata, OpenOptions, ReadDir};
     use std::io;
     use std::path::{Path, PathBuf};
 
@@ -214,6 +231,10 @@ mod imp {
     }
 
     pub(crate) fn real_path(_file: &File, _opened: &Path) -> io::Result<PathBuf> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn read_dir(_handle: &File, _opened: &Path) -> io::Result<ReadDir> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
