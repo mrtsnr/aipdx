@@ -8,9 +8,8 @@
 //! judged like every directory on the way, by the denied directories only, so each
 //! directory a listing returns can be listed in turn while it stays in place. A link
 //! in its last place is still judged by its own name. Entries the gate refuses are
-//! counted, not named (see
-//! [`Listing`]). Only regular files named like a source of the kind are looked at
-//! more closely.
+//! counted, not named (see [`Listing`]). Only regular files named like a source of
+//! the kind are looked at more closely.
 //!
 //! Linux reads the entries from the checked handle, so a swap of the path after the
 //! opening changes nothing. Other Unix systems read the directory by its path again,

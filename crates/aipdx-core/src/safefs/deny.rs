@@ -45,7 +45,7 @@ use super::walk::Hop;
 use super::{SafeFsError, normalize};
 
 // The deny list, one class per constant. Everything at or below a listed location
-// is denied; the name rules apply to the last component in any directory. Names are
+// is denied; the name rules apply to the name of a file in any directory. Names are
 // written in the matching form: lower case, composed.
 
 /// Kernel and device pseudo file systems.

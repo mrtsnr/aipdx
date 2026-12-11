@@ -17,7 +17,9 @@
 //!   swapped for a link to a secret.
 //!
 //! A directory of sources is listed ([`SafeFs::list_dir`]) under the same rules: it is
-//! reached like a file, and the links in it are counted, not followed.
+//! reached like a file, except that the name rules are for files and do not apply to
+//! the directory itself, which is judged like every directory on the way, by the
+//! denied directories only. The links in it are counted, not followed.
 //!
 //! Errors and debug output carry no path and no file content.
 
