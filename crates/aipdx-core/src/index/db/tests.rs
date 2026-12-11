@@ -1414,7 +1414,7 @@ fn closing_with_a_probe(dir: &Path, held: Sender<(&'static str, bool)>) -> Conne
     let mut conn = Connection::open_in_memory().expect("open a connection");
     let probe = LockProbe {
         dir: dir.to_path_buf(),
-        name: "late",
+        name: "probe",
         held,
     };
     conn.progress_handler(PROBE_OPS, Some(move || probe.interrupts()))
@@ -1450,6 +1450,43 @@ fn a_lock_probe_that_cannot_try_the_lock_does_nothing() {
     drop(conn);
 
     assert_eq!(reports.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A probe that cannot prepare its directory tells no one and does not panic. The
+/// directory of a process in the process file system exists, but no one may change
+/// its mode to the owner-only one that preparing asks for.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lock_probe_that_cannot_prepare_its_directory_does_nothing() {
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(Path::new("/proc/self"), held);
+
+    drop(conn);
+
+    assert_eq!(reports.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A probe whose test no longer listens does not panic when it reports.
+#[test]
+fn a_lock_probe_with_no_one_listening_does_not_panic() {
+    let root = TempDir::new().expect("temporary directory");
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(root.path(), held);
+    drop(reports);
+
+    drop(conn);
+}
+
+/// A probe dropped while no other handle holds the lock reports it free.
+#[test]
+fn a_lock_probe_reports_a_free_lock() {
+    let root = TempDir::new().expect("temporary directory");
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(root.path(), held);
+
+    drop(conn);
+
+    assert_eq!(reports.try_recv(), Ok(("probe", false)));
 }
 
 /// Statements of another program that write the first page of a database without
