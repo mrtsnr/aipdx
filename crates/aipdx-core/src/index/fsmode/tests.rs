@@ -9,10 +9,10 @@ use tempfile::TempDir;
 
 use super::{DATABASE_FILE, DataDir};
 #[cfg(unix)]
-use super::{IndexFile, ModeRepair, skip_if_gone, tighten_index_file};
+use super::{IndexFile, ModeRepair, restrict_umask, skip_if_gone, tighten_index_file};
 use crate::index::db::DbError;
 #[cfg(unix)]
-use crate::testutil::{mode_of, set_mode};
+use crate::testutil::{child_dir, mode_of, run_child_without_mask, set_mode};
 
 /// Bytes of an index file that the code must keep.
 const CONTENT: &str = "existing index content";
@@ -20,6 +20,12 @@ const CONTENT: &str = "existing index content";
 const OWNER_ONLY_DIR: u32 = 0o700;
 #[cfg(unix)]
 const OWNER_ONLY_FILE: u32 = 0o600;
+/// Mode of a file created without an explicit mode and without a creation mask.
+#[cfg(unix)]
+const UNMASKED_FILE: u32 = 0o666;
+/// Mode of a directory created without an explicit mode and without a creation mask.
+#[cfg(unix)]
+const UNMASKED_DIR: u32 = 0o777;
 /// A common mode of a file that others may read.
 #[cfg(unix)]
 const READABLE_BY_ALL: u32 = 0o644;
@@ -301,4 +307,55 @@ fn only_a_missing_entry_is_skipped() {
             io::ErrorKind::PermissionDenied
         ))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn restricts_the_creation_mask_in_a_fresh_process() {
+    let root = TempDir::new().expect("temporary directory");
+    let before = mode_of_a_new_file(root.path(), "parent-before");
+
+    run_child_without_mask(
+        module_path!(),
+        "child_restricts_the_creation_mask",
+        root.path(),
+    );
+
+    // The mask is the child's own: the mode tests in this process rely on theirs.
+    assert_eq!(mode_of_a_new_file(root.path(), "parent-after"), before);
+}
+
+/// Runs only in the process started by the test above, whose creation mask removes
+/// nothing until the code under test restricts it.
+#[cfg(unix)]
+#[test]
+#[ignore = "runs only as the child process of another test"]
+fn child_restricts_the_creation_mask() {
+    let Some(root) = child_dir() else {
+        return;
+    };
+    let open_dir = root.join("before");
+    fs::create_dir(&open_dir).expect("create a probe directory");
+    assert_eq!(
+        mode_of_a_new_file(&open_dir, "file"),
+        UNMASKED_FILE,
+        "the creation mask is not empty"
+    );
+    assert_eq!(mode_of(&open_dir), UNMASKED_DIR);
+
+    restrict_umask();
+
+    let closed_dir = root.join("after");
+    fs::create_dir(&closed_dir).expect("create a probe directory");
+    assert_eq!(mode_of_a_new_file(&closed_dir, "file"), OWNER_ONLY_FILE);
+    assert_eq!(mode_of(&closed_dir), OWNER_ONLY_DIR);
+}
+
+/// Creates the file `name` in `dir` without an explicit mode, which asks for read and
+/// write for everyone, and returns the mode it got.
+#[cfg(unix)]
+fn mode_of_a_new_file(dir: &Path, name: &str) -> u32 {
+    let path = dir.join(name);
+    fs::write(&path, CONTENT).expect("write a probe file");
+    mode_of(&path)
 }

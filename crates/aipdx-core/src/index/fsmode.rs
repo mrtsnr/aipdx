@@ -13,6 +13,10 @@
 //!
 //! The writer lock file lives here too. It is opened, never read, written, shortened
 //! or removed.
+//!
+//! Files that other code of the program creates get no explicit mode;
+//! [`restrict_umask`] keeps the group and others out of them, and the program calls it
+//! once at start.
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +31,9 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use rustix::fs::Mode;
 
 use super::db::DbError;
 
@@ -52,6 +59,25 @@ const SHARED_MEMORY_SUFFIX: &[u8] = b"-shm";
 /// What follows it in the name of the rollback journal.
 #[cfg(unix)]
 const JOURNAL_SUFFIX: &[u8] = b"-journal";
+/// The permissions that the file creation mask removes: every one of the group and of
+/// others.
+#[cfg(unix)]
+const CREATION_MASK: Mode = Mode::RWXG.union(Mode::RWXO);
+
+/// Removes every permission of the group and of others from the mode of each file and
+/// directory that the process creates from now on, whatever mode the code asks for,
+/// and from those that the programs it starts create.
+///
+/// The file creation mask belongs to the whole process, so the program calls this
+/// once at start, before it starts other threads; the index does not call it on its
+/// own, as a library must not change a setting of the whole process behind the back
+/// of the program that uses it. The previous mask is not returned: putting it back
+/// later would race with every other thread that creates a file. Other systems have
+/// no file creation mask; there this does nothing.
+pub fn restrict_umask() {
+    #[cfg(unix)]
+    rustix::process::umask(CREATION_MASK);
+}
 
 /// A file or directory of the index whose mode was set to its owner-only mode while
 /// the index was opened.
