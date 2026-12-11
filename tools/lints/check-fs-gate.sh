@@ -47,6 +47,12 @@
 # - opening a database file: `Connection::open*`, also `Connection::r#open`, but
 #   `open_in_memory`, a renamed `rusqlite` item (`as _` names nothing and stays
 #   allowed) and a type alias of `Connection`;
+# - a run-time limit of a database connection outside a `limits` entry: the name of
+#   one (`SQLITE_LIMIT_ATTACHED` and the others, also after any path, alias, glob or
+#   renamed import of their type, as rusqlite makes a limit from that name only) or
+#   the C function `sqlite3_limit`, in every other kind of entry too. A raised limit
+#   on attached databases lets SQL put together at run time open any file; reading
+#   a limit fails too;
 # - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
 #   it, whatever expression stands between, also right after a number as in `?1AS`;
 #   or `ATTACH` followed by what can only begin its expression, such as `DATABASE`, a
@@ -100,7 +106,14 @@
 # - SQL text put together at run time (`format!`, `concat!`) can still attach a
 #   database file or copy one with `VACUUM INTO`; the database layer must open its
 #   connection with the limit on attached databases set to 0 (`SQLITE_LIMIT_ATTACHED`)
-#   and test that both statements then fail;
+#   and test that both statements then fail. A connection opened in memory, which
+#   every file may open, starts with the SQLite default of 10 attached databases, so
+#   SQL run on it can attach a database file;
+# - a connection limit reached without its name: a limit value that a `limits` file
+#   hands to other code, as a constant, the result of a function or a conversion,
+#   lets the other code raise the limit, so such a file keeps its limit values to
+#   itself; and the gate entry, which may hold foreign and unsafe code, can make a
+#   limit from a number or bind the C function under another name;
 # - code of other crates, such as a new workspace crate or a path dependency: only the
 #   source directory of the core crate is read;
 # - sockets, which are not files: clippy's disallowed types and methods forbid them in
@@ -143,6 +156,11 @@
 #   parameter, the raw identifier `r#extern`, and every identifier named
 #   `unsafe_code` in any case (`const UNSAFE_CODE`), though not one that only holds
 #   it (`unsafe_code_free`). Outside the gate entry, renaming it is the way out;
+# - the name of a connection limit where the limit is only read
+#   (`conn.limit(Limit::SQLITE_LIMIT_ATTACHED)`), and an identifier of the crate that
+#   starts with `SQLITE_LIMIT_` or is `sqlite3_limit`; one that only holds the name
+#   (`MAX_SQLITE_LIMIT_ATTACHED`) passes. Reading the limit through a function of the
+#   `limits` file, or renaming the identifier, is the way out;
 # - `deny(unsafe_code)` or `forbid(unsafe_code)` inside a macro call or definition,
 #   even where the macro only passes it on. Putting the attribute outside the macro,
 #   on the macro call or on a module around it, is the way out; the crate root bans
@@ -200,7 +218,14 @@ my %KINDS = (
     gate     => [qw(file_system)],
     # Opening the database file.
     database => [qw(database)],
+    # Naming the run-time limits of the database connections, to set and read them.
+    limits   => [qw(limits)],
 );
+# A run-time limit of a database connection: rusqlite makes one only from the name of
+# its SQLite constant, which stays in the text after any path, alias or renamed
+# import of its type, and `sqlite3_limit` is the C function that sets them. The limit
+# on attached databases keeps SQL from opening a file.
+my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
 # A plain file name next to the source, the only thing `include_str!` may name.
 my $PLAIN_NAME = qr/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/;
 # A bracketed attribute body, brackets nested; it holds one capture group.
@@ -557,6 +582,8 @@ sub check_file {
         [qr/\btype\s+\w+[^;=]*=[^;]*\bConnection\b/, "an alias of the database connection hides from this check"],
     );
     push @rules, @database_rules if !lifts($kind, "database");
+    push @rules, [$CONNECTION_LIMIT, "a raised connection limit lets SQL attach a database file"]
+        if !lifts($kind, "limits");
     for my $rule (@rules) {
         while ($code =~ /$rule->[0]/g) {
             $at->($-[0], $rule->[1]);
