@@ -544,34 +544,101 @@ fn model_ids_are_forgotten_past_the_most_names_kept() {
     assert_ne!(again, first, "the cache started again");
 }
 
+/// The assistant line of the model `model` at `offset`, line 1.
+fn model_line(model: &str, offset: u64) -> Vec<LineRow> {
+    let line = format!(r#"{{"type":"assistant","message":{{"model":"{model}"}}}}"#);
+    rows_of(&[&line], offset, 1)
+}
+
+/// Writes the line of `model` in a transaction that rolls back, and leaves the model
+/// ids of `models` as they are.
+fn rolled_back_model(conn: &mut Connection, models: &mut ModelIds, model: &str) {
+    let tx = conn.transaction().expect("transaction");
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    for row in model_line(model, 0) {
+        writer.write(&tx, row, models).expect("written");
+    }
+}
+
+const MESSAGE_MODELS_SQL: &str = "SELECT m.byte_offset, d.raw_name FROM messages m \
+     LEFT JOIN models d ON d.id = m.model_id ORDER BY m.byte_offset";
+
 #[test]
-fn a_rolled_back_model_id_must_be_forgotten() {
+fn model_ids_forgotten_after_a_rollback_name_the_right_rows() {
     let mut conn = indexed_db(&[FILE]);
     let mut models = ModelIds::default();
-    let line = |offset| {
-        rows_of(
-            &[r#"{"type":"assistant","message":{"model":"model-x"}}"#],
-            offset,
-            1,
-        )
-    };
+    rolled_back_model(&mut conn, &mut models, "model-x");
+    models.forget();
+    let mut rows = model_line("model-y", 0);
+    rows.extend(model_line("model-x", 100));
+    write_rows(&mut conn, (1, SESSION), rows, &mut models).expect("written");
+    let expected = ["0 'model-y'", "100 'model-x'"];
+    assert_eq!(table(&conn, MESSAGE_MODELS_SQL), expected);
+    assert_eq!(table(&conn, MODEL_ROWS_SQL), ["1 'model-y'", "2 'model-x'"]);
+}
+
+/// Breaks the contract on purpose, to show what it guards against: the ids are kept
+/// past a rollback. An id that names no row fails the next write; once another name
+/// takes the freed id, the kept name is stored with the wrong model, without an error.
+#[test]
+fn model_ids_kept_past_a_rollback_break_the_contract() {
+    let mut conn = indexed_db(&[FILE]);
+    let mut models = ModelIds::default();
+    rolled_back_model(&mut conn, &mut models, "model-x");
     let tx = conn.transaction().expect("transaction");
     let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
-    for row in line(0) {
-        writer.write(&tx, row, &mut models).expect("written");
-    }
-    drop(tx);
-    let tx = conn.transaction().expect("transaction");
-    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
-    for row in line(0) {
+    for row in model_line("model-x", 0) {
         let Err(Halt::Database(_)) = writer.write(&tx, row, &mut models) else {
-            panic!("the id of a model row that is gone");
+            panic!("the id names no row");
         };
     }
     drop(tx);
-    models.forget();
-    let counts = write_rows(&mut conn, (1, SESSION), line(0), &mut models);
-    assert_eq!(counts.map(|counts| counts.messages), Ok(1));
+    let tx = conn.transaction().expect("transaction");
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut rows = model_line("model-y", 0);
+    rows.extend(model_line("model-x", 100));
+    for row in rows {
+        writer.write(&tx, row, &mut models).expect("no error");
+    }
+    tx.commit().expect("commit");
+    let wrong = ["0 'model-y'", "100 'model-y'"];
+    assert_eq!(table(&conn, MESSAGE_MODELS_SQL), wrong);
+}
+
+#[test]
+fn model_names_differ_in_letter_case() {
+    let mut conn = indexed_db(&[FILE, "b.jsonl"]);
+    let mut rows = model_line("Model-X", 0);
+    rows.extend(model_line("model-x", 100));
+    write_rows(&mut conn, (1, SESSION), rows, &mut ModelIds::default()).expect("written");
+    // Another pass looks the lower-case name up in the database.
+    let rows = model_line("model-x", 0);
+    write_rows(&mut conn, (2, SESSION), rows, &mut ModelIds::default()).expect("written");
+    assert_eq!(table(&conn, MODEL_ROWS_SQL), ["1 'Model-X'", "2 'model-x'"]);
+    let expected = ["0 'Model-X'", "0 'model-x'", "100 'model-x'"];
+    let names = "SELECT m.byte_offset, d.raw_name FROM messages m JOIN models d \
+                 ON d.id = m.model_id ORDER BY m.byte_offset, m.file_id";
+    assert_eq!(table(&conn, names), expected);
+}
+
+#[test]
+fn a_line_in_a_stored_place_adds_no_blocks_even_when_it_differs() {
+    let mut conn = indexed_db(&[FILE]);
+    write_lines(
+        &mut conn,
+        1,
+        &[r#"{"type":"user","message":{"content":"first"}}"#],
+    );
+    let other = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"},{"type":"text","text":"c"}]}}"#,
+    ];
+    let counts = write_lines(&mut conn, 1, &other);
+    assert_eq!((counts.messages, counts.blocks), (0, 0));
+    let blocks = table(
+        &conn,
+        "SELECT message_id, block_index, text FROM content_blocks",
+    );
+    assert_eq!(blocks, ["1 0 'first'"]);
 }
 
 #[test]
@@ -929,4 +996,51 @@ fn parse_error_positions_past_the_integer_range_are_refused() {
         table(&tx, stored),
         [format!("{} {} {}", i64::MAX, i64::MAX, i64::MAX)]
     );
+}
+
+#[test]
+fn a_parse_error_stored_already_does_not_count_toward_the_limit_again() {
+    let mut conn = indexed_db(&[FILE]);
+    write_rows(
+        &mut conn,
+        (1, SESSION),
+        bad_lines(60, 0),
+        &mut ModelIds::default(),
+    )
+    .expect("written");
+    // The file read again from its start, with 50 more bad lines after the 60.
+    let mut rows = bad_lines(60, 0);
+    rows.extend(bad_lines(50, 60));
+    let counts = write_rows(&mut conn, (1, SESSION), rows, &mut ModelIds::default());
+    assert_eq!(
+        counts.map(|counts| (counts.bad_lines, counts.issues_kept)),
+        Ok((110, 40))
+    );
+    assert_eq!(count(&conn, "parse_errors"), 100);
+}
+
+#[test]
+fn read_failures_count_toward_the_parse_error_limit() {
+    let mut conn = indexed_db(&[FILE]);
+    let mut mapper = RowMapper::default();
+    let mut rows = Vec::new();
+    for line in 1..=60 {
+        mapper.map_piece(
+            &Piece::Oversized {
+                offset: line * 1000,
+                line,
+            },
+            &mut rows,
+        );
+    }
+    write_rows(&mut conn, (1, SESSION), rows, &mut ModelIds::default()).expect("written");
+    let counts = write_rows(
+        &mut conn,
+        (1, SESSION),
+        bad_lines(50, 0),
+        &mut ModelIds::default(),
+    );
+    assert_eq!(counts.map(|counts| counts.issues_kept), Ok(40));
+    let kept = "SELECT category, count(*) FROM parse_errors GROUP BY category ORDER BY category";
+    assert_eq!(table(&conn, kept), ["'io' 60", "'syntax' 40"]);
 }
