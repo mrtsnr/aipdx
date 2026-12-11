@@ -45,7 +45,7 @@ use super::walk::Hop;
 use super::{SafeFsError, normalize};
 
 // The deny list, one class per constant. Everything at or below a listed location
-// is denied; the name rules apply to the last component in any directory. Names are
+// is denied; the name rules apply to the name of a file in any directory. Names are
 // written in the matching form: lower case, composed.
 
 /// Kernel and device pseudo file systems.
@@ -472,6 +472,18 @@ impl Patterns {
             Hop::Directory => fold(path).is_none_or(|folded| self.in_denied_dir(&folded)),
             Hop::Link | Hop::End => self.denies(path),
         }
+    }
+
+    /// Tells whether a location met while resolving a requested directory is denied:
+    /// [`Self::denies_hop`], except that the location the resolution ends at is that
+    /// directory and is matched against the denied directories only, like every
+    /// directory on the way. A link in the last place is still judged by its own name.
+    pub(super) fn denies_hop_to_dir(&self, path: &Path, hop: Hop) -> bool {
+        let hop = match hop {
+            Hop::End => Hop::Directory,
+            Hop::Directory | Hop::Link => hop,
+        };
+        self.denies_hop(path, hop)
     }
 
     /// Tells whether a directory lies at or below a denied location, as given or with
