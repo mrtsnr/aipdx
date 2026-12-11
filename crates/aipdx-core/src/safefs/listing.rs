@@ -173,11 +173,20 @@ pub(crate) fn resolve_root(path: &Path) -> Result<ResolvedRoot, SafeFsError> {
 }
 
 /// Tells whether the gate refuses a configuration root, given by its real path, by the
-/// same checks it makes: [`SafeFs::new`] refuses a gate built from it, or
+/// checks the gate makes: [`SafeFs::new`] refuses a gate built from it, or
 /// [`SafeFs::list_dir`] refuses its transcript directory for a denied location on the
 /// way there or a link there named like a denied file. Like the gate, it does not judge
 /// the root or the transcript directory itself by the name rules for files. It
 /// resolves the way to the transcript directory again and reads no file or directory.
+///
+/// The answer is the gate's on one condition: `deny` comes from a context that names
+/// every candidate root among its configuration roots. [`SafeFs::new`] adds the roots
+/// it is built from to the configuration roots of its deny list, which denies their
+/// secret directories (such as `state`); this function adds nothing. When the context
+/// leaves out a root that is then accepted, a root whose transcript directory leads
+/// into a secret directory of that root, its own included, is not refused here, and
+/// [`SafeFs::new`] then refuses the gate built from the accepted roots: no root is
+/// read.
 pub(crate) fn refuses_root(deny: &DenyList, real_path: &Path) -> bool {
     let patterns = deny.resolve();
     let transcript_dir = real_path.join(SourceKind::Transcript.dir());
