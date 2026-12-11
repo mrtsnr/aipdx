@@ -109,6 +109,9 @@
 # - a symbolic link below the source directory, which would hide files from it.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
+# The check finds them as the compiler does, token by token: names, lifetimes,
+# numbers and literals are read whole with their suffixes, a raw string ends at a
+# quote followed by as many `#` as it opened with, and block comments nest.
 # Test code is exempt in two forms only:
 # - an inline module, `mod name { ... }`, under a test attribute;
 # - a `tests.rs` file or a file of the `testutil` module, when every declaration of
@@ -177,12 +180,22 @@
 #   the crate. Its body is read by every rule where it is in this crate, and not
 #   where it is in another crate;
 # - a macro variable that holds a single token, such as the path separator `::` or a
-#   keyword (`$sep:tt` called as `m!(::)`, `$kw:tt` called as `m!(use)`): the macro
-#   then puts together a path, an import or an alias whose parts this check never
-#   sees side by side (`std $sep process $sep Command`, `$kw rusqlite::Connection as
-#   C;`). It reads like a macro that joins two expressions with an operator
-#   (`$a $op $b`), so the check cannot tell them apart, and each macro of the crate
-#   must be read by hand for it.
+#   keyword (`$sep:tt` called as `m!(::)`; `$kw:tt` or `$kw:ident`, as an `ident`
+#   variable takes a keyword too, called as `m!(use)`): the macro then puts together
+#   a path, an import or an alias whose parts this check never sees side by side
+#   (`std $sep process $sep Command`, `$kw rusqlite::Connection as C;`). It reads like
+#   a macro that joins two expressions with an operator (`$a $op $b`), so the check
+#   cannot tell them apart, and each macro of the crate must be read by hand for it;
+# - a type alias or a qualified path that a macro builds from its variables:
+#   `type $name = $t;` called with `rusqlite::Connection`, then `C::open(path)`, or
+#   `<$t>::open($path)`, names the connection only at the call site, where no `type`
+#   item stands and `Connection` is not next to `::open`. Each macro of the crate
+#   must be read by hand for it too;
+# - an associated function of a type of a dependency reached through `Self`: in a
+#   trait implementation for that type (`impl Make for rusqlite::Connection`),
+#   `Self::open(path)` opens a database file without the name `Connection` next to
+#   it. Every trait implementation for a type of a dependency must be read by hand for
+#   it.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
