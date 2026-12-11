@@ -1,4 +1,5 @@
-//! Why the index could not be opened. The error holds no path, so it is safe to log.
+//! Why the index could not be opened or read. The error holds no path, so it is safe to
+//! log.
 
 use std::fmt;
 use std::io;
@@ -6,8 +7,8 @@ use std::io;
 use crate::index::fsmode::IndexFile;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
 
-/// Why the index could not be opened. Holds no path, no file name, no SQL text and no
-/// SQLite message.
+/// Why the index could not be opened or read. Holds no path, no file name, no SQL text
+/// and no SQLite message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DbError {
     /// The data directory could not be created, resolved or listed.
@@ -21,6 +22,16 @@ pub enum DbError {
     File(IndexFile, io::ErrorKind),
     /// The writer lock could not be taken for a reason other than another holder.
     Lock(io::ErrorKind),
+    /// Another handle holds the writer lock and has not created the database file yet.
+    Missing,
+    /// Another handle holds the writer lock and has not brought the database to the
+    /// schema version of this build yet: the database is older, or new and empty.
+    NotReady {
+        /// The schema version of the database; 0 for a new, empty database.
+        found: u32,
+        /// The schema version of this build.
+        expected: u32,
+    },
     /// The SQLite library or the schema of the database refused the database.
     Schema(SchemaError),
     /// The database file holds no table, index, view or trigger, but another program
@@ -35,6 +46,9 @@ pub enum DbError {
     Database(DatabaseFailure),
     /// A connection setting did not take effect.
     Setting(Setting),
+    /// Every read-only connection of the index was closed, each because it could not
+    /// be set up again when it came back to the pool.
+    NoReader,
 }
 
 /// A connection setting of the index.
@@ -76,6 +90,11 @@ impl fmt::Display for DbError {
             Self::Lock(kind) => {
                 write!(f, "the writer lock of the index could not be taken: {kind}")
             }
+            Self::Missing => f.write_str("the index database does not exist yet"),
+            Self::NotReady { found, expected } => write!(
+                f,
+                "the index database is at schema version {found}, not yet at {expected}"
+            ),
             Self::Schema(_) => f.write_str("the index database could not be used"),
             Self::EmptyDatabaseOfAnotherProgram => f.write_str(
                 "the index database file holds no data but was set up by another program; \
@@ -85,6 +104,7 @@ impl fmt::Display for DbError {
                 write!(f, "the index database could not be opened: {failure}")
             }
             Self::Setting(setting) => write!(f, "{setting} did not take effect"),
+            Self::NoReader => f.write_str("no read-only connection of the index is left"),
         }
     }
 }

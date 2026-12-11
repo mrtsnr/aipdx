@@ -3,13 +3,19 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::index::db::DbError;
+use crate::index::pool::{PooledReader, ReaderPool};
 
 /// How long a test waits for a lock it released to become free again.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause between two attempts to take a released lock.
 const RETRY_PAUSE: Duration = Duration::from_millis(10);
+/// How long a test waits for a reader of the index.
+const READER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Environment variable that hands a child test its working directory.
 const CHILD_DIR_VAR: &str = "AIPDX_TEST_CHILD_DIR";
 /// What the test harness prints when exactly one test ran and passed.
@@ -88,6 +94,25 @@ pub(crate) fn retry_until_released<T>(mut attempt: impl FnMut() -> Option<T>) ->
         );
         thread::sleep(RETRY_PAUSE);
     }
+}
+
+/// A reader of `pool`; panics when the pool has none left, or none within
+/// [`READER_TIMEOUT`], see [`ask_for_reader`].
+pub(crate) fn take_reader(pool: &ReaderPool) -> PooledReader {
+    ask_for_reader(pool).expect("a pool with a connection left")
+}
+
+/// What a request for a reader of `pool`, made in another thread, returns. Panics when
+/// it returns nothing within [`READER_TIMEOUT`], so that a pool that lost a connection
+/// fails the test instead of leaving it waiting; the request that still waits is left
+/// behind.
+pub(crate) fn ask_for_reader(pool: &ReaderPool) -> Result<PooledReader, DbError> {
+    let pool = pool.clone();
+    let (sender, taken) = mpsc::channel();
+    thread::spawn(move || sender.send(pool.get()).ok());
+    taken
+        .recv_timeout(READER_TIMEOUT)
+        .expect("a reply within the time limit")
 }
 
 fn run(mut command: Command, module: &str, test: &str, dir: &Path) {
