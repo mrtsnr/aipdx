@@ -148,7 +148,7 @@ fn every_list_item_becomes_a_row_in_order() {
         None,
         None,
         None,
-        None,
+        Some("done"),
         Some("last"),
     ];
     assert_eq!(texts, expected);
@@ -315,6 +315,55 @@ fn tool_results_keep_the_call_id_and_the_error_flag() {
         (None, None),
     ];
     assert_eq!(ids, expected);
+}
+
+#[test]
+fn tool_results_store_their_text_items() {
+    let image = json!({"type": "image", "source": {"type": "base64", "data": CANARY}});
+    let item = |text: &str| json!({"type": "text", "text": text});
+    let result = |content: serde_json::Value| json!({"type": "tool_result", "tool_use_id": "toolu-1", "content": content});
+    let content = json!([
+        result(json!("plain <system-reminder>x</system-reminder>output")),
+        result(json!([item("one"), image, item("two"), {"type": "document"}, item("three")])),
+        result(json!([image, item(""), item("after empty")])),
+        result(json!([item("a <system-reminder>b"), item("c</system-reminder> d")])),
+        result(json!([{"type": "text", "text": 5}, {"type": "text"}, item("only")])),
+        result(json!([])),
+        result(json!([image, image])),
+        result(json!([7, {"text": CANARY}, {"type": "tool_reference", "text": CANARY}])),
+        result(json!({"type": "text", "text": CANARY})),
+        result(json!(5)),
+        result(json!(null)),
+        {"type": "tool_result", "tool_use_id": "toolu-1"},
+        result(json!("")),
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_eq!(kinds(&rows), [BlockKind::ToolResult; 13]);
+    assert_text(&rows[0], "plain output", 12, false);
+    assert_text(&rows[1], "one\ntwo\nthree", 13, false);
+    assert_text(&rows[2], "\nafter empty", 12, false);
+    // Items are joined first, so a reminder that spans two items is dropped whole.
+    assert_text(&rows[3], "a  d", 4, false);
+    assert_text(&rows[4], "only", 4, false);
+    for row in &rows[5..] {
+        assert_no_text(row);
+    }
+}
+
+#[test]
+fn joined_tool_result_text_grows_with_its_items_only() {
+    let items: Vec<_> = (0..64_u8)
+        .map(|index| json!({"type": "text", "text": char::from(b'a' + index % 26).to_string().repeat(10_000)}))
+        .collect();
+    let content = json!([{"type": "tool_result", "content": items}]);
+    let rows = rows_of(&content.to_string());
+    // 64 items of 10 000 bytes and 63 separators, before cutting.
+    assert_eq!(rows[0].text_len, 640_063);
+    let stored = text(&rows[0]).expect("text");
+    assert_eq!(stored.len(), LIMIT);
+    assert!(rows[0].truncated);
+    let expected = format!("{}\n{}\n", "a".repeat(10_000), "b".repeat(10_000));
+    assert!(stored.starts_with(&expected));
 }
 
 /// A database with the index schema and one message, for the constraints of

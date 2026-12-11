@@ -16,6 +16,9 @@ use crate::index::schema::flatten_tool_input;
 use crate::sensitive::Sensitive;
 use crate::transcript::{Block, Content, ToolResultBlock, ToolUseBlock};
 
+/// Separator between the text items of a tool result list.
+const RESULT_ITEM_SEPARATOR: &str = "\n";
+
 /// The `kind` column; each name is one that its CHECK in `index/schema/v1.sql`
 /// allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,11 +141,39 @@ fn tool_use_row(block_index: i64, block: ToolUseBlock) -> BlockRow {
 
 /// The row of a tool result.
 fn tool_result_row(block_index: i64, block: ToolResultBlock) -> BlockRow {
+    let text = block
+        .content
+        .and_then(|content| result_text(&content))
+        .map_or(StoredText::NONE, |text| stored_text(&text));
     BlockRow {
         tool_use_id: non_empty(block.tool_use_id),
         is_error: Some(block.is_error == Some(true)),
-        ..BlockRow::new(block_index, BlockKind::ToolResult, StoredText::NONE)
+        ..BlockRow::new(block_index, BlockKind::ToolResult, text)
     }
+}
+
+/// The text of a tool result before it is stored: string content as it is, or the
+/// text of the text items of a list joined by [`RESULT_ITEM_SEPARATOR`], one item
+/// read at a time; images and other items are left out. `None` for content of
+/// another JSON type.
+fn result_text(content: &Sensitive<Box<RawValue>>) -> Option<String> {
+    let raw = content.expose().get();
+    if let Ok(text) = serde_json::from_str::<String>(raw) {
+        return Some(text);
+    }
+    let items: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
+    let mut texts = items
+        .into_iter()
+        .filter_map(|item| match Block::parse(item) {
+            Block::Text(block) => block.text.map(Sensitive::into_inner),
+            _ => None,
+        });
+    let mut joined = texts.next().unwrap_or_default();
+    for text in texts {
+        joined.push_str(RESULT_ITEM_SEPARATOR);
+        joined.push_str(&text);
+    }
+    Some(joined)
 }
 
 /// The stored input of a tool call: the input read into a JSON tree and flattened.
