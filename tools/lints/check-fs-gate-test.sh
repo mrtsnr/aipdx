@@ -31,6 +31,7 @@ readonly MACRO_PATH="a path taken from a macro variable can name any module"
 readonly MACRO_EXPRESSION="a macro expression can put a name together from parts"
 readonly MACRO_IMPORT="an import built from a macro variable can bring in anything"
 readonly OUTSIDE_ASCII="a character outside ASCII in code, which this check cannot read as the compiler does"
+readonly SHEBANG="a shebang line, which the compiler skips, can hide the code after it from this check"
 readonly RENAMED_CRATE="a renamed crate hides from this check"
 readonly OPEN_DATABASE="a database connection opens a file"
 readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
@@ -2072,6 +2073,49 @@ macro_rules! eat { ($($t:tt)*) => {}; }
 eat!("a"r"\" ");
 pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
 const PROGRAM: &str = "true";
+RS
+# The compiler skips a shebang line, a first line that starts with `#!` where no `[`
+# follows, in every source file.
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-with-a-quote "$FAIL" <<'RS'
+#! "
+#![forbid(unsafe_code)]
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-with-a-block-comment "$FAIL" <<'RS'
+#! /*
+#![forbid(unsafe_code)]
+pub fn run() { let _ = std::process::Command::new("true").spawn(); }
+// */
+RS
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-of-a-program "$FAIL" <<'RS'
+#!/usr/bin/env rust-script
+pub fn f() {}
+RS
+dir=$(new_case shebang-line-in-a-module)
+put "$dir/lib.rs" <<'RS'
+#![forbid(unsafe_code)]
+mod m;
+RS
+put "$dir/m.rs" <<'RS'
+#! "
+pub fn run() {} // "
+RS
+because "m.rs:1: $SHEBANG"
+expect shebang-line-in-a-module "$FAIL" "$dir"
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-like-an-attribute-after-a-comment "$FAIL" <<'RS'
+#! /* note */ [forbid(unsafe_code)]
+pub fn f() {}
+RS
+lib_case inner-attributes-at-the-start-of-a-file "$PASS" <<'RS'
+#!
+  [forbid(unsafe_code)]
+#! [doc = "#! \" /*"]
+pub fn f() {}
 RS
 # Many small cases, modules of one crate checked in one run. Each module ends with a
 # line that runs a program, which the check must report, and holds the words of that

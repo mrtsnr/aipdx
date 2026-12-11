@@ -17,6 +17,10 @@
 #   into names (the middle dot U+00B7, letters of other scripts), where the patterns
 #   of this check see neither, so a path, a macro call or a keyword split by one of
 #   them would pass every other rule;
+# - a shebang line, a first line that starts with `#!` where the `[` of an inner
+#   attribute (`#![...]`) does not follow: the compiler skips that line, while this
+#   check would read a quote or `/*` on it as the start of a string or comment that
+#   hides the code after it;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
 #   macro variable (`$name::`, `::$name`, a repetition joined by `::` as in
 #   `$($name)::*`), which a macro could fill with anything; a macro variable or
@@ -221,6 +225,9 @@
 #   letter or a byte order mark at the start of a file. Comments, strings and
 #   character literals may hold any character; a name in ASCII, and a file saved
 #   without the mark, is the way out;
+# - an inner attribute at the start of a file with a comment between its `#!` and its
+#   `[` (`#! /* note */ [forbid(unsafe_code)]`), which this check takes for a shebang
+#   line. Moving the comment is the way out;
 # - a macro variable or repetition in a `use` item or a group of paths even where it
 #   only names an item of the crate (`use crate::{$name};`), and a repetition joined
 #   by `::` even in the pattern of a macro (`($($part:ident)::*)`). Writing the import
@@ -290,6 +297,10 @@ my $OUTSIDE_ASCII = qr/[^\x00-\x7F]+/;
 # character outside ASCII, which goes on a name too, as the compiler takes letters of
 # other scripts, and fails the check in code anyway.
 my $NAME_BYTE = qr/[0-9A-Za-z_\x80-\xFF]/;
+# A shebang line, which the compiler skips: a first line that starts with `#!`, unless
+# the `[` of an inner attribute follows. The compiler also looks for that `[` past
+# comments; this check looks past white space only, so a comment there fails too.
+my $SHEBANG = qr/\A\#!(?![ \t\n\x0B\f\r]*\[)/;
 # The one function of the process module that a file whose kind lifts the file system
 # rules may call: it sets the file creation mask and runs nothing. Only its whole
 # path counts, written without white space, right before its arguments, after a
@@ -637,6 +648,8 @@ sub check_file {
         my $line = 1 + (substr($code, 0, $offset) =~ tr/\n//);
         report($path, $line, $reason, $lines[$line - 1] // "");
     };
+    report($path, 1, "a shebang line, which the compiler skips, can hide the code after it from this check", $lines[0])
+        if $source->{text} =~ $SHEBANG;
     while ($code =~ /$OUTSIDE_ASCII/g) {
         $at->($-[0], sprintf("a character outside ASCII in code, which this check cannot read as the compiler does (U+%04X)", ord $&));
     }
