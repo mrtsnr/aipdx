@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::error::WriteError;
 use super::rows::{IssueRow, LineRow, MessageRow, RecordFields};
-use super::session::{SessionRow, session_row, set_project};
+use super::session::{SessionDelta, SessionRow, session_row, set_project};
 
 /// Inserts a message row unless its place holds one, and returns its id when it does
 /// not.
@@ -124,6 +124,7 @@ pub(super) struct LineWriter<'f> {
     session: Option<SessionRow>,
     stored_issues: i64,
     counts: LineCounts,
+    delta: SessionDelta,
 }
 
 impl<'f> LineWriter<'f> {
@@ -143,6 +144,7 @@ impl<'f> LineWriter<'f> {
             session: None,
             stored_issues,
             counts: LineCounts::default(),
+            delta: SessionDelta::default(),
         })
     }
 
@@ -161,6 +163,18 @@ impl<'f> LineWriter<'f> {
             LineRow::Message(message) => self.write_message(tx, *message, models),
             LineRow::Issue(issue) => self.write_issue(tx, &issue),
         }
+    }
+
+    /// Writes to the session row the earliest and latest time of the rows added since
+    /// the last call. Called before each commit of the transaction.
+    ///
+    /// # Errors
+    /// The database refused a statement; the transaction stays open.
+    pub(super) fn end_batch(&mut self, tx: &Transaction<'_>) -> Result<(), WriteError> {
+        if let Some(session) = self.session {
+            self.delta.flush(tx, session.id)?;
+        }
+        Ok(())
     }
 
     /// What the writer has added so far.
@@ -231,6 +245,7 @@ impl<'f> LineWriter<'f> {
             session.project_id = Some(set_project(conn, session.id, cwd)?);
             self.session = Some(session);
         }
+        self.delta.add_time(row.ts);
         let mut insert = conn.prepare_cached(BLOCK_SQL)?;
         for block in row.blocks {
             let text = block.text.as_ref().map(|text| text.expose().as_str());

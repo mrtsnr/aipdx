@@ -140,6 +140,7 @@ fn write_rows(
             return Err(halt);
         }
     }
+    writer.end_batch(&tx).expect("session written");
     tx.commit().expect("commit");
     Ok(writer.counts())
 }
@@ -177,7 +178,7 @@ fn table(conn: &Connection, sql: &str) -> Vec<String> {
 }
 
 /// The rows of every table that the writer fills, ids replaced by what they lead to.
-fn dump(conn: &Connection) -> [Vec<String>; 6] {
+fn dump(conn: &Connection) -> [Vec<String>; 7] {
     [
         table(conn, MESSAGE_ROWS_SQL),
         table(conn, BLOCK_ROWS_SQL),
@@ -185,6 +186,7 @@ fn dump(conn: &Connection) -> [Vec<String>; 6] {
         table(conn, MODEL_ROWS_SQL),
         table(conn, PROJECT_ROWS_SQL),
         table(conn, SESSION_PROJECTS_SQL),
+        table(conn, SESSION_TIMES_SQL),
     ]
 }
 
@@ -1104,6 +1106,7 @@ fn write_batches(
         for row in rows_of(lines, offset, first) {
             writer.write(&tx, row, &mut models).expect("written");
         }
+        writer.end_batch(&tx).expect("session written");
         tx.commit().expect("commit");
         offset += u64::try_from(text_of(lines).len()).expect("small");
         first += u64::try_from(lines.len()).expect("small");
@@ -1296,4 +1299,88 @@ fn any_working_directory_gets_a_project_and_a_name() {
                     WHERE s.cwd = p.cwd AND s.id = p.id";
     assert_eq!(table(&conn, sessions), ["7"]);
     assert!(table(&conn, "PRAGMA foreign_key_check").is_empty());
+}
+
+const SESSION_TIMES_SQL: &str = "SELECT session_uuid, first_ts, last_ts FROM sessions ORDER BY id";
+
+/// A user line written at `ts`.
+fn ts_line(ts: &str) -> String {
+    message_line("user", None, Some(ts))
+}
+
+#[test]
+fn first_and_last_times_are_the_smallest_and_largest() {
+    let lines = [
+        ts_line("1970-01-01T00:00:01Z"),
+        message_line("assistant", None, Some("1969-12-31T23:59:59.250Z")),
+        plain_line(),
+        ts_line("yesterday"),
+        r#"{"type":"ai-title","aiTitle":"t","timestamp":"1960-01-01T00:00:00Z"}"#.to_owned(),
+        message_line("assistant", None, Some("1970-01-01T00:01:00Z")),
+        ts_line("1970-01-01T00:00:30Z"),
+    ];
+    let mut conn = indexed_db(&[FILE]);
+    write_batches(&mut conn, (1, SESSION), &[&refs(&lines)]);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' -750 60000"]);
+}
+
+#[test]
+fn a_single_time_is_the_first_and_the_last() {
+    let mut conn = indexed_db(&[FILE]);
+    let lines = [plain_line(), ts_line("1970-01-01T00:00:02Z"), plain_line()];
+    write_batches(&mut conn, (1, SESSION), &[&refs(&lines)]);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 2000 2000"]);
+}
+
+#[test]
+fn rows_without_a_time_leave_the_times_empty() {
+    let mut conn = indexed_db(&[FILE]);
+    let lines = [
+        plain_line(),
+        ts_line("not a time"),
+        ts_line(""),
+        r#"{"type":"custom-title","customTitle":"t"}"#.to_owned(),
+    ];
+    let counts = write_batches(&mut conn, (1, SESSION), &[&refs(&lines)]);
+    assert_eq!(counts.messages, 4);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' NULL NULL"]);
+}
+
+#[test]
+fn times_only_widen_across_batches_files_and_passes() {
+    let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
+    let first = [
+        ts_line("1970-01-01T00:00:01Z"),
+        ts_line("1970-01-01T00:00:02Z"),
+    ];
+    let second = [ts_line("1970-01-01T00:00:00.5Z")];
+    let third = [ts_line("1970-01-01T00:00:01.5Z")];
+    let batches = [refs(&first), refs(&second), refs(&third)];
+    write_batches(
+        &mut conn,
+        (1, SESSION),
+        &batches.each_ref().map(Vec::as_slice),
+    );
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 500 2000"]);
+    // The file read again from its start, with a later line after.
+    let mut whole = [&first[..], &second, &third].concat();
+    whole.push(ts_line("1970-01-01T00:00:03Z"));
+    write_batches(&mut conn, (1, SESSION), &[&refs(&whole)]);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 500 3000"]);
+    let before = dump(&conn);
+    write_batches(&mut conn, (1, SESSION), &[&refs(&whole)]);
+    assert_eq!(dump(&conn), before);
+    // Other times in the places of stored lines change nothing.
+    let other: Vec<_> = whole
+        .iter()
+        .map(|line| line.replace("1970", "1971"))
+        .collect();
+    write_batches(&mut conn, (1, SESSION), &[&refs(&other)]);
+    assert_eq!(dump(&conn), before);
+    write_batches(
+        &mut conn,
+        (2, SESSION),
+        &[&refs(&[ts_line("1970-01-01T00:00:00.1Z")])],
+    );
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 100 3000"]);
 }

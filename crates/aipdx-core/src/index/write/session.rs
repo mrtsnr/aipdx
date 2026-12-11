@@ -22,6 +22,11 @@ const SESSION_PROJECT_SQL: &str = "UPDATE sessions SET project_id = coalesce(pro
 pub(super) const FILL_BLOCK_PROJECTS_SQL: &str =
     "UPDATE content_blocks SET project_id = ?2 WHERE session_id = ?1 AND project_id IS NULL";
 
+/// Widens the time span of a session to take in the earliest and the latest time
+/// given.
+const SESSION_TIMES_SQL: &str = "UPDATE sessions SET first_ts = min(coalesce(first_ts, ?2), ?2), \
+     last_ts = max(coalesce(last_ts, ?3), ?3) WHERE id = ?1";
+
 /// The ids of a session row that the rows of its lines copy.
 #[derive(Clone, Copy)]
 pub(super) struct SessionRow {
@@ -29,6 +34,37 @@ pub(super) struct SessionRow {
     pub(super) id: i64,
     /// Project of the session, when it is known.
     pub(super) project_id: Option<i64>,
+}
+
+/// What the rows added to a session since its row was last written change in it,
+/// kept in a fixed amount of memory.
+#[derive(Default)]
+pub(super) struct SessionDelta {
+    /// Earliest and latest record time.
+    times: Option<(i64, i64)>,
+}
+
+impl SessionDelta {
+    /// Takes in the time of a row; a row without one changes nothing.
+    pub(super) fn add_time(&mut self, ts: Option<i64>) {
+        let Some(ts) = ts else {
+            return;
+        };
+        let (first, last) = self.times.get_or_insert((ts, ts));
+        *first = (*first).min(ts);
+        *last = (*last).max(ts);
+    }
+
+    /// Writes what was taken in to the row of the session `session_id`, and starts
+    /// again.
+    pub(super) fn flush(&mut self, conn: &Connection, session_id: i64) -> rusqlite::Result<()> {
+        let delta = std::mem::take(self);
+        if let Some((first, last)) = delta.times {
+            conn.prepare_cached(SESSION_TIMES_SQL)?
+                .execute(params![session_id, first, last])?;
+        }
+        Ok(())
+    }
 }
 
 /// The row of the main session `session_uuid`, opened for the file `file_id` when it
