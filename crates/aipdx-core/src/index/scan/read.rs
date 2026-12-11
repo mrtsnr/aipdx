@@ -16,6 +16,9 @@ use crate::index::hash::xxh3;
 use crate::safefs::{FileKey, OpenedFile, SafeFs, SafeFsError};
 use crate::transcript::FIRST_LINE;
 
+#[cfg(test)]
+mod tests;
+
 /// Longest line handed out, its line feed included; a longer line is skipped.
 pub const MAX_LINE_BYTES: usize = 64 << 20;
 /// Bytes just before a resume point whose hash is its anchor.

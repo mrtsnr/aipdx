@@ -1,0 +1,667 @@
+//! Tests of the transcript reader: the reading rules on in-memory bytes on every
+//! platform, the opening through the gate on synthetic files in temporary directories.
+
+use std::io::{self, Cursor};
+
+use super::{
+    ANCHOR_WINDOW, AppendReader, FileState, HEAD_WINDOW, Limits, Piece, ReadError, ResumePoint,
+    RewriteReason, Start, Tail,
+};
+use crate::index::hash::xxh3;
+use crate::safefs::SafeFsError;
+use crate::transcript::{FIRST_LINE, Lines};
+
+/// Limits small enough to cross every one of them with a few hundred bytes.
+const SMALL: Limits = Limits {
+    max_line: 64,
+    read_block: 16,
+    large_buffer: 40,
+    shrunk_buffer: 16,
+};
+/// Limits that keep the lines of [`long_file`] and read them in many pieces.
+const MEDIUM: Limits = Limits {
+    max_line: 128,
+    read_block: 100,
+    large_buffer: 1024,
+    shrunk_buffer: 512,
+};
+/// Lines in [`long_file`]: past the head window and two anchor windows.
+const LONG_FILE_LINES: usize = 300;
+/// A line number in the middle of a file, for a resume point read elsewhere.
+const LINES_BEFORE: u64 = 10;
+
+/// A piece, owned and comparable.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Lines {
+        offset: u64,
+        first_line: u64,
+        bytes: Vec<u8>,
+    },
+    Oversized {
+        offset: u64,
+        line: u64,
+    },
+}
+
+fn seen(piece: Piece<'_>) -> Seen {
+    match piece {
+        Piece::Lines(chunk) => Seen::Lines {
+            offset: chunk.offset,
+            first_line: chunk.first_line,
+            bytes: chunk.bytes.to_vec(),
+        },
+        Piece::Oversized { offset, line } => Seen::Oversized { offset, line },
+    }
+}
+
+fn lines(offset: u64, first_line: u64, bytes: &[u8]) -> Seen {
+    Seen::Lines {
+        offset,
+        first_line,
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// A reader over `bytes` whose length at opening is `len`.
+fn tail_of(
+    bytes: &[u8],
+    len: usize,
+    start: Start,
+    limits: Limits,
+) -> Result<Tail<Cursor<Vec<u8>>>, ReadError> {
+    Tail::new(Cursor::new(bytes.to_vec()), widen(len), start, limits)
+}
+
+/// Every piece a reader over all of `bytes` hands out, and where it stops.
+fn read_all(bytes: &[u8], start: Start, limits: Limits) -> (Vec<Seen>, ResumePoint) {
+    let mut tail = tail_of(bytes, bytes.len(), start, limits).expect("opened");
+    let pieces = drain(&mut tail);
+    assert!(tail.at_end());
+    (pieces, tail.resume_point())
+}
+
+/// Every piece a reader hands out until its end. A reader that hands out the same
+/// bytes again never ends: the test stops once its resume point passes the length.
+fn drain(tail: &mut Tail<Cursor<Vec<u8>>>) -> Vec<Seen> {
+    let mut pieces = Vec::new();
+    while let Some(piece) = tail.next_piece().expect("read") {
+        pieces.push(seen(piece));
+        assert!(tail.offset <= tail.len, "past the length: {}", tail.offset);
+    }
+    pieces
+}
+
+/// The bytes of every piece of complete lines, joined.
+fn joined(pieces: &[Seen]) -> Vec<u8> {
+    pieces
+        .iter()
+        .flat_map(|piece| match piece {
+            Seen::Lines { bytes, .. } => bytes.clone(),
+            Seen::Oversized { .. } => Vec::new(),
+        })
+        .collect()
+}
+
+/// A file of short JSON lines that differ from each other.
+fn long_file() -> Vec<u8> {
+    (0..LONG_FILE_LINES)
+        .flat_map(|line| {
+            format!("{{\"n\":{line},\"pad\":\"{}\"}}\n", "y".repeat(line % 30)).into_bytes()
+        })
+        .collect()
+}
+
+/// The resume point of the bytes before `offset`, computed independently of the reader.
+fn expected_point(bytes: &[u8], offset: usize, lines: u64) -> ResumePoint {
+    let has_bytes = offset > 0;
+    let anchor = &bytes[offset.saturating_sub(ANCHOR_WINDOW)..offset];
+    let head = &bytes[..offset.min(HEAD_WINDOW)];
+    ResumePoint {
+        offset: widen(offset),
+        lines,
+        anchor_hash: has_bytes.then(|| xxh3(anchor)),
+        head_hash: has_bytes.then(|| xxh3(head)),
+    }
+}
+
+fn line_count(bytes: &[u8]) -> u64 {
+    widen(bytes.iter().filter(|byte| **byte == b'\n').count())
+}
+
+fn widen(count: usize) -> u64 {
+    u64::try_from(count).expect("fits")
+}
+
+fn narrow(offset: u64) -> usize {
+    usize::try_from(offset).expect("fits")
+}
+
+#[test]
+fn partial_last_line_is_not_consumed() {
+    let (pieces, point) = read_all(b"a\nb\npar", Start::Beginning, SMALL);
+    assert_eq!(pieces, [lines(0, FIRST_LINE, b"a\nb\n")]);
+    assert_eq!(point, expected_point(b"a\nb\n", 4, 2));
+    let (pieces, point) = read_all(b"a\nb\npartial\n", Start::Resume(point), SMALL);
+    assert_eq!(pieces, [lines(4, 3, b"partial\n")]);
+    assert_eq!(point, expected_point(b"a\nb\npartial\n", 12, 3));
+}
+
+#[test]
+fn file_without_line_feed_consumes_nothing() {
+    for bytes in [&b""[..], b"no line feed"] {
+        let (pieces, point) = read_all(bytes, Start::Beginning, SMALL);
+        assert!(pieces.is_empty(), "{pieces:?}");
+        assert_eq!(point, expected_point(bytes, 0, 0));
+    }
+}
+
+#[test]
+fn crlf_lines_keep_their_carriage_returns() {
+    let bytes = b"{\"a\":1}\r\n{\"b\":2}\r\n";
+    let (pieces, point) = read_all(bytes, Start::Beginning, SMALL);
+    assert_eq!(joined(&pieces), bytes);
+    assert_eq!(point, expected_point(bytes, bytes.len(), 2));
+}
+
+#[test]
+fn reading_stops_at_the_length_when_opened() {
+    let bytes = b"a\nb\nc\nd\n";
+    let mut tail = tail_of(bytes, 4, Start::Beginning, SMALL).expect("opened");
+    assert_eq!(drain(&mut tail), [lines(0, FIRST_LINE, b"a\nb\n")]);
+    assert!(tail.at_end());
+    assert_eq!(tail.resume_point(), expected_point(bytes, 4, 2));
+    // Mid-line: the line written after the opening stays for the next pass.
+    let mut tail = tail_of(bytes, 5, Start::Beginning, SMALL).expect("opened");
+    assert_eq!(drain(&mut tail), [lines(0, FIRST_LINE, b"a\nb\n")]);
+}
+
+#[test]
+fn every_piece_ends_with_a_line_and_keeps_the_lines_whole() {
+    let bytes = long_file();
+    let (pieces, point) = read_all(&bytes, Start::Beginning, MEDIUM);
+    assert!(pieces.len() > 1, "{}", pieces.len());
+    assert_eq!(joined(&pieces), bytes);
+    let mut next_line = FIRST_LINE;
+    for piece in &pieces {
+        let Seen::Lines {
+            first_line, bytes, ..
+        } = piece
+        else {
+            panic!("no line is too long: {piece:?}");
+        };
+        assert_eq!(*first_line, next_line);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let mut framed = Lines::new(bytes, *first_line);
+        for line in framed.by_ref() {
+            assert_eq!(line.number, next_line);
+            next_line += 1;
+        }
+        assert_eq!(framed.consumed(), bytes.len());
+    }
+    assert_eq!(point.lines, widen(LONG_FILE_LINES));
+}
+
+#[test]
+fn anchor_is_the_hash_of_the_4096_bytes_before_the_offset() {
+    let bytes = long_file();
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, MEDIUM).expect("opened");
+    let mut checked = 0;
+    while tail.next_piece().expect("read").is_some() {
+        let point = tail.resume_point();
+        let offset = narrow(point.offset);
+        assert_eq!(
+            point,
+            expected_point(&bytes, offset, line_count(&bytes[..offset]))
+        );
+        checked += 1;
+    }
+    assert!(checked > 1);
+    assert_eq!(tail.resume_point().offset, widen(bytes.len()));
+}
+
+#[test]
+fn small_file_has_the_same_anchor_and_head() {
+    let (_, point) = read_all(b"{\"a\":1}\n", Start::Beginning, SMALL);
+    assert_eq!(point.anchor_hash, Some(xxh3(b"{\"a\":1}\n")));
+    assert_eq!(point.head_hash, point.anchor_hash);
+}
+
+#[test]
+fn resume_point_one_byte_in_keeps_its_hashes() {
+    let (pieces, point) = read_all(b"\n", Start::Beginning, SMALL);
+    assert_eq!(pieces, [lines(0, FIRST_LINE, b"\n")]);
+    assert_eq!(point, expected_point(b"\n", 1, 1));
+    let (pieces, _) = read_all(b"\n{\"a\":1}\n", Start::Resume(point), SMALL);
+    assert_eq!(pieces, [lines(1, 2, b"{\"a\":1}\n")]);
+}
+
+#[test]
+fn head_is_fixed_once_the_offset_passes_4096() {
+    let bytes = long_file();
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, MEDIUM).expect("opened");
+    let mut heads_past_the_window = Vec::new();
+    while tail.next_piece().expect("read").is_some() {
+        let point = tail.resume_point();
+        assert!(
+            point.offset <= tail.len,
+            "past the length: {}",
+            point.offset
+        );
+        if narrow(point.offset) >= HEAD_WINDOW {
+            heads_past_the_window.push(point.head_hash);
+        }
+    }
+    assert!(heads_past_the_window.len() > 1);
+    let head = Some(xxh3(&bytes[..HEAD_WINDOW]));
+    assert!(heads_past_the_window.iter().all(|seen| *seen == head));
+}
+
+#[test]
+fn append_resumes_where_the_anchor_matches() {
+    let appended = b"{\"later\":1}\n{\"later\":2}\n";
+    for before in [b"{\"a\":1}\n".to_vec(), long_file()] {
+        let (_, point) = read_all(&before, Start::Beginning, MEDIUM);
+        let grown = [&before[..], appended].concat();
+        let (pieces, resumed) = read_all(&grown, Start::Resume(point), MEDIUM);
+        let Seen::Lines {
+            offset, first_line, ..
+        } = pieces[0]
+        else {
+            panic!("no line is too long: {pieces:?}");
+        };
+        assert_eq!((offset, first_line), (point.offset, point.lines + 1));
+        assert_eq!(joined(&pieces), appended);
+        assert_eq!(
+            resumed,
+            expected_point(&grown, grown.len(), point.lines + 2)
+        );
+    }
+}
+
+/// Opens `bytes` with byte `index` changed at the resume point of the unchanged bytes.
+fn resume_changed(bytes: &[u8], point: ResumePoint, index: usize) -> Result<(), ReadError> {
+    let mut changed = bytes.to_vec();
+    changed[index] ^= 1;
+    tail_of(&changed, changed.len(), Start::Resume(point), MEDIUM).map(|_| ())
+}
+
+#[test]
+fn changed_byte_before_the_offset_is_a_rewrite() {
+    let bytes = long_file();
+    let (_, point) = read_all(&bytes, Start::Beginning, MEDIUM);
+    let offset = narrow(point.offset);
+    assert!(offset > HEAD_WINDOW + ANCHOR_WINDOW);
+    let mismatch = Err(ReadError::Rewritten(RewriteReason::AnchorMismatch));
+    for index in [offset - 1, offset - ANCHOR_WINDOW] {
+        assert_eq!(resume_changed(&bytes, point, index), mismatch, "{index}");
+    }
+    // Between the head and the anchor window nothing is checked.
+    assert_eq!(
+        resume_changed(&bytes, point, offset - ANCHOR_WINDOW - 1),
+        Ok(())
+    );
+    let small = b"{\"a\":1}\n{\"b\":2}\n";
+    let (_, point) = read_all(small, Start::Beginning, SMALL);
+    assert_eq!(resume_changed(small, point, 0), mismatch);
+}
+
+#[test]
+fn changed_first_byte_of_a_long_file_is_a_head_mismatch() {
+    let bytes = long_file();
+    let (_, point) = read_all(&bytes, Start::Beginning, MEDIUM);
+    let mismatch = Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
+    for index in [0, HEAD_WINDOW - 1] {
+        assert_eq!(resume_changed(&bytes, point, index), mismatch, "{index}");
+    }
+    assert_eq!(resume_changed(&bytes, point, HEAD_WINDOW), Ok(()));
+}
+
+#[test]
+fn resume_point_without_a_head_hash_is_checked_by_its_anchor() {
+    let bytes = long_file();
+    let (_, point) = read_all(&bytes, Start::Beginning, MEDIUM);
+    let without_head = ResumePoint {
+        head_hash: None,
+        ..point
+    };
+    assert_eq!(resume_changed(&bytes, without_head, 0), Ok(()));
+    let (_, resumed) = read_all(&bytes, Start::Resume(without_head), MEDIUM);
+    assert_eq!(resumed, point);
+}
+
+#[test]
+fn resume_point_without_an_anchor_is_a_rewrite() {
+    let (_, point) = read_all(b"a\n", Start::Beginning, SMALL);
+    let without_anchor = ResumePoint {
+        anchor_hash: None,
+        ..point
+    };
+    let opened = tail_of(b"a\nb\n", 4, Start::Resume(without_anchor), SMALL);
+    assert_eq!(
+        opened.err(),
+        Some(ReadError::Rewritten(RewriteReason::MissingAnchor))
+    );
+}
+
+#[test]
+fn file_shorter_than_the_resume_point_is_a_rewrite() {
+    let (_, point) = read_all(b"a\nb\n", Start::Beginning, SMALL);
+    let opened = tail_of(b"a\n", 2, Start::Resume(point), SMALL);
+    assert_eq!(
+        opened.err(),
+        Some(ReadError::Rewritten(RewriteReason::Shrunk))
+    );
+    let (pieces, same) = read_all(b"a\nb\n", Start::Resume(point), SMALL);
+    assert_eq!((pieces, same), (Vec::new(), point));
+}
+
+#[test]
+fn file_one_byte_shorter_than_the_resume_point_is_a_rewrite() {
+    let (_, point) = read_all(b"a\nb\n", Start::Beginning, SMALL);
+    let opened = tail_of(b"a\nb", 3, Start::Resume(point), SMALL);
+    assert_eq!(
+        opened.err(),
+        Some(ReadError::Rewritten(RewriteReason::Shrunk))
+    );
+}
+
+#[test]
+fn oversized_line_is_skipped_and_reported() {
+    let long_line = [&[b'x'; 100][..], b"\n"].concat();
+    let bytes = [&b"a\n"[..], &long_line, b"b\n"].concat();
+    let (pieces, point) = read_all(&bytes, Start::Beginning, SMALL);
+    assert_eq!(
+        pieces,
+        [
+            lines(0, FIRST_LINE, b"a\n"),
+            Seen::Oversized { offset: 2, line: 2 },
+            lines(103, 3, b"b\n"),
+        ]
+    );
+    // The skipped bytes are part of the hashed bytes before the resume point.
+    assert_eq!(point, expected_point(&bytes, bytes.len(), 3));
+}
+
+#[test]
+fn line_at_the_limit_is_kept_and_one_byte_more_is_skipped() {
+    let at_limit = [&[b'x'; 63][..], b"\n"].concat();
+    let (pieces, _) = read_all(&at_limit, Start::Beginning, SMALL);
+    assert_eq!(pieces, [lines(0, FIRST_LINE, &at_limit)]);
+    let over = [&[b'x'; 64][..], b"\n"].concat();
+    let (pieces, point) = read_all(&over, Start::Beginning, SMALL);
+    assert_eq!(pieces, [Seen::Oversized { offset: 0, line: 1 }]);
+    assert_eq!(point, expected_point(&over, over.len(), 1));
+}
+
+#[test]
+fn oversized_lines_in_a_row_and_lines_after_them_in_one_block() {
+    let long_line = [&[b'x'; 70][..], b"\n"].concat();
+    let bytes = [&long_line[..], &long_line, b"a\nb\nc"].concat();
+    let limits = Limits {
+        read_block: 64,
+        ..SMALL
+    };
+    let (pieces, point) = read_all(&bytes, Start::Beginning, limits);
+    assert_eq!(
+        pieces,
+        [
+            Seen::Oversized { offset: 0, line: 1 },
+            Seen::Oversized {
+                offset: 71,
+                line: 2
+            },
+            lines(142, 3, b"a\nb\n"),
+        ]
+    );
+    assert_eq!(point, expected_point(&bytes, 146, 4));
+}
+
+#[test]
+fn oversized_line_without_line_feed_consumes_nothing() {
+    let bytes = [&b"a\n"[..], &[b'x'; 100]].concat();
+    let (pieces, point) = read_all(&bytes, Start::Beginning, SMALL);
+    assert_eq!(pieces, [lines(0, FIRST_LINE, b"a\n")]);
+    assert_eq!(point, expected_point(&bytes, 2, 1));
+}
+
+#[test]
+fn chunks_number_lines_from_the_resume_point() {
+    let before = b"a\nb\n";
+    let (_, point) = read_all(before, Start::Beginning, SMALL);
+    let point = ResumePoint {
+        lines: LINES_BEFORE,
+        ..point
+    };
+    let grown = b"a\nb\nc\nd\n";
+    let (pieces, resumed) = read_all(grown, Start::Resume(point), SMALL);
+    assert_eq!(pieces, [lines(4, LINES_BEFORE + 1, b"c\nd\n")]);
+    assert_eq!(resumed.lines, LINES_BEFORE + 2);
+}
+
+#[test]
+fn buffer_shrinks_after_a_large_line() {
+    let large_line = [&[b'x'; 60][..], b"\n"].concat();
+    let bytes = [&large_line[..], b"abc\n"].concat();
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, SMALL).expect("opened");
+    assert_eq!(
+        tail.next_piece().map(|piece| piece.map(seen)),
+        Ok(Some(lines(0, FIRST_LINE, &large_line)))
+    );
+    assert!(tail.buf.capacity() > SMALL.large_buffer);
+    assert!(tail.next_piece().expect("read").is_some());
+    assert!(
+        tail.buf.capacity() <= SMALL.large_buffer,
+        "{}",
+        tail.buf.capacity()
+    );
+}
+
+#[test]
+fn file_shorter_than_its_length_at_opening_is_an_error() {
+    let mut tail = tail_of(b"a\nb", 10, Start::Beginning, SMALL).expect("opened");
+    let error = tail.next_piece().map(|piece| piece.map(seen));
+    assert_eq!(error, Err(ReadError::Io(io::ErrorKind::UnexpectedEof)));
+}
+
+#[test]
+fn gate_refusals_map_to_read_errors() {
+    let cases = [
+        (SafeFsError::NotFound, ReadError::Gone),
+        (SafeFsError::Changed, ReadError::Changed),
+        (SafeFsError::Unsupported, ReadError::Unsupported),
+        (
+            SafeFsError::MultipleLinks,
+            ReadError::Refused(SafeFsError::MultipleLinks),
+        ),
+        (
+            SafeFsError::TooLarge,
+            ReadError::Refused(SafeFsError::TooLarge),
+        ),
+        (SafeFsError::Denied, ReadError::Refused(SafeFsError::Denied)),
+        (
+            SafeFsError::PermissionDenied,
+            ReadError::Refused(SafeFsError::PermissionDenied),
+        ),
+    ];
+    for (gate, read) in cases {
+        assert_eq!(ReadError::from(gate), read);
+    }
+}
+
+#[test]
+fn debug_output_shows_no_transcript_bytes() {
+    let mut tail = tail_of(b"secret\n", 7, Start::Beginning, SMALL).expect("opened");
+    let piece = tail.next_piece().expect("read").expect("a piece");
+    let shown = format!("{piece:?}");
+    assert!(
+        !shown.contains("secret") && !shown.contains("115"),
+        "{shown}"
+    );
+    assert!(shown.contains("len: 7"), "{shown}");
+}
+
+#[test]
+fn reader_types_are_send_and_sync() {
+    fn send<T: Send>() {}
+    fn send_and_sync<T: Send + Sync>() {}
+    send::<AppendReader>();
+    send_and_sync::<ResumePoint>();
+    send_and_sync::<Start>();
+    send_and_sync::<FileState>();
+    send_and_sync::<ReadError>();
+}
+
+#[cfg(unix)]
+mod on_disk {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    use super::super::super::tests::{Home, PROJECT, SESSION, write};
+    use super::super::super::{DiscoveredFile, RootState, ScanRoot, discover};
+    use super::super::{AppendReader, ReadError, Start};
+    use super::{Seen, lines, seen};
+    use crate::safefs::{SafeFs, SafeFsError};
+    use crate::transcript::FIRST_LINE;
+
+    /// The gate over the default root of `home` and the one transcript it holds.
+    fn discovered(home: &Home) -> (SafeFs, DiscoveredFile) {
+        let roots: Vec<ScanRoot> = home
+            .resolve(None)
+            .into_iter()
+            .filter_map(|report| match report.state {
+                RootState::Accepted(root) => Some(root),
+                _ => None,
+            })
+            .zip(0..)
+            .map(|(root, source_id)| ScanRoot { source_id, root })
+            .collect();
+        let real_paths: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| root.root.real_path().to_path_buf())
+            .collect();
+        let gate = SafeFs::new(&real_paths, home.deny(None)).expect("valid roots");
+        let mut discovery = discover(&gate, &roots).expect("discovered");
+        let file = discovery.sources.remove(0).files.remove(0);
+        (gate, file)
+    }
+
+    /// A home whose default root holds one transcript with `content`.
+    fn home_with(content: &[u8]) -> (Home, PathBuf) {
+        let home = Home::new();
+        let path = home
+            .default_root()
+            .join("projects")
+            .join(PROJECT)
+            .join(SESSION);
+        write(&path, content);
+        (home, path)
+    }
+
+    fn open(gate: &SafeFs, file: &DiscoveredFile, start: Start) -> Result<AppendReader, ReadError> {
+        AppendReader::open(gate, &file.path, file.observed.key, start)
+    }
+
+    /// Every piece the reader hands out until its end, stopping the test once the
+    /// resume point passes the length at opening.
+    fn drain(reader: &mut AppendReader) -> Vec<Seen> {
+        let mut pieces = Vec::new();
+        while let Some(piece) = reader.next_piece().expect("read") {
+            pieces.push(seen(piece));
+            let offset = reader.resume_point().offset;
+            assert!(
+                offset <= reader.file_state().len,
+                "past the length: {offset}"
+            );
+        }
+        pieces
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open to append");
+        file.write_all(bytes).expect("append");
+    }
+
+    #[test]
+    fn appended_transcript_resumes_through_the_gate() {
+        let (home, path) = home_with(b"{\"a\":1}\n{\"b\"");
+        let (gate, file) = discovered(&home);
+        let mut reader = open(&gate, &file, Start::Beginning).expect("opened");
+        assert_eq!(drain(&mut reader), [lines(0, FIRST_LINE, b"{\"a\":1}\n")]);
+        assert!(reader.at_end());
+        let point = reader.resume_point();
+        append(&path, b":2}\n");
+        let (gate, file) = discovered(&home);
+        let mut reader = open(&gate, &file, Start::Resume(point)).expect("resumed");
+        assert_eq!(drain(&mut reader), [lines(8, 2, b"{\"b\":2}\n")]);
+        assert_eq!(reader.resume_point().offset, 16);
+    }
+
+    #[test]
+    fn file_state_comes_from_the_opening() {
+        let (home, path) = home_with(b"{\"a\":1}\n");
+        let (gate, file) = discovered(&home);
+        let mut reader = open(&gate, &file, Start::Beginning).expect("opened");
+        append(&path, b"{\"b\":2}\n");
+        let state = reader.file_state();
+        assert_eq!(
+            (state.len, state.modified_ns, state.key),
+            (
+                file.observed.len,
+                file.observed.modified_ns,
+                file.observed.key
+            )
+        );
+        assert_eq!(drain(&mut reader), [lines(0, FIRST_LINE, b"{\"a\":1}\n")]);
+        assert!(reader.at_end());
+    }
+
+    #[test]
+    fn replaced_file_since_listing_is_changed() {
+        let (home, path) = home_with(b"{\"a\":1}\n");
+        let (gate, file) = discovered(&home);
+        let replacement = path.with_extension("new");
+        fs::write(&replacement, b"{\"b\":2}\n").expect("replacement");
+        fs::rename(&replacement, &path).expect("replaced");
+        let opened = open(&gate, &file, Start::Beginning);
+        assert_eq!(opened.err(), Some(ReadError::Changed));
+    }
+
+    #[test]
+    fn removed_file_is_gone() {
+        let (home, path) = home_with(b"{\"a\":1}\n");
+        let (gate, file) = discovered(&home);
+        fs::remove_file(&path).expect("removed");
+        let opened = open(&gate, &file, Start::Beginning);
+        assert_eq!(opened.err(), Some(ReadError::Gone));
+    }
+
+    #[test]
+    fn hard_linked_transcript_is_refused_not_gone() {
+        let (home, path) = home_with(b"{\"a\":1}\n");
+        let (gate, file) = discovered(&home);
+        fs::hard_link(&path, path.with_extension("copy")).expect("hard link");
+        let opened = open(&gate, &file, Start::Beginning);
+        assert_eq!(
+            opened.err(),
+            Some(ReadError::Refused(SafeFsError::MultipleLinks))
+        );
+    }
+
+    #[test]
+    fn file_larger_than_the_gate_limit_is_refused_not_gone() {
+        let content = b"{\"a\":1}\n";
+        let (home, _) = home_with(content);
+        let (gate, file) = discovered(&home);
+        let gate = gate.with_max_file_bytes(file.observed.len - 1);
+        let opened = open(&gate, &file, Start::Beginning);
+        assert_eq!(
+            opened.err(),
+            Some(ReadError::Refused(SafeFsError::TooLarge))
+        );
+    }
+}
