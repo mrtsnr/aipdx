@@ -246,9 +246,11 @@
 #   `[` (`#! /* note */ [forbid(unsafe_code)]`), which this check takes for a shebang
 #   line. Moving the comment is the way out;
 # - a macro variable or repetition in a `use` item or a group of paths even where it
-#   only names an item of the crate (`use crate::{$name};`), and a repetition joined
-#   by `::` even in the pattern of a macro (`($($part:ident)::*)`). Writing the import
-#   or the path outside the macro is the way out.
+#   only names an item of the crate (`use crate::{$name};`), a repetition joined by
+#   `::` even in the pattern of a macro (`($($part:ident)::*)`), and the token `use`
+#   before a macro variable in the pattern of a macro (`(use $name:ident) => ...`),
+#   which imports nothing. Writing the import or the path outside the macro, or the
+#   pattern without the token `use`, is the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
