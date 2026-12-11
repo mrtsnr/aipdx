@@ -29,8 +29,9 @@ mod walk;
 
 use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io::{self, IoSliceMut, Read};
+use std::io::{self, IoSliceMut, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use deny::Patterns;
 pub use deny::{DenyContext, DenyList};
@@ -107,17 +108,60 @@ impl fmt::Display for SafeFsError {
 
 impl std::error::Error for SafeFsError {}
 
+/// Identity of a file or directory: its device and inode number, with its birth time
+/// where the file system records one. A hard link shares all three. A file system
+/// hands a freed inode number to the next new file; the birth time tells the two
+/// apart, so a file removed and created again under the same name gets another key.
+/// Where no birth time is recorded, keys compare by their numbers alone and such a
+/// file can get the key of the one it replaced: an equal key then does not prove the
+/// same file. Shown as `device:inode`, the form the index stores, without the birth
+/// time; it names no path.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileKey {
+    device: u64,
+    inode: u64,
+    born: Option<SystemTime>,
+}
+
+impl FileKey {
+    const fn of(id: sys::FileId) -> Self {
+        let (device, inode) = id.number();
+        Self {
+            device,
+            inode,
+            born: id.born(),
+        }
+    }
+}
+
+impl fmt::Display for FileKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.device, self.inode)
+    }
+}
+
+impl fmt::Debug for FileKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 /// A file that passed every check, opened for reading.
 ///
-/// It is read through [`Read`], by value or, like a [`File`], through a shared
-/// reference; all reads share one position in the file. The gate never hands out the
-/// underlying [`File`]: that handle could also change the permissions, times and
-/// locks of the file, and its debug output shows the path.
+/// It is read through [`Read`] and its read position moved through [`Seek`], by value
+/// or, like a [`File`], through a shared reference; all reads and seeks share one
+/// position in the file. Seeking only moves that position: the handle was opened for
+/// reading, so no seek writes, grows or truncates the file, and seeking past the end
+/// only makes the next read return nothing, or bytes written since the opening. The
+/// gate never hands out the underlying [`File`]: that handle could also change the
+/// permissions, times and locks of the file, and its debug output shows the path.
 pub struct OpenedFile {
     file: File,
     real_path: PathBuf,
     len: u64,
     via_symlink: bool,
+    key: FileKey,
+    modified_ns: Option<i64>,
 }
 
 impl OpenedFile {
@@ -139,6 +183,21 @@ impl OpenedFile {
     /// Tells whether the requested path reached the file through a symbolic link.
     pub const fn via_symlink(&self) -> bool {
         self.via_symlink
+    }
+
+    /// Identity of the opened file, taken from the opened handle. A caller that found
+    /// the file by listing its directory compares it with the key of the listing: a
+    /// different key means the name now leads to another file (see [`FileKey`] for
+    /// what an equal key proves).
+    pub const fn key(&self) -> FileKey {
+        self.key
+    }
+
+    /// Modification time of the file when it was opened, in nanoseconds since the
+    /// Unix epoch; `None` when the platform reports none, or for a time before the
+    /// epoch or too far after it for 64 bits.
+    pub const fn modified_ns(&self) -> Option<i64> {
+        self.modified_ns
     }
 }
 
@@ -175,6 +234,18 @@ impl Read for &OpenedFile {
 
     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
         (&self.file).read_to_string(buf)
+    }
+}
+
+impl Seek for OpenedFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl Seek for &OpenedFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        (&self.file).seek(pos)
     }
 }
 
@@ -321,6 +392,7 @@ impl SafeFs {
         Ok(Handle {
             file,
             len: meta.len(),
+            modified_ns: modified_ns(&meta),
             facts,
         })
     }
@@ -351,6 +423,7 @@ impl SafeFs {
 struct Handle {
     file: File,
     len: u64,
+    modified_ns: Option<i64>,
     facts: sys::FileFacts,
 }
 
@@ -380,7 +453,16 @@ fn read_handle(
         file,
         real_path,
         len: handle.len,
+        key: FileKey::of(handle.facts.id),
+        modified_ns: handle.modified_ns,
     })
+}
+
+/// Modification time in nanoseconds since the Unix epoch; `None` when the platform
+/// reports none, or for a time before the epoch or too far after it for 64 bits.
+fn modified_ns(meta: &Metadata) -> Option<i64> {
+    let since_epoch = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since_epoch.as_nanos()).ok()
 }
 
 /// Checks the form of a path and drops its `.` components.
