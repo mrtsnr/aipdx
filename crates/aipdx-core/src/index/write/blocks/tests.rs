@@ -307,6 +307,19 @@ fn tool_input_nested_past_the_parser_limit_stores_no_text() {
 }
 
 #[test]
+fn tool_input_with_a_number_past_the_float_range_stores_no_text() {
+    // The parser turns down a number that no 64-bit float holds, so the whole input
+    // is left without text, its strings included.
+    let rows = rows_of(
+        r#"[{"type":"tool_use","id":"toolu-n","name":"Bash","input":{"command":"ls","n":1e400}},
+            {"type":"tool_use","id":"toolu-m","name":"Bash","input":{"command":"ls","n":1e300}}]"#,
+    );
+    assert_eq!(tool_ids(&rows)[0], (Some("Bash"), Some("toolu-n")));
+    assert_no_text(&rows[0]);
+    assert_text(&rows[1], "command: ls", 11, false);
+}
+
+#[test]
 fn large_tool_input_stores_at_most_the_input_limit() {
     let command = "c".repeat(4 << 20);
     let mut fields = serde_json::Map::new();
