@@ -904,6 +904,8 @@ sub string_text {
 sub strip {
     my ($text, $strings) = @_;
     my $out = "";
+    # Where the reading of the last character literal that did not close stopped.
+    my $unclosed = -1;
     pos($text) = 0;
     while (pos($text) < length $text) {
         if ($text =~ m{\G//[^\n]*}gc) {
@@ -917,7 +919,7 @@ sub strip {
             my $content = $1;
             $out .= literal($content, $strings) . suffix(\$text);
         } elsif ($text =~ /\G'/gc) {
-            $out .= quote_rest(\$text);
+            $out .= quote_rest(\$text, \$unclosed);
         } elsif ($text =~ /\G$WIDE_SPACE/gc) {
             $out .= $&;
         } elsif ($text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
@@ -972,18 +974,35 @@ sub suffix {
 # not, stays code. A quote with one character and a quote after it is a character
 # literal, so `'a'` is one and `'a` is a lifetime; a backslash starts an escape.
 sub quote_rest {
-    my ($text) = @_;
-    my $read;
-    if ($$text =~ /\G(?:[^\\\x80-\xFF]|[\x80-\xFF][\x80-\xBF]*)'/gc) {
-        $read = $&;
-    } elsif ($$text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
-        return "'$&";
-    } elsif ($$text =~ m{\G(?:\\[\s\S]|[^'\\\n/])*'}gc) {
-        $read = $&;
-    } else {
-        return "'";
+    my ($text, $unclosed) = @_;
+    my $start = pos($$text);
+    if ($$text !~ /\G(?:[^\\\x80-\xFF]|[\x80-\xFF][\x80-\xBF]*)'/gc) {
+        return "'$&" if $$text =~ /\G(?:r\#)?$NAME_BYTE+/gc;
+        return "'" if !escaped_literal_rest($text, $unclosed);
     }
+    my $read = substr($$text, $start, pos($$text) - $start);
     return "' '" . ("\n" x ($read =~ tr/\n//)) . suffix($text);
+}
+
+# Reads the rest of a character literal that holds an escape, or of any other that
+# the readings above do not take, on from the position of the text after its quote,
+# and tells whether a quote closes it: the first quote that no backslash escapes,
+# unless a line break or `/` comes first, as the compiler reads. An escape has no
+# length limit: `'\u{1_0_F_F_F_F}'` is one character, and its `_` may repeat at will.
+# Where a literal does not close, the quote that opened it stays code and the
+# position at which the reading stopped is kept in `$unclosed`: every quote before
+# that position was read as escaped, so reading on from right after one of them
+# stops there too, without a closing quote. Such a quote stays code without being
+# read again, which keeps the time in proportion to the text.
+sub escaped_literal_rest {
+    my ($text, $unclosed) = @_;
+    my $start = pos($$text);
+    return 0 if $start <= $$unclosed;
+    $$text =~ m{\G(?:\\[\s\S]|[^'\\\n/])*+}gc;
+    return 1 if $$text =~ /\G'/gc;
+    $$unclosed = pos($$text);
+    pos($$text) = $start;
+    return 0;
 }
 
 sub literal {
