@@ -5,7 +5,8 @@
 //! a later pass. Nothing past the length the file had when it was opened is read. A
 //! line longer than [`MAX_LINE_BYTES`] is skipped and reported, so the buffer never
 //! holds much more than one such line. Where reading stopped is a [`ResumePoint`],
-//! with hashes of the bytes before it.
+//! with hashes of the bytes before it; a reader opened at a resume point checks them
+//! first, so a file rewritten in place is not read on as if it had only grown.
 
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -40,7 +41,8 @@ pub struct ResumePoint {
     /// Hash of the up to 4096 bytes just before `offset`; `None` at the start.
     pub anchor_hash: Option<i64>,
     /// Hash of the first 4096 bytes of the file, or of all bytes before `offset` while
-    /// there are fewer; `None` at the start.
+    /// there are fewer; `None` at the start. A resume point without one is checked by
+    /// its anchor alone.
     pub head_hash: Option<i64>,
 }
 
@@ -105,12 +107,21 @@ pub enum Piece<'a> {
 pub enum RewriteReason {
     /// The file is shorter than the resume point.
     Shrunk,
+    /// The resume point past the start keeps no anchor hash to check.
+    MissingAnchor,
+    /// The bytes just before the resume point changed.
+    AnchorMismatch,
+    /// The first bytes of the file changed.
+    HeadMismatch,
 }
 
 impl fmt::Display for RewriteReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             Self::Shrunk => "it is shorter than the part already read",
+            Self::MissingAnchor => "no hash of the part already read was kept",
+            Self::AnchorMismatch => "the end of the part already read changed",
+            Self::HeadMismatch => "the start of the file changed",
         };
         f.write_str(text)
     }
@@ -170,12 +181,14 @@ pub struct AppendReader {
 
 impl AppendReader {
     /// Opens a transcript through the gate, checks that it is the file a listing found
-    /// under the key `expected`, and stands at `start`.
+    /// under the key `expected` and, from a resume point, that the hashes of the bytes
+    /// before it still hold; then stands at `start`.
     ///
     /// # Errors
     /// [`ReadError::Gone`] when the file no longer exists; [`ReadError::Changed`] when
     /// it is another file than the one listed; [`ReadError::Rewritten`] when it is
-    /// shorter than the resume point; [`ReadError::Unsupported`] or
+    /// shorter than the resume point or a hash of the bytes before it does not hold;
+    /// [`ReadError::Unsupported`] or
     /// [`ReadError::Refused`] when the gate does not open it, a file larger than the
     /// gate's size limit included; [`ReadError::Io`] when reading fails.
     pub fn open(
@@ -337,6 +350,9 @@ impl<R: Read + Seek> Tail<R> {
             failure: None,
         };
         tail.context = tail.read_context(offset)?;
+        if let Start::Resume(point) = start {
+            tail.check(&point)?;
+        }
         Ok(tail)
     }
 
@@ -368,6 +384,27 @@ impl<R: Read + Seek> Tail<R> {
             anchor_hash: hash(&self.context.window),
             head_hash: hash(&self.context.head),
         }
+    }
+
+    /// Checks the hashes of a resume point against the bytes before it: the anchor
+    /// first, then the head hash where one was kept.
+    fn check(&self, point: &ResumePoint) -> Result<(), ReadError> {
+        if point.offset == 0 {
+            return Ok(());
+        }
+        let anchor = point
+            .anchor_hash
+            .ok_or(ReadError::Rewritten(RewriteReason::MissingAnchor))?;
+        if xxh3(&self.context.window) != anchor {
+            return Err(ReadError::Rewritten(RewriteReason::AnchorMismatch));
+        }
+        if point
+            .head_hash
+            .is_some_and(|head| xxh3(&self.context.head) != head)
+        {
+            return Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
+        }
+        Ok(())
     }
 
     fn at_end(&self) -> bool {
