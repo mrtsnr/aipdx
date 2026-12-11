@@ -303,7 +303,8 @@ enum Found {
 }
 
 /// What reading answers when it would not move on, or would hold more than the line
-/// limit: a broken rule of the reader, never met with its own limits.
+/// limit: a broken rule of the reader. Its own limits never lead to the first, and no
+/// limits lead to the second.
 const STALLED: ReadError = ReadError::Io(io::ErrorKind::Other);
 
 /// The reader itself, over any source that reads and seeks.
