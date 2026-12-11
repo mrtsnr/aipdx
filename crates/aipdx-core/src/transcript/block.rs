@@ -5,6 +5,9 @@
 //! of that type reads it. Blocks of an unknown type are kept as [`Block::Unknown`]
 //! without their type name and counted, never an error.
 
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 
 use serde_json::value::RawValue;
