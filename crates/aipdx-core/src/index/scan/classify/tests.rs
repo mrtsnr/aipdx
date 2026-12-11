@@ -295,6 +295,61 @@ fn row_without_anchor_past_zero_is_a_rewrite() {
 }
 
 #[test]
+fn shorter_file_without_anchor_is_shrunk() {
+    // The length is checked before the anchor.
+    let row = FileRow {
+        anchor_hash: None,
+        ..part_read()
+    };
+    let shorter = Observed {
+        len: OFFSET - 1,
+        ..observed()
+    };
+    assert_eq!(
+        decide(&shorter, Some(&row)),
+        Decision::Rewritten(RewriteReason::Shrunk)
+    );
+}
+
+#[test]
+fn offset_of_one_byte_is_resumed() {
+    // A first line of a lone line feed: reading from the start would store it twice.
+    let row = FileRow {
+        indexed_offset: 1,
+        indexed_lines: 1,
+        ..part_read()
+    };
+    assert_eq!(decide(&observed(), Some(&row)), resume(&row, false));
+}
+
+#[test]
+fn offset_past_the_stored_size_is_shrunk_not_unchanged() {
+    let row = FileRow {
+        indexed_offset: signed(LEN) + 1,
+        ..read_whole()
+    };
+    assert_eq!(
+        decide(&observed(), Some(&row)),
+        Decision::Rewritten(RewriteReason::Shrunk)
+    );
+}
+
+#[test]
+fn negative_or_unknown_stored_size_is_resumed() {
+    for size in [Some(-signed(LEN)), None] {
+        let row = FileRow {
+            size,
+            ..read_whole()
+        };
+        assert_eq!(
+            decide(&observed(), Some(&row)),
+            resume(&row, false),
+            "{size:?}"
+        );
+    }
+}
+
+#[test]
 fn negative_offset_is_invalid_state() {
     let invalid = Decision::Rewritten(RewriteReason::InvalidState);
     let negative_offset = FileRow {
@@ -965,6 +1020,34 @@ fn rewritten_counts_print_in_the_order_of_the_reasons() {
     let expected = "rewritten: {KeyChanged: 1, Shrunk: 2, MissingAnchor: 3, AnchorMismatch: 4, \
                     HeadMismatch: 5, InvalidState: 6}";
     assert!(shown.contains(expected), "{shown}");
+}
+
+#[test]
+fn stored_value_of_another_type_stops_the_pass() {
+    let conn = database();
+    // The sound row of the first source is not planned either.
+    insert(&conn, SOURCE, "main", "partial", &part_read());
+    let odd_path = path_in(LISTED, SESSION);
+    let odd = insert_path(&conn, OTHER_SOURCE, "main", "pending", &odd_path);
+    // The schema does not limit the column to integers.
+    conn.execute("UPDATE files SET size = 1.5 WHERE id = ?1", [odd])
+        .expect("real size");
+    let discovery = Discovery {
+        sources: vec![
+            source(
+                SOURCE,
+                ListingState::Complete,
+                vec![found(REL_PATH, Some(TIME))],
+            ),
+            source(
+                OTHER_SOURCE,
+                ListingState::Complete,
+                vec![found(&odd_path, Some(TIME))],
+            ),
+        ],
+    };
+    let error = classify(&conn, &discovery).expect_err("a real size");
+    assert!(matches!(error, ScanError::Database(_)), "{error:?}");
 }
 
 #[test]
