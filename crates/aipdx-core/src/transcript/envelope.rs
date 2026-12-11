@@ -6,8 +6,10 @@
 //! `envelope_record!` adds the fields shared by all conversation records to it.
 //!
 //! Every field is optional. A missing key or `null` leaves the field `None`. A value of
-//! an unexpected type also leaves it `None` and is counted as mismatched; a key that
-//! the struct does not know is skipped and counted as unknown. Neither fails the line:
+//! an unexpected type also leaves it `None` and is counted as mismatched, except in a
+//! [`Checked`] field, which holds `Checked::Mismatched` so that the value cannot pass
+//! for a missing key; a key that the struct does not know is skipped and counted as
+//! unknown. Neither fails the line:
 //! only text that is not JSON, or JSON that is not an object, fails it. When a key
 //! repeats, its last value wins. The error of a failed read names the kind of value
 //! at most, never the value: a line can put any text there.
@@ -59,6 +61,11 @@ pub(crate) trait Lenient: Sized {
     fn tally(&self) -> FieldTally {
         FieldTally::default()
     }
+
+    /// Whether the value stands for a value of another type.
+    fn is_mismatched(&self) -> bool {
+        false
+    }
 }
 
 /// Reads a value with its `Deserialize` implementation; the error and its message,
@@ -92,14 +99,62 @@ impl<T: Lenient> Lenient for Sensitive<T> {
     }
 }
 
-/// Reads one field: `None` without a count for `null`, `None` with a mismatch count
-/// for a value of another type.
+/// A field value that keeps a value of another type apart from a missing key.
+///
+/// The fields that decide whether a line is a typed prompt use it, so that a value of
+/// another type there is treated with care instead of like a missing key. The value
+/// is still counted as mismatched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Checked<T> {
+    /// A value of the expected type.
+    Valid(T),
+    /// A value of another type; it is dropped.
+    Mismatched,
+}
+
+impl<T> Checked<T> {
+    /// The value, when it has the expected type.
+    pub fn valid(&self) -> Option<&T> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::Mismatched => None,
+        }
+    }
+}
+
+/// Prints the variant and what the value's own `Debug` prints; the transcript types
+/// print no text.
+impl<T: fmt::Debug> fmt::Debug for Checked<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Valid(value) => f.debug_tuple("Valid").field(value).finish(),
+            Self::Mismatched => f.write_str("Mismatched"),
+        }
+    }
+}
+
+impl<T: Lenient> Lenient for Checked<T> {
+    fn from_raw(raw: &RawValue) -> Option<Self> {
+        Some(T::from_raw(raw).map_or(Self::Mismatched, Self::Valid))
+    }
+
+    fn tally(&self) -> FieldTally {
+        self.valid().map(Lenient::tally).unwrap_or_default()
+    }
+
+    fn is_mismatched(&self) -> bool {
+        matches!(self, Self::Mismatched)
+    }
+}
+
+/// Reads one field: `None` without a count for `null`; for a value of another type,
+/// `None`, or `Checked::Mismatched` in a [`Checked`] field, with a mismatch count.
 pub(crate) fn read_field<T: Lenient>(raw: &RawValue, tally: &mut FieldTally) -> Option<T> {
     if raw.get() == NULL {
         return None;
     }
     let value = T::from_raw(raw);
-    if value.is_none() {
+    if value.as_ref().is_none_or(Lenient::is_mismatched) {
         tally.mismatched = tally.mismatched.saturating_add(1);
     }
     value
@@ -291,7 +346,7 @@ macro_rules! envelope_record {
                 /// Id of the parent record; `None` for a root.
                 parent_uuid: String = "parentUuid",
                 /// Whether the record is part of a subagent's side chain.
-                is_sidechain: bool = "isSidechain",
+                is_sidechain: crate::transcript::envelope::Checked<bool> = "isSidechain",
                 /// Session the record belongs to.
                 session_id: String = "sessionId",
                 /// Subagent that wrote the record; set in subagent files only.
