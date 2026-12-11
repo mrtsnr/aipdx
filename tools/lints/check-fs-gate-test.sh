@@ -1604,6 +1604,20 @@ pub fn apply(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 RS
+# A limits entry lifts the rule for its own file only: a module next to it that the
+# allow list does not name still fails.
+because "n.rs:1: $CONNECTION_LIMIT"
+dir=$(new_case limits-entry-lifts-the-rule-for-its-own-file-only)
+printf 'pub mod m;\npub mod n;\n' >"$dir/lib.rs"
+put "$dir/m.rs" <<'RS'
+pub fn apply(c: &rusqlite::Connection) -> rusqlite::Result<()> { c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0) }
+RS
+put "$dir/n.rs" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 10); }
+RS
+printf 'm.rs limits\n' >"$work/limits-entry-lifts-the-rule-for-its-own-file-only/allow.txt"
+expect limits-entry-lifts-the-rule-for-its-own-file-only "$FAIL" "$dir" \
+    "$work/limits-entry-lifts-the-rule-for-its-own-file-only/allow.txt"
 # Methods of the gate named like those of a connection, on receivers whose type the
 # text does not show.
 kind_case own-methods-named-like-connection-limits "$PASS" gate <<'RS'
