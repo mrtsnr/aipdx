@@ -11,18 +11,31 @@
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
+# - a character outside ASCII in code, that is outside comments, string literals and
+#   character literals, a byte order mark at the start of a file and the code of an
+#   exempt test module included: Rust takes some of them for white space (U+0085,
+#   U+200E, U+200F, U+2028, U+2029) and others into names (the middle dot U+00B7,
+#   letters of other scripts), where the patterns of this check see neither, so a
+#   path, a macro call or a keyword split by one of them would pass every other rule;
+# - a shebang line, a first line that starts with `#!` where the `[` of an inner
+#   attribute (`#![...]`) does not follow: the compiler skips that line, while this
+#   check would read a quote or `/*` on it as the start of a string or comment that
+#   hides the code after it;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
-#   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
-#   and every macro meta-variable expression (`${concat(...)}`, `${count(...)}`),
-#   which can put a name, such as that of a connection limit, together from parts.
+#   macro variable (`$name::`, `::$name`, a repetition joined by `::` as in
+#   `$($name)::*`), which a macro could fill with anything; a macro variable or
+#   repetition anywhere in a `use` item or in a group of paths (`::{...}`), which
+#   can import anything under a new name, also where a macro variable holds the
+#   keyword `use`; and every macro meta-variable expression (`${concat(...)}`,
+#   `${count(...)}`), which can put a name, such as that of a connection limit,
+#   together from parts.
 #   Where the allow list lifts the file system rules (a `gate` entry), one call of the
 #   process module stays allowed: the file creation mask by its whole path, written
 #   without white space right before its arguments (`rustix::process::umask(mask)`),
 #   not below another path, not after a word and not inside a macro call or
 #   definition. That function of rustix sets a mode mask and runs nothing (what the
-#   name `rustix` may stand for instead, and white space that the check does not
-#   see, are listed below); only its path is exempt, so its arguments and the rest of
-#   the line are checked as usual;
+#   name `rustix` may stand for instead is listed below); only its path is exempt, so
+#   its arguments and the rest of the line are checked as usual;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
 #   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
 #   definition (`macro_rules!`) every include fails, as the compiler takes the file
@@ -96,6 +109,13 @@
 # - a symbolic link below the source directory, which would hide files from it.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
+# The check finds them as the compiler does, token by token: names, lifetimes,
+# numbers and literals are read whole with their suffixes, a raw string ends at a
+# quote followed by as many `#` as it opened with, and block comments nest. The five
+# characters outside ASCII that the compiler takes for white space (U+0085, U+200E,
+# U+200F, U+2028 and U+2029) end a name, a lifetime or a suffix there as a space does.
+# A character outside ASCII in code fails in an exempt test module too, as the module
+# is found in the code that this reading leaves.
 # Test code is exempt in two forms only:
 # - an inline module, `mod name { ... }`, under a test attribute;
 # - a `tests.rs` file or a file of the `testutil` module, when every declaration of
@@ -159,18 +179,27 @@
 #   other word;
 # - what the name `rustix` stands for in the allowed call of the file creation mask:
 #   a module of that name, a `use` item that gives another crate or module that name
-#   (`use std as rustix;`), a generic type parameter of that name
-#   (`fn f<rustix: Has>()`), or a name that ends in it only for this check, as with a
-#   middle dot (U+00B7) before it, which Rust takes into a name, sends the allowed
-#   spelling to that definition instead of the crate. Its body is read by every rule
-#   where it is in this crate, and not where it is in another crate;
-# - white space that Rust accepts but this check does not take as such, the
-#   left-to-right and right-to-left marks (U+200E, U+200F): right before the allowed
-#   path, or between a macro name and its `!`, they let the allowed spelling pass
-#   below another path (`::`, `crate::`) or inside a macro call or `macro_rules!`
-#   definition. The path then resolves as it does where it stands, to the crate or to
-#   what the name `rustix` stands for there; a macro defined so takes the call into
-#   every file that calls the macro, and the path resolves there.
+#   (`use std as rustix;`) or a generic type parameter of that name
+#   (`fn f<rustix: Has>()`) sends the allowed spelling to that definition instead of
+#   the crate. Its body is read by every rule where it is in this crate, and not
+#   where it is in another crate;
+# - a macro variable that holds a single token, such as the path separator `::` or a
+#   keyword (`$sep:tt` called as `m!(::)`; `$kw:tt` or `$kw:ident`, as an `ident`
+#   variable takes a keyword too, called as `m!(use)`): the macro then puts together
+#   a path, an import or an alias whose parts this check never sees side by side
+#   (`std $sep process $sep Command`, `$kw rusqlite::Connection as C;`). It reads like
+#   a macro that joins two expressions with an operator (`$a $op $b`), so the check
+#   cannot tell them apart, and each macro of the crate must be read by hand for it;
+# - a type alias or a qualified path that a macro builds from its variables:
+#   `type $name = $t;` called with `rusqlite::Connection`, then `C::open(path)`, or
+#   `<$t>::open($path)`, names the connection only at the call site, where no `type`
+#   item stands and `Connection` is not next to `::open`. Each macro of the crate
+#   must be read by hand for it too;
+# - an associated function of a type of a dependency reached through `Self`: in a
+#   trait implementation for that type (`impl Make for rusqlite::Connection`),
+#   `Self::open(path)` opens a database file without the name `Connection` next to
+#   it. Every trait implementation for a type of a dependency must be read by hand for
+#   it.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
@@ -208,7 +237,22 @@
 #   the way out;
 # - `include_str!` or `include_bytes!` of a plain file name inside a macro
 #   definition, even where every call of the macro sits next to that file. Including
-#   the file outside the macro, in a constant that the macro names, is the way out.
+#   the file outside the macro, in a constant that the macro names, is the way out;
+# - a character outside ASCII anywhere in code, such as a name with an accented
+#   letter or a byte order mark at the start of a file. Comments, strings and
+#   character literals may hold any character; a name in ASCII, and a file saved
+#   without the mark, is the way out;
+# - an inner attribute at the start of a file with a comment between its `#!` and its
+#   `[` (`#! /* note */ [forbid(unsafe_code)]`), which this check takes for a shebang
+#   line. Moving the comment is the way out;
+# - a macro variable or repetition in a `use` item or a group of paths even where it
+#   only names an item of the crate (`use crate::{$name};`), a repetition joined by
+#   `::` even in the pattern of a macro (`($($part:ident)::*)`), and the token `use`
+#   in the pattern of a macro where a macro variable follows it before the next `;`,
+#   in the pattern or in the body (`(use $name:ident) => ...`, and
+#   `($name:ident use) => { fn $name() {} }`), which imports nothing. Writing the
+#   import or the path outside the macro, or the pattern without the token `use`, is
+#   the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -241,6 +285,7 @@ exec perl - "$source_dir" "$allow_file" <<'PERL'
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use Encode qw(decode);
 use File::Find;
 use List::Util qw(min);
 
@@ -264,6 +309,23 @@ my %KINDS = (
 # import of its type, and `sqlite3_limit` is the C function that sets them. The limit
 # on attached databases keeps SQL from opening a file.
 my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
+# Characters outside ASCII. Rust takes some of them for white space, such as the
+# left-to-right mark (U+200E), and others into names, such as the middle dot (U+00B7),
+# where the patterns below see neither: in code, every one fails.
+my $OUTSIDE_ASCII = qr/[^\x00-\x7F]+/;
+# The bytes in UTF-8 of the five characters outside ASCII that the compiler takes for
+# white space: U+0085, U+200E, U+200F, U+2028 and U+2029. They end a name, a lifetime
+# or a literal suffix as a space does.
+my $WIDE_SPACE = qr/\xC2\x85|\xE2\x80[\x8E\x8F\xA8\xA9]/;
+# A byte of a name, a number or a literal suffix, as the masking of strings and
+# comments reads the bytes of a file: a letter, a digit, `_`, and every byte of a
+# character outside ASCII but white space, which goes on a name too, as the compiler
+# takes letters of other scripts, and fails the check in code anyway.
+my $NAME_BYTE = qr/(?!$WIDE_SPACE)[0-9A-Za-z_\x80-\xFF]/;
+# A shebang line, which the compiler skips: a first line that starts with `#!`, unless
+# the `[` of an inner attribute follows. The compiler also looks for that `[` past
+# comments; this check looks past white space only, so a comment there fails too.
+my $SHEBANG = qr/\A\#!(?![ \t\n\x0B\f\r]*\[)/;
 # The one function of the process module that a file whose kind lifts the file system
 # rules may call: it sets the file creation mask and runs nothing. Only its whole
 # path counts, written without white space, right before its arguments, after a
@@ -604,16 +666,28 @@ sub check_file {
     my @lines = split /\n/, $source->{text}, -1;
     my @strings = @{ $source->{strings} };
     my $code = $source->{code};
-    substr($code, $_->[0], $_->[1]) = blank(substr($code, $_->[0], $_->[1])) for @{ $source->{exempt} };
-    $code = without_creation_mask_calls($code) if lifts($kind, "file_system");
+    # Blanking keeps every offset and line break, so one way to find the line of an
+    # offset serves the code before and after it.
     my $at = sub {
         my ($offset, $reason) = @_;
         my $line = 1 + (substr($code, 0, $offset) =~ tr/\n//);
         report($path, $line, $reason, $lines[$line - 1] // "");
     };
+    report($path, 1, "a shebang line, which the compiler skips, can hide the code after it from this check", $lines[0])
+        if $source->{text} =~ $SHEBANG;
+    # Characters outside ASCII fail in exempt test modules too: the span of such a
+    # module comes from the masked code, which only they could make differ from the
+    # code that the compiler reads.
+    while ($code =~ /$OUTSIDE_ASCII/g) {
+        $at->($-[0], sprintf("a character outside ASCII in code, which this check cannot read as the compiler does (U+%04X)", ord $&));
+    }
+    substr($code, $_->[0], $_->[1]) = blank(substr($code, $_->[0], $_->[1])) for @{ $source->{exempt} };
+    $code = without_creation_mask_calls($code) if lifts($kind, "file_system");
+    # A repetition joined by `::` (`$($part)::*`) puts a path together from macro
+    # variables too.
     my @rules = (
         [qr/::\s*process\b|\bprocess\s*::/, "running a program"],
-        [qr/\$\s*\w+\s*::|::\s*\$/, "a path taken from a macro variable can name any module"],
+        [qr/\$\s*\w+\s*::|::\s*\$|\)\s*::\s*[*+]/, "a path taken from a macro variable can name any module"],
         [qr/\$\s*\{/, "a macro expression can put a name together from parts"],
         [qr/\bextern\s+crate\b/, "a renamed crate hides from this check"],
     );
@@ -656,6 +730,23 @@ sub check_file {
             if !lifts($kind, "database") && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
         $at->($offset, "a renamed connection limit hides from this check")
             if $span =~ /$CONNECTION_LIMIT\s*as\s+(?!_\W)/;
+    }
+    # A `use` item, or a group of paths (`::{`), that holds a macro variable or
+    # repetition anywhere before the `;` that ends it: the macro can import anything
+    # under a new name. The group also shows where a macro variable holds the keyword
+    # `use` itself. An item with a path segment from a macro variable (`use std::$b;`)
+    # gives the reason of that rule too. `use<...>` is no item: it bounds what an
+    # `impl Trait` type captures (`impl Iterator<Item = $t> + use<'a>`).
+    my $import;
+    while ($code =~ /(?<![\$\#])\buse\b(?!\s*<)|::\s*\{|[;\$]/g) {
+        if ($& eq ";") {
+            undef $import;
+        } elsif ($& ne "\$") {
+            $import //= $-[0];
+        } elsif (defined $import) {
+            $at->($import, "an import built from a macro variable can bring in anything");
+            undef $import;
+        }
     }
     my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {
@@ -806,60 +897,116 @@ sub string_text {
 }
 
 # Replaces comments by spaces and each string literal by `"S<n>"`, its content kept
-# in `@$strings`; line breaks stay where they were.
+# in `@$strings`; line breaks stay where they were. The bytes are read token by token,
+# as the compiler reads them: a name, a raw identifier (`r#name`), a number, a
+# lifetime or label (`'a`, `'r#a`) and a literal with its suffix (`"a"suffix`,
+# `'a'suffix`) are taken whole, so the prefix of a raw string (`r"`, `br#"`, `cr"`)
+# starts one only where a token starts, never inside a name (`r#r"`), a lifetime
+# (`'r"`) or a suffix (`"a"r"`). The prefix of a byte or C literal that is not raw
+# (`b"`, `c"`, `b'`) reads as a name before the literal. A comment or literal that
+# does not close runs to the end of the text, which the compiler rejects.
 sub strip {
     my ($text, $strings) = @_;
-    my ($out, $i, $n) = ("", 0, length $text);
-    while ($i < $n) {
-        my $two = substr($text, $i, 2);
-        my $prev = $i > 0 ? substr($text, $i - 1, 1) : "";
-        if ($two eq "//") {
-            my $end = index($text, "\n", $i);
-            $end = $n if $end < 0;
-            $out .= " " x ($end - $i);
-            $i = $end;
-        } elsif ($two eq "/*") {
-            my ($depth, $start) = (0, $i);
-            while ($i < $n) {
-                my $pair = substr($text, $i, 2);
-                if ($pair eq "/*") { $depth++; $i += 2; }
-                elsif ($pair eq "*/") { $depth--; $i += 2; last if $depth == 0; }
-                else { $i++; }
-            }
-            $out .= blank(substr($text, $start, $i - $start));
-        } elsif ($prev !~ /\w/ && substr($text, $i) =~ /\A[bc]?r(\#*)"/) {
-            my ($open, $hashes) = (length $&, $1);
-            my $close = index($text, "\"$hashes", $i + $open);
-            $close = $n if $close < 0;
-            my $content = substr($text, $i + $open, $close - $i - $open);
-            $out .= literal($content, $strings);
-            $i = $close + 1 + length $hashes;
-        } elsif (substr($text, $i, 1) eq "\"") {
-            my $j = $i + 1;
-            while ($j < $n && substr($text, $j, 1) ne "\"") {
-                $j += substr($text, $j, 1) eq "\\" ? 2 : 1;
-            }
-            $out .= literal(substr($text, $i + 1, $j - $i - 1), $strings);
-            $i = $j + 1;
-        } elsif (substr($text, $i, 1) eq "'") {
-            if (substr($text, $i + 1, 1) eq "\\") {
-                my $end = index($text, "'", $i + 3);
-                $end = $n - 1 if $end < 0;
-                $out .= "' '";
-                $i = $end + 1;
-            } elsif (substr($text, $i + 2, 1) eq "'") {
-                $out .= "' '";
-                $i += 3;
-            } else {
-                $out .= "'";
-                $i++;
-            }
+    my $out = "";
+    # Where the reading of the last character literal that did not close stopped.
+    my $unclosed = -1;
+    pos($text) = 0;
+    while (pos($text) < length $text) {
+        if ($text =~ m{\G//[^\n]*}gc) {
+            $out .= blank($&);
+        } elsif ($text =~ m{\G/\*}gc) {
+            $out .= blank("/*" . block_comment_rest(\$text));
+        } elsif ($text =~ /\G[bc]?r(\#*)"/gc) {
+            my $content = raw_string_rest(\$text, $1);
+            $out .= literal($content, $strings) . suffix(\$text);
+        } elsif ($text =~ /\G"((?:[^"\\]++|\\.)*+)"?/sgc) {
+            my $content = $1;
+            $out .= literal($content, $strings) . suffix(\$text);
+        } elsif ($text =~ /\G'/gc) {
+            $out .= quote_rest(\$text, \$unclosed);
+        } elsif ($text =~ /\G$WIDE_SPACE/gc) {
+            $out .= $&;
+        } elsif ($text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
+            $out .= $&;
         } else {
-            $out .= substr($text, $i, 1);
-            $i++;
+            $text =~ m{\G(?:[^"'/0-9A-Za-z_\x80-\xFF]++|[\s\S])}gc;
+            $out .= $&;
         }
     }
     return $out;
+}
+
+# The rest of a block comment after its `/*`, read on from the position of the text:
+# a `/*` inside opens a nested comment, so the comment ends at the `*/` that closes
+# the first one.
+sub block_comment_rest {
+    my ($text) = @_;
+    my ($start, $depth) = (pos($$text), 1);
+    while ($depth > 0) {
+        $$text =~ m{\G(?:[^/*]++|/(?!\*)|\*(?!/))*+}gc;
+        if ($$text =~ m{\G/\*}gc) {
+            $depth++;
+        } elsif ($$text =~ m{\G\*/}gc) {
+            $depth--;
+        } else {
+            last;
+        }
+    }
+    return substr($$text, $start, pos($$text) - $start);
+}
+
+# The content of a raw string after its opening quote, read on from the position of
+# the text past the quote and the same number of `#` that close it.
+sub raw_string_rest {
+    my ($text, $hashes) = @_;
+    my $start = pos($$text);
+    my $close = index($$text, "\"$hashes", $start);
+    $close = length $$text if $close < 0;
+    pos($$text) = min($close + 1 + length $hashes, length $$text);
+    return substr($$text, $start, $close - $start);
+}
+
+# The suffix of a literal at the position of the text, which is part of the literal:
+# a name right after it, such as `r` in `"a"r`.
+sub suffix {
+    my ($text) = @_;
+    return $$text =~ /\G(?!\d)$NAME_BYTE+/gc ? $& : "";
+}
+
+# What a quote turns into, read on from the position of the text after it: a
+# character literal with its suffix turns into `' '`, and a lifetime or label, raw or
+# not, stays code. A quote with one character and a quote after it is a character
+# literal, so `'a'` is one and `'a` is a lifetime; a backslash starts an escape.
+sub quote_rest {
+    my ($text, $unclosed) = @_;
+    my $start = pos($$text);
+    if ($$text !~ /\G(?:[^\\\x80-\xFF]|[\x80-\xFF][\x80-\xBF]*)'/gc) {
+        return "'$&" if $$text =~ /\G(?:r\#)?$NAME_BYTE+/gc;
+        return "'" if !escaped_literal_rest($text, $unclosed);
+    }
+    my $read = substr($$text, $start, pos($$text) - $start);
+    return "' '" . ("\n" x ($read =~ tr/\n//)) . suffix($text);
+}
+
+# Reads the rest of a character literal that holds an escape, or of any other that
+# the readings above do not take, on from the position of the text after its quote,
+# and tells whether a quote closes it: the first quote that no backslash escapes,
+# unless a line break or `/` comes first, as the compiler reads. An escape has no
+# length limit: `'\u{1_0_F_F_F_F}'` is one character, and its `_` may repeat at will.
+# Where a literal does not close, the quote that opened it stays code and the
+# position at which the reading stopped is kept in `$unclosed`: every quote before
+# that position was read as escaped, so reading on from right after one of them
+# stops there too, without a closing quote. Such a quote stays code without being
+# read again, which keeps the time in proportion to the text.
+sub escaped_literal_rest {
+    my ($text, $unclosed) = @_;
+    my $start = pos($$text);
+    return 0 if $start <= $$unclosed;
+    $$text =~ m{\G(?:\\[\s\S]|[^'\\\n/])*+}gc;
+    return 1 if $$text =~ /\G'/gc;
+    $$unclosed = pos($$text);
+    pos($$text) = $start;
+    return 0;
 }
 
 sub literal {
@@ -882,12 +1029,17 @@ sub blank {
 # modules and the spans of the inline test modules.
 sub parse_source {
     my ($path) = @_;
-    open(my $in, "<:encoding(UTF-8)", $path) or die "error: cannot read $path: $!\n";
-    my $text = do { local $/; <$in> };
+    open(my $in, "<:raw", $path) or die "error: cannot read $path: $!\n";
+    my $bytes = do { local $/; <$in> };
     close($in);
     my @strings;
-    my $code = strip($text, \@strings);
-    my %source = (text => $text, code => $code, strings => \@strings, declarations => [], loose => [], exempt => []);
+    # Strings and comments are masked on the bytes of the file: every character that
+    # starts or ends one is in ASCII, and no byte of a UTF-8 character outside ASCII is.
+    # Masking characters instead takes time that grows with the square of a large file
+    # that holds a few characters outside ASCII.
+    my $code = strip($bytes, \@strings);
+    $_ = utf8_text($_) for $code, @strings;
+    my %source = (text => utf8_text($bytes), code => $code, strings => \@strings, declarations => [], loose => [], exempt => []);
     my (@open, $pending);
     while ($code =~ /(?<![\w\#\$])mod\b|[{}()\[\]]/g) {
         my ($token, $offset) = ($&, $-[0]);
@@ -918,6 +1070,13 @@ sub parse_source {
         }
     }
     return \%source;
+}
+
+# The characters of UTF-8 bytes, a byte that is no UTF-8 taken for U+FFFD; a text in
+# ASCII stays as it is.
+sub utf8_text {
+    my ($bytes) = @_;
+    return $bytes =~ /[^\x00-\x7F]/ ? decode("UTF-8", $bytes) : $bytes;
 }
 
 # The outer attributes and visibility right before the offset of a `mod`, and where
