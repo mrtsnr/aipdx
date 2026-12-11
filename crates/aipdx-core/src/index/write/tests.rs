@@ -1177,12 +1177,18 @@ fn a_writer_that_missed_the_project_keeps_the_one_set_since() {
         }
     }
     // Both writers hold the session without a project; the first gives it one.
+    let mut changes = Vec::new();
     for (writer, cwd) in [(&mut first, "/a"), (&mut second, "/b")] {
+        let before = tx.total_changes();
         for row in rows_of(&[&cwd_line(cwd)], OFFSET, FIRST) {
             writer.write(&tx, row, &mut models).expect("written");
         }
+        changes.push(tx.total_changes() - before);
     }
     tx.commit().expect("commit");
+    // A message, a project, the session and a block row each, and the blocks without a
+    // project: both earlier ones for the first writer, none left for the second.
+    assert_eq!(changes, [6, 4]);
     assert_eq!(table(&conn, SESSION_PROJECTS_SQL), ["'s-main' '/a' '/a'"]);
     let blocks = [
         "'a.jsonl' 1 0 '/a'".to_owned(),
@@ -1197,12 +1203,25 @@ fn a_writer_that_missed_the_project_keeps_the_one_set_since() {
 }
 
 #[test]
+fn a_directory_in_the_place_of_a_stored_line_gives_no_project() {
+    let mut conn = indexed_db(&[FILE]);
+    let stored = r#"{"type":"user","dir":"/a","message":{"content":"t"}}"#;
+    let other = r#"{"type":"user","cwd":"/a","message":{"content":"t"}}"#;
+    write_batches(&mut conn, (1, SESSION), &[&[stored]]);
+    let counts = write_batches(&mut conn, (1, SESSION), &[&[other]]);
+    assert_eq!(counts, LineCounts::default());
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), ["'s-main' NULL NULL"]);
+    assert_eq!(count(&conn, "projects"), 0);
+}
+
+#[test]
 fn sessions_with_lookalike_directories_get_two_projects() {
     let cwds = ["/a/b-c", "/a/b/c", "/a/b-c", "/A/b-c", "/a/b-c/"];
     let files = ["1.jsonl", "2.jsonl", "3.jsonl", "4.jsonl", "5.jsonl"];
     let mut conn = indexed_db(&files);
     for ((file_id, uuid), cwd) in (1..).zip(["s-1", "s-2", "s-3", "s-4", "s-5"]).zip(cwds) {
-        write_batches(&mut conn, (file_id, uuid), &[&refs(&[cwd_line(cwd)])]);
+        let lines = [plain_line(), cwd_line(cwd)];
+        write_batches(&mut conn, (file_id, uuid), &[&refs(&lines)]);
     }
     let projects = [
         "1 '/a/b-c' NULL 'b-c'",
@@ -1214,6 +1233,14 @@ fn sessions_with_lookalike_directories_get_two_projects() {
     let sessions = "SELECT session_uuid, project_id FROM sessions ORDER BY id";
     let expected = ["'s-1' 1", "'s-2' 2", "'s-3' 1", "'s-4' 3", "'s-5' 4"];
     assert_eq!(table(&conn, sessions), expected);
+    // The block written before the project was known gets the project of its session.
+    let blocks = "SELECT s.session_uuid, b.project_id FROM content_blocks b \
+                  JOIN sessions s ON s.id = b.session_id ORDER BY b.id";
+    let expected = [
+        "'s-1' 1", "'s-1' 1", "'s-2' 2", "'s-2' 2", "'s-3' 1", "'s-3' 1", "'s-4' 3", "'s-4' 3",
+        "'s-5' 4", "'s-5' 4",
+    ];
+    assert_eq!(table(&conn, blocks), expected);
 }
 
 #[test]
@@ -1327,10 +1354,13 @@ fn first_and_last_times_are_the_smallest_and_largest() {
 
 #[test]
 fn a_single_time_is_the_first_and_the_last() {
-    let mut conn = indexed_db(&[FILE]);
+    let mut conn = indexed_db(&[FILE, "other.jsonl"]);
     let lines = [plain_line(), ts_line("1970-01-01T00:00:02Z"), plain_line()];
     write_batches(&mut conn, (1, SESSION), &[&refs(&lines)]);
-    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 2000 2000"]);
+    let other = [ts_line("1970-01-01T00:00:07Z")];
+    write_batches(&mut conn, (2, "s-other"), &[&refs(&other)]);
+    let times = ["'s-main' 2000 2000", "'s-other' 7000 7000"];
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), times);
 }
 
 #[test]
@@ -1575,4 +1605,27 @@ fn a_session_in_two_files_takes_the_rules_from_both() {
     ];
     assert_eq!(table(&conn, rules), expected);
     assert_eq!(table(&conn, PROJECT_ROWS_SQL), ["1 '/a' NULL 'a'"]);
+}
+
+#[test]
+fn a_batch_without_new_rows_leaves_the_session_row_alone() {
+    let mut conn = indexed_db(&[FILE]);
+    let lines = [ts_line("1970-01-01T00:00:01Z"), ai("A")];
+    let mut models = ModelIds::default();
+    let tx = conn.transaction().expect("transaction");
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut changes = Vec::new();
+    for _ in 0..2 {
+        for row in rows_of(&refs(&lines), 0, FIRST_LINE) {
+            writer.write(&tx, row, &mut models).expect("written");
+        }
+        let before = tx.total_changes();
+        writer.end_batch(&tx).expect("session written");
+        changes.push(tx.total_changes() - before);
+    }
+    // The times and the title once; the lines written again add nothing to write.
+    assert_eq!(changes, [2, 0]);
+    tx.commit().expect("commit");
+    let session = "SELECT first_ts, last_ts, title, title_source FROM sessions";
+    assert_eq!(table(&conn, session), ["1000 1000 'A' 'ai'"]);
 }
