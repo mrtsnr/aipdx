@@ -705,9 +705,10 @@ sub check_file {
     # repetition anywhere before the `;` that ends it: the macro can import anything
     # under a new name. The group also shows where a macro variable holds the keyword
     # `use` itself. An item with a path segment from a macro variable (`use std::$b;`)
-    # gives the reason of that rule too.
+    # gives the reason of that rule too. `use<...>` is no item: it bounds what an
+    # `impl Trait` type captures (`impl Iterator<Item = $t> + use<'a>`).
     my $import;
-    while ($code =~ /(?<![\$\#])\buse\b|::\s*\{|[;\$]/g) {
+    while ($code =~ /(?<![\$\#])\buse\b(?!\s*<)|::\s*\{|[;\$]/g) {
         if ($& eq ";") {
             undef $import;
         } elsif ($& ne "\$") {

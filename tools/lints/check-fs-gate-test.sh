@@ -2428,6 +2428,20 @@ macro_rules! raw { ($x:expr) => { r#use($x) } }
 pub fn r#use(x: u8) -> u8 { x }
 pub fn f(r: &mut dyn Read) -> io::Result<usize> { r.read(&mut [0; 1]) }
 RS
+# `use<...>` bounds what an `impl Trait` type captures; it imports nothing.
+lib_case macro-variables-after-a-use-bound "$PASS" <<'RS'
+macro_rules! items {
+    ($t:ty, $field:ident) => {
+        pub fn items(&self) -> impl Iterator<Item = &$t> + use <'_> { self.$field.iter() }
+    };
+}
+RS
+because "lib.rs:2: $MACRO_IMPORT"
+lib_case macro-variable-in-a-use-item-after-a-use-bound "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => {
+    pub fn f() -> impl Sized + use<> { use std::{$b as p}; }
+} }
+RS
 # Many groups of paths without a `;`: the rule on imports takes time in proportion to
 # the code, not to the code after each group.
 dir=$(new_case many-path-groups-without-a-semicolon)
