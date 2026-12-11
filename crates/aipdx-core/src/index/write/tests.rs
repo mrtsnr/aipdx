@@ -6,10 +6,11 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use super::lines::{Halt, LineCounts, LineWriter, ModelIds, int};
-use super::rows::{LineRow, MessageRow, RowMapper};
+use super::rows::{IssueRow, LineRow, MessageRow, RowMapper};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
+use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use crate::transcript::FIRST_LINE;
 
 const ADD_SOURCE_SQL: &str =
@@ -129,7 +130,7 @@ fn write_rows(
     models: &mut ModelIds,
 ) -> Result<LineCounts, Halt> {
     let tx = conn.transaction().expect("transaction");
-    let mut writer = LineWriter::new(file_id, uuid);
+    let mut writer = LineWriter::new(&tx, file_id, uuid).expect("writer");
     for row in rows {
         if let Err(halt) = writer.write(&tx, row, models) {
             drop(tx);
@@ -268,6 +269,7 @@ fn message_rows_land_with_every_column() {
         messages: 6,
         blocks: 10,
         bad_lines: 0,
+        issues_kept: 0,
     };
     assert_eq!(counts, expected_counts);
 }
@@ -444,6 +446,7 @@ fn a_transcript_read_again_from_an_earlier_line_adds_only_the_lines_after() {
         messages: 3,
         blocks: 2,
         bad_lines: 0,
+        issues_kept: 0,
     };
     assert_eq!(counts, Ok(after));
     assert_eq!(dump(&conn), dump(&whole));
@@ -553,13 +556,13 @@ fn a_rolled_back_model_id_must_be_forgotten() {
         )
     };
     let tx = conn.transaction().expect("transaction");
-    let mut writer = LineWriter::new(1, SESSION);
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
     for row in line(0) {
         writer.write(&tx, row, &mut models).expect("written");
     }
     drop(tx);
     let tx = conn.transaction().expect("transaction");
-    let mut writer = LineWriter::new(1, SESSION);
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
     for row in line(0) {
         let Err(Halt::Database(_)) = writer.write(&tx, row, &mut models) else {
             panic!("the id of a model row that is gone");
@@ -654,14 +657,14 @@ fn positions_past_the_integer_range_are_refused() {
     for set in set {
         let mut rows = rows_of(&TWO_LINES[1..], 0, FIRST_LINE);
         set(&mut rows[0]);
-        let mut writer = LineWriter::new(1, SESSION);
+        let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
         let row = rows.pop().expect("a row");
         assert_eq!(writer.write(&tx, row, &mut models), Err(Halt::OutOfRange));
         for table in ["sessions", "models", "messages", "content_blocks"] {
             assert_eq!(count(&tx, table), 0, "the line wrote nothing");
         }
     }
-    let mut writer = LineWriter::new(1, SESSION);
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
     for row in rows_of(&TWO_LINES[1..], PAST - 1, FIRST_LINE) {
         writer
             .write(&tx, row, &mut models)
@@ -690,7 +693,7 @@ fn a_failed_write_leaves_the_transaction_to_the_caller() {
         .expect("trigger");
     let mut models = ModelIds::default();
     let tx = conn.transaction().expect("transaction");
-    let mut writer = LineWriter::new(1, SESSION);
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
     let mut rows = rows_of(&TWO_LINES, 0, FIRST_LINE).into_iter();
     let first = rows.next().expect("user row");
     writer.write(&tx, first, &mut models).expect("written");
@@ -758,4 +761,172 @@ fn write_errors_keep_no_message() {
                 .starts_with("the index could not be written: database error")
         );
     }
+}
+
+const PARSE_ERROR_ROWS_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
+     e.column, e.code, e.version FROM parse_errors e JOIN files f ON f.id = e.file_id \
+     ORDER BY e.file_id, e.byte_offset";
+
+/// `count` lines that are not JSON, from offset 0 or after `lines` lines of 4 bytes.
+fn bad_lines(count: usize, after: u64) -> Vec<LineRow> {
+    rows_of(&vec!["bad"; count], after * 4, after + 1)
+}
+
+#[test]
+fn parse_error_rows_land_with_every_column() {
+    let mut conn = indexed_db(&["x.jsonl", FILE]);
+    let lines = [
+        "oops",
+        r#"{"type":"user","version":"2.1.300"}"#,
+        r#"{"type":"user""#,
+        r#"{"x":1}"#,
+    ];
+    let mut rows = rows_of(&lines, 40, 3);
+    RowMapper::default().map_piece(
+        &Piece::Oversized {
+            offset: 900,
+            line: 20,
+        },
+        &mut rows,
+    );
+    let counts = write_rows(&mut conn, (2, SESSION), rows, &mut ModelIds::default());
+    assert_eq!(
+        counts.map(|counts| (counts.bad_lines, counts.issues_kept)),
+        Ok((4, 4))
+    );
+    let expected = [
+        "'a.jsonl' 40 'syntax' 3 1 'invalid_json' NULL",
+        "'a.jsonl' 81 'eof' 5 14 'truncated_line' '2.1.300'",
+        "'a.jsonl' 96 'data' 6 7 'unexpected_value' '2.1.300'",
+        "'a.jsonl' 900 'io' 20 0 'read_failed' NULL",
+    ];
+    assert_eq!(table(&conn, PARSE_ERROR_ROWS_SQL), expected);
+}
+
+#[test]
+fn an_unstorable_version_leaves_the_parse_error_without_one() {
+    let mut conn = indexed_db(&[FILE]);
+    let lines = [
+        r#"{"type":"user","version":"2.1.300"}"#,
+        r#"{"type":"assistant","version":"2.1 beta"}"#,
+        "bad",
+    ];
+    write_lines(&mut conn, 1, &lines);
+    assert_eq!(
+        table(&conn, PARSE_ERROR_ROWS_SQL),
+        ["'a.jsonl' 78 'syntax' 3 1 'invalid_json' NULL"]
+    );
+}
+
+#[test]
+fn parse_errors_stop_at_one_hundred_but_bad_lines_count_all() {
+    for (lines, kept) in [(99, 99), (100, 100), (101, 100)] {
+        let mut conn = indexed_db(&[FILE]);
+        let counts = write_rows(
+            &mut conn,
+            (1, SESSION),
+            bad_lines(lines, 0),
+            &mut ModelIds::default(),
+        )
+        .expect("written");
+        let lines = u64::try_from(lines).expect("small");
+        assert_eq!((counts.bad_lines, counts.issues_kept), (lines, kept));
+        assert_eq!(
+            count(&conn, "parse_errors"),
+            i64::try_from(kept).expect("small")
+        );
+        let last = "SELECT max(line) FROM parse_errors";
+        assert_eq!(
+            table(&conn, last),
+            [kept.to_string()],
+            "the first lines are kept"
+        );
+    }
+}
+
+#[test]
+fn the_parse_error_limit_holds_for_each_file_across_passes() {
+    let mut conn = indexed_db(&[FILE, "b.jsonl"]);
+    let mut models = ModelIds::default();
+    let first = write_rows(&mut conn, (1, SESSION), bad_lines(60, 0), &mut models);
+    assert_eq!(first.map(|counts| counts.issues_kept), Ok(60));
+    let second = write_rows(&mut conn, (1, SESSION), bad_lines(60, 60), &mut models);
+    assert_eq!(
+        second.map(|counts| (counts.bad_lines, counts.issues_kept)),
+        Ok((60, 40))
+    );
+    let other = write_rows(&mut conn, (2, SESSION), bad_lines(30, 0), &mut models);
+    assert_eq!(other.map(|counts| counts.issues_kept), Ok(30));
+    let per_file = "SELECT file_id, count(*) FROM parse_errors GROUP BY file_id ORDER BY file_id";
+    assert_eq!(table(&conn, per_file), ["1 100", "2 30"]);
+}
+
+#[test]
+fn a_parse_error_written_twice_adds_nothing() {
+    let mut conn = indexed_db(&[FILE]);
+    let lines = [r#"{"type":"user","version":"1.0"}"#, "bad", "worse"];
+    write_lines(&mut conn, 1, &lines);
+    let before = table(&conn, PARSE_ERROR_ROWS_SQL);
+    assert_eq!(before.len(), 2);
+    let again = write_lines(&mut conn, 1, &lines);
+    assert_eq!(
+        (again.bad_lines, again.issues_kept, again.messages),
+        (2, 0, 0)
+    );
+    assert_eq!(table(&conn, PARSE_ERROR_ROWS_SQL), before);
+}
+
+#[test]
+fn stored_rows_hold_no_line_text() {
+    let mut conn = indexed_db(&[FILE]);
+    let lines = [
+        r#"{"type":"user","version":"2.0"}"#,
+        CANARY,
+        &format!(r#"{{"type":"user","uuid":5,"x":"{CANARY}"}}"#),
+        &format!(r#"{{"note":"{CANARY}""#),
+    ];
+    let counts = write_lines(&mut conn, 1, &lines);
+    assert_eq!((counts.messages, counts.issues_kept), (2, 2));
+    let texts = "SELECT count(*) FROM parse_errors WHERE instr(category || code || \
+                 coalesce(version, ''), 'canary') > 0";
+    assert_eq!(table(&conn, texts), ["0"]);
+    for table_name in ["sessions", "messages", "content_blocks", "models"] {
+        let rows = table(&conn, &format!("SELECT * FROM {table_name}"));
+        assert!(rows.iter().all(|row| !row.contains(CANARY)), "{table_name}");
+    }
+}
+
+#[test]
+fn parse_error_positions_past_the_integer_range_are_refused() {
+    const PAST: u64 = 1 << 63;
+    let issue = |byte_offset, line, column| {
+        LineRow::Issue(IssueRow {
+            byte_offset,
+            issue: ParseIssue {
+                category: IssueCategory::Syntax,
+                line,
+                column,
+                code: IssueCode::InvalidJson,
+            },
+            version: None,
+        })
+    };
+    let mut conn = indexed_db(&[FILE]);
+    let tx = conn.transaction().expect("transaction");
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut models = ModelIds::default();
+    for row in [issue(PAST, 1, 1), issue(0, PAST, 1), issue(0, 1, PAST)] {
+        assert_eq!(writer.write(&tx, row, &mut models), Err(Halt::OutOfRange));
+    }
+    assert_eq!(writer.counts(), LineCounts::default());
+    assert_eq!(count(&tx, "parse_errors"), 0);
+    let last = PAST - 1;
+    writer
+        .write(&tx, issue(last, last, last), &mut models)
+        .expect("the largest fit");
+    let stored = "SELECT byte_offset, line, column FROM parse_errors";
+    assert_eq!(
+        table(&tx, stored),
+        [format!("{} {} {}", i64::MAX, i64::MAX, i64::MAX)]
+    );
 }

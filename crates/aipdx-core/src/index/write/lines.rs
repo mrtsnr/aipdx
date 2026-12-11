@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::error::WriteError;
-use super::rows::{LineRow, MessageRow, RecordFields};
+use super::rows::{IssueRow, LineRow, MessageRow, RecordFields};
 use super::session::{SessionRow, session_row};
 
 /// Inserts a message row unless its place holds one, and returns its id when it does
@@ -27,6 +27,13 @@ const BLOCK_SQL: &str = "INSERT INTO content_blocks (message_id, block_index, ki
      session_id, project_id, ts, role, tool_name, tool_use_id, is_error, text, text_len, \
      truncated, text_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
      ON CONFLICT (message_id, block_index) DO NOTHING";
+const COUNT_ISSUES_SQL: &str = "SELECT count(*) FROM parse_errors WHERE file_id = ?1";
+const ISSUE_SQL: &str = "INSERT INTO parse_errors (file_id, byte_offset, category, line, \
+     column, code, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+     ON CONFLICT (file_id, byte_offset) DO NOTHING";
+/// Most parse error rows of one file; later lines that cannot be parsed are only
+/// counted.
+const MAX_ISSUES_PER_FILE: i64 = 100;
 const FIND_MODEL_SQL: &str = "SELECT id FROM models WHERE raw_name = ?1";
 const ADD_MODEL_SQL: &str = "INSERT INTO models (raw_name) VALUES (?1) RETURNING id";
 /// Most model names kept; the next one empties the cache, so that names read from
@@ -98,6 +105,8 @@ pub(super) struct LineCounts {
     pub(super) blocks: u64,
     /// Lines that could not be parsed or read, written or not.
     pub(super) bad_lines: u64,
+    /// Parse error rows added.
+    pub(super) issues_kept: u64,
 }
 
 /// Writes the rows of the lines of one transcript file. The session row is opened with
@@ -107,19 +116,28 @@ pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,
     session: Option<SessionRow>,
+    stored_issues: i64,
     counts: LineCounts,
 }
 
 impl<'f> LineWriter<'f> {
     /// A writer for the file row `file_id`, whose lines belong to the main session
-    /// `session_uuid`.
-    pub(super) fn new(file_id: i64, session_uuid: &'f str) -> Self {
-        Self {
+    /// `session_uuid`; it reads how many parse error rows the file holds.
+    pub(super) fn new(
+        tx: &Transaction<'_>,
+        file_id: i64,
+        session_uuid: &'f str,
+    ) -> Result<Self, WriteError> {
+        let stored_issues = tx
+            .prepare_cached(COUNT_ISSUES_SQL)?
+            .query_row([file_id], |row| row.get(0))?;
+        Ok(Self {
             file_id,
             session_uuid,
             session: None,
+            stored_issues,
             counts: LineCounts::default(),
-        }
+        })
     }
 
     /// Writes the rows of one line.
@@ -135,10 +153,7 @@ impl<'f> LineWriter<'f> {
     ) -> Result<(), Halt> {
         match row {
             LineRow::Message(message) => self.write_message(tx, *message, models),
-            LineRow::Issue(_) => {
-                self.counts.bad_lines += 1;
-                Ok(())
-            }
+            LineRow::Issue(issue) => self.write_issue(tx, &issue),
         }
     }
 
@@ -225,6 +240,29 @@ impl<'f> LineWriter<'f> {
             ])?;
             self.counts.blocks += u64::from(added == 1);
         }
+        Ok(())
+    }
+
+    /// Writes a parse error row unless the file holds the most kept already.
+    fn write_issue(&mut self, conn: &Connection, row: &IssueRow) -> Result<(), Halt> {
+        let issue = row.issue;
+        let (offset, line) = (int(row.byte_offset)?, int(issue.line)?);
+        let column = int(issue.column)?;
+        self.counts.bad_lines += 1;
+        if self.stored_issues >= MAX_ISSUES_PER_FILE {
+            return Ok(());
+        }
+        let added = conn.prepare_cached(ISSUE_SQL)?.execute(params![
+            self.file_id,
+            offset,
+            issue.category.as_str(),
+            line,
+            column,
+            issue.code.as_str(),
+            row.version,
+        ])? == 1;
+        self.stored_issues += i64::from(added);
+        self.counts.issues_kept += u64::from(added);
         Ok(())
     }
 
