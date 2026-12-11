@@ -124,10 +124,9 @@ impl<T: Lenient> Lenient for Sensitive<T> {
 
 /// A field value that keeps a value of another type apart from a missing key.
 ///
-/// The meta and side chain flags and the origin, which decide whether a line is a
-/// typed prompt, use it, so that a value of another type there is treated with care
-/// instead of like a missing key; the compaction flag, which decides it too, does not.
-/// The value is still counted as mismatched.
+/// The fields that decide whether a line is a typed prompt use it, so that a value of
+/// another type there is treated with care instead of like a missing key. The value
+/// is still counted as mismatched.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Checked<T> {
     /// A value of the expected type.

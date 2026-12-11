@@ -200,14 +200,13 @@ impl UserLine {
 
     /// Whether a person typed the line: prompt text that Claude Code did not
     /// inject, no tool result, a human origin if any, not a compaction summary and
-    /// not in a side chain. A meta or side chain flag or an origin of another type
-    /// counts against it, and so do prompt text of white space only and a content
-    /// list item that is not a block. A compaction flag of another type is read as
-    /// a missing one, so it does not.
+    /// not in a side chain. A flag or an origin of another type counts against it,
+    /// and so do prompt text of white space only and a content list item that is
+    /// not a block.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())
-            && self.is_compact_summary != Some(true)
+            && is_unset(self.is_compact_summary.as_ref())
             && self.tool_use_result.is_none()
             && self.origin.as_ref().is_none_or(|origin| {
                 origin

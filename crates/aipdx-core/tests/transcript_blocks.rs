@@ -253,10 +253,10 @@ fn a_compaction_summary_is_not_a_typed_prompt() {
         ] {
             assert!(with_flag(flag).is_human_prompt(), "{content}{flag}");
         }
-        // The flag keeps no value of another type, so such a value reads as missing.
-        for flag in [r#","isCompactSummary":"true""#, r#","isCompactSummary":1"#] {
-            let line = with_flag(flag);
-            assert!(line.is_human_prompt(), "{content}{flag}");
+        for value in [r#""true""#, "1", "{}", "[true]"] {
+            let flag = format!(r#","isCompactSummary":{value}"#);
+            let line = with_flag(&flag);
+            assert!(!line.is_human_prompt(), "{content}{flag}");
             assert_eq!(line.field_tally().mismatched, 1, "{content}{flag}");
         }
     }
