@@ -2012,9 +2012,9 @@ because "$OUTSIDE_ASCII (U+10400)"
 unicode_case name-with-a-letter-outside-the-basic-plane "$FAIL" <<'RS'
 pub fn caf<U+10400>() {}
 RS
-# A lifetime or a name with a letter outside ASCII is read whole, byte by byte, so
-# the quote after it starts the same literal as for the compiler; the file fails on
-# the letter, and the code after the literal must stay in sight.
+# A lifetime or a literal suffix with a letter outside ASCII is read whole, byte by
+# byte, so the quote after it starts the same literal as for the compiler; the file
+# fails on the letter, and the code after the literal must stay in sight.
 because "lib.rs:2: $PROGRAM"
 unicode_case program-after-a-lifetime-with-a-letter-outside-ascii "$FAIL" <<'RS'
 pub fn f<'<U+00E9>>() { let _ = '"'; }
@@ -2026,9 +2026,9 @@ pub fn f<'<U+4E2D>>() { let _ = '"'; }
 pub fn zz() { let _ = std::process::Command::new::<&str>; }
 RS
 because "lib.rs:3: $PROGRAM"
-unicode_case program-after-a-name-with-a-letter-of-three-bytes-before-a-raw-string "$FAIL" <<'RS'
+unicode_case program-after-a-suffix-with-a-letter-of-three-bytes-before-a-raw-string "$FAIL" <<'RS'
 macro_rules! m { ($($t:tt)*) => {} }
-m!(x<U+4E2D>r"\" ");
+m!("a"<U+4E2D>r"\" ");
 pub fn zz() { let _ = std::process::Command::new::<&str>; }
 RS
 because "lib.rs:1: $OUTSIDE_ASCII (U+FEFF)"
