@@ -305,11 +305,15 @@ my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
 # left-to-right mark (U+200E), and others into names, such as the middle dot (U+00B7),
 # where the patterns below see neither: in code, every one fails.
 my $OUTSIDE_ASCII = qr/[^\x00-\x7F]+/;
+# The bytes in UTF-8 of the five characters outside ASCII that the compiler takes for
+# white space: U+0085, U+200E, U+200F, U+2028 and U+2029. They end a name, a lifetime
+# or a literal suffix as a space does.
+my $WIDE_SPACE = qr/\xC2\x85|\xE2\x80[\x8E\x8F\xA8\xA9]/;
 # A byte of a name, a number or a literal suffix, as the masking of strings and
 # comments reads the bytes of a file: a letter, a digit, `_`, and every byte of a
-# character outside ASCII, which goes on a name too, as the compiler takes letters of
-# other scripts, and fails the check in code anyway.
-my $NAME_BYTE = qr/[0-9A-Za-z_\x80-\xFF]/;
+# character outside ASCII but white space, which goes on a name too, as the compiler
+# takes letters of other scripts, and fails the check in code anyway.
+my $NAME_BYTE = qr/(?!$WIDE_SPACE)[0-9A-Za-z_\x80-\xFF]/;
 # A shebang line, which the compiler skips: a first line that starts with `#!`, unless
 # the `[` of an inner attribute follows. The compiler also looks for that `[` past
 # comments; this check looks past white space only, so a comment there fails too.
@@ -905,6 +909,8 @@ sub strip {
             $out .= literal($content, $strings) . suffix(\$text);
         } elsif ($text =~ /\G'/gc) {
             $out .= quote_rest(\$text);
+        } elsif ($text =~ /\G$WIDE_SPACE/gc) {
+            $out .= $&;
         } elsif ($text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
             $out .= $&;
         } else {

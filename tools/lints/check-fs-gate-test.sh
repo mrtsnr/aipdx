@@ -2016,6 +2016,57 @@ because "lib.rs:1: $OUTSIDE_ASCII (U+FEFF)"
 unicode_case byte-order-mark "$FAIL" <<'RS'
 <U+FEFF>pub fn f() {}
 RS
+# The five characters that the compiler takes for white space end a name, a suffix or
+# a lifetime before a raw string. Read as part of one, they turn the raw string into
+# one that ends elsewhere, and inside a test module they would hide the code after it.
+because "lib.rs:5: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-mark-before-a-raw-string "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    pub const A: [&str; 2] = [<U+200E>r"\", " } "];
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:5: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-next-line-before-a-raw-string "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    pub const A: [&str; 2] = [<U+0085>r"\", " } "];
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:6: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-name-and-a-line-separator "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    macro_rules! m { ($($t:tt)*) => {} }
+    m!(x<U+2028>r"\" " } ");
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:6: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-suffix-and-a-paragraph-separator "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    macro_rules! m { ($($t:tt)*) => {} }
+    m!("a"<U+2029>r"\" " } ");
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:6: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-lifetime-and-a-mark "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    macro_rules! m { ($($t:tt)*) => {} }
+    m!('a<U+200F>r"\" " } ");
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
 unicode_case characters-outside-ascii-in-comments-and-literals "$PASS" <<'RS'
 //! Inner doc comment <U+00E9> <U+200E>.
 /// Doc comment <U+011F> std::process::Command <U+2028>.
