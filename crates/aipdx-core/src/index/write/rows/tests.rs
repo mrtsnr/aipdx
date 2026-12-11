@@ -11,6 +11,7 @@ use super::{
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
+use crate::index::write::blocks::{BlockKind, BlockRow};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use crate::transcript::{FIRST_LINE, ParseCounters, RecordKind, TitleKind};
 
@@ -462,6 +463,60 @@ fn title_records_become_message_rows_without_time() {
     assert_eq!(mapper.unparsed_times, 0);
     let lines: Vec<_> = positions(&rows).iter().map(|at| at.line_no).collect();
     assert_eq!(lines, [1, 2, 3, 4]);
+}
+
+fn block_kinds(row: &MessageRow) -> Vec<BlockKind> {
+    row.blocks.iter().map(|block| block.kind).collect()
+}
+
+fn block_text(block: &BlockRow) -> Option<&str> {
+    block.text.as_ref().map(|text| text.expose().as_str())
+}
+
+#[test]
+fn message_lines_carry_their_content_blocks() {
+    let row = one_message(r#"{"type":"user","message":{"content":"a prompt"}}"#);
+    assert_eq!(block_kinds(&row), [BlockKind::Text]);
+    assert_eq!(block_text(&row.blocks[0]), Some("a prompt"));
+
+    let row = one_message(
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu-u"},{"type":"text","text":"user text"}]}}"#,
+    );
+    assert_eq!(block_kinds(&row), [BlockKind::ToolResult, BlockKind::Text]);
+    assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-u"));
+    assert_eq!(block_text(&row.blocks[1]), Some("user text"));
+
+    let row = one_message(
+        r#"{"type":"assistant","message":{"id":"m","content":[{"type":"thinking","thinking":""},{"type":"text","text":"answer"},{"type":"tool_use","id":"toolu-a","name":"Read","input":{"file_path":"/x"}}]}}"#,
+    );
+    let expected = [BlockKind::Thinking, BlockKind::Text, BlockKind::ToolUse];
+    assert_eq!(block_kinds(&row), expected);
+    assert_eq!(block_text(&row.blocks[1]), Some("answer"));
+    assert_eq!(block_text(&row.blocks[2]), Some("file_path: /x"));
+
+    for line in [
+        r#"{"type":"user"}"#,
+        r#"{"type":"user","message":{}}"#,
+        r#"{"type":"user","message":{"content":null}}"#,
+        r#"{"type":"assistant","message":{"id":"m"}}"#,
+        r#"{"type":"assistant"}"#,
+    ] {
+        assert!(one_message(line).blocks.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
+    let depth = 100_000;
+    let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    let line = format!(
+        r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"toolu-d","name":"mcp__x","input":{input}}},{{"type":"text","text":"after"}}]}}}}"#
+    );
+    let row = one_message(&line);
+    assert_eq!(block_kinds(&row), [BlockKind::ToolUse, BlockKind::Text]);
+    assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-d"));
+    assert_eq!(block_text(&row.blocks[0]), None);
+    assert_eq!(block_text(&row.blocks[1]), Some("after"));
 }
 
 #[test]

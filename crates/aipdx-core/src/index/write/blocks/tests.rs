@@ -1,0 +1,395 @@
+//! Tests of the rows that message content becomes. The fixtures are synthetic; the
+//! expected texts and lengths are written out by hand.
+
+use rusqlite::{Connection, params};
+use serde_json::json;
+use serde_json::value::RawValue;
+
+use super::{BlockKind, BlockRow, content_rows};
+use crate::index::hash::xxh3;
+use crate::index::migrate::migrate;
+use crate::sensitive::Sensitive;
+
+/// The stored text limit, written out here so that a change of it fails the tests.
+const LIMIT: usize = 65_536;
+/// The limit of a flattened tool input, written out for the same reason.
+const INPUT_LIMIT: usize = 4096;
+/// Ends a cut tool input: a backslash and a horizontal ellipsis, 4 bytes.
+const MARKER: &str = "\\\u{2026}";
+/// Text that must not be stored.
+const CANARY: &str = "canary-51d2";
+
+fn rows_of(content: &str) -> Vec<BlockRow> {
+    let raw = RawValue::from_string(content.to_owned()).expect("JSON");
+    content_rows(&Sensitive::new(raw))
+}
+
+fn text(row: &BlockRow) -> Option<&str> {
+    row.text.as_ref().map(|text| text.expose().as_str())
+}
+
+fn kinds(rows: &[BlockRow]) -> Vec<BlockKind> {
+    rows.iter().map(|row| row.kind).collect()
+}
+
+/// Checks the text columns of a row against the text it should hold.
+fn assert_text(row: &BlockRow, expected: &str, len: i64, truncated: bool) {
+    assert_eq!(text(row), Some(expected), "block {}", row.block_index);
+    assert_eq!(row.text_len, len, "block {}", row.block_index);
+    assert_eq!(row.truncated, truncated, "block {}", row.block_index);
+    assert_eq!(row.text_hash, Some(xxh3(expected.as_bytes())));
+}
+
+fn assert_no_text(row: &BlockRow) {
+    assert_eq!(text(row), None, "block {}", row.block_index);
+    assert_eq!(row.text_len, 0, "block {}", row.block_index);
+    assert!(!row.truncated, "block {}", row.block_index);
+    assert_eq!(row.text_hash, None, "block {}", row.block_index);
+}
+
+fn assert_no_tool_columns(row: &BlockRow) {
+    assert_eq!(row.tool_name, None, "block {}", row.block_index);
+    assert_eq!(row.tool_use_id, None, "block {}", row.block_index);
+    assert_eq!(row.is_error, None, "block {}", row.block_index);
+}
+
+fn tool_ids(rows: &[BlockRow]) -> Vec<(Option<&str>, Option<&str>)> {
+    rows.iter()
+        .map(|row| (row.tool_name.as_deref(), row.tool_use_id.as_deref()))
+        .collect()
+}
+
+#[test]
+fn kinds_are_named_as_the_kind_column_takes_them() {
+    let names = [
+        BlockKind::Text,
+        BlockKind::ToolUse,
+        BlockKind::ToolResult,
+        BlockKind::Thinking,
+        BlockKind::Image,
+        BlockKind::Other,
+    ]
+    .map(BlockKind::name);
+    let expected = [
+        "text",
+        "tool_use",
+        "tool_result",
+        "thinking",
+        "image",
+        "other",
+    ];
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn string_content_is_one_text_block() {
+    let rows = rows_of(r#""hello <system-reminder>injected</system-reminder>world""#);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].block_index, rows[0].kind), (0, BlockKind::Text));
+    assert_text(&rows[0], "hello world", 11, false);
+    assert_no_tool_columns(&rows[0]);
+
+    let rows = rows_of(r#""""#);
+    assert_eq!(kinds(&rows), [BlockKind::Text]);
+    assert_no_text(&rows[0]);
+}
+
+#[test]
+fn content_that_is_no_string_or_list_has_no_blocks() {
+    for content in [
+        "5",
+        "true",
+        "null",
+        "{}",
+        r#"{"type":"text","text":"x"}"#,
+        "[]",
+    ] {
+        assert!(rows_of(content).is_empty(), "{content}");
+    }
+}
+
+#[test]
+fn every_list_item_becomes_a_row_in_order() {
+    let content = json!([
+        {"type": "thinking", "thinking": CANARY, "signature": "s"},
+        {"type": "text", "text": "first"},
+        {"type": "tool_use", "id": "toolu-1", "name": "Bash", "input": {"command": "ls"}},
+        {"type": "image", "source": {"type": "base64", "data": CANARY}},
+        {"type": "document", "source": {"data": CANARY}},
+        {"type": "redacted_thinking", "data": CANARY},
+        5,
+        {"text": CANARY},
+        {"type": "tool_result", "tool_use_id": "toolu-1", "content": "done"},
+        {"type": "text", "text": "last"},
+    ]);
+    let rows = rows_of(&content.to_string());
+    let expected = [
+        BlockKind::Thinking,
+        BlockKind::Text,
+        BlockKind::ToolUse,
+        BlockKind::Image,
+        BlockKind::Other,
+        BlockKind::Other,
+        BlockKind::Other,
+        BlockKind::Other,
+        BlockKind::ToolResult,
+        BlockKind::Text,
+    ];
+    assert_eq!(kinds(&rows), expected);
+    let indexes: Vec<_> = rows.iter().map(|row| row.block_index).collect();
+    assert_eq!(indexes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let texts: Vec<_> = rows.iter().map(text).collect();
+    let expected = [
+        None,
+        Some("first"),
+        Some("command: ls"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("last"),
+    ];
+    assert_eq!(texts, expected);
+    for row in [&rows[0], &rows[3], &rows[4], &rows[5], &rows[6], &rows[7]] {
+        assert_no_text(row);
+        assert_no_tool_columns(row);
+    }
+}
+
+#[test]
+fn text_blocks_are_stored_without_reminders_and_cut() {
+    let long = "x".repeat(LIMIT + 10);
+    let content = json!([
+        {"type": "text", "text": "keep <system-reminder>drop</system-reminder>this"},
+        {"type": "text", "text": long},
+        {"type": "text", "text": ""},
+        {"type": "text", "text": " "},
+        {"type": "text", "text": "<system-reminder>all of it</system-reminder>"},
+        {"type": "text", "text": 5},
+        {"type": "text"},
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_eq!(kinds(&rows), [BlockKind::Text; 7]);
+    assert_text(&rows[0], "keep this", 9, false);
+    assert_text(&rows[1], &"x".repeat(LIMIT), 65_546, true);
+    assert_no_text(&rows[2]);
+    assert_text(&rows[3], " ", 1, false);
+    for row in &rows[4..] {
+        assert_no_text(row);
+    }
+    for row in &rows {
+        assert_no_tool_columns(row);
+    }
+}
+
+#[test]
+fn tool_use_blocks_keep_the_tool_and_flatten_its_input() {
+    let content = json!([
+        {"type": "tool_use", "id": "toolu-a", "name": "Bash",
+         "input": {"command": "git status", "timeout": 5}},
+        {"type": "tool_use", "id": "toolu-b", "name": "mcp__x",
+         "input": {"q": {"text": "x"}, "a": ["y", "z"]}},
+        {"type": "tool_use", "id": "toolu-c", "name": "Edit",
+         "input": {"old_string": "o".repeat(1500)}},
+        {"type": "tool_use", "id": "toolu-d", "name": "Bash",
+         "input": {"command": "a <system-reminder>b</system-reminder>"}},
+        {"type": "tool_use", "id": "toolu-e", "name": "Bash", "input": {"z": "1", "command": "c"}},
+        {"type": "tool_use", "id": "", "name": "", "input": {"z": "1", "command": "c"}},
+        {"type": "tool_use", "input": {"z": "1", "command": "c"}},
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_eq!(kinds(&rows), [BlockKind::ToolUse; 7]);
+    let expected = [
+        (Some("Bash"), Some("toolu-a")),
+        (Some("mcp__x"), Some("toolu-b")),
+        (Some("Edit"), Some("toolu-c")),
+        (Some("Bash"), Some("toolu-d")),
+        (Some("Bash"), Some("toolu-e")),
+        (None, None),
+        (None, None),
+    ];
+    assert_eq!(tool_ids(&rows), expected);
+    assert_text(&rows[0], "command: git status", 19, false);
+    assert_text(&rows[1], "a: y\na: z\ntext: x", 17, false);
+    let cut = format!("old_string: {}{MARKER}", "o".repeat(1024));
+    assert_text(&rows[2], &cut, 1040, true);
+    // The input has a format of its own: reminders in it stay.
+    let kept = "command: a <system-reminder>b</system-reminder>";
+    assert_text(&rows[3], kept, 47, false);
+    // A known tool keeps its fields only; without a name every string is kept.
+    assert_text(&rows[4], "command: c", 10, false);
+    assert_text(&rows[5], "command: c\nz: 1", 15, false);
+    assert_text(&rows[6], "command: c\nz: 1", 15, false);
+    assert!(rows.iter().all(|row| row.is_error.is_none()));
+}
+
+#[test]
+fn tool_use_without_object_input_stores_no_text() {
+    let content = json!([
+        {"type": "tool_use", "id": "toolu-1", "name": "Bash"},
+        {"type": "tool_use", "id": "toolu-2", "name": "Bash", "input": null},
+        {"type": "tool_use", "id": "toolu-3", "name": "Bash", "input": "command"},
+        {"type": "tool_use", "id": "toolu-4", "name": "mcp__x", "input": ["a", "b"]},
+        {"type": "tool_use", "id": "toolu-5", "name": "Bash", "input": {"command": ""}},
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_eq!(kinds(&rows), [BlockKind::ToolUse; 5]);
+    for (row, id) in rows.iter().zip(1..) {
+        assert_eq!(
+            row.tool_use_id.as_deref(),
+            Some(format!("toolu-{id}").as_str())
+        );
+        assert_no_text(row);
+    }
+}
+
+/// `[[ … "x" … ]]` nested `depth` times under the key `list` of the input of an MCP
+/// tool, followed by a text block.
+fn nested_input(depth: usize) -> String {
+    let list = format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth));
+    format!(
+        r#"[{{"type":"tool_use","id":"toolu-deep","name":"mcp__x","input":{{"list":{list}}}}},{{"type":"text","text":"after"}}]"#
+    )
+}
+
+#[test]
+fn tool_input_nested_past_the_parser_limit_stores_no_text() {
+    let rows = rows_of(&nested_input(100_000));
+    assert_eq!(kinds(&rows), [BlockKind::ToolUse, BlockKind::Text]);
+    assert_eq!(tool_ids(&rows)[0], (Some("mcp__x"), Some("toolu-deep")));
+    assert_no_text(&rows[0]);
+    assert_text(&rows[1], "after", 5, false);
+
+    // Within the parser's limit of 128, the flattening marks what lies too deep.
+    let rows = rows_of(&nested_input(100));
+    assert_text(&rows[0], &format!("list: {MARKER}"), 10, true);
+}
+
+#[test]
+fn large_tool_input_stores_at_most_the_input_limit() {
+    let command = "c".repeat(4 << 20);
+    let mut fields = serde_json::Map::new();
+    for key in 0..100_000 {
+        fields.insert(format!("k{key:06}"), json!("v"));
+    }
+    let content = json!([
+        {"type": "tool_use", "id": "toolu-1", "name": "Bash", "input": {"command": command}},
+        {"type": "tool_use", "id": "toolu-2", "name": "mcp__x", "input": fields},
+    ]);
+    let rows = rows_of(&content.to_string());
+    let cut = format!("command: {}{MARKER}", "c".repeat(INPUT_LIMIT - 13));
+    assert_text(&rows[0], &cut, 4096, true);
+    let many = text(&rows[1]).expect("text");
+    assert!(many.starts_with("k000000: v\nk000001: v\n"));
+    assert!(many.ends_with(MARKER));
+    assert!(many.len() <= INPUT_LIMIT);
+    assert!(rows[1].truncated);
+}
+
+#[test]
+fn tool_results_keep_the_call_id_and_the_error_flag() {
+    let content = json!([
+        {"type": "tool_result", "tool_use_id": "toolu-r1", "is_error": true},
+        {"type": "tool_result", "tool_use_id": "toolu-r2", "is_error": false},
+        {"type": "tool_result", "tool_use_id": "toolu-r3"},
+        {"type": "tool_result", "tool_use_id": "toolu-r4", "is_error": "true"},
+        {"type": "tool_result", "tool_use_id": "toolu-r5", "is_error": null},
+        {"type": "tool_result", "tool_use_id": "toolu-r6", "is_error": 1},
+        {"type": "tool_result", "tool_use_id": "", "is_error": true},
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_eq!(kinds(&rows), [BlockKind::ToolResult; 7]);
+    let flags: Vec<_> = rows.iter().map(|row| row.is_error).collect();
+    let expected = [true, false, false, false, false, false, true].map(Some);
+    assert_eq!(flags, expected);
+    let ids: Vec<_> = tool_ids(&rows);
+    let expected = [
+        (None, Some("toolu-r1")),
+        (None, Some("toolu-r2")),
+        (None, Some("toolu-r3")),
+        (None, Some("toolu-r4")),
+        (None, Some("toolu-r5")),
+        (None, Some("toolu-r6")),
+        (None, None),
+    ];
+    assert_eq!(ids, expected);
+}
+
+/// A database with the index schema and one message, for the constraints of
+/// `content_blocks`.
+fn schema() -> Connection {
+    let mut conn = Connection::open_in_memory().expect("in-memory database");
+    migrate(&mut conn).expect("migration");
+    for statement in [
+        "INSERT INTO sources (root_path, origin, added_at) VALUES ('/r', 'default', 0)",
+        "INSERT INTO files (source_id, rel_path, kind) VALUES (1, 'a.jsonl', 'main')",
+        "INSERT INTO sessions (session_uuid) VALUES ('s')",
+        "INSERT INTO messages (session_id, file_id, line_no, byte_offset, byte_len, type) \
+         VALUES (1, 1, 1, 0, 1, 'user')",
+    ] {
+        conn.execute(statement, []).expect("fixture row");
+    }
+    conn
+}
+
+/// Inserts the columns of `row` under the message of [`schema`], with `kind` as the
+/// kind name.
+fn insert(conn: &Connection, row: &BlockRow, kind: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO content_blocks (message_id, block_index, kind, session_id, tool_name, \
+         tool_use_id, is_error, text, text_len, truncated, text_hash) \
+         VALUES (1, ?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            row.block_index,
+            kind,
+            row.tool_name,
+            row.tool_use_id,
+            row.is_error,
+            row.text.as_ref().map(Sensitive::expose),
+            row.text_len,
+            row.truncated,
+            row.text_hash,
+        ],
+    )
+}
+
+/// Every kind, every tool column set and unset, and texts empty, whole and cut.
+fn every_kind_of_row() -> Vec<BlockRow> {
+    let content = json!([
+        {"type": "text", "text": "x".repeat(LIMIT + 1)},
+        {"type": "text", "text": ""},
+        {"type": "thinking", "thinking": "t"},
+        {"type": "tool_use", "id": "toolu-1", "name": "Bash", "input": {"command": "ls"}},
+        {"type": "tool_use", "id": "", "name": ""},
+        {"type": "tool_result", "tool_use_id": "toolu-1", "is_error": true, "content": "r"},
+        {"type": "tool_result"},
+        {"type": "image", "source": {}},
+        {"type": "document"},
+        7,
+    ]);
+    rows_of(&content.to_string())
+}
+
+#[test]
+fn rows_fit_the_columns_of_the_schema() {
+    let conn = schema();
+    let rows = every_kind_of_row();
+    for row in &rows {
+        let inserted = insert(&conn, row, row.kind.name());
+        assert_eq!(inserted.ok(), Some(1), "block {}", row.block_index);
+    }
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(DISTINCT kind) FROM content_blocks",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(count, 6);
+    // The kind CHECK is in force: a name outside it is turned down.
+    let mut other = every_kind_of_row().remove(0);
+    other.block_index = 100;
+    assert!(insert(&conn, &other, "texts").is_err());
+}
