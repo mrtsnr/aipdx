@@ -4,9 +4,11 @@
 
 use rusqlite::Connection;
 use rusqlite::types::Value;
+use serde_json::json;
 
 use super::lines::{Halt, LineCounts, LineWriter, ModelIds, int};
 use super::rows::{IssueRow, LineRow, MessageRow, RowMapper};
+use super::session::{FILL_BLOCK_PROJECTS_SQL, display_name};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
@@ -175,12 +177,14 @@ fn table(conn: &Connection, sql: &str) -> Vec<String> {
 }
 
 /// The rows of every table that the writer fills, ids replaced by what they lead to.
-fn dump(conn: &Connection) -> [Vec<String>; 4] {
+fn dump(conn: &Connection) -> [Vec<String>; 6] {
     [
         table(conn, MESSAGE_ROWS_SQL),
         table(conn, BLOCK_ROWS_SQL),
         table(conn, SESSION_ROWS_SQL),
         table(conn, MODEL_ROWS_SQL),
+        table(conn, PROJECT_ROWS_SQL),
+        table(conn, SESSION_PROJECTS_SQL),
     ]
 }
 
@@ -1043,4 +1047,253 @@ fn read_failures_count_toward_the_parse_error_limit() {
     assert_eq!(counts.map(|counts| counts.issues_kept), Ok(40));
     let kept = "SELECT category, count(*) FROM parse_errors GROUP BY category ORDER BY category";
     assert_eq!(table(&conn, kept), ["'io' 60", "'syntax' 40"]);
+}
+
+const PROJECT_ROWS_SQL: &str = "SELECT id, cwd, slug, display_name FROM projects ORDER BY id";
+/// The project and the working directory of each session.
+const SESSION_PROJECTS_SQL: &str = "SELECT s.session_uuid, p.cwd, s.cwd FROM sessions s \
+     LEFT JOIN projects p ON p.id = s.project_id ORDER BY s.id";
+/// The project of each block, by the file and line of its message.
+const BLOCK_PROJECTS_SQL: &str = "SELECT f.rel_path, m.line_no, b.block_index, p.cwd \
+     FROM content_blocks b JOIN messages m ON m.id = b.message_id \
+     JOIN files f ON f.id = m.file_id LEFT JOIN projects p ON p.id = b.project_id \
+     ORDER BY m.file_id, m.byte_offset, b.block_index";
+
+/// A `kind` line, `user` or `assistant`, with one text block, and with the working
+/// directory `cwd` and the time `ts` when they are given.
+fn message_line(kind: &str, cwd: Option<&str>, ts: Option<&str>) -> String {
+    let mut line = json!({"type": kind, "message": {"content": [{"type": "text", "text": "t"}]}});
+    if let Some(cwd) = cwd {
+        line["cwd"] = json!(cwd);
+    }
+    if let Some(ts) = ts {
+        line["timestamp"] = json!(ts);
+    }
+    line.to_string()
+}
+
+/// A user line without a working directory or a time.
+fn plain_line() -> String {
+    message_line("user", None, None)
+}
+
+/// A user line in the working directory `cwd`.
+fn cwd_line(cwd: &str) -> String {
+    message_line("user", Some(cwd), None)
+}
+
+fn refs(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(String::as_str).collect()
+}
+
+/// Writes `batches` to the file row `file_id` of the session `uuid`, one after the
+/// other from offset 0, each in a transaction of its own, with one writer, as a pass
+/// writes a transcript; returns what the writer added.
+fn write_batches(
+    conn: &mut Connection,
+    (file_id, uuid): (i64, &str),
+    batches: &[&[&str]],
+) -> LineCounts {
+    let mut models = ModelIds::default();
+    let mut writer = None;
+    let (mut offset, mut first) = (0, FIRST_LINE);
+    for lines in batches {
+        let tx = conn.transaction().expect("transaction");
+        let writer =
+            writer.get_or_insert_with(|| LineWriter::new(&tx, file_id, uuid).expect("writer"));
+        for row in rows_of(lines, offset, first) {
+            writer.write(&tx, row, &mut models).expect("written");
+        }
+        tx.commit().expect("commit");
+        offset += u64::try_from(text_of(lines).len()).expect("small");
+        first += u64::try_from(lines.len()).expect("small");
+    }
+    writer.map_or_else(LineCounts::default, |writer| writer.counts())
+}
+
+#[test]
+fn project_is_the_first_working_directory_in_file_order() {
+    let lines = [
+        plain_line(),
+        r#"{"type":"custom-title","customTitle":"t","cwd":"/title"}"#.to_owned(),
+        message_line("assistant", None, None),
+        cwd_line("/a/b-c"),
+        message_line("assistant", Some("/x"), None),
+        cwd_line("/a/b-c"),
+        plain_line(),
+    ];
+    let mut conn = indexed_db(&[FILE]);
+    let counts = write_batches(&mut conn, (1, SESSION), &[&refs(&lines)]);
+    assert_eq!(counts.messages, 7);
+    let session = ["'s-main' '/a/b-c' '/a/b-c'"];
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), session);
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), ["1 '/a/b-c' NULL 'b-c'"]);
+    let blocks: Vec<_> = (1..=7)
+        .map(|line| format!("'a.jsonl' {line} 0 '/a/b-c'"))
+        .collect();
+    assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
+    let before = dump(&conn);
+    let again = write_batches(&mut conn, (1, SESSION), &[&refs(&lines)]);
+    assert_eq!(again, LineCounts::default());
+    assert_eq!(dump(&conn), before);
+}
+
+#[test]
+fn a_later_pass_keeps_the_project() {
+    let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
+    let head = [plain_line(), cwd_line("/a")];
+    write_batches(&mut conn, (1, SESSION), &[&refs(&head)]);
+    // The file read again from its start, with lines in other directories after.
+    let whole = [plain_line(), cwd_line("/a"), cwd_line("/b"), plain_line()];
+    let counts = write_batches(&mut conn, (1, SESSION), &[&refs(&whole)]);
+    assert_eq!(counts.messages, 2);
+    write_batches(&mut conn, (2, SESSION), &[&refs(&[cwd_line("/c")])]);
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), ["'s-main' '/a' '/a'"]);
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), ["1 '/a' NULL 'a'"]);
+    let blocks = [
+        "'a.jsonl' 1 0 '/a'",
+        "'a.jsonl' 2 0 '/a'",
+        "'a.jsonl' 3 0 '/a'",
+        "'a.jsonl' 4 0 '/a'",
+        "'copy.jsonl' 1 0 '/a'",
+    ];
+    assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
+}
+
+#[test]
+fn a_writer_that_missed_the_project_keeps_the_one_set_since() {
+    let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
+    let tx = conn.transaction().expect("transaction");
+    let mut models = ModelIds::default();
+    let mut first = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut second = LineWriter::new(&tx, 2, SESSION).expect("writer");
+    for writer in [&mut first, &mut second] {
+        for row in rows_of(&[&plain_line()], 0, FIRST_LINE) {
+            writer.write(&tx, row, &mut models).expect("written");
+        }
+    }
+    // Both writers hold the session without a project; the first gives it one.
+    for (writer, cwd) in [(&mut first, "/a"), (&mut second, "/b")] {
+        for row in rows_of(&[&cwd_line(cwd)], OFFSET, FIRST) {
+            writer.write(&tx, row, &mut models).expect("written");
+        }
+    }
+    tx.commit().expect("commit");
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), ["'s-main' '/a' '/a'"]);
+    let blocks = [
+        "'a.jsonl' 1 0 '/a'".to_owned(),
+        format!("'a.jsonl' {FIRST} 0 '/a'"),
+        "'copy.jsonl' 1 0 '/a'".to_owned(),
+        format!("'copy.jsonl' {FIRST} 0 '/a'"),
+    ];
+    assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
+    // The second writer looked its directory up before it found the project set.
+    let projects = ["1 '/a' NULL 'a'", "2 '/b' NULL 'b'"];
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), projects);
+}
+
+#[test]
+fn sessions_with_lookalike_directories_get_two_projects() {
+    let cwds = ["/a/b-c", "/a/b/c", "/a/b-c", "/A/b-c", "/a/b-c/"];
+    let files = ["1.jsonl", "2.jsonl", "3.jsonl", "4.jsonl", "5.jsonl"];
+    let mut conn = indexed_db(&files);
+    for ((file_id, uuid), cwd) in (1..).zip(["s-1", "s-2", "s-3", "s-4", "s-5"]).zip(cwds) {
+        write_batches(&mut conn, (file_id, uuid), &[&refs(&[cwd_line(cwd)])]);
+    }
+    let projects = [
+        "1 '/a/b-c' NULL 'b-c'",
+        "2 '/a/b/c' NULL 'c'",
+        "3 '/A/b-c' NULL 'b-c'",
+        "4 '/a/b-c/' NULL 'b-c'",
+    ];
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), projects);
+    let sessions = "SELECT session_uuid, project_id FROM sessions ORDER BY id";
+    let expected = ["'s-1' 1", "'s-2' 2", "'s-3' 1", "'s-4' 3", "'s-5' 4"];
+    assert_eq!(table(&conn, sessions), expected);
+}
+
+#[test]
+fn blocks_get_the_project_once_it_is_known() {
+    let mut conn = indexed_db(&["other.jsonl", FILE, "copy.jsonl"]);
+    write_batches(&mut conn, (1, "s-other"), &[&refs(&[plain_line()])]);
+    write_batches(&mut conn, (3, SESSION), &[&refs(&[plain_line()])]);
+    let before = [plain_line(), plain_line()];
+    let after = [cwd_line("/p"), plain_line()];
+    write_batches(&mut conn, (2, SESSION), &[&refs(&before), &refs(&after)]);
+    let blocks = [
+        "'other.jsonl' 1 0 NULL",
+        "'a.jsonl' 1 0 '/p'",
+        "'a.jsonl' 2 0 '/p'",
+        "'a.jsonl' 3 0 '/p'",
+        "'a.jsonl' 4 0 '/p'",
+        "'copy.jsonl' 1 0 '/p'",
+    ];
+    assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
+    let sessions = ["'s-other' NULL NULL", "'s-main' '/p' '/p'"];
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), sessions);
+    let mut explain = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {FILL_BLOCK_PROJECTS_SQL}"))
+        .expect("plan");
+    let plan: Vec<String> = explain
+        .query_map([1, 1], |row| row.get(3))
+        .expect("plan rows")
+        .collect::<Result<_, _>>()
+        .expect("plan text");
+    let index = "SEARCH content_blocks USING INDEX content_blocks_dup (session_id=?)";
+    assert_eq!(plan, [index]);
+}
+
+#[test]
+fn display_name_is_the_last_part_of_the_directory() {
+    let names = [
+        ("/a/b/c", "c"),
+        ("/a/b/", "b"),
+        ("/a//b//", "b"),
+        ("C:\\x\\y", "y"),
+        ("C:\\x\\y\\", "y"),
+        ("C:/x\\y", "y"),
+        ("C:\\", "C:"),
+        ("relative", "relative"),
+        ("/a/ ", " "),
+        ("   ", "   "),
+        ("/x\u{0}y", "x\u{0}y"),
+        ("/", "/"),
+        ("\\", "\\"),
+        ("//\\", "//\\"),
+    ];
+    for (cwd, name) in names {
+        assert_eq!(display_name(cwd), name, "{cwd:?}");
+    }
+}
+
+#[test]
+fn any_working_directory_gets_a_project_and_a_name() {
+    let long = format!("/{}", "d".repeat(100_000));
+    let cwds = [
+        long.as_str(),
+        "/x\u{0}y",
+        "/x",
+        "   ",
+        "C:\\Users\\me\\proj",
+        "/a/b/",
+        "/",
+    ];
+    let files = [
+        "1.jsonl", "2.jsonl", "3.jsonl", "4.jsonl", "5.jsonl", "6.jsonl", "7.jsonl",
+    ];
+    let mut conn = indexed_db(&files);
+    for (file_id, cwd) in (1..).zip(cwds) {
+        let uuid = format!("s-{file_id}");
+        write_batches(&mut conn, (file_id, &uuid), &[&refs(&[cwd_line(cwd)])]);
+    }
+    let names = [&long[1..], "x\u{0}y", "x", "   ", "proj", "b", "/"];
+    let expected: Vec<_> = (1..)
+        .zip(cwds.iter().zip(names))
+        .map(|(id, (cwd, name))| format!("{id} '{cwd}' NULL '{name}'"))
+        .collect();
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), expected);
+    let sessions = "SELECT count(*) FROM sessions s JOIN projects p ON p.id = s.project_id \
+                    WHERE s.cwd = p.cwd AND s.id = p.id";
+    assert_eq!(table(&conn, sessions), ["7"]);
+    assert!(table(&conn, "PRAGMA foreign_key_check").is_empty());
 }

@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::error::WriteError;
 use super::rows::{IssueRow, LineRow, MessageRow, RecordFields};
-use super::session::{SessionRow, session_row};
+use super::session::{SessionRow, session_row, set_project};
 
 /// Inserts a message row unless its place holds one, and returns its id when it does
 /// not.
@@ -115,8 +115,9 @@ pub(super) struct LineCounts {
 
 /// Writes the rows of the lines of one transcript file. The session row is opened with
 /// the first message row. A writer whose transaction rolled back is not used again:
-/// its session may name a row that is gone, or one that another writer opened since,
-/// whose session would then silently get the lines; nothing in the types prevents it.
+/// its session or project may name a row that is gone, or one that another writer
+/// added since, which would then silently get the lines or blocks; nothing in the
+/// types prevents it.
 pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,
@@ -168,7 +169,9 @@ impl<'f> LineWriter<'f> {
     }
 
     /// Writes a message row and, when it is new, the rows of its blocks, which copy its
-    /// session, project, time and role.
+    /// session, project, time and role. A new row with a working directory first gives
+    /// a session without a project the project of that directory; later directories
+    /// change nothing.
     fn write_message(
         &mut self,
         conn: &Connection,
@@ -178,7 +181,7 @@ impl<'f> LineWriter<'f> {
         let position = row.position;
         let (line_no, offset) = (int(position.line_no)?, int(position.byte_offset)?);
         let byte_len = int(position.byte_len)?;
-        let session = self.session(conn)?;
+        let mut session = self.session(conn)?;
         let (user, assistant) = match &row.record {
             RecordFields::User(fields) => (Some(fields), None),
             RecordFields::Assistant(fields) => (None, Some(fields)),
@@ -224,6 +227,10 @@ impl<'f> LineWriter<'f> {
             return Ok(());
         };
         self.counts.messages += 1;
+        if let (None, Some(cwd)) = (session.project_id, &row.cwd) {
+            session.project_id = Some(set_project(conn, session.id, cwd)?);
+            self.session = Some(session);
+        }
         let mut insert = conn.prepare_cached(BLOCK_SQL)?;
         for block in row.blocks {
             let text = block.text.as_ref().map(|text| text.expose().as_str());
