@@ -1866,11 +1866,11 @@ pub fn restrict_umask() {}
 pub fn g() -> Mode { let previous = rustix::process::umask(CREATION_MASK); previous }
 pub fn h() { let _ = vec![0]; std::hint::black_box(rustix::process::umask(CREATION_MASK)); }
 RS
-# Many calls of the file creation mask among many macro calls: each call is matched to
-# the macros around it in one pass.
+# Many calls of the file creation mask among four times as many macro calls: each call
+# is matched to the macros around it in one pass.
 dir=$(new_case many-creation-mask-calls-among-macro-calls)
 printf 'pub mod m;\n' >"$dir/lib.rs"
-perl -e 'print "pub fn f() {\n", "    let _ = vec![0]; rustix::process::umask(M);\n" x 20000, "}\n"' >"$dir/m.rs"
+perl -e 'print "pub fn f() {\n", "    m!(); m!(); m!(); m!(); rustix::process::umask(M);\n" x 10000, "}\n"' >"$dir/m.rs"
 printf 'm.rs gate\n' >"$work/many-creation-mask-calls-among-macro-calls/allow.txt"
 expect many-creation-mask-calls-among-macro-calls "$PASS" "$dir" \
     "$work/many-creation-mask-calls-among-macro-calls/allow.txt"
