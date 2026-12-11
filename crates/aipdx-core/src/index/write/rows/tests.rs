@@ -820,6 +820,27 @@ fn schema_takes(conn: &Connection, version: &str) -> bool {
 }
 
 #[test]
+fn issue_category_names_are_the_ones_the_schema_takes() {
+    let categories = [
+        (IssueCategory::Io, "io", IssueCode::ReadFailed),
+        (IssueCategory::Syntax, "syntax", IssueCode::InvalidJson),
+        (IssueCategory::Data, "data", IssueCode::UnexpectedValue),
+        (IssueCategory::Eof, "eof", IssueCode::TruncatedLine),
+    ];
+    let conn = schema();
+    let insert = "INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code) \
+                  VALUES (1, ?1, ?2, 1, 0, ?3)";
+    for (offset, (category, name, code)) in (0_i64..).zip(categories) {
+        assert_eq!(category.as_str(), name);
+        assert_eq!(serde_json::to_value(category).expect("a name"), name);
+        let row = params![offset, category.as_str(), code.as_str()];
+        assert_eq!(conn.execute(insert, row).expect("a stored category"), 1);
+    }
+    let unknown = conn.execute(insert, params![99, "end", IssueCode::ReadFailed.as_str()]);
+    assert!(unknown.is_err(), "the CHECK takes the listed names only");
+}
+
+#[test]
 fn a_version_is_kept_only_as_the_schema_takes_it() {
     let longest = "9".repeat(VERSION_LIMIT);
     let too_long = "9".repeat(VERSION_LIMIT + 1);
