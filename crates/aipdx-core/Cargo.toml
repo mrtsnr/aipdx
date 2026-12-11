@@ -17,6 +17,7 @@ serde.workspace = true
 # Raw values keep content blocks and tool results unparsed until they are shown.
 serde_json = { workspace = true, features = ["raw_value"] }
 ts-rs = { workspace = true, optional = true }
+twox-hash.workspace = true
 unicode-normalization.workspace = true
 
 [target.'cfg(unix)'.dependencies]
