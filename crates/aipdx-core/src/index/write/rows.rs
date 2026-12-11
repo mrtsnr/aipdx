@@ -249,7 +249,7 @@ impl RowMapper {
         let message = line.message.unwrap_or_default();
         let usage = message.usage.unwrap_or_default();
         let record = RecordFields::Assistant(AssistantFields {
-            model: message.model,
+            model: non_empty(message.model),
             effort: line.per_turn_effort.or(line.effort),
             api_message_id: non_empty(message.id),
             request_id: non_empty(line.request_id),
@@ -310,10 +310,10 @@ fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineR
     }))
 }
 
-/// An id, or none when it is empty: an empty id names no record, response or request,
-/// so it must not match other empty ids.
-fn non_empty(id: Option<String>) -> Option<String> {
-    id.filter(|id| !id.is_empty())
+/// An id or a model name, or none when it is empty: empty text names no record,
+/// response, request or model, so it must not match other empty text.
+fn non_empty(text: Option<String>) -> Option<String> {
+    text.filter(|text| !text.is_empty())
 }
 
 /// Whether a flag holds `true`; a value of another type does not set it.

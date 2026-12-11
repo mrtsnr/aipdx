@@ -226,11 +226,11 @@ fn assistant_line_fills_its_columns() {
 }
 
 #[test]
-fn empty_ids_are_no_ids() {
+fn empty_ids_and_model_names_are_none() {
     let row = one_message(r#"{"type":"user","uuid":"","parentUuid":""}"#);
     assert_eq!((&row.uuid, &row.parent_uuid), (&None, &None));
     let row = one_message(
-        r#"{"type":"assistant","uuid":"","parentUuid":"p","requestId":"","message":{"id":""}}"#,
+        r#"{"type":"assistant","uuid":"","parentUuid":"p","requestId":"","message":{"id":"","model":""}}"#,
     );
     assert_eq!(
         (row.uuid.as_deref(), row.parent_uuid.as_deref()),
@@ -238,18 +238,20 @@ fn empty_ids_are_no_ids() {
     );
     let fields = assistant(&row);
     assert_eq!((&fields.api_message_id, &fields.request_id), (&None, &None));
-    // Only the empty text is no id.
+    assert_eq!(fields.model, None);
+    // Only the empty text is none.
     let row = one_message(
-        r#"{"type":"assistant","uuid":" ","parentUuid":" ","requestId":" ","message":{"id":" "}}"#,
+        r#"{"type":"assistant","uuid":" ","parentUuid":" ","requestId":" ","message":{"id":" ","model":" "}}"#,
     );
     let fields = assistant(&row);
-    let ids = [
+    let texts = [
         &row.uuid,
         &row.parent_uuid,
         &fields.api_message_id,
         &fields.request_id,
+        &fields.model,
     ];
-    assert_eq!(ids.map(Option::as_deref), [Some(" "); 4]);
+    assert_eq!(texts.map(Option::as_deref), [Some(" "); 5]);
 }
 
 #[test]
