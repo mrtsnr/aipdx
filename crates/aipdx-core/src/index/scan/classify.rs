@@ -1,6 +1,7 @@
 //! What to read of each discovered transcript, decided by comparing what its listing
 //! saw with the live row the index keeps for its path. Nothing here writes the index.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -10,11 +11,11 @@ use rusqlite::{Connection, Row};
 
 use super::discover::REL_PATH_SEPARATOR;
 use super::{
-    DiscoveredFile, Discovery, DiscoveryCounts, ListingState, Observed, ResumePoint, RewriteReason,
-    ScanError, SourceDiscovery, Start,
+    AppendReader, DiscoveredFile, Discovery, DiscoveryCounts, ListingState, Observed, ReadError,
+    ResumePoint, RewriteReason, ScanError, ScanRoot, SourceDiscovery, Start, discover,
 };
 use crate::index::schema::live_file_condition;
-use crate::safefs::SourceKind;
+use crate::safefs::{SafeFs, SourceKind};
 
 /// The live rows of the main transcripts of one source; `?1` is the source id. The
 /// condition of the live rows is the one of the schema word for word, so that SQLite
@@ -43,6 +44,29 @@ pub struct FileJob {
     pub start: Start,
     /// The row is marked gone and the file is back under its path.
     pub revive: bool,
+}
+
+impl FileJob {
+    /// Opens the transcript through the gate and stands at the start of the job, as
+    /// [`AppendReader::open`] does with the path and the key the listing saw.
+    ///
+    /// # Errors
+    /// Those of [`AppendReader::open`]: [`ReadError::Gone`] only when the file no
+    /// longer exists; a file the gate refuses, one over its size limit included, is
+    /// [`ReadError::Refused`] and not gone. A reader error is final for this pass.
+    pub fn open(&self, gate: &SafeFs) -> Result<AppendReader, ReadError> {
+        AppendReader::open(gate, &self.path, self.observed.key, self.start)
+    }
+
+    /// Bytes from the start of the job to the size the listing saw, for progress. The
+    /// reader reads up to the size at opening, which may be larger by then.
+    pub const fn bytes_to_read(&self) -> u64 {
+        let offset = match self.start {
+            Start::Beginning => 0,
+            Start::Resume(point) => point.offset,
+        };
+        self.observed.len.saturating_sub(offset)
+    }
 }
 
 /// Prints neither path: the names of project directories and sessions are private.
@@ -75,7 +99,9 @@ pub struct ScanCounts {
 /// What a pass reads.
 #[derive(Debug, Default)]
 pub struct ScanPlan {
-    /// The transcripts to read.
+    /// The transcripts to read, newest first: by modification time, latest first,
+    /// then in the order of the roots, then by relative path in byte order; those
+    /// without a known modification time come last.
     pub jobs: Vec<FileJob>,
     /// Rows of transcripts no longer found, in ascending order, to be marked gone.
     /// A row already marked gone is not listed again.
@@ -96,21 +122,33 @@ pub struct ScanPlan {
 /// [`ScanError::Database`] when the index cannot be read.
 pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, ScanError> {
     let mut plan = ScanPlan::default();
-    for source in &discovery.sources {
+    let mut jobs = Vec::new();
+    for (root_order, source) in discovery.sources.iter().enumerate() {
         let mut rows = live_rows(conn, source.source_id)?;
         plan.counts.discovery.add_counts(&source.counts);
         for file in &source.files {
             let row = rows.remove(&file.rel_path);
             if let Some(job) = job_for(source.source_id, file, row.as_ref(), &mut plan.counts) {
-                plan.jobs.push(job);
+                jobs.push((root_order, job));
             }
         }
         let gone = rows.into_values().filter(|row| is_gone(source, row));
         plan.gone.extend(gone.map(|row| row.id));
     }
+    jobs.sort_by(newest_first);
+    plan.jobs = jobs.into_iter().map(|(_, job)| job).collect();
     plan.gone.sort_unstable();
     plan.counts.gone = u64::try_from(plan.gone.len()).unwrap_or(u64::MAX);
     Ok(plan)
+}
+
+/// Discovers the transcripts of the roots and classifies them: [`discover`], then
+/// [`classify`]. Writes nothing.
+///
+/// # Errors
+/// Those of [`discover`] and [`classify`].
+pub fn plan(gate: &SafeFs, conn: &Connection, roots: &[ScanRoot]) -> Result<ScanPlan, ScanError> {
+    classify(conn, &discover(gate, roots)?)
 }
 
 /// The row of `files` that the index keeps for a transcript path.
@@ -282,6 +320,15 @@ fn job_for(
         start,
         revive,
     })
+}
+
+/// Order of jobs, each with the place of its root: latest modification time first,
+/// unknown times last, then the order of the roots, then the relative path.
+fn newest_first(left: &(usize, FileJob), right: &(usize, FileJob)) -> Ordering {
+    Reverse(left.1.observed.modified_ns)
+        .cmp(&Reverse(right.1.observed.modified_ns))
+        .then(left.0.cmp(&right.0))
+        .then_with(|| left.1.rel_path.cmp(&right.1.rel_path))
 }
 
 /// Tells whether a row that the discovery of its source did not find is gone, by the
