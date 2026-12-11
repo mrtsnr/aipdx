@@ -506,6 +506,28 @@ fn message_lines_carry_their_content_blocks() {
 }
 
 #[test]
+fn the_blocks_of_user_and_assistant_lines_are_counted() {
+    let text = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a","u1":1},{"type":"unknown-user-kind"},1]}}"#,
+        r#"{"type":"user","message":{"content":"plain text"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":5,"a1":1,"a2":2},{"type":"unknown-assistant-kind"},{"type":"another"},[],{}]}}"#,
+        r#"{"type":"ai-title","aiTitle":"t"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    assert_eq!(rows.len(), 4);
+    let expected = ParseCounters {
+        read: 4,
+        unknown_fields: 3,
+        mismatched_fields: 1,
+        unknown_block_types: 3,
+        invalid_blocks: 3,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, expected);
+}
+
+#[test]
 fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
     let depth = 100_000;
     let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));

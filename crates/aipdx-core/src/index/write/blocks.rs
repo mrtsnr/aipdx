@@ -14,7 +14,7 @@ use super::rows::non_empty;
 use super::text::{StoredText, stored_text};
 use crate::index::schema::flatten_tool_input;
 use crate::sensitive::Sensitive;
-use crate::transcript::{Block, Content, ToolResultBlock, ToolUseBlock};
+use crate::transcript::{Block, Content, ParseCounters, ToolResultBlock, ToolUseBlock};
 
 /// Separator between the text items of a tool result list.
 const RESULT_ITEM_SEPARATOR: &str = "\n";
@@ -98,15 +98,22 @@ impl BlockRow {
 }
 
 /// The rows of the content of a message: one text block for string content, one row
-/// per item of a list, and none for content of another JSON type.
-pub(super) fn content_rows(content: &Sensitive<Box<RawValue>>) -> Vec<BlockRow> {
+/// per item of a list, and none for content of another JSON type. The blocks of a
+/// list are added to `counters`.
+pub(super) fn content_rows(
+    content: &Sensitive<Box<RawValue>>,
+    counters: &mut ParseCounters,
+) -> Vec<BlockRow> {
     match Content::parse(content.expose()) {
         Some(Content::Text(text)) => vec![BlockRow::new(
             0,
             BlockKind::Text,
             stored_text(text.expose()),
         )],
-        Some(Content::Blocks(blocks)) => (0..).zip(blocks).map(block_row).collect(),
+        Some(Content::Blocks(blocks)) => {
+            counters.add_blocks(&blocks);
+            (0..).zip(blocks).map(block_row).collect()
+        }
         None => Vec::new(),
     }
 }

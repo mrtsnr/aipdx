@@ -247,7 +247,7 @@ impl RowMapper {
         let blocks = line
             .message
             .and_then(|message| message.content)
-            .map_or_else(Vec::new, |content| content_rows(&content));
+            .map_or_else(Vec::new, |content| content_rows(&content, &mut self.parsed));
         self.message_row(position, envelope!(line), record, blocks)
     }
 
@@ -269,7 +269,7 @@ impl RowMapper {
         });
         let blocks = message
             .content
-            .map_or_else(Vec::new, |content| content_rows(&content));
+            .map_or_else(Vec::new, |content| content_rows(&content, &mut self.parsed));
         self.message_row(position, envelope!(line), record, blocks)
     }
 

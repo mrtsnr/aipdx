@@ -9,6 +9,7 @@ use super::{BlockKind, BlockRow, content_rows};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::sensitive::Sensitive;
+use crate::transcript::ParseCounters;
 
 /// The stored text limit, written out here so that a change of it fails the tests.
 const LIMIT: usize = 65_536;
@@ -19,9 +20,16 @@ const MARKER: &str = "\\\u{2026}";
 /// Text that must not be stored.
 const CANARY: &str = "canary-51d2";
 
-fn rows_of(content: &str) -> Vec<BlockRow> {
+/// The rows of `content` and the counters that its blocks moved.
+fn rows_and_counters(content: &str) -> (Vec<BlockRow>, ParseCounters) {
     let raw = RawValue::from_string(content.to_owned()).expect("JSON");
-    content_rows(&Sensitive::new(raw))
+    let mut counters = ParseCounters::default();
+    let rows = content_rows(&Sensitive::new(raw), &mut counters);
+    (rows, counters)
+}
+
+fn rows_of(content: &str) -> Vec<BlockRow> {
+    rows_and_counters(content).0
 }
 
 fn text(row: &BlockRow) -> Option<&str> {
@@ -105,6 +113,35 @@ fn content_that_is_no_string_or_list_has_no_blocks() {
         "[]",
     ] {
         assert!(rows_of(content).is_empty(), "{content}");
+    }
+}
+
+#[test]
+fn the_blocks_of_a_list_are_counted() {
+    let content = json!([
+        {"type": "text", "text": "a", "zzz": 1},
+        {"type": "text", "text": 5},
+        {"type": "tool_use", "id": 9, "yyy": true, "xxx": null},
+        {"type": "document"},
+        {"type": "server_tool_use"},
+        5,
+        {"text": "no type"},
+        {"type": "tool_result", "content": [{"type": "nested_kind"}, 6, {"type": "text", "www": 1}]},
+    ]);
+    let (rows, counters) = rows_and_counters(&content.to_string());
+    assert_eq!(rows.len(), 8);
+    let expected = ParseCounters {
+        unknown_fields: 3,
+        mismatched_fields: 2,
+        unknown_block_types: 2,
+        invalid_blocks: 2,
+        ..ParseCounters::default()
+    };
+    assert_eq!(counters, expected);
+
+    for content in [r#""text""#, "[]", "{}"] {
+        let (_, counters) = rows_and_counters(content);
+        assert_eq!(counters, ParseCounters::default(), "{content}");
     }
 }
 
