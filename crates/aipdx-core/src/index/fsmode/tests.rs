@@ -321,7 +321,9 @@ fn restricts_the_creation_mask_in_a_fresh_process() {
         root.path(),
     );
 
-    // The mask is the child's own: the mode tests in this process rely on theirs.
+    // Checks that this test leaves the mask of the test program as it was, which the
+    // other mode tests rely on. It says nothing about the child, and an inherited mask
+    // that already removes every permission of the group and of others hides a change.
     assert_eq!(mode_of_a_new_file(root.path(), "parent-after"), before);
 }
 

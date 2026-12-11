@@ -15,8 +15,8 @@
 //! or removed.
 //!
 //! Files that other code of the program creates get no explicit mode;
-//! [`restrict_umask`] keeps the group and others out of them, and the program calls it
-//! once at start.
+//! [`restrict_umask`] keeps the group and others out of the mode they are created
+//! with, and the program calls it once at start.
 
 #[cfg(test)]
 mod tests;
@@ -64,9 +64,13 @@ const JOURNAL_SUFFIX: &[u8] = b"-journal";
 #[cfg(unix)]
 const CREATION_MASK: Mode = Mode::RWXG.union(Mode::RWXO);
 
-/// Removes every permission of the group and of others from the mode of each file and
-/// directory that the process creates from now on, whatever mode the code asks for,
-/// and from those that the programs it starts create.
+/// Removes every permission of the group and of others from the mode that each file
+/// and directory gets when the process creates it from now on, whatever creation mode
+/// the code asks for; the programs that the process starts inherit the mask. Only the
+/// mode at creation is limited: a mode set afterwards, as `fs::set_permissions` and
+/// the permission copy of `fs::copy` do, is not, and neither is the mode of a file
+/// created in a directory with a default access control list, which takes the place
+/// of the mask there.
 ///
 /// The file creation mask belongs to the whole process, so the program calls this
 /// once at start, before it starts other threads; the index does not call it on its
