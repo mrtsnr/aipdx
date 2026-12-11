@@ -7,6 +7,7 @@
 //! JSON object with a string type, becomes a [`ParseIssue`], which holds no text.
 //! The parser opens no file: it works on bytes that the caller has read.
 
+mod block;
 mod envelope;
 mod lines;
 mod probe;
@@ -16,7 +17,10 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 
-pub use envelope::FieldTally;
+pub use block::{
+    Block, Content, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock,
+};
+pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
@@ -117,10 +121,16 @@ pub struct ParseCounters {
     pub issues: u64,
     /// Lines of a type that this version does not know.
     pub unknown_types: u64,
-    /// Keys that the record types do not know, over all read records.
+    /// Keys that the record and block types do not know, over all read records and
+    /// added blocks.
     pub unknown_fields: u64,
-    /// Known keys with a value of an unexpected type, over all read records.
+    /// Known keys with a value of an unexpected type, over all read records and
+    /// added blocks.
     pub mismatched_fields: u64,
+    /// Content blocks of a type that this version does not know.
+    pub unknown_block_types: u64,
+    /// Content list items that are not an object with a string type.
+    pub invalid_blocks: u64,
 }
 
 impl ParseCounters {
@@ -134,6 +144,17 @@ impl ParseCounters {
             Ok(Some(record)) => {
                 self.read += 1;
                 self.add_tally(record.field_tally());
+            }
+        }
+    }
+
+    /// Adds the content blocks of one message, once they are read.
+    pub fn add_blocks(&mut self, blocks: &[Block]) {
+        for block in blocks {
+            match block {
+                Block::Unknown => self.unknown_block_types += 1,
+                Block::Invalid => self.invalid_blocks += 1,
+                known => self.add_tally(known.field_tally()),
             }
         }
     }

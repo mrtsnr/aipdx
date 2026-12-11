@@ -29,6 +29,9 @@ readonly FILE_FUNCTION="a function of a dependency reads or writes a file"
 readonly PROGRAM="running a program"
 readonly MACRO_PATH="a path taken from a macro variable can name any module"
 readonly MACRO_EXPRESSION="a macro expression can put a name together from parts"
+readonly MACRO_IMPORT="an import built from a macro variable can bring in anything"
+readonly OUTSIDE_ASCII="a character outside ASCII in code, which this check cannot read as the compiler does"
+readonly SHEBANG="a shebang line, which the compiler skips, can hide the code after it from this check"
 readonly RENAMED_CRATE="a renamed crate hides from this check"
 readonly OPEN_DATABASE="a database connection opens a file"
 readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
@@ -77,6 +80,13 @@ new_case() {
 put() {
     mkdir -p "$(dirname -- "$1")"
     cat >"$1"
+}
+
+# Writes standard input to a file of a case with each `<U+XXXX>` in it turned into
+# that character, so that this script itself stays in ASCII.
+put_unicode() {
+    mkdir -p "$(dirname -- "$1")"
+    perl -CSD -pe 's/<U\+([0-9A-F]{4,6})>/chr hex $1/ge' >"$1"
 }
 
 # Sets the reason that the next case must give, or a part of its message.
@@ -1874,6 +1884,699 @@ perl -e 'print "pub fn f() {\n", "    m!(); m!(); m!(); m!(); rustix::process::u
 printf 'm.rs gate\n' >"$work/many-creation-mask-calls-among-macro-calls/allow.txt"
 expect many-creation-mask-calls-among-macro-calls "$PASS" "$dir" \
     "$work/many-creation-mask-calls-among-macro-calls/allow.txt"
+
+# Characters outside ASCII in code. Rust takes the marks U+200E and U+200F, and
+# U+0085, U+2028 and U+2029, for white space, and the middle dot U+00B7 into a name;
+# each case below passed every other rule with one of them. A case with a kind is a
+# module `m.rs` that the allow list names with that kind, one without it is `lib.rs`.
+unicode_case() {
+    local name=$1 wanted=$2 kind=${3:-} dir
+    dir=$(new_case "$name")
+    if [[ -z $kind ]]; then
+        put_unicode "$dir/lib.rs"
+        expect "$name" "$wanted" "$dir"
+        return
+    fi
+    printf 'pub mod m;\n' >"$dir/lib.rs"
+    put_unicode "$dir/m.rs"
+    printf 'm.rs %s\n' "$kind" >"$work/$name/allow.txt"
+    expect "$name" "$wanted" "$dir" "$work/$name/allow.txt"
+}
+because "lib.rs:1: $OUTSIDE_ASCII (U+200E)"
+unicode_case program-behind-left-to-right-marks "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+200E>process<U+200E>::Command::new("true").spawn(); }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+200F)"
+unicode_case program-behind-right-to-left-marks "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+200F>process<U+200F>::Command::new("true").spawn(); }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+0085)"
+unicode_case program-behind-next-line-marks "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+0085>process<U+0085>::Command::new("true"); }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+2029)"
+unicode_case program-behind-paragraph-separators "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+2029>process<U+2029>::Command::new("true"); }
+RS
+because "lib.rs:3: $OUTSIDE_ASCII (U+200E)"
+unicode_case program-behind-a-mark-on-a-later-line "$FAIL" <<'RS'
+pub fn f() {}
+pub const S: &str = "<U+00E9>";
+pub fn g() { let _ = std::<U+200E>process<U+200E>::Command::new("true"); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case macro-variable-path-behind-a-mark "$FAIL" <<'RS'
+macro_rules! m { ($m:ident) => { std::<U+200E>$m<U+200E>::Command::new("true") } }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case macro-expression-behind-a-mark "$FAIL" <<'RS'
+macro_rules! m { ($a:ident) => { $<U+200E>{concat(std, $a)} } }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case renamed-crate-behind-a-mark "$FAIL" gate <<'RS'
+extern<U+200E>crate std as s;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case assembly-behind-a-mark "$FAIL" <<'RS'
+pub fn f() { unsafe { core::arch::asm<U+200E>!("nop") } }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case file-method-behind-a-mark "$FAIL" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.<U+200E>backup(rusqlite::DatabaseName::Main, "x", None); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case file-function-behind-a-mark "$FAIL" <<'RS'
+pub fn f() { let _ = Bindings::<U+200E>export_all_to("x"); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case database-opened-behind-a-mark "$FAIL" <<'RS'
+pub fn f(p: &std::path::Path) { let _ = rusqlite::Connection<U+200E>::open(p); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case connection-alias-behind-a-mark "$FAIL" <<'RS'
+type<U+200E>C = rusqlite::Connection;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case database-item-renamed-behind-a-mark "$FAIL" <<'RS'
+use rusqlite::Connection as<U+200E>C;
+pub fn f(p: &std::path::Path) { let _ = C::open(p); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case connection-limit-renamed-behind-a-mark "$FAIL" limits <<'RS'
+use rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED as<U+200E>A;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case module-path-attribute-behind-a-mark "$FAIL" <<'RS'
+#[path<U+200E>= "/etc/evil.rs"]
+mod evil;
+RS
+because "$OUTSIDE_ASCII (U+200F)"
+unicode_case module-path-attribute-after-a-mark "$FAIL" <<'RS'
+#<U+200F>[path = "/etc/evil.rs"]
+mod evil;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case include-behind-a-mark "$FAIL" <<'RS'
+pub const P: &str = include_str<U+200E>!("/etc/passwd");
+RS
+dir=$(new_case include-in-a-macro-definition-behind-a-mark)
+put_unicode "$dir/lib.rs" <<'RS'
+macro_rules<U+200E>! m { () => { include_str!("v1.sql") } }
+RS
+put "$dir/v1.sql" <<'SQL'
+SELECT 1;
+SQL
+because "$OUTSIDE_ASCII (U+200E)"
+expect include-in-a-macro-definition-behind-a-mark "$FAIL" "$dir"
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case lint-ban-in-a-macro-call-behind-a-mark "$FAIL" <<'RS'
+m<U+200E>!(#[deny(unsafe_code)] fn f() {});
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case creation-mask-below-the-root-behind-a-mark "$FAIL" gate <<'RS'
+pub fn f() { ::<U+200E>rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case creation-mask-in-a-macro-call-behind-a-mark "$FAIL" gate <<'RS'
+pub fn f() { let _ = vec<U+200E>![rustix::process::umask(rustix::fs::Mode::RWXO)]; }
+RS
+because "$OUTSIDE_ASCII (U+00B7)"
+unicode_case creation-mask-after-a-middle-dot "$FAIL" gate <<'RS'
+pub fn f() { a<U+00B7>rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$OUTSIDE_ASCII (U+00E9)"
+unicode_case name-with-a-letter-outside-ascii "$FAIL" <<'RS'
+pub fn caf<U+00E9>() {}
+RS
+because "$OUTSIDE_ASCII (U+10400)"
+unicode_case name-with-a-letter-outside-the-basic-plane "$FAIL" <<'RS'
+pub fn caf<U+10400>() {}
+RS
+# A lifetime or a literal suffix with a letter outside ASCII is read whole, byte by
+# byte, so the quote after it starts the same literal as for the compiler; the file
+# fails on the letter, and the code after the literal must stay in sight.
+because "lib.rs:2: $PROGRAM"
+unicode_case program-after-a-lifetime-with-a-letter-outside-ascii "$FAIL" <<'RS'
+pub fn f<'<U+00E9>>() { let _ = '"'; }
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+RS
+because "lib.rs:2: $PROGRAM"
+unicode_case program-after-a-lifetime-with-a-letter-of-three-bytes "$FAIL" <<'RS'
+pub fn f<'<U+4E2D>>() { let _ = '"'; }
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+RS
+because "lib.rs:3: $PROGRAM"
+unicode_case program-after-a-suffix-with-a-letter-of-three-bytes-before-a-raw-string "$FAIL" <<'RS'
+macro_rules! m { ($($t:tt)*) => {} }
+m!("a"<U+4E2D>r"\" ");
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+FEFF)"
+unicode_case byte-order-mark "$FAIL" <<'RS'
+<U+FEFF>pub fn f() {}
+RS
+# The five characters that the compiler takes for white space end a name, a suffix or
+# a lifetime before a raw string. Read as part of one, they turn the raw string into
+# one that ends elsewhere, and inside a test module they would hide the code after it.
+because "lib.rs:5: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-mark-before-a-raw-string "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    pub const A: [&str; 2] = [<U+200E>r"\", " } "];
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:5: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-next-line-before-a-raw-string "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    pub const A: [&str; 2] = [<U+0085>r"\", " } "];
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:6: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-name-and-a-line-separator "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    macro_rules! m { ($($t:tt)*) => {} }
+    m!(x<U+2028>r"\" " } ");
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:6: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-suffix-and-a-paragraph-separator "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    macro_rules! m { ($($t:tt)*) => {} }
+    m!("a"<U+2029>r"\" " } ");
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+because "lib.rs:6: $PROGRAM"
+unicode_case program-after-a-test-module-with-a-lifetime-and-a-mark "$FAIL" <<'RS'
+#[cfg(test)]
+mod t {
+    macro_rules! m { ($($t:tt)*) => {} }
+    m!('a<U+200F>r"\" " } ");
+}
+pub fn zz() { let _ = std::process::Command::new::<&str>; }
+pub const S: &str = "}";
+RS
+unicode_case characters-outside-ascii-in-comments-and-literals "$PASS" <<'RS'
+//! Inner doc comment <U+00E9> <U+200E>.
+/// Doc comment <U+011F> std::process::Command <U+2028>.
+pub const A: &str = "<U+00E9> <U+200E> std::process::Command";
+pub const B: &str = r#"say "<U+011F>" and <U+2029> here"#;
+pub const C: &[u8] = "<U+00B7>".as_bytes();
+pub const D: char = '<U+00E7>';
+pub const E: char = '<U+200E>';
+pub const F: &std::ffi::CStr = c"<U+00E9>";
+/** Block doc comment <U+00FC>. */
+/* Block comment <U+00FC> /* nested <U+00F6> */ still a comment */
+// Line comment <U+23CE>
+#[doc = "attribute doc <U+00E9>"]
+pub fn g() {}
+RS
+# A test module is found in the masked code, so the characters that could make the
+# masking differ from the compiler fail inside it too.
+because "lib.rs:4: $OUTSIDE_ASCII (U+00E9)"
+unicode_case character-outside-ascii-in-a-test-module "$FAIL" <<'RS'
+pub fn f() {}
+#[cfg(test)]
+mod tests {
+    fn caf<U+00E9>() {}
+}
+RS
+because "lib.rs:3: $OUTSIDE_ASCII (U+2028)"
+unicode_case white-space-outside-ascii-in-a-test-module "$FAIL" <<'RS'
+#[cfg(test)]
+mod tests {
+    fn f() {<U+2028>}
+}
+RS
+unicode_case characters-outside-ascii-in-comments-and-literals-of-a-test-module "$PASS" <<'RS'
+#[cfg(test)]
+mod tests {
+    // Line comment <U+00E9> <U+200E>
+    /* Block comment <U+2028> */
+    const A: &str = "<U+00E9> <U+0085>";
+    const C: char = '<U+2029>';
+}
+RS
+dir=$(new_case character-outside-ascii-in-a-tests-file)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+RS
+put_unicode "$dir/tests.rs" <<'RS'
+fn caf<U+00E9>() {}
+RS
+expect character-outside-ascii-in-a-tests-file "$PASS" "$dir"
+# A large file with one character outside ASCII, in a comment at its end: the check
+# must mask strings and comments in time in proportion to the file.
+dir=$(new_case large-file-with-a-character-outside-ascii-in-a-comment)
+perl -e 'print "pub fn f() {\n", "    let _ = 1;\n" x 20000, "}\n// \xC3\xA9\n"' >"$dir/lib.rs"
+expect large-file-with-a-character-outside-ascii-in-a-comment "$PASS" "$dir"
+# A large file of escaped quotes after a quote, which no quote closes before the `/`
+# or the line break: the check must read such a literal once, not again from each
+# quote in it.
+dir=$(new_case large-file-of-character-literals-that-do-not-close)
+perl -e 'print "\x27", "\\\x27" x 20000, "\n\x27", "\\\x27" x 20000, "/\n"' >"$dir/lib.rs"
+expect large-file-of-character-literals-that-do-not-close "$PASS" "$dir"
+
+# Strings, comments and the tokens around them, read as the compiler reads them: a
+# string that the check closes too early or too late hides code from every rule.
+because "lib.rs:3: $PROGRAM"
+lib_case program-after-a-lifetime-before-a-quote "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+pub fn hide() -> &'static str { 'r: { break 'r"\" " } }
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+because "lib.rs:4: $PROGRAM"
+lib_case program-after-a-raw-identifier-before-a-quote "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#r"\" ");
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+because "lib.rs:4: $PROGRAM"
+lib_case program-after-a-string-suffix-before-a-quote "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!("a"r"\" ");
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+# The compiler skips a shebang line, a first line that starts with `#!` where no `[`
+# follows, in every source file.
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-with-a-quote "$FAIL" <<'RS'
+#! "
+#![forbid(unsafe_code)]
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-with-a-block-comment "$FAIL" <<'RS'
+#! /*
+#![forbid(unsafe_code)]
+pub fn run() { let _ = std::process::Command::new("true").spawn(); }
+// */
+RS
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-of-a-program "$FAIL" <<'RS'
+#!/usr/bin/env rust-script
+pub fn f() {}
+RS
+dir=$(new_case shebang-line-in-a-module)
+put "$dir/lib.rs" <<'RS'
+#![forbid(unsafe_code)]
+mod m;
+RS
+put "$dir/m.rs" <<'RS'
+#! "
+pub fn run() {} // "
+RS
+because "m.rs:1: $SHEBANG"
+expect shebang-line-in-a-module "$FAIL" "$dir"
+because "lib.rs:1: $SHEBANG"
+lib_case shebang-line-like-an-attribute-after-a-comment "$FAIL" <<'RS'
+#! /* note */ [forbid(unsafe_code)]
+pub fn f() {}
+RS
+lib_case inner-attributes-at-the-start-of-a-file "$PASS" <<'RS'
+#!
+  [forbid(unsafe_code)]
+#! [doc = "#! \" /*"]
+pub fn f() {}
+RS
+# Many small cases, modules of one crate checked in one run. Each module ends with a
+# line that runs a program, which the check must report, and holds the words of that
+# call elsewhere only inside strings and comments, which the check must not read. In
+# a module whose string or comment does not close, which the compiler rejects, the
+# last line is part of it.
+token_dir=$(new_case token-reading)
+token_cases=()
+readonly LAST_LINE_CALL='pub fn run() { let _ = std::process::Command::new("true").spawn(); }'
+
+# Writes a module from standard input, `<U+XXXX>` turned into that character, and the
+# call after it; the check must report the call and nothing else.
+token_case() {
+    put_unicode "$token_dir/$1.rs"
+    printf '%s\n' "$LAST_LINE_CALL" >>"$token_dir/$1.rs"
+    token_cases+=("$1:$(wc -l <"$token_dir/$1.rs")")
+}
+
+# The same for a module whose last string or comment does not close: the check must
+# report nothing.
+unclosed_token_case() {
+    put_unicode "$token_dir/$1.rs"
+    printf '%s\n' "$LAST_LINE_CALL" >>"$token_dir/$1.rs"
+    token_cases+=("$1:")
+}
+
+# Runs the check on all token cases at once and compares what it reports for each
+# module with what it must report.
+expect_token_cases() {
+    local status=0 entry name line found wanted
+    timeout "$TIME_LIMIT" "$CHECK" "$token_dir" >/dev/null 2>"$work/token-reading.err" || status=$?
+    if ((status != FAIL)); then
+        echo "FAIL token-reading: exit $status, expected $FAIL" >&2
+        failures=$((failures + 1))
+    fi
+    for entry in "${token_cases[@]}"; do
+        name=${entry%%:*} line=${entry#*:}
+        found=$(grep -F -- "/$name.rs:" "$work/token-reading.err" || true)
+        wanted=${line:+"error: $token_dir/$name.rs:$line: $PROGRAM: $LAST_LINE_CALL"}
+        if [[ $found == "$wanted" ]]; then
+            echo "ok   token-$name"
+        else
+            echo "FAIL token-$name: expected \"$wanted\"" >&2
+            printf '%s\n' "$found" | sed 's/^/    /' >&2
+            failures=$((failures + 1))
+        fi
+    done
+}
+
+# A prefix of a raw, byte or C string starts one only where a token starts.
+token_case lifetime-before-a-quote <<'RS'
+pub fn hide() -> &'static str { 'r: { break 'r"\" std::process::Command " } }
+RS
+token_case lifetime-like-a-byte-string-prefix <<'RS'
+pub fn hide() -> &'static str { 'br: { break 'br"\" std::process::Command " } }
+RS
+token_case raw-lifetime-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!('r#r"\" std::process::Command ");
+RS
+token_case raw-identifier-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#r"\" std::process::Command ");
+RS
+token_case raw-identifier-like-a-byte-string-prefix <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#br"\" std::process::Command ");
+RS
+token_case string-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!("a"r"\" std::process::Command ");
+RS
+token_case character-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!('a'r"\" std::process::Command ");
+RS
+token_case raw-string-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#"a"#r"\" std::process::Command ");
+RS
+token_case byte-string-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(b"a"br"\" std::process::Command ");
+RS
+token_case number-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(1r"\" std::process::Command ");
+RS
+token_case hexadecimal-number-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(0x1fr"\" std::process::Command ");
+RS
+token_case exponent-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(1e3r"\" std::process::Command ");
+RS
+# A raw string ends at a quote followed by as many `#` as it opened with.
+token_case raw-string-with-fewer-hashes-inside <<'RS'
+pub const A: &str = r##"a "# std::process::Command"##;
+RS
+token_case raw-byte-string-of-a-quote <<'RS'
+pub const B: &[u8] = br#"""#;
+pub const S: &str = "std::process::Command";
+RS
+token_case raw-c-string <<'RS'
+pub const C: &core::ffi::CStr = cr#"x" std::process::Command"#;
+RS
+token_case raw-identifier-and-raw-string <<'RS'
+pub fn f(r#r: u8) -> (u8, &'static str) { (r#r, r#"std::process::Command"#) }
+RS
+token_case raw-identifier-of-a-keyword <<'RS'
+pub fn r#type() -> &'static str { "std::process::Command" }
+RS
+# Escapes in strings.
+token_case escaped-quote-and-backslash <<'RS'
+pub const S: (&str, &str) = ("\" std::process::Command", "\\");
+pub const T: &str = "std::process::Command";
+RS
+token_case byte-string-with-an-escaped-quote <<'RS'
+pub const B: &[u8] = b"\" std::process::Command";
+RS
+token_case c-string-with-an-escaped-quote <<'RS'
+pub const C: &core::ffi::CStr = c"\" std::process::Command";
+RS
+token_case escaped-line-break <<'RS'
+pub const S: &str = "a\
+ std::process::Command";
+RS
+token_case comment-markers-in-strings <<'RS'
+pub const S: (&str, &str) = ("// std::process::Command", "/* std::process::Command");
+RS
+token_case line-comment-marker-in-a-string-across-lines <<'RS'
+pub const S: &str = "a
+// std::process::Command";
+RS
+token_case apostrophe-in-a-string <<'RS'
+pub const S: &str = "it's std::process::Command";
+pub const C: char = 'x';
+RS
+token_case format-braces <<'RS'
+pub fn f() -> String { format!("{{}} std::process::Command {}", 1) }
+RS
+# Character literals and lifetimes.
+token_case character-of-a-quote <<'RS'
+pub const C: char = '"';
+pub const S: &str = "std::process::Command";
+RS
+token_case byte-character-of-a-quote <<'RS'
+pub const B: u8 = b'"';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-an-escaped-apostrophe <<'RS'
+pub const C: char = '\'';
+pub const S: &str = "std::process::Command";
+RS
+token_case byte-character-of-an-escaped-apostrophe <<'RS'
+pub const B: u8 = b'\'';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-a-backslash <<'RS'
+pub const C: char = '\\';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-a-backslash-before-a-quote <<'RS'
+pub const C: (char, char, &str) = ('\\','"', " std::process::Command");
+RS
+token_case character-of-an-escaped-apostrophe-before-a-quote <<'RS'
+pub const C: (char, char, &str) = ('\'', '"', " std::process::Command");
+RS
+token_case character-of-a-letter-before-a-quote <<'RS'
+pub const C: (char, char, &str) = ('a', '"', " std::process::Command");
+RS
+token_case character-of-a-unicode-escape <<'RS'
+pub const C: char = '\u{22}';
+pub const S: &str = "std::process::Command";
+RS
+# An escape has no length limit: `_` may repeat at will inside its braces.
+token_case character-of-a-long-unicode-escape-before-a-quote <<'RS'
+pub const C: (char, char, char, &str) = ('\u{1_0_F_F_F_F}', '\u{4________________________________1}', '"', " std::process::Command");
+RS
+token_case character-outside-ascii <<'RS'
+pub const C: char = '<U+00E9>';
+pub const S: &str = "<U+00E9>\" std::process::Command";
+RS
+token_case slash-and-star-characters <<'RS'
+pub const C: (char, char) = ('/', '*');
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-a-slash-before-an-apostrophe <<'RS'
+pub const C: (char, &str) = ('/', "' std::process::Command");
+RS
+token_case lifetime-and-character-apart <<'RS'
+pub fn f<'a>(x: &'a str) -> (char, &'a str) { ('a', x) }
+pub const S: &str = "std::process::Command";
+RS
+token_case static-lifetime <<'RS'
+pub const S: &'static str = "std::process::Command";
+RS
+token_case label <<'RS'
+pub fn f() { 'outer: loop { break 'outer; } }
+// ' std::process::Command
+RS
+# Comments.
+token_case nested-block-comment <<'RS'
+/* /* */ " std::process::Command */
+RS
+token_case block-comment-with-slashes-and-stars <<'RS'
+/**/ pub const A: u8 = 1; /*/ std::process::Command **/
+RS
+token_case quote-in-a-line-comment <<'RS'
+// " std::process::Command
+RS
+token_case quotes-in-doc-comments <<'RS'
+/// " std::process::Command
+//// " std::process::Command
+/** " std::process::Command */
+pub fn g() {}
+RS
+token_case attribute-with-a-quote <<'RS'
+#[doc = "\" /* std::process::Command"]
+pub fn g() {}
+RS
+token_case inner-attribute-with-a-quote <<'RS'
+#![doc = "\" std::process::Command"]
+RS
+# White space and control characters.
+token_case carriage-returns <<'RS'
+pub const S: &str = "std::process::Command";<U+000D>
+// "<U+000D>
+RS
+token_case nul-in-a-string-and-a-comment <<'RS'
+pub const S: &str = "<U+0000> std::process::Command";
+// <U+0000> "
+RS
+token_case vertical-tab-and-form-feed <<'RS'
+pub fn f()<U+000B>{<U+000C>}
+pub const S: &str = "std::process::Command";
+RS
+# Prefixes that the compiler reserves and rejects: the check reads a name and a string.
+token_case reserved-prefixes <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(k#foo "std::process::Command");
+eat!(f"std::process::Command");
+RS
+unclosed_token_case unclosed-string <<'RS'
+pub const S: &str = "
+RS
+unclosed_token_case unclosed-raw-string <<'RS'
+pub const S: &str = r#"a"
+RS
+unclosed_token_case unclosed-nested-block-comment <<'RS'
+/* /* */
+RS
+expect_token_cases
+
+# Imports and paths that a macro builds from its variables: the call site names the
+# module without `::` next to it (`m!(process)`), so only the macro shows the import.
+because "lib.rs:1: $MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => { use std::{$b as p}; } }
+m!(process);
+pub fn f() { let _ = p::Command::new("true").spawn(); }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-after-a-comma-in-a-use-group "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => { use std::{io, $b as p}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-after-a-nested-use-group "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => { use std::{io::{self, Read}, $b as p}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-as-a-whole-use-path "$FAIL" <<'RS'
+macro_rules! m { ($b:path) => { use $b as p; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-repetition-in-a-use-group "$FAIL" <<'RS'
+macro_rules! m { ($($b:ident),*) => { use std::{$($b),*}; } }
+RS
+because "lib.rs:2: $MACRO_IMPORT"
+lib_case macro-variable-in-a-use-item-across-lines "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => {
+    use std::{
+        io,
+        $b as p,
+    };
+} }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-item-of-a-declarative-macro "$FAIL" <<'RS'
+pub macro m($b:ident) { use std::{$b as p}; }
+RS
+# The keyword `use` itself may come from a macro variable; the group of paths shows.
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-of-a-keyword-from-a-macro-variable "$FAIL" <<'RS'
+macro_rules! m { ($b:ident $u:tt) => { $u std::{$b as p}; } }
+m!(process use);
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-of-the-crate "$FAIL" <<'RS'
+macro_rules! m { ($name:ident) => { use crate::{$name}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-of-the-root "$FAIL" <<'RS'
+macro_rules! m { ($b:path) => { use{$b as p}; } }
+RS
+because "$MACRO_IMPORT"
+lib_case macro-variable-in-a-use-group-after-white-space "$FAIL" <<'RS'
+macro_rules! m { ($b:ident $u:tt) => { $u std:: {$b as p}; } }
+RS
+because "$MACRO_PATH"
+lib_case path-joined-by-a-macro-repetition "$FAIL" <<'RS'
+macro_rules! m { ($($a:ident)*) => { $($a)::*::Command::new("true").spawn() } }
+pub fn f() { let _ = m!(std process); }
+RS
+because "$MACRO_PATH"
+lib_case path-joined-by-a-macro-repetition-of-one-or-more "$FAIL" <<'RS'
+macro_rules! m { ($($a:ident)*) => { $($a) :: +::Command::new("true") } }
+RS
+because "$MACRO_PATH"
+lib_case path-joined-by-a-macro-repetition-in-a-pattern "$FAIL" <<'RS'
+macro_rules! m { ($($part:ident)::*) => {} }
+RS
+# The token `use` before a macro variable in the pattern of a macro imports nothing,
+# but fails as an import too.
+because "lib.rs:1: $MACRO_IMPORT"
+lib_case use-token-before-a-macro-variable-in-a-pattern "$FAIL" <<'RS'
+macro_rules! m { (use $x:ident) => { pub fn $x() {} }; }
+m!(use f);
+RS
+lib_case macro-variables-outside-use-items "$PASS" <<'RS'
+use std::io::{self, Read};
+macro_rules! make {
+    ($name:ident, $t:ty, $e:expr) => {
+        pub fn $name(x: $t) -> $t { let _ = $e; x }
+    };
+}
+macro_rules! list { ($($x:expr),* $(,)?) => { vec![$($x),*] } }
+macro_rules! imports { () => { use std::{fmt, io::Write}; }; ($x:expr) => { $x } }
+macro_rules! raw { ($x:expr) => { r#use($x) } }
+pub fn r#use(x: u8) -> u8 { x }
+pub fn f(r: &mut dyn Read) -> io::Result<usize> { r.read(&mut [0; 1]) }
+RS
+# `use<...>` bounds what an `impl Trait` type captures; it imports nothing.
+lib_case macro-variables-after-a-use-bound "$PASS" <<'RS'
+macro_rules! items {
+    ($t:ty, $field:ident) => {
+        pub fn items(&self) -> impl Iterator<Item = &$t> + use <'_> { self.$field.iter() }
+    };
+}
+RS
+because "lib.rs:2: $MACRO_IMPORT"
+lib_case macro-variable-in-a-use-item-after-a-use-bound "$FAIL" <<'RS'
+macro_rules! m { ($b:ident) => {
+    pub fn f() -> impl Sized + use<> { use std::{$b as p}; }
+} }
+RS
+# Many groups of paths without a `;`: the rule on imports takes time in proportion to
+# the code, not to the code after each group.
+dir=$(new_case many-path-groups-without-a-semicolon)
+perl -e 'print "pub fn f() { m!(", "::{} " x 60000, "); }\n"' >"$dir/lib.rs"
+expect many-path-groups-without-a-semicolon "$PASS" "$dir"
 
 # Usage errors.
 dir=$(new_case usage)
