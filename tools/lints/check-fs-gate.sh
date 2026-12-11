@@ -327,7 +327,7 @@ sub report {
 }
 
 # Reads the allow list: one `<path> <kind>` per line, `#` starts a comment, a path
-# ending in `/` covers a directory.
+# ending in `/` covers a directory. A path may have one entry only.
 sub read_allow {
     my ($file) = @_;
     open(my $in, "<", $file) or usage_error("cannot read $file: $!");
@@ -339,6 +339,7 @@ sub read_allow {
         usage_error("$file:$.: expected `<path> <kind>`") if @fields != 2;
         my ($path, $kind) = @fields;
         usage_error("$file:$.: unknown kind `$kind`") if !exists $KINDS{$kind};
+        usage_error("$file:$.: `$path` has an entry already") if exists $entries{$path};
         $entries{$path} = $kind;
     }
     close($in);
@@ -350,12 +351,14 @@ sub usage_error {
     exit 2;
 }
 
+# The kind of a file: that of the longest path among the entries that cover it, its
+# own or a directory above it. Two such paths never have the same length, so the
+# kind does not depend on the order in which the hash keeps the entries.
 sub kind_of {
     my ($relative) = @_;
-    for my $entry (keys %allow) {
-        return $allow{$entry} if $relative eq $entry || ($entry =~ m{/\z} && index($relative, $entry) == 0);
-    }
-    return undef;
+    my ($entry) = sort { length $b <=> length $a }
+        grep { $relative eq $_ || (m{/\z} && index($relative, $_) == 0) } keys %allow;
+    return defined $entry ? $allow{$entry} : undef;
 }
 
 # Tells whether the files of a kind may break the rules of a group; a file of no

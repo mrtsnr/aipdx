@@ -1481,6 +1481,34 @@ db.rs database
 TXT
 expect database-entry "$PASS" "$dir" "$work/database-entry/allow.txt"
 
+# Overlapping entries: a `gate` directory entry and a `database` entry of each of many
+# files in it, the directory written first or last. The longest path decides: the
+# files of an entry of their own open the database, the other file of the directory
+# uses the file system. The entries come out of a hash in any order, and with this
+# many files an order that happens to give each file its own entry is rare.
+readonly OVERLAPPING_FILES=12
+overlap_case() {
+    local name=$1 directory_first=$2 dir allow i
+    dir=$(new_case "$name")
+    allow=$work/$name/allow.txt
+    printf 'pub mod d;\n' >"$dir/lib.rs"
+    put "$dir/d/gate.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+    printf 'pub mod gate;\n' >"$dir/d/mod.rs"
+    : >"$allow"
+    ((directory_first)) && printf 'd/ gate\n' >>"$allow"
+    for ((i = 1; i <= OVERLAPPING_FILES; i++)); do
+        printf 'pub mod db%02d;\n' "$i" >>"$dir/d/mod.rs"
+        printf 'pub fn f(p: &std::path::Path) { let _ = rusqlite::Connection::open(p); }\n' >"$dir/d/$(printf 'db%02d' "$i").rs"
+        printf 'd/db%02d.rs database\n' "$i" >>"$allow"
+    done
+    ((directory_first)) || printf 'd/ gate\n' >>"$allow"
+    expect "$name" "$PASS" "$dir" "$allow"
+}
+overlap_case overlapping-entries-directory-first 1
+overlap_case overlapping-entries-directory-last 0
+
 # A case with one module, `m.rs`, read from standard input, which the allow list
 # names with the given kind.
 kind_case() {
@@ -1639,6 +1667,18 @@ put "$work/bad-kind.txt" <<'TXT'
 db.rs everything
 TXT
 expect unknown-allow-kind "$USAGE_ERROR" "$dir" "$work/bad-kind.txt"
+put "$work/repeated-path.txt" <<'TXT'
+db.rs database
+db.rs database
+TXT
+because '`db.rs` has an entry already'
+expect allow-list-path-repeated "$USAGE_ERROR" "$dir" "$work/repeated-path.txt"
+put "$work/repeated-path-of-two-kinds.txt" <<'TXT'
+sub/ gate
+sub/ limits
+TXT
+because '`sub/` has an entry already'
+expect allow-list-path-repeated-with-another-kind "$USAGE_ERROR" "$dir" "$work/repeated-path-of-two-kinds.txt"
 
 if ((failures > 0)); then
     echo "$failures case(s) failed" >&2

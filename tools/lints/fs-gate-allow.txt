@@ -9,6 +9,9 @@
 # - database: opening the database file with rusqlite, nothing else;
 # - limits: naming the run-time limits of the database connections, to set them and
 #   read them back, nothing else.
+# A path may have one entry only: the check stops with a usage error at a repeated one.
+# Where a directory entry and the entry of a path below it both cover a file, the
+# longest path decides the kind of the file.
 # Add an entry only with a comment that gives its reason, as narrow as the code
 # allows: the one file of the database layer that opens the database, not its
 # directory.
