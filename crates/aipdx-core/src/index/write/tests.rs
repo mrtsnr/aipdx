@@ -1121,8 +1121,8 @@ fn project_is_the_first_working_directory_in_file_order() {
         plain_line(),
         r#"{"type":"custom-title","customTitle":"t","cwd":"/title"}"#.to_owned(),
         message_line("assistant", None, None),
-        cwd_line("/a/b-c"),
-        message_line("assistant", Some("/x"), None),
+        message_line("assistant", Some("/a/b-c"), None),
+        cwd_line("/x"),
         cwd_line("/a/b-c"),
         plain_line(),
     ];
@@ -1164,8 +1164,12 @@ fn a_later_pass_keeps_the_project() {
     assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
 }
 
+/// Two writers of one session at once, against the contract of one writer at a time:
+/// the writer that holds the session without a project reads the session's project
+/// back when a line of its own names a directory. Blocks it wrote without a project
+/// before that are filled in only because they predate the other writer's project.
 #[test]
-fn a_writer_that_missed_the_project_keeps_the_one_set_since() {
+fn a_writer_without_the_project_reads_it_back_with_its_next_directory() {
     let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
     let tx = conn.transaction().expect("transaction");
     let mut models = ModelIds::default();
@@ -1628,4 +1632,113 @@ fn a_batch_without_new_rows_leaves_the_session_row_alone() {
     tx.commit().expect("commit");
     let session = "SELECT first_ts, last_ts, title, title_source FROM sessions";
     assert_eq!(table(&conn, session), ["1000 1000 'A' 'ai'"]);
+}
+
+/// Two writers of one session at once, against the contract of one writer at a time:
+/// the writer that holds the session without a project writes its later blocks
+/// without one, and nothing fills them in.
+#[test]
+fn a_writer_without_the_project_writes_later_blocks_without_one() {
+    let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
+    let tx = conn.transaction().expect("transaction");
+    let mut models = ModelIds::default();
+    let mut writers = [1, 2].map(|file_id| LineWriter::new(&tx, file_id, SESSION).expect("writer"));
+    // The second writer opens the session, the first gives it a project, the second
+    // writes on.
+    let steps = [
+        (1, plain_line(), 0, FIRST_LINE),
+        (0, cwd_line("/a"), 0, FIRST_LINE),
+        (1, plain_line(), OFFSET, FIRST),
+    ];
+    for (writer, line, offset, number) in steps {
+        for row in rows_of(&[&line], offset, number) {
+            writers[writer]
+                .write(&tx, row, &mut models)
+                .expect("written");
+        }
+    }
+    tx.commit().expect("commit");
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), ["'s-main' '/a' '/a'"]);
+    let blocks = [
+        "'a.jsonl' 1 0 '/a'".to_owned(),
+        "'copy.jsonl' 1 0 '/a'".to_owned(),
+        format!("'copy.jsonl' {FIRST} 0 NULL"),
+    ];
+    assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
+}
+
+#[test]
+fn a_batch_committed_without_its_end_is_written_with_the_next_end() {
+    let mut conn = indexed_db(&[FILE]);
+    let mut models = ModelIds::default();
+    let batches = [
+        [ts_line("1970-01-01T00:00:01Z"), custom("X")],
+        [ts_line("1970-01-01T00:00:02Z"), plain_line()],
+        [ts_line("1970-01-01T00:00:03Z"), ai("Y")],
+    ];
+    let session = "SELECT first_ts, last_ts, title, title_source FROM sessions";
+    let expected = [
+        "NULL NULL NULL NULL",
+        "1000 2000 'X' 'custom'",
+        "1000 2000 'X' 'custom'",
+    ];
+    let mut writer = None;
+    let (mut offset, mut first) = (0, FIRST_LINE);
+    for (index, (lines, expected)) in batches.iter().zip(expected).enumerate() {
+        let tx = conn.transaction().expect("transaction");
+        let writer =
+            writer.get_or_insert_with(|| LineWriter::new(&tx, 1, SESSION).expect("writer"));
+        for row in rows_of(&refs(lines), offset, first) {
+            writer.write(&tx, row, &mut models).expect("written");
+        }
+        // Only the second batch ends with the session write.
+        if index == 1 {
+            writer.end_batch(&tx).expect("session written");
+        }
+        tx.commit().expect("commit");
+        assert_eq!(table(&conn, session), [expected], "batch {index}");
+        offset += u64::try_from(text_of(&refs(lines)).len()).expect("small");
+        first += u64::try_from(lines.len()).expect("small");
+    }
+    // The writer is dropped before the last batch is ended: its time and title are lost.
+    drop(writer);
+    assert_eq!(table(&conn, session), ["1000 2000 'X' 'custom'"]);
+}
+
+#[test]
+fn titles_of_other_sources_give_way_to_generated_and_custom_ones() {
+    let sources = ["first_prompt", "none", "agent_name", "ai", "custom"];
+    let rounds = [
+        (
+            ai("A"),
+            [
+                "'first_prompt' 'A' 'ai'",
+                "'none' 'A' 'ai'",
+                "'agent_name' 'A' 'ai'",
+                "'ai' 'A' 'ai'",
+                "'custom' 'pre' 'custom'",
+            ],
+        ),
+        (
+            custom("C"),
+            [
+                "'first_prompt' 'C' 'custom'",
+                "'none' 'C' 'custom'",
+                "'agent_name' 'C' 'custom'",
+                "'ai' 'C' 'custom'",
+                "'custom' 'C' 'custom'",
+            ],
+        ),
+    ];
+    let files = sources.map(|source| format!("{source}.jsonl"));
+    for (line, expected) in rounds {
+        let mut conn = indexed_db(&refs(&files));
+        for (file_id, source) in (1..).zip(sources) {
+            let preset = "INSERT INTO sessions (session_uuid, title, title_source) \
+                          VALUES (?1, 'pre', ?1)";
+            conn.execute(preset, [source]).expect("titled session");
+            write_batches(&mut conn, (file_id, source), &[&[line.as_str()]]);
+        }
+        assert_eq!(table(&conn, SESSION_TITLES_SQL), expected);
+    }
 }
