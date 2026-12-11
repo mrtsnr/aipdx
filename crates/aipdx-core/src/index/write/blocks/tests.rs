@@ -353,6 +353,20 @@ fn tool_input_with_a_number_past_the_float_range_stores_no_text() {
 }
 
 #[test]
+fn tool_input_with_an_unpaired_surrogate_escape_stores_no_text() {
+    // Tool input is read into a JSON tree, whose strings hold no unpaired surrogate,
+    // so the whole input is left without text; the block and its ids are kept.
+    let rows = rows_of(
+        r#"[{"type":"tool_use","id":"toolu-s","name":"Bash","input":{"command":"ls\ud800"}},
+            {"type":"tool_use","id":"toolu-t","name":"Bash","input":{"command":"ls"}}]"#,
+    );
+    assert_eq!(kinds(&rows), [BlockKind::ToolUse, BlockKind::ToolUse]);
+    assert_eq!(tool_ids(&rows)[0], (Some("Bash"), Some("toolu-s")));
+    assert_no_text(&rows[0]);
+    assert_text(&rows[1], "command: ls", 11, false);
+}
+
+#[test]
 fn large_tool_input_stores_at_most_the_input_limit() {
     let command = "c".repeat(4 << 20);
     let mut fields = serde_json::Map::new();
