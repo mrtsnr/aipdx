@@ -800,3 +800,30 @@ fn judges_files_and_links_by_their_names_in_a_directory_named_like_a_secret() {
     assert_eq!(projects.dirs, [PROJECT, "certs.pem"]);
     assert_eq!((projects.links, projects.denied), (1, 0));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reads_the_opened_directory_after_its_path_was_swapped() {
+    let fixture = Fixture::new();
+    let patterns = fixture.gate().deny.resolve();
+    let walked = walk(&fixture.project, |location, hop| {
+        patterns.denies_hop(location, hop)
+    })
+    .expect("resolves");
+    let handle = open_dir(&walked).expect("opened");
+    // Another directory with another transcript takes the name after the opening.
+    fs::rename(&fixture.project, fixture.projects.join("moved")).expect("move away");
+    fs::create_dir(&fixture.project).expect("another directory");
+    write(&fixture.project.join("b.jsonl"), CONTENT);
+    let entries = super::super::sys::read_dir(&handle, &walked.path).expect("read");
+    let names: Vec<String> = entries
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .collect();
+    assert_eq!(names, [SESSION]);
+}
