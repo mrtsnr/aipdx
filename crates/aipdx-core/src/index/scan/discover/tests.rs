@@ -325,6 +325,24 @@ mod on_disk {
     }
 
     #[test]
+    fn set_aside_copies_count_by_the_form_of_their_names() {
+        let home = Home::new();
+        let root = home.default_root();
+        make_root(&root);
+        let project = root.join("projects").join(PROJECT);
+        for name in [
+            format!("{SESSION_DIR}.orphaned-1700000000-abc.jsonl"),
+            format!("{SESSION_DIR}.jsonl.superseded-1700000000"),
+        ] {
+            write(&project.join(name), CONTENT);
+        }
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(rel_paths(&discovery), [[rel_path(PROJECT, SESSION)]]);
+        let counts = discovery.sources[0].counts;
+        assert_eq!((counts.backup_copies, counts.other_files), (1, 1));
+    }
+
+    #[test]
     fn links_and_denied_entries_leave_a_listing_incomplete() {
         let home = Home::new();
         let root = home.default_root();
