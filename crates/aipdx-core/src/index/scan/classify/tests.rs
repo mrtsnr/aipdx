@@ -703,24 +703,39 @@ fn rewritten_rows() -> [(RewriteReason, FileRow); 4] {
     ]
 }
 
-/// The plan of a pass that finds the file of one row with a status.
-fn plan_of_one_found_row(status: &str, row: &FileRow) -> (i64, ScanPlan) {
+/// The plan of a pass that finds the file of one row with a status, with a known or
+/// an unknown modification time.
+fn plan_of_one_found_row(status: &str, row: &FileRow, modified_ns: Option<i64>) -> (i64, ScanPlan) {
     let conn = database();
     let id = insert(&conn, SOURCE, "main", status, row);
-    let files = vec![found(&row.rel_path, Some(TIME))];
+    let files = vec![found(&row.rel_path, modified_ns)];
     let plan = classified(&conn, vec![source(SOURCE, ListingState::Complete, files)]);
     (id, plan)
 }
 
 #[test]
 fn gone_row_found_again_but_rewritten_is_listed_to_revive_unread() {
+    let mut cases = Vec::new();
     for (reason, row) in rewritten_rows() {
-        let (id, plan) = plan_of_one_found_row("gone", &row);
-        assert!(plan.jobs.is_empty(), "{reason:?}: {:?}", plan.jobs);
-        assert_eq!(plan.revive_unread, [id], "{reason:?}");
-        assert!(plan.gone.is_empty(), "{reason:?}");
-        assert_eq!(plan.counts.rewritten.len(), 1, "{reason:?}");
-        assert_eq!(plan.counts.rewritten.get(&reason), Some(&1), "{reason:?}");
+        cases.push((reason, row.clone(), None));
+        // A row without a key cannot be another file, but the other reasons hold.
+        if reason != RewriteReason::KeyChanged {
+            let keyless = FileRow {
+                file_key: None,
+                ..row.clone()
+            };
+            cases.push((reason, keyless, Some(TIME)));
+        }
+        cases.push((reason, row, Some(TIME)));
+    }
+    for (reason, row, modified_ns) in cases {
+        let case = format!("{reason:?} {:?} {modified_ns:?}", row.file_key);
+        let (id, plan) = plan_of_one_found_row("gone", &row, modified_ns);
+        assert!(plan.jobs.is_empty(), "{case}: {:?}", plan.jobs);
+        assert_eq!(plan.revive_unread, [id], "{case}");
+        assert!(plan.gone.is_empty(), "{case}");
+        assert_eq!(plan.counts.rewritten.len(), 1, "{case}");
+        assert_eq!(plan.counts.rewritten.get(&reason), Some(&1), "{case}");
     }
 }
 
@@ -728,14 +743,14 @@ fn gone_row_found_again_but_rewritten_is_listed_to_revive_unread() {
 fn rewritten_row_not_marked_gone_is_not_listed_to_revive() {
     for status in ["ok", "pending", "partial"] {
         for (reason, row) in rewritten_rows() {
-            let (_, plan) = plan_of_one_found_row(status, &row);
+            let (_, plan) = plan_of_one_found_row(status, &row, Some(TIME));
             assert!(plan.jobs.is_empty(), "{status} {reason:?}");
             assert!(plan.revive_unread.is_empty(), "{status} {reason:?}");
             assert_eq!(plan.counts.rewritten.get(&reason), Some(&1));
         }
     }
     // Nor an unchanged one.
-    let (_, plan) = plan_of_one_found_row("ok", &read_whole());
+    let (_, plan) = plan_of_one_found_row("ok", &read_whole(), Some(TIME));
     assert_eq!(plan.counts.unchanged, 1);
     assert!(plan.revive_unread.is_empty());
 }
@@ -788,16 +803,26 @@ fn gone_rows_listed_to_revive_unread_come_in_ascending_order_apart_from_jobs() {
 
 #[test]
 fn gone_row_still_missing_is_not_listed_again() {
-    let conn = database();
-    insert_path(&conn, SOURCE, "main", "gone", &path_in(LISTED, SESSION));
-    insert_path(&conn, SOURCE, "main", "gone", &path_in(VANISHED, SESSION));
-    let plan = classified(
-        &conn,
-        vec![source(SOURCE, ListingState::Complete, Vec::new())],
-    );
-    assert!(plan.gone.is_empty());
-    assert_eq!(plan.counts.gone, 0);
-    assert!(plan.revive_unread.is_empty());
+    // Whatever the listing saw: a row whose file it did not list is neither gone again
+    // nor revived.
+    let states = [
+        ListingState::Complete,
+        ListingState::Incomplete,
+        ListingState::TranscriptDirMissing,
+        ListingState::Unavailable(SafeFsError::PermissionDenied),
+        ListingState::Unavailable(SafeFsError::Changed),
+    ];
+    for state in states {
+        let conn = database();
+        for slug in [LISTED, UNLISTED, VANISHED] {
+            insert_path(&conn, SOURCE, "main", "gone", &path_in(slug, SESSION));
+        }
+        let plan = classified(&conn, vec![source(SOURCE, state, Vec::new())]);
+        assert!(plan.gone.is_empty(), "{state:?}");
+        assert_eq!(plan.counts.gone, 0, "{state:?}");
+        assert!(plan.revive_unread.is_empty(), "{state:?}");
+        assert!(plan.jobs.is_empty(), "{state:?}");
+    }
 }
 
 #[test]
