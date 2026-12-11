@@ -4,7 +4,7 @@ mod common;
 
 use aipdx_core::issue::{IssueCategory, IssueCode};
 use aipdx_core::transcript::{
-    FIRST_LINE, Lines, ParseCounters, Record, TitleKind, UserLine, parse_line,
+    Checked, FIRST_LINE, Lines, ParseCounters, Record, TitleKind, UserLine, parse_line,
 };
 
 use common::{Outcome, parse_buffer};
@@ -48,7 +48,11 @@ fn unknown_types_and_keys_are_counted_without_failing() {
     let Record::User(user) = records[2] else {
         panic!("expected a user line, got {:?}", records[2]);
     };
-    assert_eq!(user.is_meta, None, "a value of the wrong type is dropped");
+    assert_eq!(
+        user.is_meta,
+        Some(Checked::Mismatched),
+        "a flag of the wrong type is not taken for a missing one"
+    );
     assert_eq!(
         user.uuid.as_deref(),
         Some("00000000-0000-4000-8000-000000000032")

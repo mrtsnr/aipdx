@@ -10,7 +10,7 @@ use std::fmt;
 
 use serde_json::value::RawValue;
 
-use super::envelope::{Lenient, envelope_record, from_raw_json, lenient_struct};
+use super::envelope::{Checked, Lenient, envelope_record, from_raw_json, lenient_struct};
 use crate::sensitive::Sensitive;
 
 envelope_record! {
@@ -154,7 +154,7 @@ envelope_record! {
         /// The message: text or a list of content blocks.
         message: UserMessage = "message",
         /// Whether Claude Code injected the line; hidden in the conversation view.
-        is_meta: bool = "isMeta",
+        is_meta: Checked<bool> = "isMeta",
         /// Whether the line is the summary written by a compaction.
         is_compact_summary: bool = "isCompactSummary",
         /// Groups the lines of one human turn.
@@ -164,7 +164,7 @@ envelope_record! {
         /// Structured tool result: an object, a string or a list, kept as raw JSON.
         tool_use_result: Sensitive<Box<RawValue>> = "toolUseResult",
         /// Who started the turn.
-        origin: Origin = "origin",
+        origin: Checked<Origin> = "origin",
         /// How the prompt was entered.
         prompt_source: String = "promptSource",
     }
