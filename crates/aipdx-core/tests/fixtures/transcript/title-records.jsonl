@@ -1,0 +1,7 @@
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/home/user/project","sessionId":"10000000-0000-4000-8000-000000000003","version":"2.1.300","gitBranch":"main","type":"user","message":{"role":"user","content":"Please list the files."},"uuid":"00000000-0000-4000-8000-000000000021","timestamp":"2026-01-02T12:00:00.000Z","promptId":"20000000-0000-4000-8000-000000000003"}
+{"type":"ai-title","sessionId":"10000000-0000-4000-8000-000000000003","aiTitle":"First generated title"}
+{"type":"custom-title","sessionId":"10000000-0000-4000-8000-000000000003","customTitle":"Title chosen by the user"}
+{"type":"ai-title","sessionId":"10000000-0000-4000-8000-000000000003","aiTitle":"Second generated title"}
+{"type":"agent-name","sessionId":"10000000-0000-4000-8000-000000000003","agentName":"helper-agent"}
+{"type":"last-prompt","sessionId":"10000000-0000-4000-8000-000000000003","leafUuid":"00000000-0000-4000-8000-000000000021","lastPrompt":"Please list the files."}
+{"type":"last-prompt","sessionId":"10000000-0000-4000-8000-000000000003","leafUuid":"00000000-0000-4000-8000-0000000000ff","lastPrompt":"Then summarize them.","explicit":true}

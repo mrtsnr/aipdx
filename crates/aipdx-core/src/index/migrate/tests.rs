@@ -1418,6 +1418,33 @@ fn errors_of_the_rusqlite_layer_have_no_code_and_no_content() {
 }
 
 #[test]
+fn sqlite_errors_keep_only_their_codes() {
+    let dir = TempDir::new().expect("temporary directory");
+    let missing = dir.path().join(CANARY).join("index.db");
+    let open_error = || Connection::open(&missing).expect_err("no such directory");
+    let input_error = || {
+        memory()
+            .execute_batch(&format!("SELECT [{CANARY}];"))
+            .expect_err("no such column")
+    };
+    let raw = open_error();
+    assert!(raw.to_string().contains(CANARY), "{raw}");
+    let cases = [
+        (open_error(), open_error(), ErrorCode::CannotOpen),
+        (input_error(), input_error(), ErrorCode::Unknown),
+    ];
+    for (raw, again, code) in cases {
+        let failure = DatabaseFailure::from(raw);
+        assert_eq!(failure.code, Some(code));
+        assert!(failure.extended_code.is_some());
+        assert_eq!(SchemaError::from(again), SchemaError::Database(failure));
+        for text in [failure.to_string(), format!("{failure:?}")] {
+            assert!(!text.contains(CANARY), "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_file_that_is_not_a_database_is_reported_without_its_path() {
     let dir = TempDir::new().expect("temporary directory");
     let folder = dir.path().join(CANARY);

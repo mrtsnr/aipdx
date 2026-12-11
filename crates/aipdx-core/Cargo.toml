@@ -11,7 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-rusqlite.workspace = true
+# `limits` lets every index connection allow no attached database.
+rusqlite = { workspace = true, features = ["limits"] }
 serde.workspace = true
 # Raw values keep content blocks and tool results unparsed until they are shown.
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -20,6 +21,7 @@ unicode-normalization.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 # Tests only: the authorizer callback runs test code between two statements of one

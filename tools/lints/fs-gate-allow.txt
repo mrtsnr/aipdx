@@ -6,7 +6,16 @@
 #   resolving a link); the file-opening gate itself, and a module whose entry says
 #   why it must touch the file system directly. Running a program, module path
 #   attributes, includes and the other rules still apply;
-# - database: opening the database file with rusqlite, nothing else.
+# - database: opening the database file with rusqlite, nothing else;
+# - limits: naming the run-time limits of the database connections, to set them and
+#   read them back, nothing else. The check cannot see whether such a file hands
+#   other code a limit value, or a function or macro that sets a limit to a value
+#   its caller gives, so each change to it needs a review for both.
+# Files of the gate kind may also set the file creation mask, through the whole path
+# `rustix::process::umask` right before its arguments; it runs no program.
+# A path may have one entry only: the check stops with a usage error at a repeated one.
+# Where a directory entry and the entry of a path below it both cover a file, the
+# longest path decides the kind of the file.
 # Add an entry only with a comment that gives its reason, as narrow as the code
 # allows: the one file of the database layer that opens the database, not its
 # directory.
@@ -14,7 +23,19 @@
 # The file-opening gate itself.
 safefs/ gate
 
+# The settings of the index connections: the one place that sets the limit on
+# attached databases of each connection to 0 and reads it back. It opens no
+# database, sets the limit only to its own value, and hands other code neither a
+# limit value nor a function or macro that sets a limit to a value its caller gives.
+index/db/settings.rs limits
+
 # The data directory of the index: creates it and the database file with owner-only
-# modes, tightens the modes of the index files by path without opening them, and
-# opens and locks the writer lock file. It reads no file.
+# modes, tightens the modes of the index files by path without opening them, opens
+# and locks the writer lock file, and holds the function that sets the file creation
+# mask of the process. It reads no file.
 index/fsmode.rs gate
+
+# The connection layer of the index: the only place that opens the database file,
+# without following links, without creating it and with no attached database
+# allowed.
+index/db.rs database

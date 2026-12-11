@@ -28,10 +28,13 @@ readonly LINT_LIFTED="lifting the ban on unsafe code lets code call the system d
 readonly FILE_FUNCTION="a function of a dependency reads or writes a file"
 readonly PROGRAM="running a program"
 readonly MACRO_PATH="a path taken from a macro variable can name any module"
+readonly MACRO_EXPRESSION="a macro expression can put a name together from parts"
 readonly RENAMED_CRATE="a renamed crate hides from this check"
 readonly OPEN_DATABASE="a database connection opens a file"
 readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
 readonly RENAMED_DATABASE_ITEM="a renamed database item hides from this check"
+readonly CONNECTION_LIMIT="a raised connection limit lets SQL attach a database file"
+readonly RENAMED_CONNECTION_LIMIT="a renamed connection limit hides from this check"
 readonly PATH_ATTRIBUTE="a module path attribute can pull in any file"
 readonly INCLUDE="including anything but a plain file name next to the source"
 readonly UNREADABLE_INCLUDE="the check cannot read the included file, so it cannot check it"
@@ -1480,6 +1483,398 @@ db.rs database
 TXT
 expect database-entry "$PASS" "$dir" "$work/database-entry/allow.txt"
 
+# Overlapping entries: a `gate` directory entry and a `database` entry of each of many
+# files in it, the directory written first or last. The longest path decides: the
+# files of an entry of their own open the database, the other file of the directory
+# uses the file system. The entries come out of a hash in any order, and with this
+# many files an order that happens to give each file its own entry is rare.
+readonly OVERLAPPING_FILES=12
+overlap_case() {
+    local name=$1 directory_first=$2 dir allow i
+    dir=$(new_case "$name")
+    allow=$work/$name/allow.txt
+    printf 'pub mod d;\n' >"$dir/lib.rs"
+    put "$dir/d/gate.rs" <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+    printf 'pub mod gate;\n' >"$dir/d/mod.rs"
+    : >"$allow"
+    ((directory_first)) && printf 'd/ gate\n' >>"$allow"
+    for ((i = 1; i <= OVERLAPPING_FILES; i++)); do
+        printf 'pub mod db%02d;\n' "$i" >>"$dir/d/mod.rs"
+        printf 'pub fn f(p: &std::path::Path) { let _ = rusqlite::Connection::open(p); }\n' >"$dir/d/$(printf 'db%02d' "$i").rs"
+        printf 'd/db%02d.rs database\n' "$i" >>"$allow"
+    done
+    ((directory_first)) || printf 'd/ gate\n' >>"$allow"
+    expect "$name" "$PASS" "$dir" "$allow"
+}
+overlap_case overlapping-entries-directory-first 1
+overlap_case overlapping-entries-directory-last 0
+
+# A case with one module, `m.rs`, read from standard input, which the allow list
+# names with the given kind.
+kind_case() {
+    local name=$1 wanted=$2 kind=$3 dir
+    dir=$(new_case "$name")
+    printf 'pub mod m;\n' >"$dir/lib.rs"
+    put "$dir/m.rs"
+    printf 'm.rs %s\n' "$kind" >"$work/$name/allow.txt"
+    expect "$name" "$wanted" "$dir" "$work/$name/allow.txt"
+}
+
+# Connection limits: only a limits entry may name one, to set it or to read it.
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-raised "$FAIL" <<'RS'
+use rusqlite::limits::Limit;
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 10); }
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-read "$FAIL" <<'RS'
+pub fn f(c: &rusqlite::Connection) -> i32 { c.limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED).unwrap_or(0) }
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-through-a-called-method "$FAIL" <<'RS'
+use rusqlite::{Connection, limits::Limit};
+pub fn f(c: &Connection) { let _ = Connection::set_limit(c, Limit::SQLITE_LIMIT_LENGTH, 1 << 30); }
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-through-a-renamed-type "$FAIL" <<'RS'
+use rusqlite::limits::Limit as L;
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(L::SQLITE_LIMIT_ATTACHED, 10); }
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-through-a-type-alias "$FAIL" <<'RS'
+type L = rusqlite::limits::Limit;
+pub const A: L = L::SQLITE_LIMIT_ATTACHED;
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-through-a-glob "$FAIL" <<'RS'
+use rusqlite::limits::Limit::*;
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(SQLITE_LIMIT_ATTACHED, 10); }
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-renamed "$FAIL" <<'RS'
+pub use rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED as ATTACHED;
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-through-a-raw-identifier "$FAIL" <<'RS'
+pub const A: rusqlite::limits::Limit = rusqlite::limits::Limit::r#SQLITE_LIMIT_ATTACHED;
+RS
+because "$CONNECTION_LIMIT"
+lib_case connection-limit-in-a-macro-argument "$FAIL" <<'RS'
+macro_rules! raise { ($c:expr, $l:ident) => { $c.set_limit(rusqlite::limits::Limit::$l, 10) } }
+pub fn f(c: &rusqlite::Connection) { let _ = raise!(c, SQLITE_LIMIT_ATTACHED); }
+RS
+# A macro meta-variable expression can put the name of a limit together from parts
+# that are not the name; no entry lifts the rule, not even the gate one.
+because "$MACRO_EXPRESSION"
+lib_case connection-limit-put-together-by-a-macro-expression "$FAIL" <<'RS'
+use rusqlite::limits::Limit::*;
+macro_rules! join { ($a:ident, $b:ident) => { ${concat($a, $b)} } }
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(join!(SQLITE_LIMIT, _ATTACHED), 10); }
+RS
+because "$MACRO_EXPRESSION"
+kind_case macro-expression-spaced-out-in-the-gate "$FAIL" gate <<'RS'
+macro_rules! each { ($($x:expr),*) => { [$($x + $ { index() }),*] } }
+pub const A: [usize; 2] = each!(1, 2);
+RS
+# `${` in strings, format strings, comments and after a character literal is no
+# macro expression.
+lib_case dollar-and-brace-outside-macro-expressions "$PASS" <<'RS'
+// ${concat(a, b)} in a comment.
+pub const HOME: &str = "${HOME}";
+pub const RAW: &str = r"${concat(SQLITE_LIMIT, _ATTACHED)}";
+pub fn shown(x: u8) -> String { format!("${x}") }
+pub fn is_dollar(c: char) -> bool { if c == '$' { true } else { false } }
+pub fn is_dollar_byte(b: u8) -> bool { if b == b'$' { true } else { false } }
+RS
+because "$CONNECTION_LIMIT"
+kind_case connection-limit-through-the-c-function-in-the-gate "$FAIL" gate <<'RS'
+#[allow(unsafe_code)]
+pub fn f(c: &rusqlite::Connection) { let _ = unsafe { rusqlite::ffi::sqlite3_limit(c.handle(), 7, 10) }; }
+RS
+because "$CONNECTION_LIMIT"
+kind_case connection-limit-of-the-c-library-in-the-gate "$FAIL" gate <<'RS'
+pub const A: i32 = rusqlite::ffi::SQLITE_LIMIT_ATTACHED;
+RS
+because "$CONNECTION_LIMIT"
+kind_case connection-limit-in-the-database-entry "$FAIL" database <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0); }
+RS
+because "$OPEN_DATABASE"
+kind_case limits-entry-opens-no-database "$FAIL" limits <<'RS'
+pub fn f(p: &std::path::Path) { let _ = rusqlite::Connection::open(p); }
+RS
+because "$RENAMED_DATABASE_ITEM"
+kind_case limits-entry-renames-no-database-item "$FAIL" limits <<'RS'
+pub use rusqlite::limits::Limit as L;
+RS
+because "$FILE_SYSTEM"
+kind_case limits-entry-allows-no-file-system "$FAIL" limits <<'RS'
+pub fn f() { let _ = std::fs::read("x"); }
+RS
+because "$LINT_LIFTED"
+kind_case limits-entry-allows-no-unsafe-code "$FAIL" limits <<'RS'
+#[allow(unsafe_code)]
+pub fn f() {}
+RS
+# A limits entry may name a limit, but not hand it to other files under a new name.
+because "$RENAMED_CONNECTION_LIMIT"
+kind_case limits-entry-renames-no-connection-limit "$FAIL" limits <<'RS'
+use rusqlite::limits::Limit;
+pub(crate) use self::Limit::SQLITE_LIMIT_ATTACHED as A;
+RS
+because "$RENAMED_CONNECTION_LIMIT"
+kind_case limits-entry-renames-no-connection-limit-in-a-group "$FAIL" limits <<'RS'
+use rusqlite::limits::Limit;
+pub(crate) use Limit::{
+    SQLITE_LIMIT_LENGTH,
+    SQLITE_LIMIT_ATTACHED as Attached,
+};
+RS
+because "$RENAMED_CONNECTION_LIMIT"
+kind_case limits-entry-renames-not-the-c-function "$FAIL" limits <<'RS'
+use rusqlite::ffi;
+pub(crate) use ffi::sqlite3_limit as set;
+RS
+# `as _` names nothing, a cast is no import, and other renames are no limit.
+kind_case limits-entry-with-limits-that-keep-their-names "$PASS" limits <<'RS'
+use rusqlite::limits::Limit;
+use rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED as _;
+use std::io::Result as IoResult;
+pub(crate) fn attached_number() -> i64 { Limit::SQLITE_LIMIT_ATTACHED as i64 }
+pub(crate) fn check() -> IoResult<()> { Ok(()) }
+RS
+kind_case connection-limits-in-the-limits-entry "$PASS" limits <<'RS'
+use rusqlite::Connection;
+use rusqlite::limits::Limit;
+const ATTACHED_LIMIT: i32 = 0;
+pub fn apply(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, ATTACHED_LIMIT)?;
+    let limit = conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?;
+    assert_eq!(limit, ATTACHED_LIMIT);
+    Ok(())
+}
+RS
+# A limits entry lifts the rule for its own file only: a module next to it that the
+# allow list does not name still fails.
+because "n.rs:1: $CONNECTION_LIMIT"
+dir=$(new_case limits-entry-lifts-the-rule-for-its-own-file-only)
+printf 'pub mod m;\npub mod n;\n' >"$dir/lib.rs"
+put "$dir/m.rs" <<'RS'
+pub fn apply(c: &rusqlite::Connection) -> rusqlite::Result<()> { c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0) }
+RS
+put "$dir/n.rs" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 10); }
+RS
+printf 'm.rs limits\n' >"$work/limits-entry-lifts-the-rule-for-its-own-file-only/allow.txt"
+expect limits-entry-lifts-the-rule-for-its-own-file-only "$FAIL" "$dir" \
+    "$work/limits-entry-lifts-the-rule-for-its-own-file-only/allow.txt"
+# Methods of the gate named like those of a connection, on receivers whose type the
+# text does not show.
+kind_case own-methods-named-like-connection-limits "$PASS" gate <<'RS'
+pub struct Identities { limit: usize }
+impl Identities {
+    pub(super) fn set_limit(&mut self, limit: usize) { self.limit = limit; }
+    pub(super) fn limit(&self) -> usize { self.limit }
+}
+pub struct Limits { per_changing_dir: usize }
+pub struct Deny { changing: Identities, limits: Limits }
+impl Deny {
+    pub fn grow(&mut self, dirs: usize) -> usize {
+        let changing_limit = dirs * self.limits.per_changing_dir;
+        self.changing.set_limit(changing_limit);
+        Identities::set_limit(&mut self.changing, changing_limit);
+        self.changing.limit()
+    }
+}
+RS
+lib_case identifiers-that-only-hold-a-connection-limit-name "$PASS" <<'RS'
+pub const MAX_SQLITE_LIMIT_ATTACHED: i32 = 0;
+pub const SQLITE_LIMITS: usize = 12;
+pub fn sqlite3_limits() -> usize { SQLITE_LIMITS }
+pub fn sqlite_limit_attached() -> i32 { MAX_SQLITE_LIMIT_ATTACHED }
+RS
+lib_case connection-limit-words-in-comments-and-strings "$PASS" <<'RS'
+// conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 10) in a comment.
+pub const NOTE: &str = "SQLITE_LIMIT_ATTACHED and sqlite3_limit in a string";
+RS
+lib_case connection-limit-in-test-code "$PASS" <<'RS'
+#[cfg(test)]
+mod tests {
+    use rusqlite::limits::Limit;
+    #[test]
+    fn raises() { let c = rusqlite::Connection::open_in_memory().unwrap(); c.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1).unwrap(); }
+}
+RS
+dir=$(new_case connection-limit-in-a-test-file)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+RS
+put "$dir/tests.rs" <<'RS'
+use rusqlite::limits::Limit;
+#[test]
+fn raises() { let c = rusqlite::Connection::open_in_memory().unwrap(); c.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1).unwrap(); }
+RS
+expect connection-limit-in-a-test-file "$PASS" "$dir"
+# One long path that leads to no limit: the rule must take time in proportion to the
+# code, not try the path again from each of its segments.
+dir=$(new_case long-path-that-leads-to-no-connection-limit)
+perl -e 'print "pub const P: usize = ", "m::" x 50000, "SQLITE_LIMITS;\n"' >"$dir/lib.rs"
+expect long-path-that-leads-to-no-connection-limit "$PASS" "$dir"
+
+# The file creation mask: a gate entry may call it by its whole path, right before its
+# arguments and outside macros; every other spelling still runs into the rule on the
+# process module.
+because "m.rs:1: $PROGRAM"
+kind_case creation-mask-imported-by-name "$FAIL" gate <<'RS'
+use rustix::process::umask;
+pub fn f() { umask(rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-module-imported "$FAIL" gate <<'RS'
+use rustix::process;
+pub fn f() { process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-imported-in-a-group "$FAIL" gate <<'RS'
+use rustix::process::{umask, getpid};
+RS
+because "m.rs:1: $PROGRAM"
+kind_case creation-mask-renamed "$FAIL" gate <<'RS'
+use rustix::process::umask as mask;
+pub fn f() { mask(rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-through-a-short-path "$FAIL" gate <<'RS'
+use rustix::*;
+pub fn f() { process::umask(fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-through-a-renamed-crate "$FAIL" gate <<'RS'
+use rustix as r;
+pub fn f() { r::process::umask(r::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case other-process-function-by-its-whole-path "$FAIL" gate <<'RS'
+pub fn f() { let _ = rustix::process::getpid(); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-of-a-longer-name "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask_all(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-taken-as-a-value "$FAIL" gate <<'RS'
+pub fn f() { let set = rustix::process::umask; set(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-with-spaces "$FAIL" gate <<'RS'
+pub fn f() { rustix :: process :: umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-spaced-from-its-arguments "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask (rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-across-lines "$FAIL" gate <<'RS'
+pub fn f() {
+    rustix::process::
+        umask(rustix::fs::Mode::RWXO);
+}
+RS
+while read -r name prefix; do
+    because "$PROGRAM"
+    kind_case "creation-mask-below-$name" "$FAIL" gate <<RS
+pub fn f() { ${prefix//_/ }rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+done <<'PREFIXES'
+the-root ::
+the-crate crate::
+the-module self::
+the-crate-spaced-out crate::_
+PREFIXES
+because "$PROGRAM"
+kind_case creation-mask-through-a-raw-identifier "$FAIL" gate <<'RS'
+pub fn f() { rustix::r#process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-through-a-raw-crate-name "$FAIL" gate <<'RS'
+pub fn f() { r#rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-right-after-a-word "$FAIL" gate <<'RS'
+pub fn f() -> rustix::fs::Mode { return rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:1: $PROGRAM"
+kind_case creation-mask-in-a-macro-definition "$FAIL" gate <<'RS'
+macro_rules! mask { () => { rustix::process::umask(rustix::fs::Mode::RWXO) } }
+pub fn f() { mask!(); }
+RS
+because "m.rs:3: $PROGRAM"
+kind_case creation-mask-in-a-macro-call "$FAIL" gate <<'RS'
+macro_rules! call { ($e:expr) => { $e } }
+pub fn f() { let _ = vec![0]; rustix::process::umask(rustix::fs::Mode::RWXO); }
+pub fn g() { let _ = call!(rustix::process::umask(rustix::fs::Mode::RWXO)); }
+RS
+because "$MACRO_PATH"
+kind_case creation-mask-from-a-macro-variable "$FAIL" gate <<'RS'
+macro_rules! call { ($m:ident) => { rustix::$m::umask(rustix::fs::Mode::RWXO) } }
+RS
+# A macro of the form that the check does not take for one, its variable named like
+# the crate.
+because "$MACRO_PATH"
+kind_case creation-mask-after-a-macro-variable-sign "$FAIL" gate <<'RS'
+pub macro call($rustix:ident) { $rustix::process::umask(rustix::fs::Mode::RWXO) }
+RS
+because "$PROGRAM"
+kind_case creation-mask-hides-nothing-in-its-arguments "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::from_raw_mode(std::process::id())); }
+RS
+because "$MACRO_EXPRESSION"
+kind_case creation-mask-hides-nothing-before-it "$FAIL" gate <<'RS'
+pub fn f() { ${rustix::process::umask(rustix::fs::Mode::RWXO)}; }
+RS
+because "$PROGRAM"
+kind_case creation-mask-hides-nothing-after-it "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); std::process::exit(0) }
+RS
+because "$PROGRAM"
+lib_case creation-mask-without-an-entry "$FAIL" <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-in-the-database-entry "$FAIL" database <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-in-the-limits-entry "$FAIL" limits <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+kind_case creation-mask-in-the-gate "$PASS" gate <<'RS'
+#[cfg(unix)]
+use rustix::fs::Mode;
+/// Bits that the mask removes.
+#[cfg(unix)]
+const CREATION_MASK: Mode = Mode::RWXG.union(Mode::RWXO);
+#[cfg(unix)]
+pub fn restrict_umask() {
+    rustix::process::umask(CREATION_MASK);
+}
+#[cfg(not(unix))]
+pub fn restrict_umask() {}
+pub fn g() -> Mode { let previous = rustix::process::umask(CREATION_MASK); previous }
+pub fn h() { let _ = vec![0]; std::hint::black_box(rustix::process::umask(CREATION_MASK)); }
+RS
+# Many calls of the file creation mask among four times as many macro calls: each call
+# is matched to the macros around it in one pass.
+dir=$(new_case many-creation-mask-calls-among-macro-calls)
+printf 'pub mod m;\n' >"$dir/lib.rs"
+perl -e 'print "pub fn f() {\n", "    m!(); m!(); m!(); m!(); rustix::process::umask(M);\n" x 10000, "}\n"' >"$dir/m.rs"
+printf 'm.rs gate\n' >"$work/many-creation-mask-calls-among-macro-calls/allow.txt"
+expect many-creation-mask-calls-among-macro-calls "$PASS" "$dir" \
+    "$work/many-creation-mask-calls-among-macro-calls/allow.txt"
+
 # Usage errors.
 dir=$(new_case usage)
 expect too-many-arguments "$USAGE_ERROR" "$dir" "$script_dir/fs-gate-allow.txt" extra
@@ -1489,6 +1884,18 @@ put "$work/bad-kind.txt" <<'TXT'
 db.rs everything
 TXT
 expect unknown-allow-kind "$USAGE_ERROR" "$dir" "$work/bad-kind.txt"
+put "$work/repeated-path.txt" <<'TXT'
+db.rs database
+db.rs database
+TXT
+because '`db.rs` has an entry already'
+expect allow-list-path-repeated "$USAGE_ERROR" "$dir" "$work/repeated-path.txt"
+put "$work/repeated-path-of-two-kinds.txt" <<'TXT'
+sub/ gate
+sub/ limits
+TXT
+because '`sub/` has an entry already'
+expect allow-list-path-repeated-with-another-kind "$USAGE_ERROR" "$dir" "$work/repeated-path-of-two-kinds.txt"
 
 if ((failures > 0)); then
     echo "$failures case(s) failed" >&2

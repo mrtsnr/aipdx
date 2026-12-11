@@ -4,4 +4,5 @@ pub mod db;
 pub mod fsmode;
 mod lock;
 pub mod migrate;
+pub mod pool;
 pub mod schema;

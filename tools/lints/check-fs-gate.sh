@@ -6,13 +6,23 @@
 # core crate this check forbids, under any name, everything that can open, list or
 # resolve a file or run a program, except where the allow list permits it (the
 # file-opening gate may use the file system module, the system call crates, foreign
-# code, the file functions of dependencies and the listing and resolving calls; every
-# other rule holds there too):
+# code, the file functions of dependencies and the listing and resolving calls, and
+# set the file creation mask; every other rule holds there too):
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
 #   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
+#   and every macro meta-variable expression (`${concat(...)}`, `${count(...)}`),
+#   which can put a name, such as that of a connection limit, together from parts.
+#   Where the allow list lifts the file system rules (a `gate` entry), one call of the
+#   process module stays allowed: the file creation mask by its whole path, written
+#   without white space right before its arguments (`rustix::process::umask(mask)`),
+#   not below another path, not after a word and not inside a macro call or
+#   definition. That function of rustix sets a mode mask and runs nothing (what the
+#   name `rustix` may stand for instead, and white space that the check does not
+#   see, are listed below); only its path is exempt, so its arguments and the rest of
+#   the line are checked as usual;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
 #   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
 #   definition (`macro_rules!`) every include fails, as the compiler takes the file
@@ -47,6 +57,15 @@
 # - opening a database file: `Connection::open*`, also `Connection::r#open`, but
 #   `open_in_memory`, a renamed `rusqlite` item (`as _` names nothing and stays
 #   allowed) and a type alias of `Connection`;
+# - a run-time limit of a database connection outside a `limits` entry: the name of
+#   one (`SQLITE_LIMIT_ATTACHED` and the others, also after any path, alias, glob or
+#   renamed import of their type, as rusqlite makes a limit from that name only) or
+#   the C function `sqlite3_limit`, in every other kind of entry too. A raised limit
+#   on attached databases lets SQL put together at run time open any file; reading
+#   a limit fails too. A `use` item that renames one of these names
+#   (`use self::Limit::SQLITE_LIMIT_ATTACHED as A`) fails in a `limits` entry as
+#   well, as the new name would carry the limit to other files; `as _` names nothing
+#   and stays allowed;
 # - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
 #   it, whatever expression stands between, also right after a number as in `?1AS`;
 #   or `ATTACH` followed by what can only begin its expression, such as `DATABASE`, a
@@ -100,7 +119,18 @@
 # - SQL text put together at run time (`format!`, `concat!`) can still attach a
 #   database file or copy one with `VACUUM INTO`; the database layer must open its
 #   connection with the limit on attached databases set to 0 (`SQLITE_LIMIT_ATTACHED`)
-#   and test that both statements then fail;
+#   and test that both statements then fail. A connection opened in memory, which
+#   every file may open, starts with the SQLite default of 10 attached databases, so
+#   SQL run on it can attach a database file;
+# - a connection limit reached without its name: a `limits` file can hand other code
+#   a limit value (a constant, the result of a function or a conversion) or a
+#   function or macro that sets a limit to a value its caller gives, and that code
+#   can then raise the limit without naming it. The check cannot tell either from a
+#   limit the file keeps to itself, so every change to a `limits` file needs a
+#   review for both. The gate entry, which may hold foreign and unsafe code, can
+#   make a limit from a number or bind the C function under another name, and an
+#   identifier that a macro of another crate puts together from parts (`paste`) is
+#   not seen;
 # - code of other crates, such as a new workspace crate or a path dependency: only the
 #   source directory of the core crate is read;
 # - sockets, which are not files: clippy's disallowed types and methods forbid them in
@@ -126,7 +156,21 @@
 #   call together from its arguments, such as one that takes the method name as a
 #   macro variable (`$receiver.$method()`) or adds the parentheses to what it is
 #   given: the argument is then a bare name, which this check cannot tell from any
-#   other word.
+#   other word;
+# - what the name `rustix` stands for in the allowed call of the file creation mask:
+#   a module of that name, a `use` item that gives another crate or module that name
+#   (`use std as rustix;`), a generic type parameter of that name
+#   (`fn f<rustix: Has>()`), or a name that ends in it only for this check, as with a
+#   middle dot (U+00B7) before it, which Rust takes into a name, sends the allowed
+#   spelling to that definition instead of the crate. Its body is read by every rule
+#   where it is in this crate, and not where it is in another crate;
+# - white space that Rust accepts but this check does not take as such, the
+#   left-to-right and right-to-left marks (U+200E, U+200F): right before the allowed
+#   path, or between a macro name and its `!`, they let the allowed spelling pass
+#   below another path (`::`, `crate::`) or inside a macro call or `macro_rules!`
+#   definition. The path then resolves as it does where it stands, to the crate or to
+#   what the name `rustix` stands for there; a macro defined so takes the call into
+#   every file that calls the macro, and the path resolves there.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
@@ -143,6 +187,17 @@
 #   parameter, the raw identifier `r#extern`, and every identifier named
 #   `unsafe_code` in any case (`const UNSAFE_CODE`), though not one that only holds
 #   it (`unsafe_code_free`). Outside the gate entry, renaming it is the way out;
+# - the name of a connection limit where the limit is only read
+#   (`conn.limit(Limit::SQLITE_LIMIT_ATTACHED)`), and an identifier of the crate that
+#   starts with `SQLITE_LIMIT_` or is `sqlite3_limit`; one that only holds the name
+#   (`MAX_SQLITE_LIMIT_ATTACHED`) passes. Reading the limit through a function of the
+#   `limits` file, or renaming the identifier, is the way out;
+# - the file creation mask in a `gate` entry set in any other spelling than the
+#   allowed call: imported, renamed, taken as a value, spaced out, below another path,
+#   right after a word (`return rustix::process::umask(mask)`) or inside a macro,
+#   also inside what only looks like a macro call, `!(...)` after a word as in
+#   `if !(...)`. Calling it by its whole path in a statement or assignment of its
+#   own is the way out;
 # - `deny(unsafe_code)` or `forbid(unsafe_code)` inside a macro call or definition,
 #   even where the macro only passes it on. Putting the attribute outside the macro,
 #   on the macro call or on a module around it, is the way out; the crate root bans
@@ -193,11 +248,30 @@ binmode(STDERR, ":encoding(UTF-8)");
 my ($dir, $allow_file) = @ARGV;
 $dir =~ s{/+\z}{};
 
-# What an allow list entry permits.
+# What an allow list entry permits: the groups of rules it lifts.
 my %KINDS = (
-    gate     => "the file system and foreign code rules: the file-opening gate itself",
-    database => "opening the database file",
+    # The file-opening gate itself. Its group holds the foreign code rules and the
+    # rule on the unsafe code lint name too; lifting it allows the one call of the
+    # file creation mask as well.
+    gate     => [qw(file_system)],
+    # Opening the database file.
+    database => [qw(database)],
+    # Naming the run-time limits of the database connections, to set and read them.
+    limits   => [qw(limits)],
 );
+# A run-time limit of a database connection: rusqlite makes one only from the name of
+# its SQLite constant, which stays in the text after any path, alias or renamed
+# import of its type, and `sqlite3_limit` is the C function that sets them. The limit
+# on attached databases keeps SQL from opening a file.
+my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
+# The one function of the process module that a file whose kind lifts the file system
+# rules may call: it sets the file creation mask and runs nothing. Only its whole
+# path counts, written without white space, right before its arguments, after a
+# character that ends no path, name or macro variable, with or without white space
+# between: that keeps out a path below another one, a raw identifier, a macro
+# variable, a `use` item and a call right after a keyword. Only the path is matched,
+# so blanking it leaves that character in place.
+my $CREATION_MASK_CALL = qr/[^\w\$\#:\s]\s*\Krustix::process::umask(?=\()/;
 # A plain file name next to the source, the only thing `include_str!` may name.
 my $PLAIN_NAME = qr/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/;
 # A bracketed attribute body, brackets nested; it holds one capture group.
@@ -299,7 +373,7 @@ sub report {
 }
 
 # Reads the allow list: one `<path> <kind>` per line, `#` starts a comment, a path
-# ending in `/` covers a directory.
+# ending in `/` covers a directory. A path may have one entry only.
 sub read_allow {
     my ($file) = @_;
     open(my $in, "<", $file) or usage_error("cannot read $file: $!");
@@ -311,6 +385,7 @@ sub read_allow {
         usage_error("$file:$.: expected `<path> <kind>`") if @fields != 2;
         my ($path, $kind) = @fields;
         usage_error("$file:$.: unknown kind `$kind`") if !exists $KINDS{$kind};
+        usage_error("$file:$.: `$path` has an entry already") if exists $entries{$path};
         $entries{$path} = $kind;
     }
     close($in);
@@ -322,12 +397,21 @@ sub usage_error {
     exit 2;
 }
 
+# The kind of a file: that of the longest path among the entries that cover it, its
+# own or a directory above it. Two such paths never have the same length, so the
+# kind does not depend on the order in which the hash keeps the entries.
 sub kind_of {
     my ($relative) = @_;
-    for my $entry (keys %allow) {
-        return $allow{$entry} if $relative eq $entry || ($entry =~ m{/\z} && index($relative, $entry) == 0);
-    }
-    return undef;
+    my ($entry) = sort { length $b <=> length $a }
+        grep { $relative eq $_ || (m{/\z} && index($relative, $_) == 0) } keys %allow;
+    return defined $entry ? $allow{$entry} : undef;
+}
+
+# Tells whether the files of a kind may break the rules of a group; a file of no
+# entry has the empty kind and breaks none.
+sub lifts {
+    my ($kind, $group) = @_;
+    return $kind ne "" && grep { $_ eq $group } @{ $KINDS{$kind} };
 }
 
 # Checks the manifest of the crate for a build script and for target paths.
@@ -521,6 +605,7 @@ sub check_file {
     my @strings = @{ $source->{strings} };
     my $code = $source->{code};
     substr($code, $_->[0], $_->[1]) = blank(substr($code, $_->[0], $_->[1])) for @{ $source->{exempt} };
+    $code = without_creation_mask_calls($code) if lifts($kind, "file_system");
     my $at = sub {
         my ($offset, $reason) = @_;
         my $line = 1 + (substr($code, 0, $offset) =~ tr/\n//);
@@ -529,6 +614,7 @@ sub check_file {
     my @rules = (
         [qr/::\s*process\b|\bprocess\s*::/, "running a program"],
         [qr/\$\s*\w+\s*::|::\s*\$/, "a path taken from a macro variable can name any module"],
+        [qr/\$\s*\{/, "a macro expression can put a name together from parts"],
         [qr/\bextern\s+crate\b/, "a renamed crate hides from this check"],
     );
     # What only the file-opening gate may do.
@@ -541,18 +627,20 @@ sub check_file {
         [qr/\b(?:no_mangle|export_name|link_section)\b/, "an exported symbol can replace a system function"],
         [$DEPENDENCY_FILE_CALL, "a function of a dependency reads or writes a file"],
     );
-    push @rules, @file_system_rules if $kind ne "gate";
+    push @rules, @file_system_rules if !lifts($kind, "file_system");
     my @database_rules = (
         [qr/\bConnection\s*>?\s*::\s*(?:r\#)?open(?!_in_memory\b)\w*/, "a database connection opens a file"],
         [qr/\btype\s+\w+[^;=]*=[^;]*\bConnection\b/, "an alias of the database connection hides from this check"],
     );
-    push @rules, @database_rules if $kind ne "database";
+    push @rules, @database_rules if !lifts($kind, "database");
+    push @rules, [$CONNECTION_LIMIT, "a raised connection limit lets SQL attach a database file"]
+        if !lifts($kind, "limits");
     for my $rule (@rules) {
         while ($code =~ /$rule->[0]/g) {
             $at->($-[0], $rule->[1]);
         }
     }
-    if ($kind ne "gate") {
+    if (!lifts($kind, "file_system")) {
         my $lints = without_lint_bans($code);
         while ($lints =~ /\bunsafe_code\b/gi) {
             $at->($-[0], "lifting the ban on unsafe code lets code call the system directly");
@@ -565,7 +653,9 @@ sub check_file {
         my ($span, $offset) = ($&, $-[0]);
         $at->($offset, "running a program") if $span =~ /\bprocess\b/;
         $at->($offset, "a renamed database item hides from this check")
-            if $kind ne "database" && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
+            if !lifts($kind, "database") && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
+        $at->($offset, "a renamed connection limit hides from this check")
+            if $span =~ /$CONNECTION_LIMIT\s*as\s+(?!_\W)/;
     }
     my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {
@@ -602,6 +692,26 @@ sub file_sql_at {
         push @starts, $first if $text =~ /\G.*?$AS/s;
     }
     return min(@starts);
+}
+
+# The code with the path of each call of the file creation mask blanked, outside macro
+# calls and definitions: a macro may take the path apart and put it together with
+# anything. The parenthesis and the arguments keep their text, so every rule still
+# reads them, and so do the lines and brackets around the call.
+sub without_creation_mask_calls {
+    my ($code) = @_;
+    my @macros = macro_spans($code, qr/$MACRO_DEFINITION|$MACRO_CALL/);
+    # The spans and the calls come in order: one pass over both finds the span each
+    # call may be in.
+    my ($next, @calls) = (0);
+    while ($code =~ /$CREATION_MASK_CALL/g) {
+        my ($start, $end) = ($-[0], $+[0]);
+        $next++ while $next < @macros && $macros[$next][1] <= $start;
+        next if $next < @macros && $macros[$next][0] <= $start;
+        push @calls, [$start, $end];
+    }
+    substr($code, $_->[0], $_->[1] - $_->[0]) = blank(substr($code, $_->[0], $_->[1] - $_->[0])) for @calls;
+    return $code;
 }
 
 # The code with `forbid(...)` and `deny(...)` blanked where they ban lints: as the

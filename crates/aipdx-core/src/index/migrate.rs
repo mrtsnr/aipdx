@@ -196,6 +196,10 @@ pub(crate) const CURRENT: Target<'static> = Target {
 ///   temporary view or a trigger on a temporary table among them, are left alone:
 ///   the steps neither read nor write them.
 /// - Only the `main` database is read and migrated; attached databases are ignored.
+/// - A database without tables whose first page is written already (one in WAL mode,
+///   for example) is rebuilt with `VACUUM` to take its auto-vacuum mode. SQLite runs
+///   `VACUUM` by attaching a database, so on a connection that may attach none the
+///   call fails there with a database error and changes nothing.
 pub fn migrate(conn: &mut Connection) -> Result<MigrationOutcome, SchemaError> {
     run(conn, CURRENT)
 }
@@ -484,15 +488,23 @@ fn parse_version(text: &str) -> Option<u32> {
 
 impl From<rusqlite::Error> for SchemaError {
     fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+/// Keeps the codes of the error and drops everything else: its message, the SQL text
+/// and the position in it, and the path of a file that could not be opened.
+impl From<rusqlite::Error> for DatabaseFailure {
+    fn from(error: rusqlite::Error) -> Self {
         let failure = match &error {
             rusqlite::Error::SqliteFailure(failure, _)
             | rusqlite::Error::SqlInputError { error: failure, .. } => Some(failure),
             _ => None,
         };
-        Self::Database(DatabaseFailure {
+        Self {
             code: failure.map(|failure| failure.code),
             extended_code: failure.map(|failure| failure.extended_code),
-        })
+        }
     }
 }
 

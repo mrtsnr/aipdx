@@ -1,4 +1,9 @@
 //! Kinds of source file and the names their files carry.
+//!
+//! For now the only kind, the transcript, is written out by hand here. Once the
+//! source scanner and the settings code are written, the table of kinds will come from
+//! one place that the gate shares with them, so that the files the scanner lists, the
+//! sources the settings name and the files the gate opens cannot drift apart.
 
 use std::path::Path;
 
