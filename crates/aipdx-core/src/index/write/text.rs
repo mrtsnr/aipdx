@@ -20,7 +20,9 @@ pub(super) const STORED_TEXT_LIMIT: usize = 64 * 1024;
 pub(super) struct StoredText {
     /// The stored text; `None` when nothing is left to store.
     pub(super) text: Option<Sensitive<String>>,
-    /// Bytes of the text before it was cut; 0 when nothing is stored.
+    /// Bytes of the text: from [`stored_text`], after dropping reminders and before
+    /// cutting; from [`StoredText::whole`], of the text given, so of the cut text when
+    /// its maker cut it. 0 when nothing is stored.
     pub(super) len: usize,
     /// Whether the text was cut.
     pub(super) truncated: bool,
@@ -64,7 +66,9 @@ impl StoredText {
 ///
 /// A reminder runs from a start tag to the first end tag after it, both tags
 /// included, or to the end of the text when no end tag follows. An end tag without a
-/// start tag before it stays. `len` is the length after dropping and before cutting.
+/// start tag before it stays. A second start tag inside a reminder does not nest: the
+/// reminder still ends at the first end tag, and what follows, the outer end tag
+/// included, is stored. Only empty text stores nothing; white space is stored.
 pub(super) fn stored_text(raw: &str) -> StoredText {
     let mut text = without_reminders(raw);
     let len = text.len();
