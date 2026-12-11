@@ -1,6 +1,6 @@
 //! Reading single assistant and user records from synthetic lines.
 
-use aipdx_core::transcript::{AssistantLine, FieldTally, UserLine};
+use aipdx_core::transcript::{AssistantLine, Checked, FieldTally, UserLine};
 
 const ONE_MESSAGE: &[u8] = include_bytes!("fixtures/transcript/three-lines-one-message.jsonl");
 
@@ -175,7 +175,9 @@ fn a_line_that_is_not_an_object_fails_and_a_nested_one_is_dropped() {
     assert!(serde_json::from_str::<UserLine>(r#"["user"]"#).is_err());
     let line: UserLine =
         serde_json::from_str(r#"{"type":"user","message":"text","origin":[1]}"#).expect("object");
-    assert!(line.message.is_none() && line.origin.is_none());
+    assert!(line.message.is_none());
+    // The origin decides whether a line is a typed prompt, so it keeps the mismatch.
+    assert!(matches!(line.origin, Some(Checked::Mismatched)));
     assert_eq!(
         line.field_tally(),
         FieldTally {
