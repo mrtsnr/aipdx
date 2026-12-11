@@ -1,0 +1,510 @@
+//! Tests of the rows that transcript lines become. The fixtures are synthetic; byte
+//! offsets and times were computed by hand or with other tools, not with the code
+//! under test.
+
+use super::{
+    AssistantFields, IssueRow, LinePosition, LineRow, MessageRow, RecordFields, RowMapper,
+    UserFields,
+};
+use crate::index::hash::xxh3;
+use crate::index::scan::{Chunk, Piece};
+use crate::issue::{IssueCategory, IssueCode, ParseIssue};
+use crate::transcript::{FIRST_LINE, ParseCounters};
+
+/// Lines 1 to 5: a user line with a byte order mark and a carriage return, an empty
+/// line, an assistant line, a line of a carriage return only, a user line with a
+/// carriage return.
+const POSITIONS: &[u8] = b"\xEF\xBB\xBF{\"type\":\"user\",\"uuid\":\"u-1\"}\r\n\n{\"type\":\"assistant\",\"uuid\":\"a-1\"}\n\r\n{\"type\":\"user\",\"uuid\":\"u-2\"}\r\n";
+/// Line number, offset and length of the three records of [`POSITIONS`].
+const POSITIONS_RECORDS: [(u64, u64, u64); 3] = [(1, 0, 32), (3, 34, 33), (5, 70, 29)];
+/// Two records: 28 and 33 bytes long, each with its line feed after it.
+const NEXT: &[u8] =
+    b"{\"type\":\"user\",\"uuid\":\"u-7\"}\n{\"type\":\"assistant\",\"uuid\":\"a-8\"}\n";
+const NEXT_LENGTHS: [u64; 2] = [28, 33];
+
+/// 2026-01-02T16:00:01.250Z and 2025-06-30T23:59:59.999Z in Unix milliseconds.
+const TIME_A: i64 = 1_767_369_601_250;
+const TIME_B: i64 = 1_751_327_999_999;
+
+fn chunk(bytes: &[u8], offset: u64, first_line: u64) -> Piece<'_> {
+    Piece::Lines(Chunk {
+        bytes,
+        offset,
+        first_line,
+    })
+}
+
+fn map(mapper: &mut RowMapper, pieces: &[Piece<'_>]) -> Vec<LineRow> {
+    let mut out = Vec::new();
+    for piece in pieces {
+        mapper.map_piece(piece, &mut out);
+    }
+    out
+}
+
+/// The rows of `text`, a whole file.
+fn map_text(text: &str) -> (RowMapper, Vec<LineRow>) {
+    let mut mapper = RowMapper::default();
+    let rows = map(&mut mapper, &[chunk(text.as_bytes(), 0, FIRST_LINE)]);
+    (mapper, rows)
+}
+
+fn message(row: &LineRow) -> &MessageRow {
+    match row {
+        LineRow::Message(message) => message,
+        LineRow::Issue(_) => panic!("an issue row"),
+    }
+}
+
+fn issue(row: &LineRow) -> &IssueRow {
+    match row {
+        LineRow::Issue(issue) => issue,
+        LineRow::Message(_) => panic!("a message row"),
+    }
+}
+
+/// The message row of the one line `line`.
+fn one_message(line: &str) -> MessageRow {
+    let (_, mut rows) = map_text(&format!("{line}\n"));
+    assert_eq!(rows.len(), 1, "{line}");
+    match rows.pop() {
+        Some(LineRow::Message(message)) => *message,
+        _ => panic!("not a message row: {line}"),
+    }
+}
+
+fn user(row: &MessageRow) -> &UserFields {
+    match &row.record {
+        RecordFields::User(fields) => fields,
+        _ => panic!("not a user row"),
+    }
+}
+
+fn assistant(row: &MessageRow) -> &AssistantFields {
+    match &row.record {
+        RecordFields::Assistant(fields) => fields,
+        _ => panic!("not an assistant row"),
+    }
+}
+
+fn positions(rows: &[LineRow]) -> Vec<LinePosition> {
+    rows.iter().map(|row| message(row).position).collect()
+}
+
+/// The position of the bytes `offset..offset + len` of `file`.
+fn position_in(file: &[u8], line_no: u64, offset: u64, len: u64) -> LinePosition {
+    let start = usize::try_from(offset).expect("small offset");
+    let end = start + usize::try_from(len).expect("small length");
+    LinePosition {
+        line_no,
+        byte_offset: offset,
+        byte_len: len,
+        line_hash: xxh3(&file[start..end]),
+    }
+}
+
+#[test]
+fn positions_cover_the_bytes_of_each_line() {
+    let mut mapper = RowMapper::default();
+    let rows = map(&mut mapper, &[chunk(POSITIONS, 0, FIRST_LINE)]);
+    let expected: Vec<_> = POSITIONS_RECORDS
+        .iter()
+        .map(|&(line, offset, len)| position_in(POSITIONS, line, offset, len))
+        .collect();
+    assert_eq!(positions(&rows), expected);
+    // The first line's bytes start with the byte order mark; the carriage returns
+    // stay, the line feeds do not.
+    assert!(POSITIONS[..32].starts_with(b"\xEF\xBB\xBF{"));
+    assert_eq!(POSITIONS[31], b'\r');
+    assert_eq!(POSITIONS[34 + 33], b'\n');
+    assert_eq!(POSITIONS[70 + 28], b'\r');
+    assert_eq!(mapper.parsed.blank, 2);
+}
+
+#[test]
+fn positions_start_at_the_offset_and_line_of_the_piece() {
+    const OFFSET: u64 = 1000;
+    const FIRST: u64 = 7;
+    let mut mapper = RowMapper::default();
+    let rows = map(&mut mapper, &[chunk(NEXT, OFFSET, FIRST)]);
+    let [first, second] = NEXT_LENGTHS;
+    let at = |line, offset, len| LinePosition {
+        line_no: line,
+        byte_offset: offset,
+        byte_len: len,
+        line_hash: position_in(NEXT, line, offset - OFFSET, len).line_hash,
+    };
+    assert_eq!(positions(&rows), [at(7, 1000, first), at(8, 1029, second)]);
+}
+
+#[test]
+fn positions_go_on_over_pieces_in_a_row() {
+    let mut mapper = RowMapper::default();
+    let rows = map(
+        &mut mapper,
+        &[chunk(POSITIONS, 0, FIRST_LINE), chunk(NEXT, 100, 6)],
+    );
+    let found = positions(&rows);
+    assert_eq!(found.len(), 5);
+    assert_eq!((found[3].line_no, found[3].byte_offset), (6, 100));
+    assert_eq!((found[4].line_no, found[4].byte_offset), (7, 129));
+    assert_eq!(found[4].line_hash, xxh3(&NEXT[29..62]));
+}
+
+#[test]
+fn user_line_fills_its_columns() {
+    let row = one_message(
+        r#"{"type":"user","uuid":"uuid-a","parentUuid":"parent-b","isSidechain":true,"timestamp":"2026-01-02T16:00:01.250Z","isMeta":false,"isCompactSummary":true,"origin":{"kind":"peer"}}"#,
+    );
+    assert_eq!(row.record.type_name(), "user");
+    assert_eq!(row.record.role(), "user");
+    assert_eq!(row.uuid.as_deref(), Some("uuid-a"));
+    assert_eq!(row.parent_uuid.as_deref(), Some("parent-b"));
+    assert!(row.is_sidechain);
+    assert_eq!(row.ts, Some(TIME_A));
+    let fields = user(&row);
+    assert!(!fields.is_meta);
+    assert!(fields.is_compact_summary);
+    assert_eq!(fields.origin_kind.as_deref(), Some("peer"));
+
+    let row = one_message(
+        r#"{"type":"user","uuid":"uuid-c","parentUuid":null,"isSidechain":false,"isMeta":true,"isCompactSummary":false}"#,
+    );
+    assert_eq!(row.uuid.as_deref(), Some("uuid-c"));
+    assert_eq!(row.parent_uuid, None);
+    assert!(!row.is_sidechain);
+    assert_eq!(row.ts, None);
+    let fields = user(&row);
+    assert!(fields.is_meta);
+    assert!(!fields.is_compact_summary);
+    assert_eq!(fields.origin_kind, None);
+}
+
+#[test]
+fn assistant_line_fills_its_columns() {
+    let row = one_message(
+        r#"{"type":"assistant","uuid":"uuid-d","parentUuid":"parent-e","isSidechain":true,"timestamp":"2025-06-30T23:59:59.999Z","requestId":"req-f","effort":"high","perTurnEffort":"low","message":{"id":"msg-g","model":"model-h","stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":22,"cache_creation_input_tokens":33,"cache_read_input_tokens":44}}}"#,
+    );
+    assert_eq!(row.record.type_name(), "assistant");
+    assert_eq!(row.record.role(), "assistant");
+    assert_eq!(row.uuid.as_deref(), Some("uuid-d"));
+    assert_eq!(row.parent_uuid.as_deref(), Some("parent-e"));
+    assert!(row.is_sidechain);
+    assert_eq!(row.ts, Some(TIME_B));
+    let fields = assistant(&row);
+    assert_eq!(fields.model.as_deref(), Some("model-h"));
+    assert_eq!(fields.effort.as_deref(), Some("low"));
+    assert_eq!(fields.api_message_id.as_deref(), Some("msg-g"));
+    assert_eq!(fields.request_id.as_deref(), Some("req-f"));
+    assert_eq!(fields.stop_reason.as_deref(), Some("end_turn"));
+    let tokens = (fields.in_tok, fields.out_tok, fields.cw_tok, fields.cr_tok);
+    assert_eq!(tokens, (Some(11), Some(22), Some(33), Some(44)));
+    assert!(fields.is_final);
+
+    let row = one_message(
+        r#"{"type":"assistant","uuid":"uuid-i","message":{"id":"msg-j","model":"model-k"}}"#,
+    );
+    assert_eq!(row.uuid.as_deref(), Some("uuid-i"));
+    assert_eq!(row.parent_uuid, None);
+    assert!(!row.is_sidechain);
+    assert_eq!(row.ts, None);
+    let fields = assistant(&row);
+    assert_eq!(fields.model.as_deref(), Some("model-k"));
+    assert_eq!(fields.api_message_id.as_deref(), Some("msg-j"));
+    assert_eq!((&fields.effort, &fields.request_id), (&None, &None));
+    assert_eq!(fields.stop_reason, None);
+    assert!(!fields.is_final);
+}
+
+#[test]
+fn flags_are_set_by_true_only() {
+    let cases = [
+        ("true", true),
+        ("false", false),
+        ("null", false),
+        ("\"true\"", false),
+        ("1", false),
+        ("{}", false),
+    ];
+    for (value, expected) in cases {
+        let line = format!(r#"{{"type":"user","isSidechain":{value}}}"#);
+        let row = one_message(&line);
+        assert_eq!(row.is_sidechain, expected, "{line}");
+        assert!(!user(&row).is_meta, "{line}");
+        let line = format!(r#"{{"type":"assistant","isSidechain":{value}}}"#);
+        assert_eq!(one_message(&line).is_sidechain, expected, "{line}");
+        let line = format!(r#"{{"type":"user","isMeta":{value}}}"#);
+        let row = one_message(&line);
+        assert_eq!(user(&row).is_meta, expected, "{line}");
+        assert!(!row.is_sidechain, "{line}");
+        let line = format!(r#"{{"type":"user","isCompactSummary":{value}}}"#);
+        assert_eq!(
+            user(&one_message(&line)).is_compact_summary,
+            expected,
+            "{line}"
+        );
+    }
+    let row = one_message(r#"{"type":"user"}"#);
+    assert!(!row.is_sidechain);
+    assert!(!user(&row).is_meta);
+    assert!(!user(&row).is_compact_summary);
+}
+
+#[test]
+fn origin_kind_comes_from_an_origin_object_only() {
+    let cases = [
+        (r#","origin":{"kind":"human"}"#, Some("human")),
+        (
+            r#","origin":{"kind":"task-notification","x":1}"#,
+            Some("task-notification"),
+        ),
+        (r#","origin":"human""#, None),
+        (r#","origin":{}"#, None),
+        (r#","origin":{"kind":7}"#, None),
+        (r#","origin":null"#, None),
+        ("", None),
+    ];
+    for (origin, expected) in cases {
+        let line = format!(r#"{{"type":"user"{origin}}}"#);
+        let row = one_message(&line);
+        assert_eq!(user(&row).origin_kind.as_deref(), expected, "{line}");
+    }
+}
+
+#[test]
+fn effort_of_the_turn_comes_before_that_of_the_session() {
+    let cases = [
+        ("", None),
+        (r#","effort":"high""#, Some("high")),
+        (r#","perTurnEffort":"low""#, Some("low")),
+        (r#","effort":"high","perTurnEffort":"low""#, Some("low")),
+        (r#","perTurnEffort":"max","effort":"medium""#, Some("max")),
+        (r#","effort":"xhigh","perTurnEffort":null"#, Some("xhigh")),
+        (r#","effort":"xhigh","perTurnEffort":3"#, Some("xhigh")),
+        (r#","effort":"ultra""#, Some("ultra")),
+    ];
+    for (efforts, expected) in cases {
+        let line = format!(r#"{{"type":"assistant"{efforts}}}"#);
+        let row = one_message(&line);
+        assert_eq!(assistant(&row).effort.as_deref(), expected, "{line}");
+    }
+}
+
+#[test]
+fn token_counts_are_kept_as_written() {
+    type Tokens = (Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+    const NONE: Tokens = (None, None, None, None);
+    let cases: [(&str, Tokens); 8] = [
+        ("", NONE),
+        (r#","message":{}"#, NONE),
+        (r#","message":{"usage":{}}"#, NONE),
+        (
+            r#","message":{"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#,
+            (Some(0), Some(0), Some(0), Some(0)),
+        ),
+        (
+            r#","message":{"usage":{"input_tokens":18446744073709551615,"output_tokens":9223372036854775808,"cache_creation_input_tokens":4294967296,"cache_read_input_tokens":9223372036854775807}}"#,
+            (
+                Some(u64::MAX),
+                Some(1 << 63),
+                Some(1 << 32),
+                Some(i64::MAX.cast_unsigned()),
+            ),
+        ),
+        (
+            r#","message":{"usage":{"cache_read_input_tokens":7}}"#,
+            (None, None, None, Some(7)),
+        ),
+        (
+            r#","message":{"usage":{"cache_creation_input_tokens":8,"output_tokens":9}}"#,
+            (None, Some(9), Some(8), None),
+        ),
+        (
+            r#","message":{"usage":{"input_tokens":-1,"output_tokens":1.5,"cache_read_input_tokens":"3"}}"#,
+            NONE,
+        ),
+    ];
+    for (message, expected) in cases {
+        let line = format!(r#"{{"type":"assistant"{message}}}"#);
+        let row = one_message(&line);
+        let fields = assistant(&row);
+        let tokens = (fields.in_tok, fields.out_tok, fields.cw_tok, fields.cr_tok);
+        assert_eq!(tokens, expected, "{line}");
+    }
+}
+
+#[test]
+fn final_lines_are_marked() {
+    let cases = [
+        (r#","message":{"stop_reason":"tool_use"}"#, true),
+        (r#","message":{"usage":{"iterations":[{}]}}"#, true),
+        (r#","message":{"usage":{"output_tokens_details":{}}}"#, true),
+        (r#","message":{"usage":{"iterations":[]}}"#, false),
+        (r#","message":{"usage":{"output_tokens":3}}"#, false),
+        ("", false),
+    ];
+    for (message, expected) in cases {
+        let line = format!(r#"{{"type":"assistant"{message}}}"#);
+        assert_eq!(assistant(&one_message(&line)).is_final, expected, "{line}");
+    }
+}
+
+#[test]
+fn record_times_become_unix_milliseconds() {
+    let text = [
+        r#"{"type":"user","timestamp":"2026-01-02T16:00:01.250Z"}"#,
+        r#"{"type":"assistant","timestamp":"2026-01-02T19:00:01.250+03:00"}"#,
+        r#"{"type":"user","timestamp":"2026-13-01T00:00:00Z"}"#,
+        r#"{"type":"assistant","timestamp":""}"#,
+        r#"{"type":"user"}"#,
+        r#"{"type":"assistant","timestamp":1767369601250}"#,
+        r#"{"type":"user","timestamp":"2025-06-30T23:59:59.999Z"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    let times: Vec<_> = rows.iter().map(|row| message(row).ts).collect();
+    let expected = [
+        Some(TIME_A),
+        Some(TIME_A),
+        None,
+        None,
+        None,
+        None,
+        Some(TIME_B),
+    ];
+    assert_eq!(times, expected);
+    assert_eq!(mapper.unparsed_times, 2);
+    assert_eq!(mapper.parsed.mismatched_fields, 1);
+}
+
+#[test]
+fn every_line_outcome_is_counted() {
+    let text = [
+        r#"{"type":"user","zzz":1}"#,
+        r#"{"type":"assistant","requestId":5}"#,
+        r#"{"type":"ai-title","aiTitle":"t"}"#,
+        r#"{"type":"last-prompt","lastPrompt":"p"}"#,
+        r#"{"type":"system","uuid":"x","timestamp":"2026-01-02T16:00:01Z"}"#,
+        r#"{"type":"no-such-type","timestamp":"not a time"}"#,
+        "",
+        " \t\r",
+        "not json",
+        "[1]",
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    let expected = ParseCounters {
+        read: 4,
+        unread: 1,
+        blank: 2,
+        issues: 2,
+        unknown_types: 1,
+        unknown_fields: 1,
+        mismatched_fields: 1,
+        unknown_block_types: 0,
+        invalid_blocks: 0,
+    };
+    assert_eq!(mapper.parsed, expected);
+    assert_eq!((mapper.oversized_lines, mapper.unparsed_times), (0, 0));
+    let kinds: Vec<_> = rows
+        .iter()
+        .map(|row| match row {
+            LineRow::Message(message) => message.record.type_name(),
+            LineRow::Issue(_) => "issue",
+        })
+        .collect();
+    assert_eq!(kinds, ["user", "assistant", "issue", "issue"]);
+}
+
+#[test]
+fn bad_lines_become_issue_rows_at_their_offset() {
+    // Lines 10 to 12 at offset 500: a record of 15 bytes, text that is not JSON, and
+    // a line with an invalid UTF-8 byte after its first five bytes.
+    let bytes = b"{\"type\":\"user\"}\noops\n{\"a\":\xFF}\n";
+    let mut mapper = RowMapper::default();
+    let rows = map(&mut mapper, &[chunk(bytes, 500, 10)]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(message(&rows[0]).position.byte_offset, 500);
+    let syntax = |line, column| ParseIssue {
+        category: IssueCategory::Syntax,
+        line,
+        column,
+        code: IssueCode::InvalidJson,
+    };
+    let found: Vec<_> = rows[1..]
+        .iter()
+        .map(|row| (issue(row).byte_offset, issue(row).issue))
+        .collect();
+    assert_eq!(found, [(516, syntax(11, 1)), (521, syntax(12, 6))]);
+    assert_eq!(mapper.parsed.issues, 2);
+    assert_eq!(mapper.oversized_lines, 0);
+}
+
+#[test]
+fn oversized_piece_is_a_read_failure_issue() {
+    let mut mapper = RowMapper::default();
+    let rows = map(
+        &mut mapper,
+        &[Piece::Oversized {
+            offset: 4096,
+            line: 3,
+        }],
+    );
+    assert_eq!(rows.len(), 1);
+    let row = issue(&rows[0]);
+    assert_eq!(row.byte_offset, 4096);
+    let expected = ParseIssue {
+        category: IssueCategory::Io,
+        line: 3,
+        column: 0,
+        code: IssueCode::ReadFailed,
+    };
+    assert_eq!(row.issue, expected);
+    assert_eq!(row.version, None);
+    assert_eq!(mapper.oversized_lines, 1);
+    assert_eq!(mapper.parsed, ParseCounters::default());
+}
+
+#[test]
+fn issue_rows_carry_the_last_version_named() {
+    let first = [
+        "bad",
+        r#"{"type":"user","version":"2.1.300"}"#,
+        "bad",
+        r#"{"type":"assistant"}"#,
+        "bad",
+        r#"{"type":"ai-title","version":"7.7.7"}"#,
+        r#"{"type":"system","version":"7.7.8"}"#,
+        "bad",
+        r#"{"type":"assistant","version":"2.1.301"}"#,
+    ]
+    .join("\n");
+    let last = [r#"{"type":"user","version":null}"#, "bad"].join("\n");
+    let (first, last) = (format!("{first}\n"), format!("{last}\n"));
+    let mut mapper = RowMapper::default();
+    let rows = map(
+        &mut mapper,
+        &[
+            chunk(first.as_bytes(), 0, FIRST_LINE),
+            Piece::Oversized {
+                offset: 900,
+                line: 10,
+            },
+            chunk(last.as_bytes(), 2000, 11),
+        ],
+    );
+    let versions: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            LineRow::Issue(issue) => Some(issue.version.as_deref()),
+            LineRow::Message(_) => None,
+        })
+        .collect();
+    let new = Some("2.1.301");
+    let old = Some("2.1.300");
+    assert_eq!(versions, [None, old, old, old, new, new]);
+
+    let mut fresh = RowMapper::default();
+    let rows = map(&mut fresh, &[chunk(b"bad\n", 2100, 13)]);
+    assert_eq!(issue(&rows[0]).version, None);
+}

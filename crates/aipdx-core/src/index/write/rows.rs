@@ -1,0 +1,298 @@
+//! The rows that the complete lines of a transcript become, from the pieces that the
+//! reader hands out. Nothing here reads a file or writes the database.
+//!
+//! Every line keeps its place in the file ([`LinePosition`]). A `user` or `assistant`
+//! line becomes a [`MessageRow`]; a line that cannot be parsed and a line too long to
+//! read become an [`IssueRow`], which holds no text. Other lines are only counted.
+
+use super::time::unix_ms;
+use crate::index::hash::xxh3;
+use crate::index::scan::{Chunk, Piece};
+use crate::issue::{IssueCategory, IssueCode, ParseIssue};
+use crate::transcript::{
+    AssistantLine, Checked, Lines, ParseCounters, Record, UserLine, parse_line,
+};
+
+/// Column of an issue that has no position within its line.
+const NO_COLUMN: u64 = 0;
+
+/// Where a line is in its file. Its bytes run from its first byte up to its line
+/// feed, which they leave out; a carriage return before the line feed and the byte
+/// order mark at the start of a file are part of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LinePosition {
+    /// One-based line number.
+    pub(super) line_no: u64,
+    /// Offset of the first byte in the file.
+    pub(super) byte_offset: u64,
+    /// Number of bytes.
+    pub(super) byte_len: u64,
+    /// The xxh3 hash of the bytes.
+    pub(super) line_hash: i64,
+}
+
+/// What a line leaves for the database.
+pub(super) enum LineRow {
+    /// A row of the `messages` table.
+    Message(Box<MessageRow>),
+    /// A row of the `parse_errors` table.
+    Issue(IssueRow),
+}
+
+/// A row of the `messages` table, without the session and the file it belongs to.
+pub(super) struct MessageRow {
+    /// Where the line is.
+    pub(super) position: LinePosition,
+    /// Id of the record in the conversation tree.
+    pub(super) uuid: Option<String>,
+    /// Id of the parent record.
+    pub(super) parent_uuid: Option<String>,
+    /// Whether the record is part of a subagent's side chain; only `true` sets it.
+    pub(super) is_sidechain: bool,
+    /// When the record was written, in Unix milliseconds; `None` when it has no time
+    /// that can be read.
+    pub(super) ts: Option<i64>,
+    /// The fields of the record type.
+    pub(super) record: RecordFields,
+}
+
+/// The fields of a message row that depend on the record type.
+pub(super) enum RecordFields {
+    /// A `user` line.
+    User(UserFields),
+    /// An `assistant` line.
+    Assistant(AssistantFields),
+}
+
+impl RecordFields {
+    /// The `type` column: the record type as the transcript names it.
+    pub(super) const fn type_name(&self) -> &'static str {
+        match self {
+            Self::User(_) => "user",
+            Self::Assistant(_) => "assistant",
+        }
+    }
+
+    /// The `role` column.
+    pub(super) const fn role(&self) -> &'static str {
+        match self {
+            Self::User(_) => "user",
+            Self::Assistant(_) => "assistant",
+        }
+    }
+}
+
+/// The columns of a `user` line.
+pub(super) struct UserFields {
+    /// Whether Claude Code injected the line; only `true` sets it.
+    pub(super) is_meta: bool,
+    /// Whether the line is the summary written by a compaction; only `true` sets it.
+    pub(super) is_compact_summary: bool,
+    /// Who started the turn (`origin.kind`).
+    pub(super) origin_kind: Option<String>,
+}
+
+/// The columns of an `assistant` line. The token counts are those of the line's
+/// usage, as written.
+pub(super) struct AssistantFields {
+    /// Name of the model as written; `model_id` refers to it.
+    pub(super) model: Option<String>,
+    /// Effort level of the turn, or of the session when the turn names none.
+    pub(super) effort: Option<String>,
+    /// Id of the model response (`message.id`).
+    pub(super) api_message_id: Option<String>,
+    /// Id of the API request.
+    pub(super) request_id: Option<String>,
+    /// Why the response stopped.
+    pub(super) stop_reason: Option<String>,
+    /// Input tokens.
+    pub(super) in_tok: Option<u64>,
+    /// Output tokens.
+    pub(super) out_tok: Option<u64>,
+    /// Input tokens written to the prompt cache.
+    pub(super) cw_tok: Option<u64>,
+    /// Input tokens read from the prompt cache.
+    pub(super) cr_tok: Option<u64>,
+    /// Whether the line carries the final usage of its message
+    /// ([`AssistantLine::is_final`]).
+    pub(super) is_final: bool,
+}
+
+/// A row of the `parse_errors` table, without the file it belongs to.
+pub(super) struct IssueRow {
+    /// Offset of the line's first byte in the file.
+    pub(super) byte_offset: u64,
+    /// What went wrong, and where.
+    pub(super) issue: ParseIssue,
+    /// Version of Claude Code named by the last `user` or `assistant` line before this
+    /// one that names a version; `None` until a line of the reading does.
+    pub(super) version: Option<String>,
+}
+
+/// Turns the pieces of one reading of a transcript file, given in file order, into
+/// rows, and counts what their lines hold.
+#[derive(Default)]
+pub(super) struct RowMapper {
+    /// Outcomes of the lines parsed.
+    pub(super) parsed: ParseCounters,
+    /// Lines skipped for being too long.
+    pub(super) oversized_lines: u64,
+    /// Records whose time is text that is not a time; a record without one is not
+    /// counted.
+    pub(super) unparsed_times: u64,
+    /// The version that the next issue row gets.
+    version: Option<String>,
+}
+
+/// The envelope fields of a `user` or `assistant` line.
+struct Envelope {
+    uuid: Option<String>,
+    parent_uuid: Option<String>,
+    is_sidechain: Option<Checked<bool>>,
+    timestamp: Option<String>,
+    version: Option<String>,
+}
+
+/// Takes the envelope fields out of a `user` or `assistant` line; both name them alike.
+macro_rules! envelope {
+    ($line:ident) => {
+        Envelope {
+            uuid: $line.uuid,
+            parent_uuid: $line.parent_uuid,
+            is_sidechain: $line.is_sidechain,
+            timestamp: $line.timestamp,
+            version: $line.version,
+        }
+    };
+}
+
+impl RowMapper {
+    /// Adds the rows of a piece to `out`, in file order.
+    pub(super) fn map_piece(&mut self, piece: &Piece<'_>, out: &mut Vec<LineRow>) {
+        match piece {
+            Piece::Lines(chunk) => self.map_chunk(chunk, out),
+            Piece::Oversized { offset, line } => {
+                self.oversized_lines += 1;
+                let issue = ParseIssue {
+                    category: IssueCategory::Io,
+                    line: *line,
+                    column: NO_COLUMN,
+                    code: IssueCode::ReadFailed,
+                };
+                out.push(self.issue_row(*offset, issue));
+            }
+        }
+    }
+
+    fn map_chunk(&mut self, chunk: &Chunk<'_>, out: &mut Vec<LineRow>) {
+        let mut lines = Lines::new(chunk.bytes, chunk.first_line);
+        let mut start = 0;
+        for line in lines.by_ref() {
+            let bytes = &chunk.bytes[start..line.end - 1];
+            let position = LinePosition {
+                line_no: line.number,
+                byte_offset: chunk.offset + widen(start),
+                byte_len: widen(bytes.len()),
+                line_hash: xxh3(bytes),
+            };
+            start = line.end;
+            out.extend(self.map_line(position, line.text));
+        }
+        debug_assert_eq!(lines.consumed(), chunk.bytes.len(), "whole lines only");
+    }
+
+    fn map_line(&mut self, position: LinePosition, text: &[u8]) -> Option<LineRow> {
+        let outcome = parse_line(text, position.line_no);
+        self.parsed.add(&outcome);
+        match outcome {
+            Ok(Some(Record::User(line))) => Some(self.user_row(position, *line)),
+            Ok(Some(Record::Assistant(line))) => Some(self.assistant_row(position, *line)),
+            Ok(
+                None
+                | Some(
+                    Record::Title(..) | Record::LastPrompt(_) | Record::Unread(_) | Record::Unknown,
+                ),
+            ) => None,
+            Err(issue) => Some(self.issue_row(position.byte_offset, issue)),
+        }
+    }
+
+    fn user_row(&mut self, position: LinePosition, line: UserLine) -> LineRow {
+        let origin_kind = match line.origin {
+            Some(Checked::Valid(origin)) => origin.kind,
+            Some(Checked::Mismatched) | None => None,
+        };
+        let record = RecordFields::User(UserFields {
+            is_meta: is_set(line.is_meta),
+            is_compact_summary: line.is_compact_summary == Some(true),
+            origin_kind,
+        });
+        self.message_row(position, envelope!(line), record)
+    }
+
+    fn assistant_row(&mut self, position: LinePosition, line: AssistantLine) -> LineRow {
+        let is_final = line.is_final();
+        let message = line.message.unwrap_or_default();
+        let usage = message.usage.unwrap_or_default();
+        let record = RecordFields::Assistant(AssistantFields {
+            model: message.model,
+            effort: line.per_turn_effort.or(line.effort),
+            api_message_id: message.id,
+            request_id: line.request_id,
+            stop_reason: message.stop_reason,
+            in_tok: usage.input_tokens,
+            out_tok: usage.output_tokens,
+            cw_tok: usage.cache_creation_input_tokens,
+            cr_tok: usage.cache_read_input_tokens,
+            is_final,
+        });
+        self.message_row(position, envelope!(line), record)
+    }
+
+    /// The row of a `user` or `assistant` line. A version that the line names is the
+    /// one that the following issue rows get.
+    fn message_row(
+        &mut self,
+        position: LinePosition,
+        envelope: Envelope,
+        record: RecordFields,
+    ) -> LineRow {
+        if envelope.version.is_some() {
+            self.version = envelope.version;
+        }
+        let ts = envelope.timestamp.and_then(|text| {
+            let ts = unix_ms(&text);
+            self.unparsed_times += u64::from(ts.is_none());
+            ts
+        });
+        LineRow::Message(Box::new(MessageRow {
+            position,
+            uuid: envelope.uuid,
+            parent_uuid: envelope.parent_uuid,
+            is_sidechain: is_set(envelope.is_sidechain),
+            ts,
+            record,
+        }))
+    }
+
+    fn issue_row(&self, byte_offset: u64, issue: ParseIssue) -> LineRow {
+        LineRow::Issue(IssueRow {
+            byte_offset,
+            issue,
+            version: self.version.clone(),
+        })
+    }
+}
+
+/// Whether a flag holds `true`; a value of another type does not set it.
+fn is_set(flag: Option<Checked<bool>>) -> bool {
+    matches!(flag, Some(Checked::Valid(true)))
+}
+
+/// A byte count as a file offset: `usize` is at most 64 bits wide.
+fn widen(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests;
