@@ -6,7 +6,7 @@
 //! blocks; a line that cannot be parsed and a line too long to read become an
 //! [`IssueRow`], which holds no text. Other lines are only counted.
 
-use super::blocks::{BlockRow, content_rows};
+use super::blocks::{BlockRow, content_rows, title_block};
 use super::time::unix_ms;
 use crate::index::hash::xxh3;
 use crate::index::scan::{Chunk, Piece};
@@ -64,7 +64,8 @@ pub(super) struct MessageRow {
     pub(super) ts: Option<i64>,
     /// The fields of the record type.
     pub(super) record: RecordFields,
-    /// The rows of the content blocks of the line, in order.
+    /// The rows of the content blocks of the line, in order; a title record has one,
+    /// its title.
     pub(super) blocks: Vec<BlockRow>,
 }
 
@@ -312,14 +313,15 @@ impl RowMapper {
 
 /// The row of a title record, which has no envelope fields.
 fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineRow {
+    let text = line.text(kind);
     LineRow::Message(Box::new(MessageRow {
         position,
         uuid: None,
         parent_uuid: None,
         is_sidechain: false,
         ts: None,
-        record: RecordFields::Title(kind, line.text(kind).cloned()),
-        blocks: Vec::new(),
+        record: RecordFields::Title(kind, text.cloned()),
+        blocks: vec![title_block(text)],
     }))
 }
 

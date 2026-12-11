@@ -458,6 +458,8 @@ fn title_records_become_message_rows_without_time() {
         };
         assert_eq!(*found, kind);
         assert_eq!(title.as_ref().map(|title| title.expose().as_str()), text);
+        assert_eq!(block_kinds(row), [BlockKind::Title]);
+        assert_eq!(block_text(&row.blocks[0]), text);
     }
     assert_eq!(mapper.parsed.read, 4);
     assert_eq!(mapper.unparsed_times, 0);

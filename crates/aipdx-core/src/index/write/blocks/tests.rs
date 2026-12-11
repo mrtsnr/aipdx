@@ -5,7 +5,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use serde_json::value::RawValue;
 
-use super::{BlockKind, BlockRow, content_rows};
+use super::{BlockKind, BlockRow, content_rows, title_block};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::sensitive::Sensitive;
@@ -75,6 +75,7 @@ fn kinds_are_named_as_the_kind_column_takes_them() {
         BlockKind::ToolResult,
         BlockKind::Thinking,
         BlockKind::Image,
+        BlockKind::Title,
         BlockKind::Other,
     ]
     .map(BlockKind::name);
@@ -84,6 +85,7 @@ fn kinds_are_named_as_the_kind_column_takes_them() {
         "tool_result",
         "thinking",
         "image",
+        "title",
         "other",
     ];
     assert_eq!(names, expected);
@@ -403,7 +405,29 @@ fn joined_tool_result_text_grows_with_its_items_only() {
     assert!(stored.starts_with(&expected));
 }
 
-/// A database with the index schema and one message, for the constraints of
+#[test]
+fn a_title_is_one_block_stored_like_text() {
+    let title = |text: &str| title_block(Some(&Sensitive::new(text.to_owned())));
+    let long = "t".repeat(LIMIT + 3);
+    let rows = [
+        title("A title <system-reminder>x</system-reminder>here"),
+        title(&long),
+        title(""),
+        title(" "),
+        title_block(None),
+    ];
+    for row in &rows {
+        assert_eq!((row.block_index, row.kind), (0, BlockKind::Title));
+        assert_no_tool_columns(row);
+    }
+    assert_text(&rows[0], "A title here", 12, false);
+    assert_text(&rows[1], &"t".repeat(LIMIT), 65_539, true);
+    assert_no_text(&rows[2]);
+    assert_text(&rows[3], " ", 1, false);
+    assert_no_text(&rows[4]);
+}
+
+/// A database with the index schema and two messages, for the constraints of
 /// `content_blocks`.
 fn schema() -> Connection {
     let mut conn = Connection::open_in_memory().expect("in-memory database");
@@ -414,20 +438,28 @@ fn schema() -> Connection {
         "INSERT INTO sessions (session_uuid) VALUES ('s')",
         "INSERT INTO messages (session_id, file_id, line_no, byte_offset, byte_len, type) \
          VALUES (1, 1, 1, 0, 1, 'user')",
+        "INSERT INTO messages (session_id, file_id, line_no, byte_offset, byte_len, type) \
+         VALUES (1, 1, 2, 2, 1, 'ai-title')",
     ] {
         conn.execute(statement, []).expect("fixture row");
     }
     conn
 }
 
-/// Inserts the columns of `row` under the message of [`schema`], with `kind` as the
-/// kind name.
-fn insert(conn: &Connection, row: &BlockRow, kind: &str) -> rusqlite::Result<usize> {
+/// Inserts the columns of `row` under message `message_id` of [`schema`], with
+/// `kind` as the kind name.
+fn insert(
+    conn: &Connection,
+    message_id: i64,
+    row: &BlockRow,
+    kind: &str,
+) -> rusqlite::Result<usize> {
     conn.execute(
         "INSERT INTO content_blocks (message_id, block_index, kind, session_id, tool_name, \
          tool_use_id, is_error, text, text_len, truncated, text_hash) \
-         VALUES (1, ?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
+            message_id,
             row.block_index,
             kind,
             row.tool_name,
@@ -461,11 +493,12 @@ fn every_kind_of_row() -> Vec<BlockRow> {
 #[test]
 fn rows_fit_the_columns_of_the_schema() {
     let conn = schema();
-    let rows = every_kind_of_row();
-    for row in &rows {
-        let inserted = insert(&conn, row, row.kind.name());
+    for row in every_kind_of_row() {
+        let inserted = insert(&conn, 1, &row, row.kind.name());
         assert_eq!(inserted.ok(), Some(1), "block {}", row.block_index);
     }
+    let title = title_block(Some(&Sensitive::new("t".repeat(LIMIT + 1))));
+    assert_eq!(insert(&conn, 2, &title, title.kind.name()).ok(), Some(1));
     let count: i64 = conn
         .query_row(
             "SELECT count(DISTINCT kind) FROM content_blocks",
@@ -473,9 +506,9 @@ fn rows_fit_the_columns_of_the_schema() {
             |row| row.get(0),
         )
         .expect("count");
-    assert_eq!(count, 6);
+    assert_eq!(count, 7);
     // The kind CHECK is in force: a name outside it is turned down.
     let mut other = every_kind_of_row().remove(0);
     other.block_index = 100;
-    assert!(insert(&conn, &other, "texts").is_err());
+    assert!(insert(&conn, 1, &other, "texts").is_err());
 }

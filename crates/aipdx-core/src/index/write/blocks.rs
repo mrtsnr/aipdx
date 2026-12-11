@@ -1,5 +1,5 @@
-//! The rows of the `content_blocks` table that the content of a message becomes.
-//! Nothing here reads a file or writes the database.
+//! The rows of the `content_blocks` table that the content of a message and a title
+//! record become. Nothing here reads a file or writes the database.
 //!
 //! String content is one text block. A content list gives one row per item, in list
 //! order, also for a block whose text the index does not keep, so that a view can
@@ -33,6 +33,8 @@ pub(super) enum BlockKind {
     Thinking,
     /// An image block; it has no text.
     Image,
+    /// The text of a title record.
+    Title,
     /// A block of a type that this version does not read, or a list item that is
     /// not a block; no text is stored.
     Other,
@@ -47,6 +49,7 @@ impl BlockKind {
             Self::ToolResult => "tool_result",
             Self::Thinking => "thinking",
             Self::Image => "image",
+            Self::Title => "title",
             Self::Other => "other",
         }
     }
@@ -116,6 +119,14 @@ pub(super) fn content_rows(
         }
         None => Vec::new(),
     }
+}
+
+/// The one block of a title record, its text stored like that of a text block. A
+/// record without text under the key of its type, or with empty text, still has
+/// its block, with no text, as a text block does.
+pub(super) fn title_block(text: Option<&Sensitive<String>>) -> BlockRow {
+    let stored = text.map_or(StoredText::NONE, |text| stored_text(text.expose()));
+    BlockRow::new(0, BlockKind::Title, stored)
 }
 
 /// The row of one item of a content list.
