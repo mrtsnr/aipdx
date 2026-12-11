@@ -54,9 +54,8 @@ impl FileJob {
     /// [`AppendReader::open`] does with the path and the key the listing saw.
     ///
     /// # Errors
-    /// Those of [`AppendReader::open`]: [`ReadError::Gone`] only when the file no
-    /// longer exists; a file the gate refuses, one over its size limit included, is
-    /// [`ReadError::Refused`] and not gone. A reader error is final for this pass.
+    /// Those of [`AppendReader::open`]; only [`ReadError::Gone`] tells that the file
+    /// no longer exists.
     pub fn open(&self, gate: &SafeFs) -> Result<AppendReader, ReadError> {
         AppendReader::open(gate, &self.path, self.observed.key, self.start)
     }
@@ -88,10 +87,12 @@ impl fmt::Debug for FileJob {
 /// How many transcripts a pass leaves alone, and why.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanCounts {
-    /// Transcripts read to their end whose size, modification time and identity are
-    /// still the stored ones.
+    /// Transcripts left alone as read to their end: status `ok`, offset and stored
+    /// size equal to the listed size, a known listed modification time equal to the
+    /// stored one, and a stored key, if any, equal to the listed one.
     pub unchanged: u64,
-    /// Transcripts skipped as no longer the file indexed, by reason.
+    /// Transcripts not read, by [`RewriteReason`]: `KeyChanged`, `InvalidState`,
+    /// `Shrunk` or `MissingAnchor`. A reason not in the map counted none.
     pub rewritten: BTreeMap<RewriteReason, u64>,
     /// Rows found gone: the length of [`ScanPlan::gone`].
     pub gone: u64,
@@ -121,14 +122,19 @@ pub struct ScanPlan {
 
 /// Compares what the discovery found with the live rows of the main transcripts of
 /// each source, read with one query per source. A transcript without a row is read
-/// from the start; one read to its end and not changed since is left alone; one
-/// that is no longer the file indexed is counted and skipped; any other is read on
-/// from where indexing stopped, and the reader checks there that the bytes before
-/// that point are still the ones read. A row whose file the discovery did not find
-/// is gone only where the rule of [`SourceDiscovery`] says so. Writes nothing.
+/// from the start. Of the others, one counted in [`ScanCounts::unchanged`] is left
+/// alone, then one counted in [`ScanCounts::rewritten`] is not read; any other is
+/// read from the start when nothing of it was read, else on from where indexing
+/// stopped, where the reader checks that the bytes before that point are still the
+/// ones read. A row marked gone whose file is found again is revived by its job or
+/// listed in [`ScanPlan::revive_unread`]. A row whose file the discovery did not
+/// find is gone only where the rule of [`SourceDiscovery`] says so. Writes nothing.
+/// The discovery must hold each source once, as it does for roots with distinct
+/// source numbers; the caller sees to it.
 ///
 /// # Errors
-/// [`ScanError::Database`] when the index cannot be read.
+/// [`ScanError::Database`] when the index cannot be read, also when a row holds a
+/// value of another type than its column, which stops the whole pass.
 pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, ScanError> {
     let mut plan = ScanPlan::default();
     let mut jobs = Vec::new();
@@ -156,8 +162,8 @@ pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, Sc
     Ok(plan)
 }
 
-/// Discovers the transcripts of the roots and classifies them: [`discover()`], then
-/// [`classify()`]. Writes nothing.
+/// Discovers the transcripts of the roots, which must have distinct source numbers,
+/// and classifies them: [`discover()`], then [`classify()`]. Writes nothing.
 ///
 /// # Errors
 /// Those of [`discover()`] and [`classify()`].
@@ -206,7 +212,7 @@ pub(crate) enum Decision {
     Resume { from: ResumePoint, revive: bool },
     /// Nothing of it was read: read it from the start into its row.
     Beginning { revive: bool },
-    /// No longer the file indexed: count it and leave its row alone.
+    /// Its row cannot be read on: count it and do not read it.
     Rewritten(RewriteReason),
 }
 
@@ -336,8 +342,7 @@ fn job_for(
     })
 }
 
-/// Order of jobs, each with the place of its root: latest modification time first,
-/// unknown times last, then the order of the roots, then the relative path.
+/// Order of jobs, each with the place of its root: that of [`ScanPlan::jobs`].
 fn newest_first(left: &(usize, FileJob), right: &(usize, FileJob)) -> Ordering {
     Reverse(left.1.observed.modified_ns)
         .cmp(&Reverse(right.1.observed.modified_ns))
@@ -346,13 +351,8 @@ fn newest_first(left: &(usize, FileJob), right: &(usize, FileJob)) -> Ordering {
 }
 
 /// Tells whether a row that the discovery of its source did not find is gone, by the
-/// rule of [`SourceDiscovery`]: when its project directory was listed whole, or when
-/// the whole transcript directory was listed and no longer holds that project
-/// directory. Nothing is gone from a project directory not listed whole, nor from a
-/// root whose transcript directory is missing, could not be listed or was listed in
-/// part (but for its project directories listed whole). A row already marked gone,
-/// and one whose path is not that of a file directly in a project directory, are not
-/// listed.
+/// rule of [`SourceDiscovery`]. A row already marked gone, and one whose path is not
+/// that of a file directly in a project directory, are not listed.
 fn is_gone(source: &SourceDiscovery, row: &FileRow) -> bool {
     if row.status == FileStatus::Gone {
         return false;

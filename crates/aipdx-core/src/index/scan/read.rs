@@ -105,22 +105,19 @@ pub enum Piece<'a> {
     },
 }
 
-/// Why a transcript is not read on from where indexing stopped: it is no longer the
-/// file indexed, or the bytes before its resume point are no longer the ones read.
+/// Why a transcript is not read on from where indexing stopped: it is another file,
+/// the reading state the index keeps for it is not valid or cannot be checked, or the
+/// bytes before its resume point are no longer the ones read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RewriteReason {
     /// The file under the path has another device or inode number than the one the
     /// index keeps for the path: it is another file.
     ///
-    /// The index keeps the identity as text, `device:inode`, without the birth time
-    /// that [`FileKey`] compares where the file system records one. A file removed
-    /// and created again under the same path that is given the inode number of the
-    /// old one therefore has the same text, and this comparison does not tell the two
-    /// apart. If its size and modification time are also the stored ones, it is taken
-    /// as unchanged and not opened. Otherwise it is read from the start when nothing
-    /// of it was read yet, or from its resume point after the reader compared the
-    /// hashes of the up to 4096 bytes before that point and of the first 4096 bytes
-    /// of the file, which tell it apart only where those bytes differ.
+    /// The index keeps only the `device:inode` text of a [`FileKey`], without its
+    /// birth time, so a file created again under the path with the old inode number
+    /// has the same text and is classified like the file indexed: it may be left
+    /// alone as unchanged, or read on from the resume point, where only the hashes of
+    /// the [`ResumePoint`] can tell it apart.
     KeyChanged,
     /// The file is shorter than the resume point.
     Shrunk,
