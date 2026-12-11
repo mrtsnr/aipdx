@@ -2141,6 +2141,12 @@ expect character-outside-ascii-in-a-tests-file "$PASS" "$dir"
 dir=$(new_case large-file-with-a-character-outside-ascii-in-a-comment)
 perl -e 'print "pub fn f() {\n", "    let _ = 1;\n" x 20000, "}\n// \xC3\xA9\n"' >"$dir/lib.rs"
 expect large-file-with-a-character-outside-ascii-in-a-comment "$PASS" "$dir"
+# A large file of escaped quotes after a quote, which no quote closes before the `/`
+# or the line break: the check must read such a literal once, not again from each
+# quote in it.
+dir=$(new_case large-file-of-character-literals-that-do-not-close)
+perl -e 'print "\x27", "\\\x27" x 20000, "\n\x27", "\\\x27" x 20000, "/\n"' >"$dir/lib.rs"
+expect large-file-of-character-literals-that-do-not-close "$PASS" "$dir"
 
 # Strings, comments and the tokens around them, read as the compiler reads them: a
 # string that the check closes too early or too late hides code from every rule.
@@ -2384,6 +2390,10 @@ RS
 token_case character-of-a-unicode-escape <<'RS'
 pub const C: char = '\u{22}';
 pub const S: &str = "std::process::Command";
+RS
+# An escape has no length limit: `_` may repeat at will inside its braces.
+token_case character-of-a-long-unicode-escape-before-a-quote <<'RS'
+pub const C: (char, char, char, &str) = ('\u{1_0_F_F_F_F}', '\u{4________________________________1}', '"', " std::process::Command");
 RS
 token_case character-outside-ascii <<'RS'
 pub const C: char = '<U+00E9>';
