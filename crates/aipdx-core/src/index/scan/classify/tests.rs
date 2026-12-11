@@ -2,7 +2,6 @@
 //! the lookup of the live rows and the plan of a pass on a database in memory, on
 //! every platform; the whole pass on synthetic files in temporary directories.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, params};
@@ -926,11 +925,13 @@ fn counts_add_up_over_the_sources() {
         plan.counts,
         ScanCounts {
             unchanged: 1,
-            rewritten: HashMap::from([
+            rewritten: [
                 (RewriteReason::KeyChanged, 2),
                 (RewriteReason::Shrunk, 1),
                 (RewriteReason::InvalidState, 1),
-            ]),
+            ]
+            .into_iter()
+            .collect(),
             gone: 0,
             discovery: DiscoveryCounts {
                 side_dirs: 11,
@@ -943,6 +944,27 @@ fn counts_add_up_over_the_sources() {
             },
         }
     );
+}
+
+#[test]
+fn rewritten_counts_print_in_the_order_of_the_reasons() {
+    let reasons = [
+        RewriteReason::KeyChanged,
+        RewriteReason::Shrunk,
+        RewriteReason::MissingAnchor,
+        RewriteReason::AnchorMismatch,
+        RewriteReason::HeadMismatch,
+        RewriteReason::InvalidState,
+    ];
+    // Counted 1 to 6 in the order of the reasons, added the other way round.
+    let mut counted: Vec<(RewriteReason, u64)> = reasons.into_iter().zip(1..).collect();
+    counted.reverse();
+    let mut counts = ScanCounts::default();
+    counts.rewritten.extend(counted);
+    let shown = format!("{counts:?}");
+    let expected = "rewritten: {KeyChanged: 1, Shrunk: 2, MissingAnchor: 3, AnchorMismatch: 4, \
+                    HeadMismatch: 5, InvalidState: 6}";
+    assert!(shown.contains(expected), "{shown}");
 }
 
 #[test]

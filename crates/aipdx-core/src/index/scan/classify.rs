@@ -2,7 +2,7 @@
 //! saw with the live row the index keeps for its path. Nothing here writes the index.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -92,7 +92,7 @@ pub struct ScanCounts {
     /// still the stored ones.
     pub unchanged: u64,
     /// Transcripts skipped as no longer the file indexed, by reason.
-    pub rewritten: HashMap<RewriteReason, u64>,
+    pub rewritten: BTreeMap<RewriteReason, u64>,
     /// Rows found gone: the length of [`ScanPlan::gone`].
     pub gone: u64,
     /// What the listings held besides the main session transcripts, over all roots.

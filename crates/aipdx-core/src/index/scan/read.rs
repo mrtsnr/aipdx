@@ -107,7 +107,7 @@ pub enum Piece<'a> {
 
 /// Why a transcript is not read on from where indexing stopped: it is no longer the
 /// file indexed, or the bytes before its resume point are no longer the ones read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RewriteReason {
     /// The file under the path has another device or inode number than the one the
     /// index keeps for the path: it is another file.
