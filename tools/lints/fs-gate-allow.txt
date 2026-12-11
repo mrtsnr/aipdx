@@ -6,13 +6,20 @@
 #   resolving a link); the file-opening gate itself, and a module whose entry says
 #   why it must touch the file system directly. Running a program, module path
 #   attributes, includes and the other rules still apply;
-# - database: opening the database file with rusqlite, nothing else.
+# - database: opening the database file with rusqlite, nothing else;
+# - limits: naming the run-time limits of the database connections, to set them and
+#   read them back, nothing else.
 # Add an entry only with a comment that gives its reason, as narrow as the code
 # allows: the one file of the database layer that opens the database, not its
 # directory.
 
 # The file-opening gate itself.
 safefs/ gate
+
+# The settings of the index connections: the one place that sets the limit on
+# attached databases of each connection to 0 and reads it back. It opens no
+# database and keeps its limit values to itself.
+index/db/settings.rs limits
 
 # The data directory of the index: creates it and the database file with owner-only
 # modes, tightens the modes of the index files by path without opening them, and
