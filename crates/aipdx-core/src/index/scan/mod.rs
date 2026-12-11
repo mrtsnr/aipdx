@@ -1,10 +1,12 @@
-//! Discovery of the transcript files of the configuration roots, without reading them.
+//! Discovery of the transcript files of the configuration roots, and reading of their
+//! complete lines from where indexing stopped.
 //!
 //! The configuration roots are found from the home directory and the configuration
 //! directory the caller passes in; this module reads no environment variable. Every
 //! look at the file system goes through the file gate ([`crate::safefs`]).
 
 mod discover;
+mod read;
 mod roots;
 #[cfg(all(test, unix))]
 mod tests;
@@ -14,6 +16,10 @@ use std::fmt;
 pub use discover::{
     DiscoveredFile, Discovery, DiscoveryCounts, ListingState, Observed, ScanRoot, SourceDiscovery,
     discover,
+};
+pub use read::{
+    AppendReader, Chunk, FileState, MAX_LINE_BYTES, Piece, ReadError, ResumePoint, RewriteReason,
+    Start,
 };
 pub use roots::{
     AcceptedRoot, RootCandidate, RootOrigin, RootReport, RootState, default_candidates,
