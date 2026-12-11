@@ -285,6 +285,11 @@ my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
 # left-to-right mark (U+200E), and others into names, such as the middle dot (U+00B7),
 # where the patterns below see neither: in code, every one fails.
 my $OUTSIDE_ASCII = qr/[^\x00-\x7F]+/;
+# A byte of a name, a number or a literal suffix, as the masking of strings and
+# comments reads the bytes of a file: a letter, a digit, `_`, and every byte of a
+# character outside ASCII, which goes on a name too, as the compiler takes letters of
+# other scripts, and fails the check in code anyway.
+my $NAME_BYTE = qr/[0-9A-Za-z_\x80-\xFF]/;
 # The one function of the process module that a file whose kind lifts the file system
 # rules may call: it sets the file creation mask and runs nothing. Only its whole
 # path counts, written without white space, right before its arguments, after a
@@ -848,62 +853,100 @@ sub string_text {
 }
 
 # Replaces comments by spaces and each string literal by `"S<n>"`, its content kept
-# in `@$strings`; line breaks stay where they were.
+# in `@$strings`; line breaks stay where they were. The bytes are read token by token,
+# as the compiler reads them: a name, a raw identifier (`r#name`), a number, a
+# lifetime or label (`'a`, `'r#a`) and a literal with its suffix (`"a"suffix`,
+# `'a'suffix`) are taken whole, so the prefix of a raw, byte or C string (`r"`,
+# `br#"`, `c"`) starts a string only where a token starts, never inside a name
+# (`r#r"`), a lifetime (`'r"`) or a suffix (`"a"r"`). A comment or literal that does
+# not close runs to the end of the text, which the compiler rejects.
 sub strip {
     my ($text, $strings) = @_;
-    my ($out, $i, $n) = ("", 0, length $text);
-    while ($i < $n) {
-        my $two = substr($text, $i, 2);
-        my $prev = $i > 0 ? substr($text, $i - 1, 1) : "";
-        if ($two eq "//") {
-            my $end = index($text, "\n", $i);
-            $end = $n if $end < 0;
-            $out .= " " x ($end - $i);
-            $i = $end;
-        } elsif ($two eq "/*") {
-            my ($depth, $start) = (0, $i);
-            while ($i < $n) {
-                my $pair = substr($text, $i, 2);
-                if ($pair eq "/*") { $depth++; $i += 2; }
-                elsif ($pair eq "*/") { $depth--; $i += 2; last if $depth == 0; }
-                else { $i++; }
-            }
-            $out .= blank(substr($text, $start, $i - $start));
-        } elsif ($prev !~ /\w/ && substr($text, $i) =~ /\A[bc]?r(\#*)"/) {
-            my ($open, $hashes) = (length $&, $1);
-            my $close = index($text, "\"$hashes", $i + $open);
-            $close = $n if $close < 0;
-            my $content = substr($text, $i + $open, $close - $i - $open);
-            $out .= literal($content, $strings);
-            $i = $close + 1 + length $hashes;
-        } elsif (substr($text, $i, 1) eq "\"") {
-            my $j = $i + 1;
-            while ($j < $n && substr($text, $j, 1) ne "\"") {
-                $j += substr($text, $j, 1) eq "\\" ? 2 : 1;
-            }
-            $out .= literal(substr($text, $i + 1, $j - $i - 1), $strings);
-            $i = $j + 1;
-        } elsif (substr($text, $i, 1) eq "'") {
-            # The bytes of the one character after the quote.
-            my $char = substr($text, $i + 1, 4) =~ /\A[\x80-\xFF][\x80-\xBF]*/ ? length $& : 1;
-            if (substr($text, $i + 1, 1) eq "\\") {
-                my $end = index($text, "'", $i + 3);
-                $end = $n - 1 if $end < 0;
-                $out .= "' '";
-                $i = $end + 1;
-            } elsif (substr($text, $i + 1 + $char, 1) eq "'") {
-                $out .= "' '";
-                $i += 2 + $char;
-            } else {
-                $out .= "'";
-                $i++;
-            }
+    my $out = "";
+    pos($text) = 0;
+    while (pos($text) < length $text) {
+        if ($text =~ m{\G//[^\n]*}gc) {
+            $out .= blank($&);
+        } elsif ($text =~ m{\G/\*}gc) {
+            $out .= blank("/*" . block_comment_rest(\$text));
+        } elsif ($text =~ /\G[bc]?r(\#*)"/gc) {
+            my $content = raw_string_rest(\$text, $1);
+            $out .= literal($content, $strings) . suffix(\$text);
+        } elsif ($text =~ /\G([bc]?)"((?:[^"\\]++|\\.)*+)"?/sgc) {
+            # The prefix of a byte or C string stays as code.
+            my ($prefix, $content) = ($1, $2);
+            $out .= $prefix . literal($content, $strings) . suffix(\$text);
+        } elsif ($text =~ /\Gb?'/gc) {
+            $out .= quote_rest(\$text, $&);
+        } elsif ($text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
+            $out .= $&;
         } else {
-            $out .= substr($text, $i, 1);
-            $i++;
+            $text =~ m{\G(?:[^"'/0-9A-Za-z_\x80-\xFF]++|[\s\S])}gc;
+            $out .= $&;
         }
     }
     return $out;
+}
+
+# The rest of a block comment after its `/*`, read on from the position of the text:
+# a `/*` inside opens a nested comment, so the comment ends at the `*/` that closes
+# the first one.
+sub block_comment_rest {
+    my ($text) = @_;
+    my ($start, $depth) = (pos($$text), 1);
+    while ($depth > 0) {
+        $$text =~ m{\G(?:[^/*]++|/(?!\*)|\*(?!/))*+}gc;
+        if ($$text =~ m{\G/\*}gc) {
+            $depth++;
+        } elsif ($$text =~ m{\G\*/}gc) {
+            $depth--;
+        } else {
+            last;
+        }
+    }
+    return substr($$text, $start, pos($$text) - $start);
+}
+
+# The content of a raw string after its opening quote, read on from the position of
+# the text past the quote and the same number of `#` that close it.
+sub raw_string_rest {
+    my ($text, $hashes) = @_;
+    my $start = pos($$text);
+    my $close = index($$text, "\"$hashes", $start);
+    $close = length $$text if $close < 0;
+    pos($$text) = min($close + 1 + length $hashes, length $$text);
+    return substr($$text, $start, $close - $start);
+}
+
+# The suffix of a literal at the position of the text, which is part of the literal:
+# a name right after it, such as `r` in `"a"r`.
+sub suffix {
+    my ($text) = @_;
+    return $$text =~ /\G(?!\d)$NAME_BYTE+/gc ? $& : "";
+}
+
+# What a quote turns into, `'` or `b'`, read on from the position of the text after
+# it: a character literal with its suffix turns into `' '`, and after a lone quote a
+# lifetime or label, raw or not, stays code. A quote with one character and a quote
+# after it is a character literal, so `'a'` is one and `'a` is a lifetime.
+sub quote_rest {
+    my ($text, $opening) = @_;
+    my $prefix = substr($opening, 0, -1);
+    my $read;
+    if ($$text =~ /\G(?:[^\\\x80-\xFF]|[\x80-\xFF][\x80-\xBF]*)'/gc) {
+        $read = $&;
+    } elsif ($opening eq "'" && $$text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
+        my $lifetime = $&;
+        # A quote right after a name is a character literal, which the compiler then
+        # rejects as too long.
+        return $opening . $lifetime if $$text !~ /\G'/gc;
+        $read = "$lifetime'";
+    } elsif ($$text =~ m{\G(?:\\[\s\S]|[^'\\\n/])*'}gc) {
+        $read = $&;
+    } else {
+        return $opening;
+    }
+    return "$prefix' '" . ("\n" x ($read =~ tr/\n//)) . suffix($text);
 }
 
 sub literal {

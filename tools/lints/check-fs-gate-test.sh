@@ -2048,6 +2048,269 @@ dir=$(new_case large-file-with-a-character-outside-ascii-in-a-comment)
 perl -e 'print "pub fn f() {\n", "    let _ = 1;\n" x 20000, "}\n// \xC3\xA9\n"' >"$dir/lib.rs"
 expect large-file-with-a-character-outside-ascii-in-a-comment "$PASS" "$dir"
 
+# Strings, comments and the tokens around them, read as the compiler reads them: a
+# string that the check closes too early or too late hides code from every rule.
+because "lib.rs:3: $PROGRAM"
+lib_case program-after-a-lifetime-before-a-quote "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+pub fn hide() -> &'static str { 'r: { break 'r"\" " } }
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+because "lib.rs:4: $PROGRAM"
+lib_case program-after-a-raw-identifier-before-a-quote "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#r"\" ");
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+because "lib.rs:4: $PROGRAM"
+lib_case program-after-a-string-suffix-before-a-quote "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!("a"r"\" ");
+pub fn run() { let _ = std::process::Command::new(PROGRAM).spawn(); } // "
+const PROGRAM: &str = "true";
+RS
+# Many small cases, modules of one crate checked in one run. Each module ends with a
+# line that runs a program, which the check must report, and holds the words of that
+# call elsewhere only inside strings and comments, which the check must not read. In
+# a module whose string or comment does not close, which the compiler rejects, the
+# last line is part of it.
+token_dir=$(new_case token-reading)
+token_cases=()
+readonly LAST_LINE_CALL='pub fn run() { let _ = std::process::Command::new("true").spawn(); }'
+
+# Writes a module from standard input, `<U+XXXX>` turned into that character, and the
+# call after it; the check must report the call and nothing else.
+token_case() {
+    put_unicode "$token_dir/$1.rs"
+    printf '%s\n' "$LAST_LINE_CALL" >>"$token_dir/$1.rs"
+    token_cases+=("$1:$(wc -l <"$token_dir/$1.rs")")
+}
+
+# The same for a module whose last string or comment does not close: the check must
+# report nothing.
+unclosed_token_case() {
+    put_unicode "$token_dir/$1.rs"
+    printf '%s\n' "$LAST_LINE_CALL" >>"$token_dir/$1.rs"
+    token_cases+=("$1:")
+}
+
+# Runs the check on all token cases at once and compares what it reports for each
+# module with what it must report.
+expect_token_cases() {
+    local status=0 entry name line found wanted
+    timeout "$TIME_LIMIT" "$CHECK" "$token_dir" >/dev/null 2>"$work/token-reading.err" || status=$?
+    if ((status != FAIL)); then
+        echo "FAIL token-reading: exit $status, expected $FAIL" >&2
+        failures=$((failures + 1))
+    fi
+    for entry in "${token_cases[@]}"; do
+        name=${entry%%:*} line=${entry#*:}
+        found=$(grep -F -- "/$name.rs:" "$work/token-reading.err" || true)
+        wanted=${line:+"error: $token_dir/$name.rs:$line: $PROGRAM: $LAST_LINE_CALL"}
+        if [[ $found == "$wanted" ]]; then
+            echo "ok   token-$name"
+        else
+            echo "FAIL token-$name: expected \"$wanted\"" >&2
+            printf '%s\n' "$found" | sed 's/^/    /' >&2
+            failures=$((failures + 1))
+        fi
+    done
+}
+
+# A prefix of a raw, byte or C string starts one only where a token starts.
+token_case lifetime-before-a-quote <<'RS'
+pub fn hide() -> &'static str { 'r: { break 'r"\" std::process::Command " } }
+RS
+token_case lifetime-like-a-byte-string-prefix <<'RS'
+pub fn hide() -> &'static str { 'br: { break 'br"\" std::process::Command " } }
+RS
+token_case raw-lifetime-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!('r#r"\" std::process::Command ");
+RS
+token_case raw-identifier-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#r"\" std::process::Command ");
+RS
+token_case raw-identifier-like-a-byte-string-prefix <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#br"\" std::process::Command ");
+RS
+token_case string-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!("a"r"\" std::process::Command ");
+RS
+token_case character-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!('a'r"\" std::process::Command ");
+RS
+token_case raw-string-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(r#"a"#r"\" std::process::Command ");
+RS
+token_case byte-string-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(b"a"br"\" std::process::Command ");
+RS
+token_case number-suffix-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(1r"\" std::process::Command ");
+RS
+token_case hexadecimal-number-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(0x1fr"\" std::process::Command ");
+RS
+token_case exponent-before-a-quote <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(1e3r"\" std::process::Command ");
+RS
+# A raw string ends at a quote followed by as many `#` as it opened with.
+token_case raw-string-with-fewer-hashes-inside <<'RS'
+pub const A: &str = r##"a "# std::process::Command"##;
+RS
+token_case raw-byte-string-of-a-quote <<'RS'
+pub const B: &[u8] = br#"""#;
+pub const S: &str = "std::process::Command";
+RS
+token_case raw-c-string <<'RS'
+pub const C: &core::ffi::CStr = cr#"x" std::process::Command"#;
+RS
+token_case raw-identifier-and-raw-string <<'RS'
+pub fn f(r#r: u8) -> (u8, &'static str) { (r#r, r#"std::process::Command"#) }
+RS
+token_case raw-identifier-of-a-keyword <<'RS'
+pub fn r#type() -> &'static str { "std::process::Command" }
+RS
+# Escapes in strings.
+token_case escaped-quote-and-backslash <<'RS'
+pub const S: (&str, &str) = ("\" std::process::Command", "\\");
+pub const T: &str = "std::process::Command";
+RS
+token_case byte-string-with-an-escaped-quote <<'RS'
+pub const B: &[u8] = b"\" std::process::Command";
+RS
+token_case c-string-with-an-escaped-quote <<'RS'
+pub const C: &core::ffi::CStr = c"\" std::process::Command";
+RS
+token_case escaped-line-break <<'RS'
+pub const S: &str = "a\
+ std::process::Command";
+RS
+token_case comment-markers-in-strings <<'RS'
+pub const S: (&str, &str) = ("// std::process::Command", "/* std::process::Command");
+RS
+token_case line-comment-marker-in-a-string-across-lines <<'RS'
+pub const S: &str = "a
+// std::process::Command";
+RS
+token_case apostrophe-in-a-string <<'RS'
+pub const S: &str = "it's std::process::Command";
+pub const C: char = 'x';
+RS
+token_case format-braces <<'RS'
+pub fn f() -> String { format!("{{}} std::process::Command {}", 1) }
+RS
+# Character literals and lifetimes.
+token_case character-of-a-quote <<'RS'
+pub const C: char = '"';
+pub const S: &str = "std::process::Command";
+RS
+token_case byte-character-of-a-quote <<'RS'
+pub const B: u8 = b'"';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-an-escaped-apostrophe <<'RS'
+pub const C: char = '\'';
+pub const S: &str = "std::process::Command";
+RS
+token_case byte-character-of-an-escaped-apostrophe <<'RS'
+pub const B: u8 = b'\'';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-a-backslash <<'RS'
+pub const C: char = '\\';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-of-a-unicode-escape <<'RS'
+pub const C: char = '\u{22}';
+pub const S: &str = "std::process::Command";
+RS
+token_case character-outside-ascii <<'RS'
+pub const C: char = '<U+00E9>';
+pub const S: &str = "<U+00E9>\" std::process::Command";
+RS
+token_case slash-and-star-characters <<'RS'
+pub const C: (char, char) = ('/', '*');
+pub const S: &str = "std::process::Command";
+RS
+token_case lifetime-and-character-apart <<'RS'
+pub fn f<'a>(x: &'a str) -> (char, &'a str) { ('a', x) }
+pub const S: &str = "std::process::Command";
+RS
+token_case static-lifetime <<'RS'
+pub const S: &'static str = "std::process::Command";
+RS
+token_case label <<'RS'
+pub fn f() { 'outer: loop { break 'outer; } }
+// ' std::process::Command
+RS
+# Comments.
+token_case nested-block-comment <<'RS'
+/* /* */ " std::process::Command */
+RS
+token_case block-comment-with-slashes-and-stars <<'RS'
+/**/ pub const A: u8 = 1; /*/ std::process::Command **/
+RS
+token_case quote-in-a-line-comment <<'RS'
+// " std::process::Command
+RS
+token_case quotes-in-doc-comments <<'RS'
+/// " std::process::Command
+//// " std::process::Command
+/** " std::process::Command */
+pub fn g() {}
+RS
+token_case attribute-with-a-quote <<'RS'
+#[doc = "\" /* std::process::Command"]
+pub fn g() {}
+RS
+token_case inner-attribute-with-a-quote <<'RS'
+#![doc = "\" std::process::Command"]
+RS
+# White space and control characters.
+token_case carriage-returns <<'RS'
+pub const S: &str = "std::process::Command";<U+000D>
+// "<U+000D>
+RS
+token_case nul-in-a-string-and-a-comment <<'RS'
+pub const S: &str = "<U+0000> std::process::Command";
+// <U+0000> "
+RS
+token_case vertical-tab-and-form-feed <<'RS'
+pub fn f()<U+000B>{<U+000C>}
+pub const S: &str = "std::process::Command";
+RS
+# Prefixes that the compiler reserves and rejects: the check reads a name and a string.
+token_case reserved-prefixes <<'RS'
+macro_rules! eat { ($($t:tt)*) => {}; }
+eat!(k#foo "std::process::Command");
+eat!(f"std::process::Command");
+RS
+unclosed_token_case unclosed-string <<'RS'
+pub const S: &str = "
+RS
+unclosed_token_case unclosed-raw-string <<'RS'
+pub const S: &str = r#"a"
+RS
+unclosed_token_case unclosed-nested-block-comment <<'RS'
+/* /* */
+RS
+expect_token_cases
+
 # Imports and paths that a macro builds from its variables: the call site names the
 # module without `::` next to it (`m!(process)`), so only the macro shows the import.
 because "lib.rs:1: $MACRO_IMPORT"
