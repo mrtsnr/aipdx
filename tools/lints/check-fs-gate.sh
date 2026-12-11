@@ -171,7 +171,14 @@
 #   (`use std as rustix;`) or a generic type parameter of that name
 #   (`fn f<rustix: Has>()`) sends the allowed spelling to that definition instead of
 #   the crate. Its body is read by every rule where it is in this crate, and not
-#   where it is in another crate.
+#   where it is in another crate;
+# - a macro variable that holds a single token, such as the path separator `::` or a
+#   keyword (`$sep:tt` called as `m!(::)`, `$kw:tt` called as `m!(use)`): the macro
+#   then puts together a path, an import or an alias whose parts this check never
+#   sees side by side (`std $sep process $sep Command`, `$kw rusqlite::Connection as
+#   C;`). It reads like a macro that joins two expressions with an operator
+#   (`$a $op $b`), so the check cannot tell them apart, and each macro of the crate
+#   needs a review for it.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
