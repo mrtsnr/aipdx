@@ -101,7 +101,8 @@ pub struct RootReport {
     pub state: RootState,
 }
 
-/// A root to read transcripts from, resolved to the directory it reaches.
+/// A root to read transcripts from, resolved to the directory it reaches, for the pass
+/// it was resolved for.
 #[derive(Debug)]
 pub struct AcceptedRoot {
     /// Boxed, so that the state of a candidate stays small whatever became of it.
@@ -130,6 +131,11 @@ impl AcceptedRoot {
 /// directory or the transcript directory of an earlier accepted one (same identity).
 /// The reports come in the order of the candidates. A refused candidate leaves the
 /// others as they are.
+///
+/// The reports hold for one pass over the roots: resolve the candidates again before
+/// every pass, and build the gate from the roots accepted then. A root or transcript
+/// directory created, removed or replaced since the last resolution is seen only by
+/// the next one.
 pub fn resolve_roots(candidates: &[RootCandidate], deny: &DenyList) -> Vec<RootReport> {
     let resolved: Vec<Result<ResolvedRoot, RootState>> = candidates
         .iter()

@@ -120,8 +120,8 @@ pub(crate) enum DirState {
     Unavailable(SafeFsError),
 }
 
-/// A configuration root resolved once: its real path and identity, and the state of
-/// its transcript directory.
+/// A configuration root resolved once per pass: its real path and identity, and the
+/// state of its transcript directory, as they were when it was resolved.
 pub(crate) struct ResolvedRoot {
     /// The path with every link resolved, as the gate wants its roots.
     pub(crate) real_path: PathBuf,
