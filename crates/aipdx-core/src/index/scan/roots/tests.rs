@@ -96,13 +96,10 @@ mod on_disk {
     use std::path::{Path, PathBuf};
 
     use super::super::super::tests::{
-        CONTENT, Home, PROJECT, SESSION, Seen, make_root, seen, write,
+        CONTENT, Home, MAX_PATH, PROJECT, SESSION, Seen, make_root, seen, write,
     };
     use super::super::{RootOrigin, RootState, default_candidates, resolve_roots};
-    use crate::safefs::{SafeFs, SafeFsError, SourceKind};
-
-    /// Longest path the gate accepts, in bytes.
-    const MAX_PATH: usize = 4096;
+    use crate::safefs::{DenyList, SafeFs, SafeFsError, SourceKind};
     /// Names the deny list refuses for files: a private key, a certificate and the
     /// prompt history. The gate lists roots and transcript directories of these names.
     const NAMED_LIKE_FILES: [&str; 3] = ["id_claude", "store.pem", "history.jsonl"];
@@ -138,14 +135,37 @@ mod on_disk {
             (OsStr::from_bytes(b"/data/\xff"), SafeFsError::NonUtf8Path),
             (OsStr::new(&too_long), SafeFsError::PathTooLong),
         ] {
-            let candidates = default_candidates(&home.home, Some(config_dir));
             assert_eq!(
-                seen(&resolve_roots(&candidates, &home.deny(None))),
+                seen(&home.resolve(Some(Path::new(config_dir)))),
                 [
                     Seen::Accepted { is_link: false },
                     Seen::Invalid(error),
                     Seen::Missing,
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_the_deny_list_context_refuses_are_left_out_of_it_and_invalid() {
+        let home = Home::new();
+        make_root(&home.default_root());
+        // A configuration directory left unexpanded, and the file system root.
+        for config_dir in ["~/.claude", "/", "/.", "//"] {
+            let config_dir = Path::new(config_dir);
+            let candidates = default_candidates(&home.home, Some(config_dir.as_os_str()));
+            let every_path = candidates.iter().map(|candidate| candidate.path.clone());
+            let refused = DenyList::new(&home.context(every_path.collect())).err();
+            assert_eq!(refused, Some(SafeFsError::InvalidContext), "{config_dir:?}");
+            let reports = resolve_roots(&candidates, &home.deny(Some(config_dir)));
+            assert_eq!(
+                seen(&reports),
+                [
+                    Seen::Accepted { is_link: false },
+                    Seen::Invalid(SafeFsError::InvalidPath),
+                    Seen::Missing,
+                ],
+                "{config_dir:?}"
             );
         }
     }

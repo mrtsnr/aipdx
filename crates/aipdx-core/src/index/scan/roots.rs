@@ -50,8 +50,12 @@ impl fmt::Debug for RootCandidate {
 /// environment; nothing here does. No path is checked yet: resolving the roots does.
 ///
 /// Build the deny list context from the same home and configuration directories, with
-/// every candidate among its configuration roots: only then does [`resolve_roots`]
-/// refuse a root where the gate does (see there).
+/// every candidate among its configuration roots whose path the context takes:
+/// absolute, without `..`, UTF-8, at most 4096 bytes long with no name over 255 bytes,
+/// and not the file system root. [`crate::safefs::DenyList::new`] refuses a context
+/// with any other path, and [`resolve_roots`] reports such a candidate
+/// [`RootState::Invalid`], so leave it out. Only with the others in does
+/// [`resolve_roots`] refuse a root where the gate does (see there).
 pub fn default_candidates(home: &Path, config_dir: Option<&OsStr>) -> Vec<RootCandidate> {
     let mut candidates = vec![RootCandidate {
         path: home.join(DEFAULT_ROOT),
@@ -88,8 +92,8 @@ pub enum RootState {
     /// link named like a denied file. Like the gate, it does not judge the root or the
     /// transcript directory by the name rules for files.
     Denied,
-    /// The path is not one of a root: relative, with `..`, not UTF-8, too long, or
-    /// not a directory.
+    /// The path is not one of a root: relative, with `..`, not UTF-8, too long, the
+    /// file system root, or not a directory.
     Invalid(SafeFsError),
     /// The root cannot be reached: no permission, a cycle of links, or a platform
     /// that reports no file identities.
@@ -148,14 +152,15 @@ impl AcceptedRoot {
 ///
 /// A candidate is refused where the gate would refuse it on one condition: `deny`
 /// comes from a context that names every candidate among its configuration roots
-/// ([`crate::safefs::DenyContext::claude_config_dirs`]), as when both are built from
-/// the same home and configuration directories. Then the gate can be built from the
-/// accepted roots with that deny list. The gate adds the roots it is built from to
-/// the configuration roots of its deny list and denies their secret directories (such
-/// as `state`), which this resolution does not: if the context leaves out a root that
-/// is accepted, a root whose transcript directory leads into a secret directory of
-/// that root, its own included, is accepted too, and the gate built from the accepted
-/// roots then refuses every root, so nothing is read.
+/// ([`crate::safefs::DenyContext::claude_config_dirs`]) but those reported
+/// [`RootState::Invalid`] for the form of their path, as when both are built from the
+/// same home and configuration directories (see [`default_candidates`]). Then the
+/// gate can be built from the accepted roots with that deny list. The gate adds the
+/// roots it is built from to the configuration roots of its deny list and denies their
+/// secret directories (such as `state`), which this resolution does not: if the context
+/// leaves out a root that is accepted, a root whose transcript directory leads into a
+/// secret directory of that root, its own included, is accepted too, and the gate built
+/// from the accepted roots then refuses every root, so nothing is read.
 pub fn resolve_roots(candidates: &[RootCandidate], deny: &DenyList) -> Vec<RootReport> {
     let resolved: Vec<Result<ResolvedRoot, RootState>> = candidates
         .iter()
@@ -235,6 +240,11 @@ fn mark_duplicates(keys: &[Option<RootKeys>]) -> Vec<Option<usize>> {
 /// would be refused, or would refuse to list its transcript directory for a denied
 /// location on the way.
 fn resolve_candidate(path: &Path, deny: &DenyList) -> Result<ResolvedRoot, RootState> {
+    // A path without a last name, such as the file system root, is no root: the deny
+    // list context refuses it, as every location lies below the file system root.
+    if path.file_name().is_none() {
+        return Err(RootState::Invalid(SafeFsError::InvalidPath));
+    }
     let root = resolve_root(path).map_err(refused)?;
     if refuses_root(deny, &root.real_path) {
         return Err(RootState::Denied);
