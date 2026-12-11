@@ -5,8 +5,8 @@
 //! order, also for a block whose text the index does not keep, so that a view can hold
 //! its place. The text of a block is stored by the rules of [`stored_text`], except
 //! the input of a tool call, which is stored as `flatten_tool_input` returns it. An
-//! escape of an unpaired surrogate in the text of a string, a text block or a tool
-//! result is stored as U+FFFD.
+//! escape of an unpaired surrogate in the text of a string, a text block, a tool
+//! result or a title record is stored as U+FFFD.
 
 use serde_json::Value;
 use serde_json::value::RawValue;
