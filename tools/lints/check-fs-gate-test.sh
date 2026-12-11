@@ -2119,7 +2119,7 @@ RS
 # Many groups of paths without a `;`: the rule on imports takes time in proportion to
 # the code, not to the code after each group.
 dir=$(new_case many-path-groups-without-a-semicolon)
-perl -e 'print "pub fn f() { m!(", "a::{b} " x 40000, "); }\n"' >"$dir/lib.rs"
+perl -e 'print "pub fn f() { m!(", "::{} " x 60000, "); }\n"' >"$dir/lib.rs"
 expect many-path-groups-without-a-semicolon "$PASS" "$dir"
 
 # Usage errors.
