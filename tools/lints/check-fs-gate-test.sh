@@ -29,6 +29,7 @@ readonly FILE_FUNCTION="a function of a dependency reads or writes a file"
 readonly PROGRAM="running a program"
 readonly MACRO_PATH="a path taken from a macro variable can name any module"
 readonly MACRO_EXPRESSION="a macro expression can put a name together from parts"
+readonly OUTSIDE_ASCII="a character outside ASCII in code, which this check cannot read as the compiler does"
 readonly RENAMED_CRATE="a renamed crate hides from this check"
 readonly OPEN_DATABASE="a database connection opens a file"
 readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
@@ -77,6 +78,13 @@ new_case() {
 put() {
     mkdir -p "$(dirname -- "$1")"
     cat >"$1"
+}
+
+# Writes standard input to a file of a case with each `<U+XXXX>` in it turned into
+# that character, so that this script itself stays in ASCII.
+put_unicode() {
+    mkdir -p "$(dirname -- "$1")"
+    perl -CSD -pe 's/<U\+([0-9A-F]{4})>/chr hex $1/ge' >"$1"
 }
 
 # Sets the reason that the next case must give, or a part of its message.
@@ -1874,6 +1882,165 @@ perl -e 'print "pub fn f() {\n", "    m!(); m!(); m!(); m!(); rustix::process::u
 printf 'm.rs gate\n' >"$work/many-creation-mask-calls-among-macro-calls/allow.txt"
 expect many-creation-mask-calls-among-macro-calls "$PASS" "$dir" \
     "$work/many-creation-mask-calls-among-macro-calls/allow.txt"
+
+# Characters outside ASCII in code. Rust takes the marks U+200E and U+200F, and
+# U+0085, U+2028 and U+2029, for white space, and the middle dot U+00B7 into a name;
+# each case below passed every other rule with one of them. A case with a kind is a
+# module `m.rs` that the allow list names with that kind, one without it is `lib.rs`.
+unicode_case() {
+    local name=$1 wanted=$2 kind=${3:-} dir
+    dir=$(new_case "$name")
+    if [[ -z $kind ]]; then
+        put_unicode "$dir/lib.rs"
+        expect "$name" "$wanted" "$dir"
+        return
+    fi
+    printf 'pub mod m;\n' >"$dir/lib.rs"
+    put_unicode "$dir/m.rs"
+    printf 'm.rs %s\n' "$kind" >"$work/$name/allow.txt"
+    expect "$name" "$wanted" "$dir" "$work/$name/allow.txt"
+}
+because "lib.rs:1: $OUTSIDE_ASCII (U+200E)"
+unicode_case program-behind-left-to-right-marks "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+200E>process<U+200E>::Command::new("true").spawn(); }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+200F)"
+unicode_case program-behind-right-to-left-marks "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+200F>process<U+200F>::Command::new("true").spawn(); }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+0085)"
+unicode_case program-behind-next-line-marks "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+0085>process<U+0085>::Command::new("true"); }
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+2029)"
+unicode_case program-behind-paragraph-separators "$FAIL" <<'RS'
+pub fn f() { let _ = std::<U+2029>process<U+2029>::Command::new("true"); }
+RS
+because "lib.rs:3: $OUTSIDE_ASCII (U+200E)"
+unicode_case program-behind-a-mark-on-a-later-line "$FAIL" <<'RS'
+pub fn f() {}
+pub const S: &str = "<U+00E9>";
+pub fn g() { let _ = std::<U+200E>process<U+200E>::Command::new("true"); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case macro-variable-path-behind-a-mark "$FAIL" <<'RS'
+macro_rules! m { ($m:ident) => { std::<U+200E>$m<U+200E>::Command::new("true") } }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case macro-expression-behind-a-mark "$FAIL" <<'RS'
+macro_rules! m { ($a:ident) => { $<U+200E>{concat(std, $a)} } }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case renamed-crate-behind-a-mark "$FAIL" gate <<'RS'
+extern<U+200E>crate std as s;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case assembly-behind-a-mark "$FAIL" <<'RS'
+pub fn f() { unsafe { core::arch::asm<U+200E>!("nop") } }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case file-method-behind-a-mark "$FAIL" <<'RS'
+pub fn f(c: &rusqlite::Connection) { let _ = c.<U+200E>backup(rusqlite::DatabaseName::Main, "x", None); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case file-function-behind-a-mark "$FAIL" <<'RS'
+pub fn f() { let _ = Bindings::<U+200E>export_all_to("x"); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case database-opened-behind-a-mark "$FAIL" <<'RS'
+pub fn f(p: &std::path::Path) { let _ = rusqlite::Connection<U+200E>::open(p); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case connection-alias-behind-a-mark "$FAIL" <<'RS'
+type<U+200E>C = rusqlite::Connection;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case database-item-renamed-behind-a-mark "$FAIL" <<'RS'
+use rusqlite::Connection as<U+200E>C;
+pub fn f(p: &std::path::Path) { let _ = C::open(p); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case connection-limit-renamed-behind-a-mark "$FAIL" limits <<'RS'
+use rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED as<U+200E>A;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case module-path-attribute-behind-a-mark "$FAIL" <<'RS'
+#[path<U+200E>= "/etc/evil.rs"]
+mod evil;
+RS
+because "$OUTSIDE_ASCII (U+200F)"
+unicode_case module-path-attribute-after-a-mark "$FAIL" <<'RS'
+#<U+200F>[path = "/etc/evil.rs"]
+mod evil;
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case include-behind-a-mark "$FAIL" <<'RS'
+pub const P: &str = include_str<U+200E>!("/etc/passwd");
+RS
+dir=$(new_case include-in-a-macro-definition-behind-a-mark)
+put_unicode "$dir/lib.rs" <<'RS'
+macro_rules<U+200E>! m { () => { include_str!("v1.sql") } }
+RS
+put "$dir/v1.sql" <<'SQL'
+SELECT 1;
+SQL
+because "$OUTSIDE_ASCII (U+200E)"
+expect include-in-a-macro-definition-behind-a-mark "$FAIL" "$dir"
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case lint-ban-in-a-macro-call-behind-a-mark "$FAIL" <<'RS'
+m<U+200E>!(#[deny(unsafe_code)] fn f() {});
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case creation-mask-below-the-root-behind-a-mark "$FAIL" gate <<'RS'
+pub fn f() { ::<U+200E>rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$OUTSIDE_ASCII (U+200E)"
+unicode_case creation-mask-in-a-macro-call-behind-a-mark "$FAIL" gate <<'RS'
+pub fn f() { let _ = vec<U+200E>![rustix::process::umask(rustix::fs::Mode::RWXO)]; }
+RS
+because "$OUTSIDE_ASCII (U+00B7)"
+unicode_case creation-mask-after-a-middle-dot "$FAIL" gate <<'RS'
+pub fn f() { a<U+00B7>rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$OUTSIDE_ASCII (U+00E9)"
+unicode_case name-with-a-letter-outside-ascii "$FAIL" <<'RS'
+pub fn caf<U+00E9>() {}
+RS
+because "lib.rs:1: $OUTSIDE_ASCII (U+FEFF)"
+unicode_case byte-order-mark "$FAIL" <<'RS'
+<U+FEFF>pub fn f() {}
+RS
+unicode_case characters-outside-ascii-in-comments-and-literals "$PASS" <<'RS'
+//! Inner doc comment <U+00E9> <U+200E>.
+/// Doc comment <U+011F> std::process::Command <U+2028>.
+pub const A: &str = "<U+00E9> <U+200E> std::process::Command";
+pub const B: &str = r#"say "<U+011F>" and <U+2029> here"#;
+pub const C: &[u8] = br"\ <U+00B7>";
+pub const D: char = '<U+00E7>';
+pub const E: char = '<U+200E>';
+pub const F: &std::ffi::CStr = c"<U+00E9>";
+/** Block doc comment <U+00FC>. */
+/* Block comment <U+00FC> /* nested <U+00F6> */ still a comment */
+// Line comment <U+23CE>
+#[doc = "attribute doc <U+00E9>"]
+pub fn g() {}
+RS
+unicode_case character-outside-ascii-in-a-test-module "$PASS" <<'RS'
+pub fn f() {}
+#[cfg(test)]
+mod tests {
+    fn caf<U+00E9>() {}
+}
+RS
+dir=$(new_case character-outside-ascii-in-a-tests-file)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+RS
+put_unicode "$dir/tests.rs" <<'RS'
+fn caf<U+00E9>() {}
+RS
+expect character-outside-ascii-in-a-tests-file "$PASS" "$dir"
 
 # Usage errors.
 dir=$(new_case usage)

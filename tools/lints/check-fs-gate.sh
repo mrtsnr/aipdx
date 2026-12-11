@@ -11,6 +11,12 @@
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
+# - a character outside ASCII in code, that is outside comments, string literals and
+#   character literals, a byte order mark at the start of a file included: Rust takes
+#   some of them for white space (U+0085, U+200E, U+200F, U+2028, U+2029) and others
+#   into names (the middle dot U+00B7, letters of other scripts), where the patterns
+#   of this check see neither, so a path, a macro call or a keyword split by one of
+#   them would pass every other rule;
 # - `process` in a `use` item or next to `::`, and any path segment taken from a
 #   macro variable (`$name::`, `::$name`), which a macro could fill with anything;
 #   and every macro meta-variable expression (`${concat(...)}`, `${count(...)}`),
@@ -20,9 +26,8 @@
 #   without white space right before its arguments (`rustix::process::umask(mask)`),
 #   not below another path, not after a word and not inside a macro call or
 #   definition. That function of rustix sets a mode mask and runs nothing (what the
-#   name `rustix` may stand for instead, and white space that the check does not
-#   see, are listed below); only its path is exempt, so its arguments and the rest of
-#   the line are checked as usual;
+#   name `rustix` may stand for instead is listed below); only its path is exempt, so
+#   its arguments and the rest of the line are checked as usual;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
 #   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
 #   definition (`macro_rules!`) every include fails, as the compiler takes the file
@@ -159,18 +164,10 @@
 #   other word;
 # - what the name `rustix` stands for in the allowed call of the file creation mask:
 #   a module of that name, a `use` item that gives another crate or module that name
-#   (`use std as rustix;`), a generic type parameter of that name
-#   (`fn f<rustix: Has>()`), or a name that ends in it only for this check, as with a
-#   middle dot (U+00B7) before it, which Rust takes into a name, sends the allowed
-#   spelling to that definition instead of the crate. Its body is read by every rule
-#   where it is in this crate, and not where it is in another crate;
-# - white space that Rust accepts but this check does not take as such, the
-#   left-to-right and right-to-left marks (U+200E, U+200F): right before the allowed
-#   path, or between a macro name and its `!`, they let the allowed spelling pass
-#   below another path (`::`, `crate::`) or inside a macro call or `macro_rules!`
-#   definition. The path then resolves as it does where it stands, to the crate or to
-#   what the name `rustix` stands for there; a macro defined so takes the call into
-#   every file that calls the macro, and the path resolves there.
+#   (`use std as rustix;`) or a generic type parameter of that name
+#   (`fn f<rustix: Has>()`) sends the allowed spelling to that definition instead of
+#   the crate. Its body is read by every rule where it is in this crate, and not
+#   where it is in another crate.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
@@ -208,7 +205,11 @@
 #   the way out;
 # - `include_str!` or `include_bytes!` of a plain file name inside a macro
 #   definition, even where every call of the macro sits next to that file. Including
-#   the file outside the macro, in a constant that the macro names, is the way out.
+#   the file outside the macro, in a constant that the macro names, is the way out;
+# - a character outside ASCII anywhere in code, such as a name with an accented
+#   letter or a byte order mark at the start of a file. Comments, strings and
+#   character literals may hold any character; a name in ASCII, and a file saved
+#   without the mark, is the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -264,6 +265,10 @@ my %KINDS = (
 # import of its type, and `sqlite3_limit` is the C function that sets them. The limit
 # on attached databases keeps SQL from opening a file.
 my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
+# Characters outside ASCII. Rust takes some of them for white space, such as the
+# left-to-right mark (U+200E), and others into names, such as the middle dot (U+00B7),
+# where the patterns below see neither: in code, every one fails.
+my $OUTSIDE_ASCII = qr/[^\x00-\x7F]+/;
 # The one function of the process module that a file whose kind lifts the file system
 # rules may call: it sets the file creation mask and runs nothing. Only its whole
 # path counts, written without white space, right before its arguments, after a
@@ -611,6 +616,9 @@ sub check_file {
         my $line = 1 + (substr($code, 0, $offset) =~ tr/\n//);
         report($path, $line, $reason, $lines[$line - 1] // "");
     };
+    while ($code =~ /$OUTSIDE_ASCII/g) {
+        $at->($-[0], sprintf("a character outside ASCII in code, which this check cannot read as the compiler does (U+%04X)", ord $&));
+    }
     my @rules = (
         [qr/::\s*process\b|\bprocess\s*::/, "running a program"],
         [qr/\$\s*\w+\s*::|::\s*\$/, "a path taken from a macro variable can name any module"],
