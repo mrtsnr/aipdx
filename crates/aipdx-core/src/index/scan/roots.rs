@@ -8,6 +8,9 @@ use crate::safefs::{
     DenyList, DirState, FileKey, ResolvedRoot, SafeFsError, refuses_root, resolve_root,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// The default configuration root, below the home directory.
 const DEFAULT_ROOT: &str = ".claude";
 /// The configuration root that older versions used, below the home directory.

@@ -140,6 +140,16 @@ impl FileKey {
             born: id.born(),
         }
     }
+
+    /// A key with the given numbers and birth time, for tests that need no file.
+    #[cfg(test)]
+    pub(crate) const fn made_up(device: u64, inode: u64, born: Option<SystemTime>) -> Self {
+        Self {
+            device,
+            inode,
+            born,
+        }
+    }
 }
 
 impl fmt::Display for FileKey {
