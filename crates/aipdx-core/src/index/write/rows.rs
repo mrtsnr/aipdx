@@ -67,6 +67,9 @@ pub(super) struct MessageRow {
     /// The rows of the content blocks of the line, in order; a title record has one,
     /// its title.
     pub(super) blocks: Vec<BlockRow>,
+    /// Working directory of a `user` or `assistant` line, which the project of its
+    /// session is taken from; not a column of `messages`. `None` when it is empty.
+    pub(super) cwd: Option<Sensitive<String>>,
 }
 
 /// The fields of a message row that depend on the record type.
@@ -172,6 +175,7 @@ struct Envelope {
     parent_uuid: Option<String>,
     is_sidechain: Option<Checked<bool>>,
     timestamp: Option<String>,
+    cwd: Option<Sensitive<String>>,
     version: Option<String>,
 }
 
@@ -183,6 +187,7 @@ macro_rules! envelope {
             parent_uuid: $line.parent_uuid,
             is_sidechain: $line.is_sidechain,
             timestamp: $line.timestamp,
+            cwd: $line.cwd,
             version: $line.version,
         }
     };
@@ -299,6 +304,7 @@ impl RowMapper {
             ts,
             record,
             blocks,
+            cwd: envelope.cwd.filter(|cwd| !cwd.expose().is_empty()),
         }))
     }
 
@@ -322,6 +328,7 @@ fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineR
         ts: None,
         record: RecordFields::Title(kind, text.cloned()),
         blocks: vec![title_block(text)],
+        cwd: None,
     }))
 }
 

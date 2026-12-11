@@ -467,6 +467,37 @@ fn title_records_become_message_rows_without_time() {
     assert_eq!(lines, [1, 2, 3, 4]);
 }
 
+#[test]
+fn user_and_assistant_lines_carry_their_working_directory() {
+    let text = [
+        r#"{"type":"user","cwd":"/work/first"}"#,
+        r#"{"type":"assistant","cwd":"/work/second"}"#,
+        r#"{"type":"user"}"#,
+        r#"{"type":"assistant","cwd":""}"#,
+        r#"{"type":"user","cwd":" "}"#,
+        r#"{"type":"assistant","cwd":5}"#,
+        r#"{"type":"user","cwd":null}"#,
+        r#"{"type":"custom-title","customTitle":"t","cwd":"/work/title"}"#,
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| message(row).cwd.as_ref().map(|cwd| cwd.expose().as_str()))
+        .collect();
+    let expected = [
+        Some("/work/first"),
+        Some("/work/second"),
+        None,
+        None,
+        Some(" "),
+        None,
+        None,
+        None,
+    ];
+    assert_eq!(found, expected);
+}
+
 fn block_kinds(row: &MessageRow) -> Vec<BlockKind> {
     row.blocks.iter().map(|block| block.kind).collect()
 }
