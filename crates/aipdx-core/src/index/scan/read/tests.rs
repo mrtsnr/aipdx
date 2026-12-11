@@ -1,7 +1,7 @@
 //! Tests of the transcript reader: the reading rules on in-memory bytes on every
 //! platform, the opening through the gate on synthetic files in temporary directories.
 
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::{
     AppendReader, FileState, Limits, Piece, ReadError, ResumePoint, RewriteReason, Start, Tail,
@@ -33,6 +33,11 @@ const MEDIUM: Limits = Limits {
 const LONG_FILE_LINES: usize = 300;
 /// A line number in the middle of a file, for a resume point read elsewhere.
 const LINES_BEFORE: u64 = 10;
+/// The kind of the read errors the failing sources below make up.
+const INJECTED: io::ErrorKind = io::ErrorKind::TimedOut;
+/// Most bytes a failing source hands out per read, so that a failed read can leave
+/// it part of the way into a block.
+const SHORT_READ: usize = 3;
 
 /// A piece, owned and comparable.
 #[derive(Debug, PartialEq, Eq)]
@@ -458,6 +463,26 @@ fn oversized_line_without_line_feed_consumes_nothing() {
 }
 
 #[test]
+fn line_far_over_the_limit_is_skipped_without_being_held() {
+    let bytes = [&b"a\n"[..], &[b'x'; 300], b"\nb\n"].concat();
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, SMALL).expect("opened");
+    let mut pieces = Vec::new();
+    while let Some(piece) = tail.next_piece().expect("read") {
+        pieces.push(seen(piece));
+        let held = tail.buf.len();
+        assert!(held <= SMALL.max_line && tail.offset <= tail.len, "{held}");
+    }
+    assert_eq!(
+        pieces,
+        [
+            lines(0, FIRST_LINE, b"a\n"),
+            Seen::Oversized { offset: 2, line: 2 },
+            lines(303, 3, b"b\n"),
+        ]
+    );
+}
+
+#[test]
 fn chunks_number_lines_from_the_resume_point() {
     let before = b"a\nb\n";
     let (_, point) = read_all(before, Start::Beginning, SMALL);
@@ -494,6 +519,142 @@ fn file_shorter_than_its_length_at_opening_is_an_error() {
     let mut tail = tail_of(b"a\nb", 10, Start::Beginning, SMALL).expect("opened");
     let error = tail.next_piece().map(|piece| piece.map(seen));
     assert_eq!(error, Err(ReadError::Io(io::ErrorKind::UnexpectedEof)));
+}
+
+/// A source whose seeks back fail, as the reading of the hashed bytes after a
+/// skipped line does.
+struct NoSeekBack(Cursor<Vec<u8>>);
+
+impl Read for NoSeekBack {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Seek for NoSeekBack {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match to {
+            SeekFrom::Start(offset) if offset < self.0.position() => Err(INJECTED.into()),
+            _ => self.0.seek(to),
+        }
+    }
+}
+
+/// A source that fails its `fail_at`-th read, after short reads.
+struct Failing {
+    bytes: Cursor<Vec<u8>>,
+    reads: usize,
+    fail_at: usize,
+}
+
+impl Read for Failing {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        if self.reads == self.fail_at {
+            return Err(INJECTED.into());
+        }
+        let short = buf.len().min(SHORT_READ);
+        self.bytes.read(&mut buf[..short])
+    }
+}
+
+impl Seek for Failing {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.bytes.seek(to)
+    }
+}
+
+#[test]
+fn failed_read_after_a_skipped_line_keeps_the_resume_point() {
+    let bytes = [&b"a\n"[..], &[b'x'; 100], b"\n"].concat();
+    let source = NoSeekBack(Cursor::new(bytes.clone()));
+    let mut tail = Tail::new(source, widen(bytes.len()), Start::Beginning, SMALL).expect("opened");
+    assert_eq!(
+        tail.next_piece().map(|piece| piece.map(seen)),
+        Ok(Some(lines(0, FIRST_LINE, b"a\n")))
+    );
+    let before = tail.resume_point();
+    assert_eq!(before, expected_point(&bytes, 2, 1));
+    // The skipped line is read up to the end, then its hashed bytes cannot be.
+    let failed = Err(ReadError::Io(INJECTED));
+    assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), failed);
+    assert_eq!(tail.resume_point(), before);
+    assert!(!tail.at_end());
+    assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), failed);
+    let (pieces, point) = read_all(&bytes, Start::Resume(before), SMALL);
+    assert_eq!(pieces, [Seen::Oversized { offset: 2, line: 2 }]);
+    assert_eq!(point, expected_point(&bytes, bytes.len(), 2));
+}
+
+#[test]
+fn failed_read_is_final_and_the_next_pass_reads_the_rest() {
+    let bytes = [
+        &b"a\n"[..],
+        &[b'x'; 100],
+        b"\nbc\n",
+        &[b'y'; 70],
+        b"\nd\ntail",
+    ]
+    .concat();
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, SMALL).expect("opened");
+    let mut points = vec![tail.resume_point()];
+    let mut all = Vec::new();
+    while let Some(piece) = tail.next_piece().expect("read") {
+        all.push(seen(piece));
+        points.push(tail.resume_point());
+        assert!(tail.offset <= tail.len, "past the length: {}", tail.offset);
+    }
+    let mut failures = 0;
+    for fail_at in 1.. {
+        let source = Failing {
+            bytes: Cursor::new(bytes.clone()),
+            reads: 0,
+            fail_at,
+        };
+        let mut tail =
+            Tail::new(source, widen(bytes.len()), Start::Beginning, SMALL).expect("opened");
+        let mut before = Vec::new();
+        let error = loop {
+            match tail.next_piece() {
+                Ok(Some(piece)) => before.push(seen(piece)),
+                Ok(None) => break None,
+                Err(error) => break Some(error),
+            }
+            assert!(before.len() <= all.len(), "{fail_at}");
+        };
+        let Some(error) = error else {
+            break;
+        };
+        failures += 1;
+        assert_eq!(error, ReadError::Io(INJECTED), "{fail_at}");
+        let again = tail.next_piece().map(|piece| piece.map(seen));
+        assert_eq!(again, Err(error), "{fail_at}");
+        assert!(!tail.at_end(), "{fail_at}");
+        assert_eq!(before, all[..before.len()], "{fail_at}");
+        let point = tail.resume_point();
+        assert_eq!(point, points[before.len()], "{fail_at}");
+        let (rest, _) = read_all(&bytes, Start::Resume(point), SMALL);
+        assert_eq!(rest, all[before.len()..], "{fail_at}");
+    }
+    assert!(failures > all.len(), "{failures}");
+}
+
+#[test]
+fn reader_that_cannot_move_on_fails_instead_of_looping() {
+    for limits in [
+        Limits {
+            read_block: 0,
+            ..SMALL
+        },
+        Limits {
+            max_line: 0,
+            ..SMALL
+        },
+    ] {
+        let mut tail = tail_of(b"a\n", 2, Start::Beginning, limits).expect("opened");
+        let stalled = Err(ReadError::Io(io::ErrorKind::Other));
+        assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), stalled);
+    }
 }
 
 #[test]
