@@ -109,6 +109,12 @@ pub struct ScanPlan {
     /// Rows of transcripts no longer found, in ascending order, to be marked gone.
     /// A row already marked gone is not listed again.
     pub gone: Vec<i64>,
+    /// Rows marked gone whose file is listed again under their path but not read in
+    /// this pass, being counted in [`ScanCounts::rewritten`], in ascending order. They
+    /// are given so that the writer can set them back to waiting to be read
+    /// (`pending`), as their file is there; nothing here writes them. A row marked
+    /// gone that is read is not here but in [`Self::jobs`], with [`FileJob::revive`].
+    pub revive_unread: Vec<i64>,
     /// How many transcripts are left alone, and why.
     pub counts: ScanCounts,
 }
@@ -131,8 +137,12 @@ pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, Sc
         plan.counts.discovery.add_counts(&source.counts);
         for file in &source.files {
             let row = rows.remove(&file.rel_path);
-            if let Some(job) = job_for(source.source_id, file, row.as_ref(), &mut plan.counts) {
-                jobs.push((root_order, job));
+            match job_for(source.source_id, file, row.as_ref(), &mut plan.counts) {
+                Some(job) => jobs.push((root_order, job)),
+                None => plan.revive_unread.extend(
+                    row.filter(|row| row.status == FileStatus::Gone)
+                        .map(|row| row.id),
+                ),
             }
         }
         let gone = rows.into_values().filter(|row| is_gone(source, row));
@@ -141,6 +151,7 @@ pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, Sc
     jobs.sort_by(newest_first);
     plan.jobs = jobs.into_iter().map(|(_, job)| job).collect();
     plan.gone.sort_unstable();
+    plan.revive_unread.sort_unstable();
     plan.counts.gone = u64::try_from(plan.gone.len()).unwrap_or(u64::MAX);
     Ok(plan)
 }
