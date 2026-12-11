@@ -612,6 +612,124 @@ fn gone_rows_found_again_are_jobs_that_revive_them() {
         ]
     );
     assert!(plan.gone.is_empty());
+    assert!(plan.revive_unread.is_empty());
+}
+
+/// Rows the decision counts as rewritten, each with its reason.
+fn rewritten_rows() -> [(RewriteReason, FileRow); 4] {
+    [
+        (
+            RewriteReason::KeyChanged,
+            FileRow {
+                file_key: Some(OTHER_KEY_TEXT.to_owned()),
+                ..part_read()
+            },
+        ),
+        (
+            RewriteReason::Shrunk,
+            FileRow {
+                indexed_offset: signed(LEN) + 1,
+                ..part_read()
+            },
+        ),
+        (
+            RewriteReason::MissingAnchor,
+            FileRow {
+                anchor_hash: None,
+                ..part_read()
+            },
+        ),
+        (
+            RewriteReason::InvalidState,
+            FileRow {
+                indexed_lines: -1,
+                ..part_read()
+            },
+        ),
+    ]
+}
+
+/// The plan of a pass that finds the file of one row with a status.
+fn plan_of_one_found_row(status: &str, row: &FileRow) -> (i64, ScanPlan) {
+    let conn = database();
+    let id = insert(&conn, SOURCE, "main", status, row);
+    let files = vec![found(&row.rel_path, Some(TIME))];
+    let plan = classified(&conn, vec![source(SOURCE, ListingState::Complete, files)]);
+    (id, plan)
+}
+
+#[test]
+fn gone_row_found_again_but_rewritten_is_listed_to_revive_unread() {
+    for (reason, row) in rewritten_rows() {
+        let (id, plan) = plan_of_one_found_row("gone", &row);
+        assert!(plan.jobs.is_empty(), "{reason:?}: {:?}", plan.jobs);
+        assert_eq!(plan.revive_unread, [id], "{reason:?}");
+        assert!(plan.gone.is_empty(), "{reason:?}");
+        assert_eq!(plan.counts.rewritten.len(), 1, "{reason:?}");
+        assert_eq!(plan.counts.rewritten.get(&reason), Some(&1), "{reason:?}");
+    }
+}
+
+#[test]
+fn rewritten_row_not_marked_gone_is_not_listed_to_revive() {
+    for status in ["ok", "pending", "partial"] {
+        for (reason, row) in rewritten_rows() {
+            let (_, plan) = plan_of_one_found_row(status, &row);
+            assert!(plan.jobs.is_empty(), "{status} {reason:?}");
+            assert!(plan.revive_unread.is_empty(), "{status} {reason:?}");
+            assert_eq!(plan.counts.rewritten.get(&reason), Some(&1));
+        }
+    }
+    // Nor an unchanged one.
+    let (_, plan) = plan_of_one_found_row("ok", &read_whole());
+    assert_eq!(plan.counts.unchanged, 1);
+    assert!(plan.revive_unread.is_empty());
+}
+
+#[test]
+fn gone_rows_listed_to_revive_unread_come_in_ascending_order_apart_from_jobs() {
+    let conn = database();
+    let row_at = |source_id: i64, slug: &str, row: FileRow| {
+        let row = FileRow {
+            rel_path: path_in(slug, SESSION),
+            ..row
+        };
+        (insert(&conn, source_id, "main", "gone", &row), row.rel_path)
+    };
+    let rewritten = || rewritten_rows()[0].1.clone();
+    // Ids rise against the order the plan meets the rows in: roots, then paths.
+    let (later_path, path_b) = row_at(OTHER_SOURCE, VANISHED, rewritten());
+    let (earlier_path, path_a) = row_at(OTHER_SOURCE, LISTED, rewritten());
+    let (first_root, path_first) = row_at(SOURCE, LISTED, rewritten());
+    // Read, so revived by its job.
+    let (read, path_read) = row_at(SOURCE, UNLISTED, part_read());
+    let plan = classified(
+        &conn,
+        vec![
+            source(
+                SOURCE,
+                ListingState::Complete,
+                vec![
+                    found(&path_first, Some(TIME)),
+                    found(&path_read, Some(TIME)),
+                ],
+            ),
+            source(
+                OTHER_SOURCE,
+                ListingState::Complete,
+                vec![found(&path_a, Some(TIME)), found(&path_b, Some(TIME))],
+            ),
+        ],
+    );
+    let jobs: Vec<(Option<i64>, bool)> = plan
+        .jobs
+        .iter()
+        .map(|job| (job.file_id, job.revive))
+        .collect();
+    assert_eq!(jobs, [(Some(read), true)]);
+    let mut expected = vec![later_path, earlier_path, first_root];
+    expected.sort_unstable();
+    assert_eq!(plan.revive_unread, expected);
 }
 
 #[test]
@@ -625,6 +743,7 @@ fn gone_row_still_missing_is_not_listed_again() {
     );
     assert!(plan.gone.is_empty());
     assert_eq!(plan.counts.gone, 0);
+    assert!(plan.revive_unread.is_empty());
 }
 
 #[test]
