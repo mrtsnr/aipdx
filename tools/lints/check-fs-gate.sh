@@ -870,10 +870,11 @@ sub string_text {
 # in `@$strings`; line breaks stay where they were. The bytes are read token by token,
 # as the compiler reads them: a name, a raw identifier (`r#name`), a number, a
 # lifetime or label (`'a`, `'r#a`) and a literal with its suffix (`"a"suffix`,
-# `'a'suffix`) are taken whole, so the prefix of a raw, byte or C string (`r"`,
-# `br#"`, `c"`) starts a string only where a token starts, never inside a name
-# (`r#r"`), a lifetime (`'r"`) or a suffix (`"a"r"`). A comment or literal that does
-# not close runs to the end of the text, which the compiler rejects.
+# `'a'suffix`) are taken whole, so the prefix of a raw string (`r"`, `br#"`, `cr"`)
+# starts one only where a token starts, never inside a name (`r#r"`), a lifetime
+# (`'r"`) or a suffix (`"a"r"`). The prefix of a byte or C literal that is not raw
+# (`b"`, `c"`, `b'`) reads as a name before the literal. A comment or literal that
+# does not close runs to the end of the text, which the compiler rejects.
 sub strip {
     my ($text, $strings) = @_;
     my $out = "";
@@ -886,12 +887,11 @@ sub strip {
         } elsif ($text =~ /\G[bc]?r(\#*)"/gc) {
             my $content = raw_string_rest(\$text, $1);
             $out .= literal($content, $strings) . suffix(\$text);
-        } elsif ($text =~ /\G([bc]?)"((?:[^"\\]++|\\.)*+)"?/sgc) {
-            # The prefix of a byte or C string stays as code.
-            my ($prefix, $content) = ($1, $2);
-            $out .= $prefix . literal($content, $strings) . suffix(\$text);
-        } elsif ($text =~ /\Gb?'/gc) {
-            $out .= quote_rest(\$text, $&);
+        } elsif ($text =~ /\G"((?:[^"\\]++|\\.)*+)"?/sgc) {
+            my $content = $1;
+            $out .= literal($content, $strings) . suffix(\$text);
+        } elsif ($text =~ /\G'/gc) {
+            $out .= quote_rest(\$text);
         } elsif ($text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
             $out .= $&;
         } else {
@@ -939,28 +939,23 @@ sub suffix {
     return $$text =~ /\G(?!\d)$NAME_BYTE+/gc ? $& : "";
 }
 
-# What a quote turns into, `'` or `b'`, read on from the position of the text after
-# it: a character literal with its suffix turns into `' '`, and after a lone quote a
-# lifetime or label, raw or not, stays code. A quote with one character and a quote
-# after it is a character literal, so `'a'` is one and `'a` is a lifetime.
+# What a quote turns into, read on from the position of the text after it: a
+# character literal with its suffix turns into `' '`, and a lifetime or label, raw or
+# not, stays code. A quote with one character and a quote after it is a character
+# literal, so `'a'` is one and `'a` is a lifetime; a backslash starts an escape.
 sub quote_rest {
-    my ($text, $opening) = @_;
-    my $prefix = substr($opening, 0, -1);
+    my ($text) = @_;
     my $read;
     if ($$text =~ /\G(?:[^\\\x80-\xFF]|[\x80-\xFF][\x80-\xBF]*)'/gc) {
         $read = $&;
-    } elsif ($opening eq "'" && $$text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
-        my $lifetime = $&;
-        # A quote right after a name is a character literal, which the compiler then
-        # rejects as too long.
-        return $opening . $lifetime if $$text !~ /\G'/gc;
-        $read = "$lifetime'";
+    } elsif ($$text =~ /\G(?:r\#)?$NAME_BYTE+/gc) {
+        return "'$&";
     } elsif ($$text =~ m{\G(?:\\[\s\S]|[^'\\\n/])*'}gc) {
         $read = $&;
     } else {
-        return $opening;
+        return "'";
     }
-    return "$prefix' '" . ("\n" x ($read =~ tr/\n//)) . suffix($text);
+    return "' '" . ("\n" x ($read =~ tr/\n//)) . suffix($text);
 }
 
 sub literal {
