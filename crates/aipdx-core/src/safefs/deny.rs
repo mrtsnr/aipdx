@@ -455,6 +455,18 @@ impl Patterns {
         }
     }
 
+    /// Tells whether a location met while resolving a requested directory is denied:
+    /// [`Self::denies_hop`], except that the location the resolution ends at is that
+    /// directory and is matched against the denied directories only, like every
+    /// directory on the way. A link in the last place is still judged by its own name.
+    pub(super) fn denies_hop_to_dir(&self, path: &Path, hop: Hop) -> bool {
+        let hop = match hop {
+            Hop::End => Hop::Directory,
+            Hop::Directory | Hop::Link => hop,
+        };
+        self.denies_hop(path, hop)
+    }
+
     /// Tells whether a directory lies at or below a denied location, as given or with
     /// the links of its existing part resolved.
     pub(super) fn covers(&self, dir: &Path) -> bool {

@@ -4,7 +4,11 @@
 //! link is counted, never entered or described. The directory itself is reached like
 //! a file the gate opens: its path is resolved one component at a time with the deny
 //! list applied to every location on the way, and the directory opened must be the
-//! one that resolution found. Entries the gate refuses are counted, not named (see
+//! one that resolution found. The name rules are for files: the directory itself is
+//! judged like every directory on the way, by the denied directories only, so each
+//! directory a listing returns can be listed in turn while it stays in place. A link
+//! in its last place is still judged by its own name. Entries the gate refuses are
+//! counted, not named (see
 //! [`Listing`]). Only regular files named like a source of the kind are looked at
 //! more closely.
 //!
@@ -103,7 +107,8 @@ impl SafeFs {
     /// kind's directory itself included. The path is resolved like the path of a file
     /// the gate opens, the deny list applied to every location on the way, and must
     /// stay inside that directory with its links followed; links inside the listed
-    /// directory are counted, not followed.
+    /// directory are counted, not followed. The directory itself is judged by the
+    /// denied directories only, not by the name rules for files.
     ///
     /// # Errors
     /// The path form errors of [`Self::open_source`]; [`SafeFsError::NotAllowed`]
@@ -188,10 +193,12 @@ impl SafeFs {
             .map(|root| root.join(kind.dir()))
             .find(|kind_dir| logical.starts_with(kind_dir))
             .ok_or(SafeFsError::NotAllowed)?;
-        if patterns.denies(&logical) {
+        // The name rules are for files: the directory itself is judged like every
+        // directory on the way, by the denied directories only.
+        if patterns.denies_hop(&logical, Hop::Directory) {
             return Err(SafeFsError::Denied);
         }
-        let denied = |location: &Path, hop| patterns.denies_hop(location, hop);
+        let denied = |location: &Path, hop| patterns.denies_hop_to_dir(location, hop);
         let walked = walk(&logical, denied)?;
         if !walked.path.starts_with(walk(&kind_dir, denied)?.path) {
             return Err(SafeFsError::NotAllowed);
