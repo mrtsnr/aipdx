@@ -1,21 +1,38 @@
 //! Opening the index: the data directory, the files it creates and their modes, the
-//! read-only open while another handle holds the writer lock, and errors without paths.
+//! read-only open while another handle holds the writer lock, the writer connection and
+//! its settings, and errors without paths.
 
 use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+use std::time::Duration;
 
+use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use tempfile::TempDir;
 
-use super::{DbError, IndexDb};
+use super::{
+    DbError, IndexDb, IndexWriter, Setting, WRITER_FLAGS, open_writer_connection, set_up_writer,
+    settings,
+};
 #[cfg(unix)]
 use crate::index::fsmode::ModeRepair;
 use crate::index::fsmode::{DATABASE_FILE, DataDir, IndexFile, LOCK_FILE};
 use crate::index::lock::{LockAttempt, WriterLock};
+use crate::index::migrate::{SchemaError, migrate, schema_version};
+use crate::index::schema::SCHEMA_VERSION;
 use crate::testutil::{child_dir, retry_until_released, run_child};
 #[cfg(unix)]
 use crate::testutil::{mode_of, run_child_without_mask, set_mode};
 
 /// Bytes of a file that stands where the data directory should be.
 const CONTENT: &str = "not a directory";
+/// Copies of [`CONTENT`] that fill more than the header of a database file.
+const PAGE_OF_TEXT: usize = 64;
 #[cfg(unix)]
 const OWNER_ONLY_DIR: u32 = 0o700;
 #[cfg(unix)]
@@ -29,6 +46,119 @@ const READABLE_BY_ALL: u32 = 0o644;
 /// A common mode of a directory that others may enter.
 #[cfg(unix)]
 const OPEN_DIR: u32 = 0o755;
+/// Every whole-number setting of the writer, as the design of the index gives it: a
+/// busy timeout of 5 s, foreign keys and secure delete on, writes allowed, a 64 MiB
+/// page cache (negative: in KiB), no memory mapping, a 64 MiB journal size limit and
+/// `synchronous=NORMAL`.
+const WRITER_SETTINGS: [(&str, i64); 8] = [
+    ("busy_timeout", 5000),
+    ("foreign_keys", 1),
+    ("secure_delete", 1),
+    ("query_only", 0),
+    ("cache_size", -65_536),
+    ("mmap_size", 0),
+    ("journal_size_limit", 67_108_864),
+    ("synchronous", 1),
+];
+/// `PRAGMA auto_vacuum` in full mode.
+const FULL_AUTO_VACUUM: i64 = 1;
+/// `PRAGMA auto_vacuum` in incremental mode.
+const INCREMENTAL_AUTO_VACUUM: i64 = 2;
+/// The reply of `PRAGMA journal_mode` in write-ahead log mode.
+const WAL: &str = "wal";
+/// The reply of `PRAGMA journal_mode` in the default rollback journal mode.
+const ROLLBACK_JOURNAL: &str = "delete";
+/// The rollback journal of the database file.
+const JOURNAL_FILE: &str = "index.db-journal";
+/// The write-ahead log of the database file.
+const WAL_FILE: &str = "index.db-wal";
+/// Starts a transaction that writes far more pages than a cache of the smallest size
+/// holds, and leaves it open.
+const SPILLING_TRANSACTION: &str = "PRAGMA cache_size = 1;
+    BEGIN IMMEDIATE;
+    CREATE TABLE filler (body BLOB);
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+    INSERT INTO filler SELECT zeroblob(1000) FROM n;";
+/// Opens a database file without writing it.
+const READ_ONLY_FLAGS: OpenFlags =
+    OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+/// Reads the schema, which needs a consistent database file.
+const COUNT_SCHEMA_SQL: &str = "SELECT count(*) FROM sqlite_master";
+const JOURNAL_MODE: &str = "journal_mode";
+const SYNCHRONOUS: &str = "synchronous";
+/// The pragmas that the writer reads back, in order, after the attach limit and the
+/// double-quoted strings, which it reads without SQL.
+const VERIFIED_PRAGMAS: [&str; 9] = [
+    "busy_timeout",
+    "foreign_keys",
+    "secure_delete",
+    "query_only",
+    "cache_size",
+    "mmap_size",
+    "journal_size_limit",
+    SYNCHRONOUS,
+    JOURNAL_MODE,
+];
+/// How SQLite's message begins when a connection would attach more databases than
+/// its limit allows.
+const ATTACH_LIMIT_MESSAGE: &str = "too many attached databases";
+/// How long a test waits for a value that a drop sends.
+const DROP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Progress handler interval: large enough never to run during the test.
+const PROBE_OPS: i32 = 1_000_000;
+
+/// The writer of a new index in `root`; the lock stays held while it lives.
+fn new_writer(root: &TempDir) -> IndexWriter {
+    IndexDb::open(root.path())
+        .expect("open the index")
+        .take_writer()
+        .expect("the writer of a new index")
+}
+
+fn pragma_integer(conn: &Connection, pragma: &str) -> i64 {
+    conn.pragma_query_value(None, pragma, |row| row.get(0))
+        .expect("read a pragma")
+}
+
+fn pragma_text(conn: &Connection, pragma: &str) -> String {
+    conn.pragma_query_value(None, pragma, |row| row.get(0))
+        .expect("read a pragma")
+}
+
+/// Every byte of a test file. The shortcuts that read a whole file are off limits in
+/// the crate, tests included.
+fn read_bytes(path: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .expect("read a test file");
+    bytes
+}
+
+/// Sends whether the writer lock of `dir` is held by another handle when it is
+/// dropped: a connection drops it while it closes.
+struct LockProbe {
+    dir: PathBuf,
+    held: Sender<bool>,
+}
+
+impl LockProbe {
+    /// The reply of a progress handler that lets every statement go on.
+    fn interrupts(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for LockProbe {
+    fn drop(&mut self) {
+        let dir = DataDir::prepare(&self.dir).expect("prepare").0;
+        let attempt = WriterLock::try_acquire(&dir).expect("try the lock").0;
+        let held = matches!(attempt, LockAttempt::HeldElsewhere);
+        self.held.send(held).expect("send the probe result");
+    }
+}
 
 /// Takes the writer lock of `root` the way another handle would, without creating
 /// any index file.
@@ -72,8 +202,14 @@ fn child_creates_owner_only_files() {
     let parent = root.join("parent");
     let data = parent.join("data");
 
-    let db = IndexDb::open(&data).expect("open the index");
+    let mut db = IndexDb::open(&data).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    // The first read in write-ahead log mode creates the log files, with the mode of
+    // the database file.
+    assert_eq!(schema_version(writer.connection()), Ok(SCHEMA_VERSION));
 
+    assert_eq!(mode_of(&data.join("index.db-wal")), OWNER_ONLY_FILE);
+    assert_eq!(mode_of(&data.join("index.db-shm")), OWNER_ONLY_FILE);
     assert_eq!(mode_of(&parent), OWNER_ONLY_DIR);
     assert_eq!(mode_of(&data), OWNER_ONLY_DIR);
     assert_eq!(mode_of(&data.join(DATABASE_FILE)), OWNER_ONLY_FILE);
@@ -86,11 +222,14 @@ fn child_creates_owner_only_files() {
 fn second_open_is_read_only() {
     let root = TempDir::new().expect("temporary directory");
 
-    let first = IndexDb::open(root.path()).expect("open the index");
-    let second = IndexDb::open(root.path()).expect("open it again");
+    let mut first = IndexDb::open(root.path()).expect("open the index");
+    let mut second = IndexDb::open(root.path()).expect("open it again");
 
     assert!(!first.is_readonly());
     assert!(second.is_readonly());
+    assert!(second.take_writer().is_none());
+    assert!(first.take_writer().is_some());
+    assert!(first.take_writer().is_none(), "the writer is taken once");
 }
 
 #[test]
@@ -144,6 +283,26 @@ fn read_only_open_creates_nothing() {
     assert_eq!(names, [LOCK_FILE]);
 }
 
+#[test]
+fn read_only_open_leaves_the_database_file_alone() {
+    let root = TempDir::new().expect("temporary directory");
+    let _lock = hold_the_lock(&root);
+    let path = root.path().join(DATABASE_FILE);
+    // Empty: a writer would migrate it and switch it to write-ahead log mode.
+    fs::write(&path, "").expect("create the database file");
+
+    let db = IndexDb::open(root.path()).expect("open the index");
+
+    assert!(db.is_readonly());
+    assert_eq!(fs::metadata(&path).expect("metadata").len(), 0);
+    let mut names: Vec<_> = fs::read_dir(root.path())
+        .expect("list the directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, [LOCK_FILE, DATABASE_FILE]);
+}
+
 #[cfg(unix)]
 #[test]
 fn read_only_open_changes_no_index_file_mode() {
@@ -186,7 +345,8 @@ fn reports_every_mode_it_replaced() {
     fs::create_dir(&data).expect("create the directory");
     for name in [LOCK_FILE, DATABASE_FILE, "index.db-wal"] {
         let path = data.join(name);
-        fs::write(&path, CONTENT).expect("write a file of the index");
+        // Empty: a new database, which the writer then opens.
+        fs::write(&path, "").expect("write a file of the index");
         set_mode(&path, READABLE_BY_ALL);
     }
     set_mode(&data, OPEN_DIR);
@@ -220,10 +380,12 @@ fn resolves_a_linked_data_directory() {
     let link = root.path().join("link");
     std::os::unix::fs::symlink(&real, &link).expect("link the directory");
 
-    let db = IndexDb::open(&link).expect("open the index");
+    let mut db = IndexDb::open(&link).expect("open the index");
 
     assert_eq!(db.data_dir(), fs::canonicalize(&real).expect("resolve"));
     assert!(real.join(DATABASE_FILE).is_file());
+    // SQLite refuses a link in any component, so the writer opened the resolved path.
+    assert!(db.take_writer().is_some());
 }
 
 #[test]
@@ -236,12 +398,23 @@ fn errors_name_no_path() {
     fs::create_dir_all(blocked.join(DATABASE_FILE)).expect("a directory as database");
     let no_lock = root.path().join("no-lock");
     fs::create_dir_all(no_lock.join(LOCK_FILE)).expect("a directory as lock file");
+    let not_a_database = root.path().join("not-a-database");
+    fs::create_dir(&not_a_database).expect("create the directory");
+    fs::write(
+        not_a_database.join(DATABASE_FILE),
+        CONTENT.repeat(PAGE_OF_TEXT),
+    )
+    .expect("write the database file");
+    let base = canonical_root(&root);
+    let missing = base.join(DATABASE_FILE);
 
     let errors = [
         IndexDb::open(&file).err(),
         IndexDb::open(&below_a_file).err(),
         IndexDb::open(&blocked).err(),
         IndexDb::open(&no_lock).err(),
+        IndexDb::open(&not_a_database).err(),
+        open_writer_connection(&missing).err(),
     ];
 
     assert_eq!(errors[0], Some(DbError::NotADirectory));
@@ -251,6 +424,14 @@ fn errors_name_no_path() {
         Some(DbError::NotARegularFile(IndexFile::Database) | DbError::File(IndexFile::Database, _))
     ));
     assert!(matches!(errors[3], Some(DbError::File(IndexFile::Lock, _))));
+    assert!(matches!(errors[4], Some(DbError::Database(_))));
+    assert!(matches!(errors[5], Some(DbError::Database(_))));
+    // The error that SQLite reports through rusqlite names the path.
+    let raw = Connection::open_with_flags(&missing, WRITER_FLAGS).expect_err("missing file");
+    assert!(
+        raw.to_string().contains(base.to_string_lossy().as_ref()),
+        "{raw}"
+    );
     let root_text = root.path().to_string_lossy();
     for error in errors.into_iter().flatten() {
         for text in [error.to_string(), format!("{error:?}")] {
@@ -258,4 +439,552 @@ fn errors_name_no_path() {
             assert!(!text.contains('/') && !text.contains('\\'), "{text}");
         }
     }
+}
+
+#[test]
+fn writer_has_every_setting() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+    let conn = writer.connection();
+
+    let attached = conn.limit(Limit::SQLITE_LIMIT_ATTACHED).expect("limit");
+    assert_eq!(attached, 0, "no attached database");
+    for config in [
+        DbConfig::SQLITE_DBCONFIG_DQS_DDL,
+        DbConfig::SQLITE_DBCONFIG_DQS_DML,
+    ] {
+        assert!(!conn.db_config(config).expect("read"), "{config:?}");
+    }
+    for (pragma, value) in WRITER_SETTINGS {
+        assert_eq!(pragma_integer(conn, pragma), value, "{pragma}");
+    }
+    assert_eq!(pragma_text(conn, "journal_mode"), WAL);
+}
+
+#[test]
+fn no_connection_can_open_another_database() {
+    let root = TempDir::new().expect("temporary directory");
+    let outside = TempDir::new().expect("temporary directory");
+    let copy = outside.path().join("copy.db");
+    let mut writer = new_writer(&root);
+    let conn = writer.connection();
+
+    // A database in memory needs no file: only the limit can refuse to attach it.
+    let attach = conn.execute("ATTACH DATABASE ':memory:' AS other", []);
+    let copy_path = copy.to_str().expect("a UTF-8 path");
+    let vacuum = conn.execute("VACUUM INTO ?1", [copy_path]);
+
+    for result in [attach, vacuum] {
+        assert!(
+            matches!(&result, Err(rusqlite::Error::SqliteFailure(failure, Some(message)))
+                if failure.extended_code == ffi::SQLITE_ERROR
+                    && message.starts_with(ATTACH_LIMIT_MESSAGE)),
+            "{result:?}"
+        );
+    }
+    assert!(!copy.exists());
+}
+
+#[test]
+fn double_quoted_strings_are_not_literals() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+    let conn = writer.connection();
+
+    let select = conn.query_row("SELECT \"no_such_column\"", [], |row| {
+        row.get::<_, String>(0)
+    });
+    let create = conn.execute_batch("CREATE TABLE probe (x CHECK (x <> \"no_such_column\"))");
+
+    assert!(select.is_err(), "{select:?}");
+    assert!(create.is_err(), "{create:?}");
+}
+
+/// Statements that each undo one setting of the writer.
+const SQL_CHANGES: [(&str, Setting); 8] = [
+    ("PRAGMA foreign_keys = 0", Setting::ForeignKeys),
+    ("PRAGMA secure_delete = 0", Setting::SecureDelete),
+    ("PRAGMA query_only = 1", Setting::QueryOnly),
+    ("PRAGMA cache_size = -2000", Setting::CacheSize),
+    ("PRAGMA mmap_size = 4096", Setting::MmapSize),
+    ("PRAGMA journal_size_limit = -1", Setting::JournalSizeLimit),
+    ("PRAGMA synchronous = 2", Setting::Synchronous),
+    ("PRAGMA journal_mode = DELETE", Setting::JournalMode),
+];
+
+#[test]
+fn verify_names_the_setting_that_differs() {
+    for (sql, setting) in SQL_CHANGES {
+        assert_verify_finds(setting, |conn| {
+            conn.execute_batch(sql).expect("change a setting");
+        });
+    }
+    assert_verify_finds(Setting::DatabaseLimit, |conn| {
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)
+            .expect("set the limit");
+    });
+    for config in [
+        DbConfig::SQLITE_DBCONFIG_DQS_DDL,
+        DbConfig::SQLITE_DBCONFIG_DQS_DML,
+    ] {
+        assert_verify_finds(Setting::DoubleQuotedStrings, |conn| {
+            conn.set_db_config(config, true).expect("allow them");
+        });
+    }
+    assert_verify_finds(Setting::BusyTimeout, |conn| {
+        conn.busy_timeout(Duration::from_secs(1))
+            .expect("set the timeout");
+    });
+}
+
+/// Undoes one setting of a new writer through `change` and checks that verifying the
+/// writer names `setting`.
+fn assert_verify_finds(setting: Setting, change: impl FnOnce(&Connection)) {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+    let conn = writer.connection();
+    assert_eq!(settings::verify_writer(conn), Ok(()));
+
+    change(conn);
+
+    assert_eq!(
+        settings::verify_writer(conn),
+        Err(DbError::Setting(setting)),
+        "{setting:?}"
+    );
+}
+
+#[test]
+fn a_wal_reply_other_than_wal_fails() {
+    let conn = Connection::open_in_memory().expect("in-memory database");
+
+    let result = settings::enable_wal(&conn);
+
+    assert_eq!(result, Err(DbError::Setting(Setting::JournalMode)));
+}
+
+#[test]
+fn migrates_before_switching_to_wal() {
+    let root = TempDir::new().expect("temporary directory");
+    let outside = TempDir::new().expect("temporary directory");
+    let mut reference = Connection::open(outside.path().join(DATABASE_FILE)).expect("create");
+    migrate(&mut reference).expect("migrate in rollback mode");
+
+    let mut writer = new_writer(&root);
+
+    let conn = writer.connection();
+    assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
+    assert_eq!(pragma_integer(conn, "auto_vacuum"), INCREMENTAL_AUTO_VACUUM);
+    assert_eq!(pragma_text(conn, "journal_mode"), WAL);
+    // A `VACUUM` adds one to the schema cookie: the cookie of a database migrated in
+    // rollback mode shows that the new database needed none.
+    assert_eq!(
+        pragma_integer(conn, "schema_version"),
+        pragma_integer(&reference, "schema_version")
+    );
+}
+
+/// What setting up a writer asks SQLite to do, as its authorizer sees it.
+#[derive(Debug, PartialEq)]
+enum SetUpStep {
+    /// A pragma, with the value it sets or `None` when it only reads.
+    Pragma(String, Option<String>),
+    /// A new table of the migration.
+    Table,
+}
+
+/// Sets up a writer on a new database file and returns its steps in order.
+fn set_up_steps() -> Vec<SetUpStep> {
+    let root = TempDir::new().expect("temporary directory");
+    let path = canonical_root(&root).join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let mut conn = open_writer_connection(&path).expect("open the file");
+    let (sender, steps) = mpsc::channel();
+    let record = move |context: AuthContext<'_>| {
+        let step = match context.action {
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } => Some(SetUpStep::Pragma(
+                pragma_name.to_owned(),
+                pragma_value.map(str::to_lowercase),
+            )),
+            AuthAction::CreateTable { .. } => Some(SetUpStep::Table),
+            _ => None,
+        };
+        if let Some(step) = step {
+            sender.send(step).expect("record a step");
+        }
+        Authorization::Allow
+    };
+    conn.authorizer(Some(record)).expect("watch the statements");
+
+    set_up_writer(&mut conn).expect("set up the writer");
+
+    steps.try_iter().collect()
+}
+
+/// The migration runs with full synchronization in rollback journal mode; only then
+/// the writer switches to write-ahead log mode and `synchronous=NORMAL`, and reads
+/// every setting back after the last change.
+#[test]
+fn the_writer_set_up_reads_every_setting_back_after_the_last_change() {
+    let steps = set_up_steps();
+
+    let last_table = steps.iter().rposition(|step| *step == SetUpStep::Table);
+    let switch = steps
+        .iter()
+        .position(|step| *step == SetUpStep::Pragma(JOURNAL_MODE.to_owned(), Some(WAL.to_owned())));
+    let normal = steps
+        .iter()
+        .position(|step| matches!(step, SetUpStep::Pragma(name, Some(_)) if name == SYNCHRONOUS));
+    assert!(last_table.is_some(), "{steps:?}");
+    assert!(last_table < switch && switch < normal, "{steps:?}");
+    let normal = normal.expect("synchronous is set");
+    let reads: Vec<_> = VERIFIED_PRAGMAS
+        .iter()
+        .map(|name| SetUpStep::Pragma((*name).to_owned(), None))
+        .collect();
+    assert_eq!(steps[normal + 1..], reads);
+}
+
+#[test]
+fn reopens_a_current_database() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+    writer
+        .connection()
+        .execute("INSERT INTO meta (key, value) VALUES ('probe', 'kept')", [])
+        .expect("write a row");
+    drop(writer);
+
+    let mut db = retry_until_released(|| {
+        let db = IndexDb::open(root.path()).expect("open it again");
+        (!db.is_readonly()).then_some(db)
+    });
+
+    let mut writer = db.take_writer().expect("the writer");
+    let conn = writer.connection();
+    assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
+    let kept: String = conn
+        .query_row("SELECT value FROM meta WHERE key = 'probe'", [], |row| {
+            row.get(0)
+        })
+        .expect("the row is kept");
+    assert_eq!(kept, "kept");
+    assert_eq!(settings::verify_writer(conn), Ok(()));
+}
+
+#[test]
+fn writer_never_creates_the_database_file() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = canonical_root(&root).join(DATABASE_FILE);
+
+    let error = open_writer_connection(&path).err();
+
+    assert!(
+        matches!(error, Some(DbError::Database(failure)) if failure.code == Some(ErrorCode::CannotOpen)),
+        "{error:?}"
+    );
+    assert!(!path.exists());
+}
+
+/// The bundled SQLite reads a name that begins with `file:` as a URI whatever the
+/// flags say, so no open can tell the URI flag apart: the flags are pinned as a set.
+#[test]
+fn writer_flags_are_read_write_without_mutex_or_links() {
+    let expected = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    assert_eq!(WRITER_FLAGS, expected);
+}
+
+#[test]
+fn the_writer_moves_to_another_thread() {
+    let root = TempDir::new().expect("temporary directory");
+    let mut writer = new_writer(&root);
+
+    let version = thread::spawn(move || schema_version(writer.connection()))
+        .join()
+        .expect("the thread ends");
+
+    assert_eq!(version, Ok(SCHEMA_VERSION));
+}
+
+#[test]
+fn refuses_a_database_file_that_is_not_a_database() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join(DATABASE_FILE);
+    let content = CONTENT.repeat(PAGE_OF_TEXT);
+    fs::write(&path, &content).expect("write the database file");
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert!(
+        matches!(error, Some(DbError::Database(failure)) if failure.code == Some(ErrorCode::NotADatabase)),
+        "{error:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read the file"), content);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_path_through_a_link() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    let real = base.join("real");
+    fs::create_dir(&real).expect("create the directory");
+    fs::write(real.join(DATABASE_FILE), "").expect("create the database file");
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("link the directory");
+
+    let error = open_writer_connection(&link.join(DATABASE_FILE)).err();
+
+    assert!(
+        matches!(
+            error,
+            Some(DbError::Database(failure))
+                if failure.extended_code == Some(ffi::SQLITE_CANTOPEN_SYMLINK)
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_writer_keeps_the_lock_after_the_index_is_dropped() {
+    let root = TempDir::new().expect("temporary directory");
+    let writer = new_writer(&root);
+
+    let second = IndexDb::open(root.path()).expect("open it again");
+    assert!(second.is_readonly(), "the writer still holds the lock");
+    drop(second);
+    drop(writer);
+
+    retry_until_released(|| {
+        let db = IndexDb::open(root.path()).expect("open it again");
+        (!db.is_readonly()).then_some(db)
+    });
+}
+
+#[test]
+fn the_connection_closes_before_the_lock_is_released() {
+    let root = TempDir::new().expect("temporary directory");
+    // The writer alone holds the lock once the index is dropped.
+    let mut writer = new_writer(&root);
+    let (held, result) = mpsc::channel();
+    let probe = LockProbe {
+        dir: root.path().to_path_buf(),
+        held,
+    };
+    writer
+        .connection()
+        .progress_handler(PROBE_OPS, Some(move || probe.interrupts()))
+        .expect("set a progress handler");
+
+    drop(writer);
+
+    assert_eq!(result.recv_timeout(DROP_TIMEOUT), Ok(true));
+}
+
+/// Statements of another program that write the first page of a database without
+/// any table, index, view or trigger, which fixes its auto-vacuum mode.
+const FIRST_PAGE_WRITERS: [&str; 2] = ["PRAGMA journal_mode = WAL", "PRAGMA user_version = 1"];
+
+#[test]
+fn refuses_an_empty_database_another_program_wrote() {
+    for sql in FIRST_PAGE_WRITERS {
+        let root = TempDir::new().expect("temporary directory");
+        let path = root.path().join(DATABASE_FILE);
+        let conn = Connection::open(&path).expect("create a database");
+        conn.execute_batch(sql).expect("write the first page");
+        assert_eq!(pragma_integer(&conn, "auto_vacuum"), 0, "{sql}");
+        drop(conn);
+        let before = read_bytes(&path);
+
+        let error = IndexDb::open(root.path()).err();
+
+        assert_eq!(error, Some(DbError::EmptyDatabaseOfAnotherProgram), "{sql}");
+        assert_eq!(read_bytes(&path), before, "{sql}");
+    }
+}
+
+#[test]
+fn refuses_an_empty_database_with_a_log_another_program_left_unchanged() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join(DATABASE_FILE);
+    let log = root.path().join(WAL_FILE);
+    let conn = Connection::open(&path).expect("create a database");
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA user_version = 1")
+        .expect("write a page to the log");
+    // The other program stops without copying its log into the database file.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log");
+    drop(conn);
+    let before = (read_bytes(&path), read_bytes(&log));
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(error, Some(DbError::EmptyDatabaseOfAnotherProgram));
+    assert_eq!((read_bytes(&path), read_bytes(&log)), before);
+}
+
+#[test]
+fn migrates_an_empty_database_whose_auto_vacuum_mode_can_change() {
+    let root = TempDir::new().expect("temporary directory");
+    let conn = Connection::open(root.path().join(DATABASE_FILE)).expect("create a database");
+    conn.execute_batch("PRAGMA auto_vacuum = FULL; PRAGMA user_version = 1")
+        .expect("write the first page");
+    assert_eq!(pragma_integer(&conn, "auto_vacuum"), FULL_AUTO_VACUUM);
+    drop(conn);
+
+    let mut writer = new_writer(&root);
+
+    let conn = writer.connection();
+    assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
+    assert_eq!(pragma_integer(conn, "auto_vacuum"), INCREMENTAL_AUTO_VACUUM);
+}
+
+#[test]
+fn refuses_the_database_of_another_program_unchanged() {
+    let root = TempDir::new().expect("temporary directory");
+    let path = root.path().join(DATABASE_FILE);
+    let conn = Connection::open(&path).expect("create a database");
+    conn.execute_batch("CREATE TABLE notes (body TEXT)")
+        .expect("create a table");
+    drop(conn);
+    let before = read_bytes(&path);
+
+    let error = IndexDb::open(root.path()).err();
+
+    assert_eq!(
+        error,
+        Some(DbError::Schema(SchemaError::UnknownDatabase)),
+        "{error:?}"
+    );
+    assert_eq!(read_bytes(&path), before);
+}
+
+/// The temporary directory `root` as the index resolves a data directory: without
+/// links on Unix, where a writer connection refuses a link in any component of the
+/// path (the temporary directory of macOS is below one), and as it is elsewhere.
+fn canonical_root(root: &TempDir) -> PathBuf {
+    if cfg!(unix) {
+        fs::canonicalize(root.path()).expect("resolve the temporary directory")
+    } else {
+        root.path().to_path_buf()
+    }
+}
+
+/// Opens the index in `root` and checks that it is writable, at the current schema
+/// and in write-ahead log mode.
+fn assert_opens_and_migrates(root: &Path) {
+    let mut db = IndexDb::open(root).expect("open the index");
+    let mut writer = db.take_writer().expect("the writer");
+    let conn = writer.connection();
+    assert_eq!(schema_version(conn), Ok(SCHEMA_VERSION));
+    assert_eq!(pragma_integer(conn, "auto_vacuum"), INCREMENTAL_AUTO_VACUUM);
+    assert_eq!(pragma_text(conn, "journal_mode"), WAL);
+}
+
+/// Leaves the database file in `root` as an open of the index that stopped right
+/// before the migration leaves it.
+fn stop_before_the_migration(root: &Path) -> Connection {
+    let conn = open_writer_connection(&root.join(DATABASE_FILE)).expect("open the file");
+    settings::apply_writer(&conn).expect("apply the settings");
+    settings::require_incremental_auto_vacuum(&conn).expect("set the auto-vacuum mode");
+    conn
+}
+
+#[test]
+fn opens_an_empty_database_file() {
+    let root = TempDir::new().expect("temporary directory");
+    fs::write(root.path().join(DATABASE_FILE), "").expect("create the database file");
+
+    assert_opens_and_migrates(root.path());
+}
+
+#[test]
+fn opens_after_a_first_open_stopped_before_the_migration() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    let path = base.join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    drop(stop_before_the_migration(&base));
+    // The auto-vacuum setting wrote the first page: SQLite has fixed the mode.
+    let written = fs::metadata(&path).expect("metadata").len();
+    assert!(written > 0, "{written}");
+
+    assert_opens_and_migrates(&base);
+}
+
+#[test]
+fn opens_after_a_first_open_stopped_inside_the_migration() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    let path = base.join(DATABASE_FILE);
+    fs::write(&path, "").expect("create the database file");
+    let conn = stop_before_the_migration(&base);
+    let before = read_bytes(&path);
+    // A transaction that writes more pages than its cache holds, so that SQLite
+    // writes the database file before the commit: a copy taken now is what a process
+    // that stops here leaves, with a journal to roll back.
+    conn.execute_batch(SPILLING_TRANSACTION)
+        .expect("write without a commit");
+    let crashed = TempDir::new().expect("temporary directory");
+    let copied = canonical_root(&crashed);
+    for name in [DATABASE_FILE, JOURNAL_FILE] {
+        fs::copy(base.join(name), copied.join(name)).expect("copy a file");
+    }
+    conn.execute_batch("ROLLBACK").expect("roll back");
+    // Pages of the transaction reached the copied file, and SQLite finds a journal it
+    // has to roll back first, which a read-only connection cannot do.
+    let copy = read_bytes(&copied.join(DATABASE_FILE));
+    assert!(copy.len() > before.len(), "{} {}", copy.len(), before.len());
+    let probe = Connection::open_with_flags(copied.join(DATABASE_FILE), READ_ONLY_FLAGS)
+        .expect("open the copy read-only");
+    let read = probe.query_row(COUNT_SCHEMA_SQL, [], |row| row.get::<_, i64>(0));
+    assert!(
+        matches!(&read, Err(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.extended_code == ffi::SQLITE_READONLY_ROLLBACK),
+        "{read:?}"
+    );
+    drop(probe);
+
+    assert_opens_and_migrates(&copied);
+    assert!(!copied.join(JOURNAL_FILE).exists());
+}
+
+#[test]
+fn opens_after_a_first_open_stopped_before_the_log_mode_switch() {
+    let root = TempDir::new().expect("temporary directory");
+    let base = canonical_root(&root);
+    fs::write(base.join(DATABASE_FILE), "").expect("create the database file");
+    let mut conn = stop_before_the_migration(&base);
+    migrate(&mut conn).expect("migrate");
+    assert_eq!(pragma_text(&conn, "journal_mode"), ROLLBACK_JOURNAL);
+    drop(conn);
+
+    assert_opens_and_migrates(&base);
+}
+
+/// The sources of the connection layer of the index.
+const CONNECTION_SOURCES: [&str; 3] = [
+    include_str!("../db.rs"),
+    include_str!("settings.rs"),
+    include_str!("error.rs"),
+];
+/// A call that changes a limit of a connection, such as the one on attached databases.
+const SET_LIMIT_CALL: &str = ".set_limit(";
+
+/// The limit on attached databases is set once, before any statement, and nothing in
+/// the connection layer raises it again.
+#[test]
+fn the_connection_layer_sets_a_limit_in_one_place() {
+    let calls: usize = CONNECTION_SOURCES
+        .iter()
+        .map(|source| source.matches(SET_LIMIT_CALL).count())
+        .sum();
+
+    assert_eq!(calls, 1);
 }

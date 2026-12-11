@@ -34,3 +34,8 @@ index/db/settings.rs limits
 # and locks the writer lock file, and holds the function that sets the file creation
 # mask of the process. It reads no file.
 index/fsmode.rs gate
+
+# The connection layer of the index: the only place that opens the database file,
+# without following links, without creating it and with no attached database
+# allowed.
+index/db.rs database
