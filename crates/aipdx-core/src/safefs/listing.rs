@@ -83,6 +83,11 @@ pub struct Listing {
     pub denied: u32,
     /// Files of other names, denied names among them, and FIFOs, sockets and devices.
     pub other: u32,
+    /// Entries named like a source of the kind that come back neither among `files`
+    /// nor among `dirs`, unnamed: links, entries the gate refuses, FIFOs, sockets and
+    /// devices. Each is counted under `links`, `denied` or `other` as well; an entry
+    /// that went away is counted under `vanished` alone.
+    pub withheld: u32,
     /// Entries whose names are not valid UTF-8.
     pub non_utf8: u32,
     /// Entries that went away or could not be read while the directory was listed.
@@ -100,6 +105,7 @@ impl fmt::Debug for Listing {
             .field("links", &self.links)
             .field("denied", &self.denied)
             .field("other", &self.other)
+            .field("withheld", &self.withheld)
             .field("non_utf8", &self.non_utf8)
             .field("vanished", &self.vanished)
             .field("truncated", &self.truncated)
@@ -265,6 +271,7 @@ impl SafeFs {
             links: 0,
             denied: 0,
             other: 0,
+            withheld: 0,
             non_utf8: 0,
             vanished: 0,
             truncated: false,
@@ -325,21 +332,23 @@ impl SafeFs {
             return Ok(());
         };
         let path = dir.join(&name);
+        let named = kind.accepts(&path);
         if file_type.is_symlink() {
             listing.links += 1;
         } else if file_type.is_dir() {
-            if patterns.denies_hop(&path, Hop::Directory) {
-                listing.denied += 1;
-            } else {
+            if !patterns.denies_hop(&path, Hop::Directory) {
                 listing.dirs.push(name);
+                return Ok(());
             }
-        } else if !file_type.is_file() || !kind.accepts(&path) {
+            listing.denied += 1;
+        } else if !file_type.is_file() || !named {
             listing.other += 1;
         } else if patterns.denies(&path) {
             listing.denied += 1;
         } else {
-            self.add_file(name, entry, listing)?;
+            return self.add_file(name, entry, listing);
         }
+        listing.withheld += u32::from(named);
         Ok(())
     }
 
@@ -363,6 +372,7 @@ impl SafeFs {
         let facts = sys::facts(&meta).map_err(from_io)?;
         if facts.links > 1 || self.deny.denies_identity(facts.id) {
             listing.denied += 1;
+            listing.withheld += 1;
             return Ok(());
         }
         listing.files.push(ListedFile {
