@@ -1724,6 +1724,157 @@ dir=$(new_case long-path-that-leads-to-no-connection-limit)
 perl -e 'print "pub const P: usize = ", "m::" x 50000, "SQLITE_LIMITS;\n"' >"$dir/lib.rs"
 expect long-path-that-leads-to-no-connection-limit "$PASS" "$dir"
 
+# The file creation mask: a gate entry may call it by its whole path, right before its
+# arguments and outside macros; every other spelling still runs into the rule on the
+# process module.
+because "m.rs:1: $PROGRAM"
+kind_case creation-mask-imported-by-name "$FAIL" gate <<'RS'
+use rustix::process::umask;
+pub fn f() { umask(rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-module-imported "$FAIL" gate <<'RS'
+use rustix::process;
+pub fn f() { process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-imported-in-a-group "$FAIL" gate <<'RS'
+use rustix::process::{umask, getpid};
+RS
+because "m.rs:1: $PROGRAM"
+kind_case creation-mask-renamed "$FAIL" gate <<'RS'
+use rustix::process::umask as mask;
+pub fn f() { mask(rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-through-a-short-path "$FAIL" gate <<'RS'
+use rustix::*;
+pub fn f() { process::umask(fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-through-a-renamed-crate "$FAIL" gate <<'RS'
+use rustix as r;
+pub fn f() { r::process::umask(r::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case other-process-function-by-its-whole-path "$FAIL" gate <<'RS'
+pub fn f() { let _ = rustix::process::getpid(); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-of-a-longer-name "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask_all(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-taken-as-a-value "$FAIL" gate <<'RS'
+pub fn f() { let set = rustix::process::umask; set(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-with-spaces "$FAIL" gate <<'RS'
+pub fn f() { rustix :: process :: umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-spaced-from-its-arguments "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask (rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:2: $PROGRAM"
+kind_case creation-mask-across-lines "$FAIL" gate <<'RS'
+pub fn f() {
+    rustix::process::
+        umask(rustix::fs::Mode::RWXO);
+}
+RS
+while read -r name prefix; do
+    because "$PROGRAM"
+    kind_case "creation-mask-below-$name" "$FAIL" gate <<RS
+pub fn f() { ${prefix//_/ }rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+done <<'PREFIXES'
+the-root ::
+the-crate crate::
+the-module self::
+the-crate-spaced-out crate::_
+PREFIXES
+because "$PROGRAM"
+kind_case creation-mask-through-a-raw-identifier "$FAIL" gate <<'RS'
+pub fn f() { rustix::r#process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-through-a-raw-crate-name "$FAIL" gate <<'RS'
+pub fn f() { r#rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-right-after-a-word "$FAIL" gate <<'RS'
+pub fn f() -> rustix::fs::Mode { return rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "m.rs:1: $PROGRAM"
+kind_case creation-mask-in-a-macro-definition "$FAIL" gate <<'RS'
+macro_rules! mask { () => { rustix::process::umask(rustix::fs::Mode::RWXO) } }
+pub fn f() { mask!(); }
+RS
+because "m.rs:3: $PROGRAM"
+kind_case creation-mask-in-a-macro-call "$FAIL" gate <<'RS'
+macro_rules! call { ($e:expr) => { $e } }
+pub fn f() { let _ = vec![0]; rustix::process::umask(rustix::fs::Mode::RWXO); }
+pub fn g() { let _ = call!(rustix::process::umask(rustix::fs::Mode::RWXO)); }
+RS
+because "$MACRO_PATH"
+kind_case creation-mask-from-a-macro-variable "$FAIL" gate <<'RS'
+macro_rules! call { ($m:ident) => { rustix::$m::umask(rustix::fs::Mode::RWXO) } }
+RS
+# A macro of the form that the check does not take for one, its variable named like
+# the crate.
+because "$MACRO_PATH"
+kind_case creation-mask-after-a-macro-variable-sign "$FAIL" gate <<'RS'
+pub macro call($rustix:ident) { $rustix::process::umask(rustix::fs::Mode::RWXO) }
+RS
+because "$PROGRAM"
+kind_case creation-mask-hides-nothing-in-its-arguments "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::from_raw_mode(std::process::id())); }
+RS
+because "$MACRO_EXPRESSION"
+kind_case creation-mask-hides-nothing-before-it "$FAIL" gate <<'RS'
+pub fn f() { ${rustix::process::umask(rustix::fs::Mode::RWXO)}; }
+RS
+because "$PROGRAM"
+kind_case creation-mask-hides-nothing-after-it "$FAIL" gate <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); std::process::exit(0) }
+RS
+because "$PROGRAM"
+lib_case creation-mask-without-an-entry "$FAIL" <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-in-the-database-entry "$FAIL" database <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+because "$PROGRAM"
+kind_case creation-mask-in-the-limits-entry "$FAIL" limits <<'RS'
+pub fn f() { rustix::process::umask(rustix::fs::Mode::RWXO); }
+RS
+kind_case creation-mask-in-the-gate "$PASS" gate <<'RS'
+#[cfg(unix)]
+use rustix::fs::Mode;
+/// Bits that the mask removes.
+#[cfg(unix)]
+const CREATION_MASK: Mode = Mode::RWXG.union(Mode::RWXO);
+#[cfg(unix)]
+pub fn restrict_umask() {
+    rustix::process::umask(CREATION_MASK);
+}
+#[cfg(not(unix))]
+pub fn restrict_umask() {}
+pub fn g() -> Mode { let previous = rustix::process::umask(CREATION_MASK); previous }
+pub fn h() { let _ = vec![0]; std::hint::black_box(rustix::process::umask(CREATION_MASK)); }
+RS
+# Many calls of the file creation mask among many macro calls: each call is matched to
+# the macros around it in one pass.
+dir=$(new_case many-creation-mask-calls-among-macro-calls)
+printf 'pub mod m;\n' >"$dir/lib.rs"
+perl -e 'print "pub fn f() {\n", "    let _ = vec![0]; rustix::process::umask(M);\n" x 20000, "}\n"' >"$dir/m.rs"
+printf 'm.rs gate\n' >"$work/many-creation-mask-calls-among-macro-calls/allow.txt"
+expect many-creation-mask-calls-among-macro-calls "$PASS" "$dir" \
+    "$work/many-creation-mask-calls-among-macro-calls/allow.txt"
+
 # Usage errors.
 dir=$(new_case usage)
 expect too-many-arguments "$USAGE_ERROR" "$dir" "$script_dir/fs-gate-allow.txt" extra
