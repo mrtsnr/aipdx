@@ -12,11 +12,11 @@
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
 # - a character outside ASCII in code, that is outside comments, string literals and
-#   character literals, a byte order mark at the start of a file included: Rust takes
-#   some of them for white space (U+0085, U+200E, U+200F, U+2028, U+2029) and others
-#   into names (the middle dot U+00B7, letters of other scripts), where the patterns
-#   of this check see neither, so a path, a macro call or a keyword split by one of
-#   them would pass every other rule;
+#   character literals, a byte order mark at the start of a file and the code of an
+#   exempt test module included: Rust takes some of them for white space (U+0085,
+#   U+200E, U+200F, U+2028, U+2029) and others into names (the middle dot U+00B7,
+#   letters of other scripts), where the patterns of this check see neither, so a
+#   path, a macro call or a keyword split by one of them would pass every other rule;
 # - a shebang line, a first line that starts with `#!` where the `[` of an inner
 #   attribute (`#![...]`) does not follow: the compiler skips that line, while this
 #   check would read a quote or `/*` on it as the start of a string or comment that
@@ -111,7 +111,11 @@
 # Comments and the content of string literals are not matched, except the SQL rule.
 # The check finds them as the compiler does, token by token: names, lifetimes,
 # numbers and literals are read whole with their suffixes, a raw string ends at a
-# quote followed by as many `#` as it opened with, and block comments nest.
+# quote followed by as many `#` as it opened with, and block comments nest. The five
+# characters outside ASCII that the compiler takes for white space (U+0085, U+200E,
+# U+200F, U+2028 and U+2029) end a name, a lifetime or a suffix there as a space does.
+# A character outside ASCII in code fails in an exempt test module too, as the module
+# is found in the code that this reading leaves.
 # Test code is exempt in two forms only:
 # - an inline module, `mod name { ... }`, under a test attribute;
 # - a `tests.rs` file or a file of the `testutil` module, when every declaration of
