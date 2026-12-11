@@ -10,7 +10,9 @@ use std::fmt;
 
 use serde_json::value::RawValue;
 
-use super::envelope::{Checked, Lenient, envelope_record, from_raw_json, lenient_struct};
+use super::envelope::{
+    Checked, Lenient, envelope_record, from_raw_json, lenient_struct, lossy_text,
+};
 use crate::sensitive::Sensitive;
 
 envelope_record! {
@@ -204,11 +206,11 @@ lenient_struct! {
         /// Session the title belongs to.
         session_id: String = "sessionId",
         /// Text of an `ai-title` record.
-        ai_title: Sensitive<String> = "aiTitle",
+        ai_title: Sensitive<String> = "aiTitle" via lossy_text,
         /// Text of a `custom-title` record.
-        custom_title: Sensitive<String> = "customTitle",
+        custom_title: Sensitive<String> = "customTitle" via lossy_text,
         /// Text of an `agent-name` record.
-        agent_name: Sensitive<String> = "agentName",
+        agent_name: Sensitive<String> = "agentName" via lossy_text,
     }
 }
 
@@ -231,6 +233,6 @@ lenient_struct! {
         /// The record where the active branch ends; it may not be in the file.
         leaf_uuid: String = "leafUuid",
         /// Text of the last prompt.
-        last_prompt: Sensitive<String> = "lastPrompt",
+        last_prompt: Sensitive<String> = "lastPrompt" via lossy_text,
     }
 }

@@ -119,19 +119,36 @@ fn content_that_is_no_string_or_list_has_no_blocks() {
 }
 
 #[test]
-fn string_content_whose_text_cannot_be_read_is_one_block_without_text() {
-    // An unpaired surrogate escape passes the line parser but is no Rust string.
-    for content in [r#""a\ud800b""#, r#""\udc00""#, r#""x\ud83d""#] {
+fn string_content_with_unpaired_surrogate_escapes_keeps_its_text() {
+    for (content, expected, len) in [
+        (r#""a\ud800b""#, "a\u{FFFD}b", 5),
+        (r#""\udc00""#, "\u{FFFD}", 3),
+        (r#""x\ud83d""#, "x\u{FFFD}", 4),
+    ] {
         let (rows, counters) = rows_and_counters(content);
         assert_eq!(rows.len(), 1, "{content}");
         assert_eq!((rows[0].block_index, rows[0].kind), (0, BlockKind::Text));
-        assert_no_text(&rows[0]);
+        assert_text(&rows[0], expected, len, false);
         assert_no_tool_columns(&rows[0]);
         assert_eq!(counters, ParseCounters::default(), "{content}");
     }
     // A string with a paired surrogate escape reads as usual.
-    let rows = rows_of(r#""a😀b""#);
+    let rows = rows_of(r#""a\ud83d\ude00b""#);
     assert_text(&rows[0], "a\u{1F600}b", 6, false);
+}
+
+#[test]
+fn large_text_with_many_unpaired_surrogate_escapes_is_stored_like_any_text() {
+    // 2^18 pieces of 8 bytes of JSON, 5 bytes of text each: 2 MiB read, 1.25 MiB of
+    // text, of which the first 13 107 pieces and one byte fill the limit.
+    let content = format!("\"{}\"", r"ab\ud800".repeat(1 << 18));
+    let rows = rows_of(&content);
+    let stored = format!("{}a", "ab\u{FFFD}".repeat(13_107));
+    assert_eq!(stored.len(), LIMIT);
+    assert_text(&rows[0], &stored, 1_310_720, true);
+
+    let list = format!(r#"[{{"type":"tool_result","content":{content}}}]"#);
+    assert_text(&rows_of(&list)[0], &stored, 1_310_720, true);
 }
 
 #[test]

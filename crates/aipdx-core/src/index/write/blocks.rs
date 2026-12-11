@@ -1,11 +1,12 @@
 //! The rows of the `content_blocks` table that the content of a message and a title
 //! record become. Nothing here reads a file or writes the database.
 //!
-//! String content is one text block, also when its text cannot be read. A content
-//! list gives one row per item, in list order, also for a block whose text the index
-//! does not keep, so that a view can hold its place. The text of a block is stored by
-//! the rules of [`stored_text`], except the input of a tool call, which is stored as
-//! `flatten_tool_input` returns it.
+//! String content is one text block. A content list gives one row per item, in list
+//! order, also for a block whose text the index does not keep, so that a view can hold
+//! its place. The text of a block is stored by the rules of [`stored_text`], except
+//! the input of a tool call, which is stored as `flatten_tool_input` returns it. An
+//! escape of an unpaired surrogate in the text of a string, a text block or a tool
+//! result is stored as U+FFFD.
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -14,11 +15,10 @@ use super::rows::non_empty;
 use super::text::{StoredText, stored_text};
 use crate::index::schema::flatten_tool_input;
 use crate::sensitive::Sensitive;
-use crate::transcript::{Block, Content, ParseCounters, ToolResultBlock, ToolUseBlock};
+use crate::transcript::{
+    Block, Content, ParseCounters, ToolResultBlock, ToolUseBlock, lossy_string,
+};
 
-/// First character of a JSON string; a raw value starts with it exactly when it is a
-/// string, since it holds no white space around the value.
-const JSON_STRING_START: char = '"';
 /// Separator between the text items of a tool result list.
 const RESULT_ITEM_SEPARATOR: &str = "\n";
 
@@ -104,9 +104,8 @@ impl BlockRow {
 }
 
 /// The rows of the content of a message: one text block for string content, one row
-/// per item of a list, and none for content of another JSON type. A string whose text
-/// cannot be read, such as one with an unpaired surrogate escape, is still one text
-/// block, without text. The blocks of a list are added to `counters`.
+/// per item of a list, and none for content of another JSON type. The blocks of a list
+/// are added to `counters`.
 pub(super) fn content_rows(
     content: &Sensitive<Box<RawValue>>,
     counters: &mut ParseCounters,
@@ -120,9 +119,6 @@ pub(super) fn content_rows(
         Some(Content::Blocks(blocks)) => {
             counters.add_blocks(&blocks);
             (0..).zip(blocks).map(block_row).collect()
-        }
-        None if content.expose().get().starts_with(JSON_STRING_START) => {
-            vec![BlockRow::new(0, BlockKind::Text, StoredText::NONE)]
         }
         None => Vec::new(),
     }
@@ -182,11 +178,10 @@ fn tool_result_row(block_index: i64, block: ToolResultBlock) -> BlockRow {
 /// read at a time; images and other items are left out. `None` for content of
 /// another JSON type.
 fn result_text(content: &Sensitive<Box<RawValue>>) -> Option<String> {
-    let raw = content.expose().get();
-    if let Ok(text) = serde_json::from_str::<String>(raw) {
+    if let Some(text) = lossy_string(content.expose()) {
         return Some(text);
     }
-    let items: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
+    let items: Vec<&RawValue> = serde_json::from_str(content.expose().get()).ok()?;
     let mut texts = items
         .into_iter()
         .filter_map(|item| match Block::parse(item) {
