@@ -87,6 +87,15 @@ fn unclosed_reminder_drops_the_rest() {
 fn end_tag_alone_stays() {
     let raw = format!("a{END}b{END}");
     assert_eq!(kept(&raw), raw);
+    // The end tag is looked for after the start tag only.
+    let raw = format!("a{END}b{START}c{END}d");
+    assert_eq!(kept(&raw), format!("a{END}bd"));
+}
+
+#[test]
+fn end_tag_in_another_case_does_not_close_a_reminder() {
+    let raw = format!("{START}x</SYSTEM-REMINDER>y");
+    assert_nothing(&stored_text(&raw));
 }
 
 #[test]
