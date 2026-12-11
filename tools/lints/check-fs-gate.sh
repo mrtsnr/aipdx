@@ -19,8 +19,10 @@
 #   process module stays allowed: the file creation mask by its whole path, written
 #   without white space right before its arguments (`rustix::process::umask(mask)`),
 #   not below another path, not after a word and not inside a macro call or
-#   definition. It sets a mode mask and runs nothing; only its path is exempt, so its
-#   arguments and the rest of the line are checked as usual;
+#   definition. That function of rustix sets a mode mask and runs nothing (what the
+#   name `rustix` may stand for instead, and white space that the check does not
+#   see, are listed below); only its path is exempt, so its arguments and the rest of
+#   the line are checked as usual;
 # - `include!` in any form, and `include_str!` or `include_bytes!` in any form but a
 #   plain file name next to the source: `include_str!("v1.sql")`; inside a macro
 #   definition (`macro_rules!`) every include fails, as the compiler takes the file
@@ -154,7 +156,21 @@
 #   call together from its arguments, such as one that takes the method name as a
 #   macro variable (`$receiver.$method()`) or adds the parentheses to what it is
 #   given: the argument is then a bare name, which this check cannot tell from any
-#   other word.
+#   other word;
+# - what the name `rustix` stands for in the allowed call of the file creation mask:
+#   a module of that name, a `use` item that gives another crate or module that name
+#   (`use std as rustix;`), a generic type parameter of that name
+#   (`fn f<rustix: Has>()`), or a name that ends in it only for this check, as with a
+#   middle dot (U+00B7) before it, which Rust takes into a name, sends the allowed
+#   spelling to that definition instead of the crate. Its body is read by every rule
+#   where it is in this crate, and not where it is in another crate;
+# - white space that Rust accepts but this check does not take as such, the
+#   left-to-right and right-to-left marks (U+200E, U+200F): right before the allowed
+#   path, or between a macro name and its `!`, they let the allowed spelling pass
+#   below another path (`::`, `crate::`) or inside a macro call or `macro_rules!`
+#   definition. The path then resolves as it does where it stands, to the crate or to
+#   what the name `rustix` stands for there; a macro defined so takes the call into
+#   every file that calls the macro, and the path resolves there.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
