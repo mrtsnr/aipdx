@@ -8,11 +8,13 @@ use std::path::PathBuf;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, Row};
 
+use super::discover::REL_PATH_SEPARATOR;
 use super::{
-    DiscoveredFile, Discovery, DiscoveryCounts, Observed, ResumePoint, RewriteReason, ScanError,
-    Start,
+    DiscoveredFile, Discovery, DiscoveryCounts, ListingState, Observed, ResumePoint, RewriteReason,
+    ScanError, SourceDiscovery, Start,
 };
 use crate::index::schema::live_file_condition;
+use crate::safefs::SourceKind;
 
 /// The live rows of the main transcripts of one source; `?1` is the source id. The
 /// condition of the live rows is the one of the schema word for word, so that SQLite
@@ -64,6 +66,8 @@ pub struct ScanCounts {
     pub unchanged: u64,
     /// Transcripts skipped as no longer the file indexed, by reason.
     pub rewritten: HashMap<RewriteReason, u64>,
+    /// Rows found gone: the length of [`ScanPlan::gone`].
+    pub gone: u64,
     /// What the listings held besides the main session transcripts, over all roots.
     pub discovery: DiscoveryCounts,
 }
@@ -73,6 +77,9 @@ pub struct ScanCounts {
 pub struct ScanPlan {
     /// The transcripts to read.
     pub jobs: Vec<FileJob>,
+    /// Rows of transcripts no longer found, in ascending order, to be marked gone.
+    /// A row already marked gone is not listed again.
+    pub gone: Vec<i64>,
     /// How many transcripts are left alone, and why.
     pub counts: ScanCounts,
 }
@@ -82,35 +89,27 @@ pub struct ScanPlan {
 /// from the start; one read to its end and not changed since is left alone; one
 /// that is no longer the file indexed is counted and skipped; any other is read on
 /// from where indexing stopped, and the reader checks there that the bytes before
-/// that point are still the ones read. Writes nothing.
+/// that point are still the ones read. A row whose file the discovery did not find
+/// is gone only where the rule of [`SourceDiscovery`] says so. Writes nothing.
 ///
 /// # Errors
 /// [`ScanError::Database`] when the index cannot be read.
 pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, ScanError> {
     let mut plan = ScanPlan::default();
     for source in &discovery.sources {
-        let rows = live_rows(conn, source.source_id)?;
+        let mut rows = live_rows(conn, source.source_id)?;
         plan.counts.discovery.add_counts(&source.counts);
         for file in &source.files {
-            let row = rows.get(&file.rel_path);
-            let (start, revive) = match decide(&file.observed, row) {
-                Decision::New => (Start::Beginning, false),
-                Decision::Beginning { revive } => (Start::Beginning, revive),
-                Decision::Resume { from, revive } => (Start::Resume(from), revive),
-                Decision::Unchanged => {
-                    plan.counts.unchanged += 1;
-                    continue;
-                }
-                Decision::Rewritten(reason) => {
-                    *plan.counts.rewritten.entry(reason).or_default() += 1;
-                    continue;
-                }
-            };
-            let file_id = row.map(|row| row.id);
-            plan.jobs
-                .push(job(source.source_id, file, file_id, start, revive));
+            let row = rows.remove(&file.rel_path);
+            if let Some(job) = job_for(source.source_id, file, row.as_ref(), &mut plan.counts) {
+                plan.jobs.push(job);
+            }
         }
+        let gone = rows.into_values().filter(|row| is_gone(source, row));
+        plan.gone.extend(gone.map(|row| row.id));
     }
+    plan.gone.sort_unstable();
+    plan.counts.gone = u64::try_from(plan.gone.len()).unwrap_or(u64::MAX);
     Ok(plan)
 }
 
@@ -253,20 +252,64 @@ fn live_rows(conn: &Connection, source_id: i64) -> Result<HashMap<String, FileRo
     Ok(rows)
 }
 
-fn job(
+/// The job of a discovered transcript, or none when it is left alone, which is
+/// counted.
+fn job_for(
     source_id: i64,
     file: &DiscoveredFile,
-    file_id: Option<i64>,
-    start: Start,
-    revive: bool,
-) -> FileJob {
-    FileJob {
+    row: Option<&FileRow>,
+    counts: &mut ScanCounts,
+) -> Option<FileJob> {
+    let (start, revive) = match decide(&file.observed, row) {
+        Decision::New => (Start::Beginning, false),
+        Decision::Beginning { revive } => (Start::Beginning, revive),
+        Decision::Resume { from, revive } => (Start::Resume(from), revive),
+        Decision::Unchanged => {
+            counts.unchanged += 1;
+            return None;
+        }
+        Decision::Rewritten(reason) => {
+            *counts.rewritten.entry(reason).or_default() += 1;
+            return None;
+        }
+    };
+    Some(FileJob {
         source_id,
-        file_id,
+        file_id: row.map(|row| row.id),
         rel_path: file.rel_path.clone(),
         path: file.path.clone(),
         observed: file.observed,
         start,
         revive,
+    })
+}
+
+/// Tells whether a row that the discovery of its source did not find is gone, by the
+/// rule of [`SourceDiscovery`]: when its project directory was listed whole, or when
+/// the whole transcript directory was listed and no longer holds that project
+/// directory. Nothing is gone from a project directory not listed whole, nor from a
+/// root whose transcript directory is missing, could not be listed or was listed in
+/// part (but for its project directories listed whole). A row already marked gone,
+/// and one whose path is not that of a file directly in a project directory, are not
+/// listed.
+fn is_gone(source: &SourceDiscovery, row: &FileRow) -> bool {
+    if row.status == FileStatus::Gone {
+        return false;
     }
+    let Some(slug) = project_dir_of(&row.rel_path) else {
+        return false;
+    };
+    let named = |slugs: &[String]| slugs.iter().any(|named| named == slug);
+    if named(&source.unlisted_slugs) {
+        return false;
+    }
+    named(&source.seen_slugs) || source.state == ListingState::Complete
+}
+
+/// The project directory of a path below a root that names a file directly in a
+/// project directory of the transcript directory.
+fn project_dir_of(rel_path: &str) -> Option<&str> {
+    let (dir, rest) = rel_path.split_once(REL_PATH_SEPARATOR)?;
+    let (slug, name) = rest.split_once(REL_PATH_SEPARATOR)?;
+    (dir == SourceKind::Transcript.dir() && !name.contains(REL_PATH_SEPARATOR)).then_some(slug)
 }

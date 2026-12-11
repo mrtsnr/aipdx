@@ -17,7 +17,7 @@ const TRANSCRIPT_SUFFIX: &str = ".jsonl";
 /// What follows the session identifier in the name of a set-aside copy.
 const BACKUP_MARK: &str = ".orphaned-";
 /// Separator of the parts of a path below a root, on every platform.
-const REL_PATH_SEPARATOR: &str = "/";
+pub(super) const REL_PATH_SEPARATOR: &str = "/";
 
 /// A root accepted for reading, with the number under which the index keeps it.
 #[derive(Debug)]
