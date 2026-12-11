@@ -333,7 +333,7 @@ fn token_counts_are_kept_when_they_fit_the_column() {
     type Tokens = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
     const NONE: Tokens = (None, None, None, None);
     const MAX: Option<i64> = Some(i64::MAX);
-    let cases: [(&str, Tokens); 11] = [
+    let cases: [(&str, Tokens); 12] = [
         ("", NONE),
         (r#","message":{}"#, NONE),
         (r#","message":{"usage":{}}"#, NONE),
@@ -355,6 +355,10 @@ fn token_counts_are_kept_when_they_fit_the_column() {
         ),
         (
             r#","message":{"usage":{"input_tokens":9223372036854775808,"output_tokens":9223372036854775808,"cache_creation_input_tokens":9223372036854775808,"cache_read_input_tokens":9223372036854775808}}"#,
+            NONE,
+        ),
+        (
+            r#","message":{"usage":{"input_tokens":18446744073709551615,"output_tokens":18446744073709551615,"cache_creation_input_tokens":18446744073709551615,"cache_read_input_tokens":18446744073709551615}}"#,
             NONE,
         ),
         (
