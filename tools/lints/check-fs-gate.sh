@@ -52,7 +52,10 @@
 #   renamed import of their type, as rusqlite makes a limit from that name only) or
 #   the C function `sqlite3_limit`, in every other kind of entry too. A raised limit
 #   on attached databases lets SQL put together at run time open any file; reading
-#   a limit fails too;
+#   a limit fails too. A `use` item that renames one of these names
+#   (`use self::Limit::SQLITE_LIMIT_ATTACHED as A`) fails in a `limits` entry as
+#   well, as the new name would carry the limit to other files; `as _` names nothing
+#   and stays allowed;
 # - a string with SQL that attaches a database (`ATTACH`, then `AS` anywhere after
 #   it, whatever expression stands between, also right after a number as in `?1AS`;
 #   or `ATTACH` followed by what can only begin its expression, such as `DATABASE`, a
@@ -606,6 +609,8 @@ sub check_file {
         $at->($offset, "running a program") if $span =~ /\bprocess\b/;
         $at->($offset, "a renamed database item hides from this check")
             if !lifts($kind, "database") && $span =~ /\brusqlite\b/ && $span =~ /\bas\s+(?!_\W)/;
+        $at->($offset, "a renamed connection limit hides from this check")
+            if $span =~ /$CONNECTION_LIMIT\s*as\s+(?!_\W)/;
     }
     my @definitions = macro_spans($code, $MACRO_DEFINITION);
     while ($code =~ /\binclude(?:_str|_bytes)?\s*!/g) {

@@ -33,6 +33,7 @@ readonly OPEN_DATABASE="a database connection opens a file"
 readonly CONNECTION_ALIAS="an alias of the database connection hides from this check"
 readonly RENAMED_DATABASE_ITEM="a renamed database item hides from this check"
 readonly CONNECTION_LIMIT="a raised connection limit lets SQL attach a database file"
+readonly RENAMED_CONNECTION_LIMIT="a renamed connection limit hides from this check"
 readonly PATH_ATTRIBUTE="a module path attribute can pull in any file"
 readonly INCLUDE="including anything but a plain file name next to the source"
 readonly UNREADABLE_INCLUDE="the check cannot read the included file, so it cannot check it"
@@ -1592,6 +1593,33 @@ because "$LINT_LIFTED"
 kind_case limits-entry-allows-no-unsafe-code "$FAIL" limits <<'RS'
 #[allow(unsafe_code)]
 pub fn f() {}
+RS
+# A limits entry may name a limit, but not hand it to other files under a new name.
+because "$RENAMED_CONNECTION_LIMIT"
+kind_case limits-entry-renames-no-connection-limit "$FAIL" limits <<'RS'
+use rusqlite::limits::Limit;
+pub(crate) use self::Limit::SQLITE_LIMIT_ATTACHED as A;
+RS
+because "$RENAMED_CONNECTION_LIMIT"
+kind_case limits-entry-renames-no-connection-limit-in-a-group "$FAIL" limits <<'RS'
+use rusqlite::limits::Limit;
+pub(crate) use Limit::{
+    SQLITE_LIMIT_LENGTH,
+    SQLITE_LIMIT_ATTACHED as Attached,
+};
+RS
+because "$RENAMED_CONNECTION_LIMIT"
+kind_case limits-entry-renames-not-the-c-function "$FAIL" limits <<'RS'
+use rusqlite::ffi;
+pub(crate) use ffi::sqlite3_limit as set;
+RS
+# `as _` names nothing, a cast is no import, and other renames are no limit.
+kind_case limits-entry-with-limits-that-keep-their-names "$PASS" limits <<'RS'
+use rusqlite::limits::Limit;
+use rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED as _;
+use std::io::Result as IoResult;
+pub(crate) fn attached_number() -> i64 { Limit::SQLITE_LIMIT_ATTACHED as i64 }
+pub(crate) fn check() -> IoResult<()> { Ok(()) }
 RS
 kind_case connection-limits-in-the-limits-entry "$PASS" limits <<'RS'
 use rusqlite::Connection;
