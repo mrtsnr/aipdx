@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use super::{AcceptedRoot, ScanError};
 use crate::safefs::{FileKey, Listing, SafeFs, SafeFsError, SourceKind};
 
+#[cfg(test)]
+mod tests;
+
 /// Length of a session identifier, and the places of the hyphens in it.
 const SESSION_ID_LEN: usize = 36;
 const SESSION_ID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
