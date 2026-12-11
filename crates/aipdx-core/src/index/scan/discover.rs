@@ -110,6 +110,26 @@ impl DiscoveryCounts {
         self.non_utf8 += u64::from(listing.non_utf8);
         self.vanished += u64::from(listing.vanished);
     }
+
+    /// Adds the counts of another root.
+    pub(super) fn add_counts(&mut self, other: &Self) {
+        let Self {
+            side_dirs,
+            backup_copies,
+            other_files,
+            links,
+            denied,
+            non_utf8,
+            vanished,
+        } = *other;
+        self.side_dirs += side_dirs;
+        self.backup_copies += backup_copies;
+        self.other_files += other_files;
+        self.links += links;
+        self.denied += denied;
+        self.non_utf8 += non_utf8;
+        self.vanished += vanished;
+    }
 }
 
 /// The transcripts found in one root.

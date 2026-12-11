@@ -105,9 +105,23 @@ pub enum Piece<'a> {
     },
 }
 
-/// Why the bytes before a resume point are no longer the ones read.
+/// Why a transcript is not read on from where indexing stopped: it is no longer the
+/// file indexed, or the bytes before its resume point are no longer the ones read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RewriteReason {
+    /// The file under the path has another device or inode number than the one the
+    /// index keeps for the path: it is another file.
+    ///
+    /// The index keeps the identity as text, `device:inode`, without the birth time
+    /// that [`FileKey`] compares where the file system records one. A file removed
+    /// and created again under the same path that is given the inode number of the
+    /// old one therefore has the same text, and this comparison does not tell the two
+    /// apart. If its size and modification time are also the stored ones, it is taken
+    /// as unchanged and not opened. Otherwise it is read from the start when nothing
+    /// of it was read yet, or from its resume point after the reader compared the
+    /// hashes of the up to 4096 bytes before that point and of the first 4096 bytes
+    /// of the file, which tell it apart only where those bytes differ.
+    KeyChanged,
     /// The file is shorter than the resume point.
     Shrunk,
     /// The resume point past the start keeps no anchor hash to check.
@@ -116,15 +130,20 @@ pub enum RewriteReason {
     AnchorMismatch,
     /// The first bytes of the file changed.
     HeadMismatch,
+    /// The index keeps a negative read offset or line count for the file, which no
+    /// pass writes.
+    InvalidState,
 }
 
 impl fmt::Display for RewriteReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
+            Self::KeyChanged => "it is another file than the one indexed",
             Self::Shrunk => "it is shorter than the part already read",
             Self::MissingAnchor => "no hash of the part already read was kept",
             Self::AnchorMismatch => "the end of the part already read changed",
             Self::HeadMismatch => "the start of the file changed",
+            Self::InvalidState => "the stored reading state of the file is not valid",
         };
         f.write_str(text)
     }

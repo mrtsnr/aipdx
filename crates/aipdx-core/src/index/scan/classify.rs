@@ -1,0 +1,272 @@
+//! What to read of each discovered transcript, decided by comparing what its listing
+//! saw with the live row the index keeps for its path. Nothing here writes the index.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
+use rusqlite::{Connection, Row};
+
+use super::{
+    DiscoveredFile, Discovery, DiscoveryCounts, Observed, ResumePoint, RewriteReason, ScanError,
+    Start,
+};
+use crate::index::schema::live_file_condition;
+
+/// The live rows of the main transcripts of one source; `?1` is the source id. The
+/// condition of the live rows is the one of the schema word for word, so that SQLite
+/// can use the indexes on `(source_id, rel_path)`.
+const LIVE_ROWS_SQL: &str = concat!(
+    "SELECT id, rel_path, size, mtime_ns, file_key, head_hash, indexed_offset, ",
+    "indexed_lines, anchor_hash, status FROM files ",
+    "WHERE source_id = ?1 AND kind = 'main' AND ",
+    live_file_condition!()
+);
+
+/// A transcript to read in this pass, and where to start.
+pub struct FileJob {
+    /// Number of the source of the root in the index.
+    pub source_id: i64,
+    /// Row of the file in the index; `None` for a transcript the index holds no row
+    /// for yet.
+    pub file_id: Option<i64>,
+    /// Path below the root, with `/` between the parts: the key of the row.
+    pub rel_path: String,
+    /// Path to open through the gate.
+    pub path: PathBuf,
+    /// What the listing saw of the file.
+    pub observed: Observed,
+    /// Where reading starts.
+    pub start: Start,
+    /// The row is marked gone and the file is back under its path.
+    pub revive: bool,
+}
+
+/// Prints neither path: the names of project directories and sessions are private.
+impl fmt::Debug for FileJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileJob")
+            .field("source_id", &self.source_id)
+            .field("file_id", &self.file_id)
+            .field("observed", &self.observed)
+            .field("start", &self.start)
+            .field("revive", &self.revive)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many transcripts a pass leaves alone, and why.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanCounts {
+    /// Transcripts read to their end whose size, modification time and identity are
+    /// still the stored ones.
+    pub unchanged: u64,
+    /// Transcripts skipped as no longer the file indexed, by reason.
+    pub rewritten: HashMap<RewriteReason, u64>,
+    /// What the listings held besides the main session transcripts, over all roots.
+    pub discovery: DiscoveryCounts,
+}
+
+/// What a pass reads.
+#[derive(Debug, Default)]
+pub struct ScanPlan {
+    /// The transcripts to read.
+    pub jobs: Vec<FileJob>,
+    /// How many transcripts are left alone, and why.
+    pub counts: ScanCounts,
+}
+
+/// Compares what the discovery found with the live rows of the main transcripts of
+/// each source, read with one query per source. A transcript without a row is read
+/// from the start; one read to its end and not changed since is left alone; one
+/// that is no longer the file indexed is counted and skipped; any other is read on
+/// from where indexing stopped, and the reader checks there that the bytes before
+/// that point are still the ones read. Writes nothing.
+///
+/// # Errors
+/// [`ScanError::Database`] when the index cannot be read.
+pub fn classify(conn: &Connection, discovery: &Discovery) -> Result<ScanPlan, ScanError> {
+    let mut plan = ScanPlan::default();
+    for source in &discovery.sources {
+        let rows = live_rows(conn, source.source_id)?;
+        plan.counts.discovery.add_counts(&source.counts);
+        for file in &source.files {
+            let row = rows.get(&file.rel_path);
+            let (start, revive) = match decide(&file.observed, row) {
+                Decision::New => (Start::Beginning, false),
+                Decision::Beginning { revive } => (Start::Beginning, revive),
+                Decision::Resume { from, revive } => (Start::Resume(from), revive),
+                Decision::Unchanged => {
+                    plan.counts.unchanged += 1;
+                    continue;
+                }
+                Decision::Rewritten(reason) => {
+                    *plan.counts.rewritten.entry(reason).or_default() += 1;
+                    continue;
+                }
+            };
+            let file_id = row.map(|row| row.id);
+            plan.jobs
+                .push(job(source.source_id, file, file_id, start, revive));
+        }
+    }
+    Ok(plan)
+}
+
+/// The row of `files` that the index keeps for a transcript path.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) struct FileRow {
+    pub(crate) id: i64,
+    pub(crate) rel_path: String,
+    /// Size and modification time when the file was last read to its end.
+    pub(crate) size: Option<i64>,
+    pub(crate) mtime_ns: Option<i64>,
+    /// Identity as `device:inode` text.
+    pub(crate) file_key: Option<String>,
+    pub(crate) head_hash: Option<i64>,
+    pub(crate) indexed_offset: i64,
+    pub(crate) indexed_lines: i64,
+    pub(crate) anchor_hash: Option<i64>,
+    pub(crate) status: FileStatus,
+}
+
+/// State of a live row: every one but `superseded`, which the query leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileStatus {
+    /// Read to its end.
+    Ok,
+    /// Not read yet.
+    Pending,
+    /// Read part of the way.
+    Partial,
+    /// Not found by an earlier pass.
+    Gone,
+}
+
+/// What to do with a discovered transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// No row: read it from the start into a new row.
+    New,
+    /// Read to its end and not changed since: leave it alone.
+    Unchanged,
+    /// Read on from where indexing stopped, once the reader checked the bytes before.
+    Resume { from: ResumePoint, revive: bool },
+    /// Nothing of it was read: read it from the start into its row.
+    Beginning { revive: bool },
+    /// No longer the file indexed: count it and leave its row alone.
+    Rewritten(RewriteReason),
+}
+
+/// Decides what to do with a discovered transcript from what its listing saw and the
+/// live row of its path, checking in this order: no row; a negative offset or line
+/// count; another identity than the stored one (see [`RewriteReason::KeyChanged`]
+/// for what equal text does not prove); read to its end with the stored size and a
+/// known modification time equal to the stored one; shorter than the offset; nothing
+/// read yet; no anchor hash; else read on. Looks at no file.
+pub(crate) fn decide(observed: &Observed, row: Option<&FileRow>) -> Decision {
+    let Some(row) = row else {
+        return Decision::New;
+    };
+    let (Ok(offset), Ok(lines)) = (
+        u64::try_from(row.indexed_offset),
+        u64::try_from(row.indexed_lines),
+    ) else {
+        return Decision::Rewritten(RewriteReason::InvalidState);
+    };
+    if row
+        .file_key
+        .as_ref()
+        .is_some_and(|key| *key != observed.key.to_string())
+    {
+        return Decision::Rewritten(RewriteReason::KeyChanged);
+    }
+    if row.read_whole(observed, offset) {
+        return Decision::Unchanged;
+    }
+    if observed.len < offset {
+        return Decision::Rewritten(RewriteReason::Shrunk);
+    }
+    let revive = row.status == FileStatus::Gone;
+    if offset == 0 {
+        return Decision::Beginning { revive };
+    }
+    let Some(anchor_hash) = row.anchor_hash else {
+        return Decision::Rewritten(RewriteReason::MissingAnchor);
+    };
+    let from = ResumePoint {
+        offset,
+        lines,
+        anchor_hash: Some(anchor_hash),
+        head_hash: row.head_hash,
+    };
+    Decision::Resume { from, revive }
+}
+
+impl FileRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            rel_path: row.get(1)?,
+            size: row.get(2)?,
+            mtime_ns: row.get(3)?,
+            file_key: row.get(4)?,
+            head_hash: row.get(5)?,
+            indexed_offset: row.get(6)?,
+            indexed_lines: row.get(7)?,
+            anchor_hash: row.get(8)?,
+            status: row.get(9)?,
+        })
+    }
+
+    /// Tells whether the file was read to its end, `offset`, and still has the size
+    /// and the known modification time stored then.
+    fn read_whole(&self, observed: &Observed, offset: u64) -> bool {
+        self.status == FileStatus::Ok
+            && self.size.and_then(|size| u64::try_from(size).ok()) == Some(observed.len)
+            && observed.modified_ns.is_some()
+            && self.mtime_ns == observed.modified_ns
+            && offset == observed.len
+    }
+}
+
+impl FromSql for FileStatus {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "ok" => Ok(Self::Ok),
+            "pending" => Ok(Self::Pending),
+            "partial" => Ok(Self::Partial),
+            "gone" => Ok(Self::Gone),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
+}
+
+/// The live rows of the main transcripts of a source, by path.
+fn live_rows(conn: &Connection, source_id: i64) -> Result<HashMap<String, FileRow>, ScanError> {
+    let mut statement = conn.prepare_cached(LIVE_ROWS_SQL)?;
+    let rows = statement
+        .query_map([source_id], FileRow::from_row)?
+        .map(|row| row.map(|row| (row.rel_path.clone(), row)))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn job(
+    source_id: i64,
+    file: &DiscoveredFile,
+    file_id: Option<i64>,
+    start: Start,
+    revive: bool,
+) -> FileJob {
+    FileJob {
+        source_id,
+        file_id,
+        rel_path: file.rel_path.clone(),
+        path: file.path.clone(),
+        observed: file.observed,
+        start,
+        revive,
+    }
+}
