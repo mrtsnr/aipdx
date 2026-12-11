@@ -6,4 +6,7 @@
 
 mod roots;
 
-pub use roots::{RootCandidate, RootOrigin, default_candidates};
+pub use roots::{
+    AcceptedRoot, RootCandidate, RootOrigin, RootReport, RootState, default_candidates,
+    resolve_roots,
+};
