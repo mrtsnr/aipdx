@@ -88,11 +88,12 @@ impl fmt::Debug for FileJob {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanCounts {
     /// Transcripts left alone as read to their end: status `ok`, offset and stored
-    /// size equal to the listed size, a known listed modification time equal to the
-    /// stored one, and a stored key, if any, equal to the listed one.
+    /// size equal to the listed size, a line count that is not negative, a known
+    /// listed modification time equal to the stored one, and a stored key, if any,
+    /// equal to the listed one.
     pub unchanged: u64,
-    /// Transcripts not read, by [`RewriteReason`]: `KeyChanged`, `InvalidState`,
-    /// `Shrunk` or `MissingAnchor`. A reason not in the map counted none.
+    /// Transcripts not read, by [`RewriteReason`]: `KeyChanged`, `Shrunk`,
+    /// `MissingAnchor` or `InvalidState`. A reason not in the map counted none.
     pub rewritten: BTreeMap<RewriteReason, u64>,
     /// Rows found gone: the length of [`ScanPlan::gone`].
     pub gone: u64,
