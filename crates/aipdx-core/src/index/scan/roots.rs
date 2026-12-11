@@ -56,6 +56,11 @@ impl fmt::Debug for RootCandidate {
 /// with any other path, and [`resolve_roots`] reports such a candidate
 /// [`RootState::Invalid`], so leave it out. Only with the others in does
 /// [`resolve_roots`] refuse a root where the gate does (see there).
+///
+/// The other paths of the context, such as the home directory, must meet the same
+/// conditions, and at least one candidate must be left: a home directory that is the
+/// file system root, or a context with no configuration root left, is refused
+/// whatever the candidates, and then no root can be read.
 pub fn default_candidates(home: &Path, config_dir: Option<&OsStr>) -> Vec<RootCandidate> {
     let mut candidates = vec![RootCandidate {
         path: home.join(DEFAULT_ROOT),
