@@ -96,7 +96,7 @@ mod on_disk {
     use std::path::{Path, PathBuf};
 
     use super::super::super::tests::{
-        CONTENT, Home, MAX_PATH, PROJECT, SESSION, Seen, make_root, seen, write,
+        CONTENT, Home, MAX_NAME, MAX_PATH, PROJECT, SESSION, Seen, make_root, seen, write,
     };
     use super::super::{RootOrigin, RootState, default_candidates, resolve_roots};
     use crate::safefs::{DenyList, SafeFs, SafeFsError, SourceKind};
@@ -131,9 +131,11 @@ mod on_disk {
         let home = Home::new();
         make_root(&home.default_root());
         let too_long = format!("/{}", "d/".repeat(MAX_PATH / 2 + 1));
+        let name_too_long = format!("/data/{}", "n".repeat(MAX_NAME + 1));
         for (config_dir, error) in [
             (OsStr::from_bytes(b"/data/\xff"), SafeFsError::NonUtf8Path),
             (OsStr::new(&too_long), SafeFsError::PathTooLong),
+            (OsStr::new(&name_too_long), SafeFsError::PathTooLong),
         ] {
             assert_eq!(
                 seen(&home.resolve(Some(Path::new(config_dir)))),

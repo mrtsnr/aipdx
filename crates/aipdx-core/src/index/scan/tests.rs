@@ -17,7 +17,7 @@ const FALLBACK_TEMP_DIR: &str = "/tmp";
 /// Longest path the gate accepts, in bytes.
 pub(super) const MAX_PATH: usize = 4096;
 /// Longest name in a path the gate accepts, in bytes.
-const MAX_NAME: usize = 255;
+pub(super) const MAX_NAME: usize = 255;
 pub(super) const CONTENT: &[u8] = b"{\"type\":\"user\"}\n";
 pub(super) const PROJECT: &str = "-home-user-app";
 pub(super) const SESSION: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789.jsonl";
