@@ -1,12 +1,19 @@
-//! Tests of the classification of discovered transcripts: the decision for one file
-//! and the lookup of the live rows on a database in memory, on every platform.
+//! Tests of the classification of discovered transcripts: the decision for one file,
+//! the lookup of the live rows and the plan of a pass on a database in memory, on
+//! every platform; the whole pass on synthetic files in temporary directories.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use rusqlite::{Connection, params};
 
 use super::{Decision, FileRow, FileStatus, LIVE_ROWS_SQL, decide, live_rows};
 use crate::index::migrate::migrate;
-use crate::index::scan::{Observed, ResumePoint, RewriteReason};
-use crate::safefs::FileKey;
+use crate::index::scan::{
+    DiscoveredFile, Discovery, DiscoveryCounts, FileJob, ListingState, Observed, ResumePoint,
+    RewriteReason, ScanCounts, ScanError, ScanPlan, SourceDiscovery, Start, classify,
+};
+use crate::safefs::{FileKey, SafeFs, SafeFsError};
 
 /// Identity of the made-up file, and the text the index keeps of it.
 const DEVICE: u64 = 7;
@@ -26,6 +33,14 @@ const REL_PATH: &str = "projects/-home-user-app/0a1b2c3d-4e5f-6789-abcd-ef012345
 /// Number of the source of the rows, and of another source.
 const SOURCE: i64 = 1;
 const OTHER_SOURCE: i64 = 2;
+/// Sources the database holds, numbered from 1.
+const SOURCES: i64 = 5;
+/// Names of project directories: one listed whole, one seen but not listed whole, and
+/// one no longer seen.
+const LISTED: &str = "listed";
+const UNLISTED: &str = "unlisted";
+const VANISHED: &str = "vanished";
+const SESSION: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789.jsonl";
 
 fn observed() -> Observed {
     Observed {
@@ -301,14 +316,14 @@ fn negative_offset_is_invalid_state() {
     }
 }
 
-/// A database in memory with the current schema and two sources.
+/// A database in memory with the current schema and [`SOURCES`] sources.
 fn database() -> Connection {
     let mut conn = Connection::open_in_memory().expect("in-memory database");
     migrate(&mut conn).expect("migrated");
-    for (source, root) in [(SOURCE, "/home/user/.claude"), (OTHER_SOURCE, "/other")] {
+    for source in 1..=SOURCES {
         conn.execute(
             "INSERT INTO sources (id, root_path, origin, added_at) VALUES (?1, ?2, 'default', 0)",
-            params![source, root],
+            params![source, format!("/root-{source}")],
         )
         .expect("source row");
     }
@@ -455,5 +470,592 @@ fn status_outside_the_live_ones_is_refused() {
             .query_row("SELECT ?1", [text], |row| row.get(0))
             .expect("status");
         assert_eq!(status, expected);
+    }
+}
+
+fn path_in(slug: &str, name: &str) -> String {
+    format!("projects/{slug}/{name}")
+}
+
+/// A transcript found at a path below a root, with the observed size and identity.
+fn found(rel_path: &str, modified_ns: Option<i64>) -> DiscoveredFile {
+    DiscoveredFile {
+        rel_path: rel_path.to_owned(),
+        path: PathBuf::from("/made-up").join(rel_path),
+        observed: Observed {
+            modified_ns,
+            ..observed()
+        },
+    }
+}
+
+/// The discovery of a root in a state, as discovery reports it: a listed transcript
+/// directory saw the project directories [`LISTED`] and [`UNLISTED`] and listed the
+/// first one whole; a missing or unlisted one saw none.
+fn source(source_id: i64, state: ListingState, files: Vec<DiscoveredFile>) -> SourceDiscovery {
+    let listed = matches!(state, ListingState::Complete | ListingState::Incomplete);
+    let slugs = |names: &[&str]| -> Vec<String> {
+        if listed {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    SourceDiscovery {
+        source_id,
+        state,
+        files,
+        seen_slugs: slugs(&[LISTED, UNLISTED]),
+        unlisted_slugs: slugs(&[UNLISTED]),
+        counts: DiscoveryCounts::default(),
+    }
+}
+
+fn classified(conn: &Connection, sources: Vec<SourceDiscovery>) -> ScanPlan {
+    classify(conn, &Discovery { sources }).expect("classified")
+}
+
+#[test]
+fn gone_only_for_rows_of_fully_listed_directories() {
+    let conn = database();
+    let states = [
+        ListingState::Complete,
+        ListingState::Incomplete,
+        ListingState::TranscriptDirMissing,
+        ListingState::Unavailable(SafeFsError::PermissionDenied),
+        ListingState::Unavailable(SafeFsError::Changed),
+    ];
+    let mut expected = Vec::new();
+    let mut sources = Vec::new();
+    for (source_id, state) in (1..).zip(states) {
+        let row_in =
+            |slug: &str| insert_path(&conn, source_id, "main", "partial", &path_in(slug, SESSION));
+        let (listed, unlisted, vanished) = (row_in(LISTED), row_in(UNLISTED), row_in(VANISHED));
+        match state {
+            // A project directory listed whole, or no longer in a transcript directory
+            // listed whole.
+            ListingState::Complete => expected.extend([listed, vanished]),
+            // Only what a project directory listed whole lacks.
+            ListingState::Incomplete => expected.push(listed),
+            _ => {}
+        }
+        assert!(!expected.contains(&unlisted));
+        sources.push(source(source_id, state, Vec::new()));
+    }
+    let changes = conn.total_changes();
+    let plan = classified(&conn, sources);
+    assert_eq!(conn.total_changes(), changes, "classifying writes nothing");
+    assert_eq!(plan.gone, expected);
+    assert_eq!(plan.counts.gone, 3);
+    assert!(plan.jobs.is_empty());
+}
+
+#[test]
+fn found_transcript_is_read_and_not_gone() {
+    let conn = database();
+    let rel_path = path_in(LISTED, SESSION);
+    let id = insert(
+        &conn,
+        SOURCE,
+        "main",
+        "partial",
+        &FileRow {
+            rel_path: rel_path.clone(),
+            ..part_read()
+        },
+    );
+    let files = vec![found(&rel_path, Some(TIME))];
+    let plan = classified(&conn, vec![source(SOURCE, ListingState::Complete, files)]);
+    assert!(plan.gone.is_empty());
+    let [job] = plan.jobs.as_slice() else {
+        panic!("one job: {:?}", plan.jobs);
+    };
+    assert_eq!(job.file_id, Some(id));
+    assert_eq!(job.source_id, SOURCE);
+    assert_eq!(job.rel_path, rel_path);
+    assert!(!job.revive);
+    let Decision::Resume { from, .. } = resume(&part_read(), false) else {
+        panic!("a resume point");
+    };
+    assert_eq!(job.start, Start::Resume(from));
+}
+
+#[test]
+fn gone_rows_found_again_are_jobs_that_revive_them() {
+    let conn = database();
+    let from_start = path_in(LISTED, "start.jsonl");
+    let from_point = path_in(LISTED, "point.jsonl");
+    let start_id = insert_path(&conn, SOURCE, "main", "gone", &from_start);
+    let point_row = FileRow {
+        rel_path: from_point.clone(),
+        ..part_read()
+    };
+    let point_id = insert(&conn, SOURCE, "main", "gone", &point_row);
+    let files = vec![
+        found(&from_start, Some(TIME)),
+        found(&from_point, Some(TIME)),
+    ];
+    let plan = classified(&conn, vec![source(SOURCE, ListingState::Complete, files)]);
+    let Decision::Resume { from, .. } = resume(&point_row, true) else {
+        panic!("a resume point");
+    };
+    let jobs: Vec<(Option<i64>, Start, bool)> = plan
+        .jobs
+        .iter()
+        .map(|job| (job.file_id, job.start, job.revive))
+        .collect();
+    assert_eq!(
+        jobs,
+        [
+            (Some(point_id), Start::Resume(from), true),
+            (Some(start_id), Start::Beginning, true),
+        ]
+    );
+    assert!(plan.gone.is_empty());
+}
+
+#[test]
+fn gone_row_still_missing_is_not_listed_again() {
+    let conn = database();
+    insert_path(&conn, SOURCE, "main", "gone", &path_in(LISTED, SESSION));
+    insert_path(&conn, SOURCE, "main", "gone", &path_in(VANISHED, SESSION));
+    let plan = classified(
+        &conn,
+        vec![source(SOURCE, ListingState::Complete, Vec::new())],
+    );
+    assert!(plan.gone.is_empty());
+    assert_eq!(plan.counts.gone, 0);
+}
+
+#[test]
+fn row_outside_a_project_directory_is_never_gone() {
+    let conn = database();
+    let gone = insert_path(&conn, SOURCE, "main", "ok", &path_in(LISTED, SESSION));
+    for rel_path in [
+        format!("projects/{LISTED}/{VANISHED}/{SESSION}"),
+        format!("elsewhere/{LISTED}/{SESSION}"),
+        format!("projects/{LISTED}"),
+        SESSION.to_owned(),
+    ] {
+        insert_path(&conn, SOURCE, "main", "ok", &rel_path);
+    }
+    let plan = classified(
+        &conn,
+        vec![source(SOURCE, ListingState::Complete, Vec::new())],
+    );
+    assert_eq!(plan.gone, [gone]);
+}
+
+#[test]
+fn gone_rows_come_in_ascending_order() {
+    let conn = database();
+    // The rows of the second root are older.
+    let mut expected: Vec<i64> = [OTHER_SOURCE, OTHER_SOURCE, SOURCE, SOURCE]
+        .into_iter()
+        .zip([LISTED, VANISHED, VANISHED, LISTED])
+        .map(|(source_id, slug)| {
+            insert_path(&conn, source_id, "main", "pending", &path_in(slug, SESSION))
+        })
+        .collect();
+    expected.sort_unstable();
+    let plan = classified(
+        &conn,
+        vec![
+            source(SOURCE, ListingState::Complete, Vec::new()),
+            source(OTHER_SOURCE, ListingState::Complete, Vec::new()),
+        ],
+    );
+    assert_eq!(plan.gone, expected);
+}
+
+#[test]
+fn jobs_come_newest_first() {
+    let conn = database();
+    // Out of path order, so that the order below comes from the sorting.
+    let first_root = vec![
+        found("projects/b/x.jsonl", Some(10)),
+        found("projects/a/y.jsonl", Some(10)),
+        found("projects/c/z.jsonl", None),
+        found("projects/d/w.jsonl", Some(30)),
+    ];
+    let second_root = vec![
+        found("projects/f/n.jsonl", None),
+        found("projects/e/u.jsonl", Some(20)),
+        found("projects/a/v.jsonl", Some(10)),
+    ];
+    // The order of the roots counts, not their numbers.
+    let plan = classified(
+        &conn,
+        vec![
+            source(OTHER_SOURCE, ListingState::Complete, first_root),
+            source(SOURCE, ListingState::Complete, second_root),
+        ],
+    );
+    let order: Vec<(i64, &str)> = plan
+        .jobs
+        .iter()
+        .map(|job| (job.source_id, job.rel_path.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (OTHER_SOURCE, "projects/d/w.jsonl"),
+            (SOURCE, "projects/e/u.jsonl"),
+            (OTHER_SOURCE, "projects/a/y.jsonl"),
+            (OTHER_SOURCE, "projects/b/x.jsonl"),
+            (SOURCE, "projects/a/v.jsonl"),
+            (OTHER_SOURCE, "projects/c/z.jsonl"),
+            (SOURCE, "projects/f/n.jsonl"),
+        ]
+    );
+    assert!(
+        plan.jobs
+            .iter()
+            .all(|job| job.file_id.is_none() && job.start == Start::Beginning && !job.revive)
+    );
+}
+
+#[test]
+fn counts_add_up_over_the_sources() {
+    let conn = database();
+    let unchanged = path_in(LISTED, "unchanged.jsonl");
+    let moved = path_in(LISTED, "moved.jsonl");
+    let shrunk = path_in(LISTED, "shrunk.jsonl");
+    let broken = path_in(LISTED, "broken.jsonl");
+    let rows = [
+        (SOURCE, &unchanged, read_whole()),
+        (
+            SOURCE,
+            &moved,
+            FileRow {
+                file_key: Some(OTHER_KEY_TEXT.to_owned()),
+                ..part_read()
+            },
+        ),
+        (
+            OTHER_SOURCE,
+            &moved,
+            FileRow {
+                file_key: Some(OTHER_KEY_TEXT.to_owned()),
+                ..part_read()
+            },
+        ),
+        (
+            OTHER_SOURCE,
+            &shrunk,
+            FileRow {
+                indexed_offset: signed(LEN) + 1,
+                ..part_read()
+            },
+        ),
+        (
+            OTHER_SOURCE,
+            &broken,
+            FileRow {
+                indexed_lines: -1,
+                ..part_read()
+            },
+        ),
+    ];
+    for (source_id, rel_path, row) in rows {
+        let row = FileRow {
+            rel_path: rel_path.clone(),
+            ..row
+        };
+        let status = if row.status == FileStatus::Ok {
+            "ok"
+        } else {
+            "partial"
+        };
+        insert(&conn, source_id, "main", status, &row);
+    }
+    let mut first = source(
+        SOURCE,
+        ListingState::Complete,
+        vec![found(&unchanged, Some(TIME)), found(&moved, Some(TIME))],
+    );
+    first.counts = DiscoveryCounts {
+        side_dirs: 1,
+        backup_copies: 2,
+        other_files: 3,
+        links: 4,
+        denied: 5,
+        non_utf8: 6,
+        vanished: 7,
+    };
+    let mut second = source(
+        OTHER_SOURCE,
+        ListingState::Complete,
+        vec![
+            found(&moved, Some(TIME)),
+            found(&shrunk, Some(TIME)),
+            found(&broken, Some(TIME)),
+        ],
+    );
+    second.counts = DiscoveryCounts {
+        side_dirs: 10,
+        backup_copies: 20,
+        other_files: 30,
+        links: 40,
+        denied: 50,
+        non_utf8: 60,
+        vanished: 70,
+    };
+    let plan = classified(&conn, vec![first, second]);
+    assert!(plan.jobs.is_empty(), "{:?}", plan.jobs);
+    assert_eq!(
+        plan.counts,
+        ScanCounts {
+            unchanged: 1,
+            rewritten: HashMap::from([
+                (RewriteReason::KeyChanged, 2),
+                (RewriteReason::Shrunk, 1),
+                (RewriteReason::InvalidState, 1),
+            ]),
+            gone: 0,
+            discovery: DiscoveryCounts {
+                side_dirs: 11,
+                backup_copies: 22,
+                other_files: 33,
+                links: 44,
+                denied: 55,
+                non_utf8: 66,
+                vanished: 77,
+            },
+        }
+    );
+}
+
+#[test]
+fn unreadable_index_is_a_database_error_without_sql_text() {
+    // No schema: the table of the files is missing.
+    let conn = Connection::open_in_memory().expect("in-memory database");
+    let error = classify(
+        &conn,
+        &Discovery {
+            sources: vec![source(SOURCE, ListingState::Complete, Vec::new())],
+        },
+    )
+    .expect_err("no table");
+    assert!(matches!(error, ScanError::Database(_)), "{error:?}");
+    let shown = format!("{error} {error:?}");
+    for word in ["files", "SELECT", "rel_path", "no such table"] {
+        assert!(!shown.contains(word), "{shown}");
+    }
+}
+
+fn job(start: Start) -> FileJob {
+    let file = found(&path_in("secret-project", SESSION), Some(TIME));
+    FileJob {
+        source_id: SOURCE,
+        file_id: Some(ROW_ID),
+        rel_path: file.rel_path,
+        path: PathBuf::from("/home/secret-user/.claude").join(SESSION),
+        observed: file.observed,
+        start,
+        revive: false,
+    }
+}
+
+#[test]
+fn bytes_to_read_count_from_the_start_of_the_job() {
+    let point = |offset| {
+        Start::Resume(ResumePoint {
+            offset,
+            lines: LINES,
+            anchor_hash: Some(ANCHOR),
+            head_hash: Some(HEAD),
+        })
+    };
+    assert_eq!(job(Start::Beginning).bytes_to_read(), LEN);
+    assert_eq!(job(point(OFFSET)).bytes_to_read(), LEN - OFFSET);
+    assert_eq!(job(point(LEN)).bytes_to_read(), 0);
+    assert_eq!(job(point(LEN + 1)).bytes_to_read(), 0);
+}
+
+#[test]
+fn file_job_prints_no_path() {
+    let shown = format!("{:?}", job(Start::Beginning));
+    assert!(
+        !shown.contains("secret") && !shown.contains(SESSION),
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("{DEVICE}:{INODE}")), "{shown}");
+}
+
+#[test]
+fn scan_types_are_send_and_sync() {
+    fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<SafeFs>();
+    send_and_sync::<Discovery>();
+    send_and_sync::<ScanPlan>();
+    send_and_sync::<FileJob>();
+    send_and_sync::<ScanCounts>();
+    send_and_sync::<ScanError>();
+}
+
+#[cfg(unix)]
+mod on_disk {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::super::super::tests::{CONTENT, Home, PROJECT, SESSION, make_root};
+    use super::{SOURCE, database, insert};
+    use crate::index::scan::classify::{FileRow, FileStatus};
+    use crate::index::scan::{FileJob, Piece, RootState, ScanPlan, ScanRoot, Start, plan};
+    use crate::safefs::SafeFs;
+
+    const APPENDED: &[u8] = b"{\"type\":\"assistant\"}\n";
+    /// Permissions that grant nobody access, and ones that give the owner all of it back.
+    const NO_ACCESS: u32 = 0o000;
+    const OWNER_ONLY: u32 = 0o700;
+
+    /// A home with a default root holding one transcript, the gate of its accepted
+    /// root under the number [`SOURCE`], and that root.
+    fn pass_setup() -> (Home, SafeFs, Vec<ScanRoot>) {
+        let home = Home::new();
+        make_root(&home.default_root());
+        let roots: Vec<ScanRoot> = home
+            .resolve(None)
+            .into_iter()
+            .filter_map(|report| match report.state {
+                RootState::Accepted(root) => Some(ScanRoot {
+                    source_id: SOURCE,
+                    root,
+                }),
+                _ => None,
+            })
+            .collect();
+        let real_paths: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| root.root.real_path().to_path_buf())
+            .collect();
+        let gate = SafeFs::new(&real_paths, home.deny(None)).expect("valid roots");
+        (home, gate, roots)
+    }
+
+    fn transcript(home: &Home) -> PathBuf {
+        home.default_root()
+            .join("projects")
+            .join(PROJECT)
+            .join(SESSION)
+    }
+
+    fn only_job(plan: &ScanPlan) -> &FileJob {
+        let [job] = plan.jobs.as_slice() else {
+            panic!("one job: {plan:?}");
+        };
+        job
+    }
+
+    /// Reads a job to its end and returns the bytes handed out and the row an
+    /// indexing pass would store for it.
+    fn read(gate: &SafeFs, job: &FileJob) -> (Vec<u8>, FileRow) {
+        let mut reader = job.open(gate).expect("opened");
+        let mut bytes = Vec::new();
+        while let Some(piece) = reader.next_piece().expect("read") {
+            let Piece::Lines(chunk) = piece else {
+                panic!("no long line");
+            };
+            bytes.extend_from_slice(chunk.bytes);
+        }
+        assert!(reader.at_end());
+        let point = reader.resume_point();
+        let state = reader.file_state();
+        let signed = |value: u64| i64::try_from(value).expect("small value");
+        let row = FileRow {
+            id: 0,
+            rel_path: job.rel_path.clone(),
+            size: Some(signed(state.len)),
+            mtime_ns: state.modified_ns,
+            file_key: Some(state.key.to_string()),
+            head_hash: point.head_hash,
+            indexed_offset: signed(point.offset),
+            indexed_lines: signed(point.lines),
+            anchor_hash: point.anchor_hash,
+            status: FileStatus::Ok,
+        };
+        (bytes, row)
+    }
+
+    #[test]
+    fn new_transcript_is_a_job_from_the_beginning() {
+        let (home, gate, roots) = pass_setup();
+        let conn = database();
+        let pass = plan(&gate, &conn, &roots).expect("planned");
+        let job = only_job(&pass);
+        assert_eq!(job.source_id, SOURCE);
+        assert_eq!(job.file_id, None);
+        assert_eq!(job.start, Start::Beginning);
+        assert!(!job.revive);
+        assert_eq!(job.rel_path, format!("projects/{PROJECT}/{SESSION}"));
+        assert_eq!(job.path, transcript(&home));
+        assert_eq!(
+            job.bytes_to_read(),
+            u64::try_from(CONTENT.len()).expect("small")
+        );
+        assert!(pass.gone.is_empty());
+        assert_eq!(read(&gate, job).0, CONTENT);
+    }
+
+    #[test]
+    fn indexed_transcript_is_unchanged_until_it_grows() {
+        let (home, gate, roots) = pass_setup();
+        let conn = database();
+        let first = plan(&gate, &conn, &roots).expect("planned");
+        let (_, row) = read(&gate, only_job(&first));
+        let id = insert(&conn, SOURCE, "main", "ok", &row);
+
+        let second = plan(&gate, &conn, &roots).expect("planned");
+        assert!(second.jobs.is_empty(), "{second:?}");
+        assert_eq!(second.counts.unchanged, 1);
+
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(transcript(&home))
+            .expect("transcript");
+        file.write_all(APPENDED).expect("appended");
+        let third = plan(&gate, &conn, &roots).expect("planned");
+        let job = only_job(&third);
+        assert_eq!(job.file_id, Some(id));
+        assert!(
+            matches!(job.start, Start::Resume(point) if i64::try_from(point.offset) == Ok(row.indexed_offset)),
+            "{job:?}"
+        );
+        assert_eq!(read(&gate, job).0, APPENDED);
+    }
+
+    #[test]
+    fn removed_transcript_is_gone() {
+        let (home, gate, roots) = pass_setup();
+        let conn = database();
+        let first = plan(&gate, &conn, &roots).expect("planned");
+        let (_, row) = read(&gate, only_job(&first));
+        let id = insert(&conn, SOURCE, "main", "ok", &row);
+        fs::remove_file(transcript(&home)).expect("removed");
+        let pass = plan(&gate, &conn, &roots).expect("planned");
+        assert!(pass.jobs.is_empty());
+        assert_eq!(pass.gone, [id]);
+    }
+
+    #[test]
+    fn transcript_of_an_unreadable_project_directory_is_not_gone() {
+        let (home, gate, roots) = pass_setup();
+        let conn = database();
+        let first = plan(&gate, &conn, &roots).expect("planned");
+        let (_, row) = read(&gate, only_job(&first));
+        insert(&conn, SOURCE, "main", "ok", &row);
+        let project = home.default_root().join("projects").join(PROJECT);
+        fs::set_permissions(&project, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
+        let applies = fs::read_dir(&project).is_err();
+        let pass = plan(&gate, &conn, &roots);
+        fs::set_permissions(&project, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
+        let pass = pass.expect("planned");
+        if applies {
+            assert!(pass.jobs.is_empty());
+            assert!(pass.gone.is_empty(), "{pass:?}");
+        }
     }
 }
