@@ -2,7 +2,8 @@
 //!
 //! The rules that turn the text of a transcript into the values of the index live
 //! here: the rows that its lines and content blocks become, the time of a record as
-//! Unix milliseconds and the stored form of its text.
+//! Unix milliseconds and the stored form of its text. The rows of the lines go into
+//! the tables of the index inside a transaction of the caller.
 
 #[cfg_attr(
     not(test),
@@ -12,6 +13,15 @@
     )
 )]
 mod blocks;
+mod error;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the indexing pass that calls it is not in the crate yet"
+    )
+)]
+mod lines;
 #[cfg_attr(
     not(test),
     expect(
@@ -20,6 +30,14 @@ mod blocks;
     )
 )]
 mod rows;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the indexing pass that calls it is not in the crate yet"
+    )
+)]
+mod session;
 #[cfg_attr(
     not(test),
     expect(
@@ -36,3 +54,8 @@ mod text;
     )
 )]
 mod time;
+
+pub use error::WriteError;
+
+#[cfg(test)]
+mod tests;

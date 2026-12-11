@@ -1,0 +1,240 @@
+//! Writes the rows of the lines of one transcript, in file order, inside a transaction
+//! of the caller, which also begins and ends it.
+//!
+//! A line whose place in its file holds a message row already adds nothing, its
+//! blocks included, so lines written twice leave the tables as they were. A write that
+//! fails leaves the rows written before it in the transaction: the caller rolls the
+//! transaction back, drops the writer and forgets the model ids of the pass
+//! ([`ModelIds::forget`]), which may name rows that the rollback removed.
+
+use std::collections::HashMap;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use super::error::WriteError;
+use super::rows::{LineRow, MessageRow, RecordFields};
+use super::session::{SessionRow, session_row};
+
+/// Inserts a message row unless its place holds one, and returns its id when it does
+/// not.
+const MESSAGE_SQL: &str = "INSERT INTO messages (session_id, file_id, line_no, byte_offset, \
+     byte_len, line_hash, uuid, parent_uuid, type, role, origin_kind, is_sidechain, is_meta, \
+     is_compact_summary, ts, model_id, effort, api_message_id, request_id, in_tok, out_tok, \
+     cw_tok, cr_tok, stop_reason, is_final) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
+     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25) \
+     ON CONFLICT (file_id, byte_offset) DO NOTHING RETURNING id";
+const BLOCK_SQL: &str = "INSERT INTO content_blocks (message_id, block_index, kind, \
+     session_id, project_id, ts, role, tool_name, tool_use_id, is_error, text, text_len, \
+     truncated, text_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+     ON CONFLICT (message_id, block_index) DO NOTHING";
+const FIND_MODEL_SQL: &str = "SELECT id FROM models WHERE raw_name = ?1";
+const ADD_MODEL_SQL: &str = "INSERT INTO models (raw_name) VALUES (?1) RETURNING id";
+/// Most model names kept; the next one empties the cache, so that names read from
+/// transcripts cannot grow it without end.
+const MAX_CACHED_MODELS: usize = 1024;
+
+/// Why writing a line stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Halt {
+    /// The database refused a statement.
+    Database(WriteError),
+    /// A line number, offset, length or column does not fit an index integer; the
+    /// line wrote nothing.
+    OutOfRange,
+}
+
+impl From<rusqlite::Error> for Halt {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+/// A position as an index integer, which is signed.
+pub(super) fn int(value: u64) -> Result<i64, Halt> {
+    i64::try_from(value).map_err(|_| Halt::OutOfRange)
+}
+
+/// The ids of the model names that a pass has looked up.
+#[derive(Default)]
+pub(crate) struct ModelIds {
+    ids: HashMap<String, i64>,
+}
+
+impl ModelIds {
+    /// The id of the model `name`, whose row is added when it is missing.
+    pub(super) fn id(&mut self, conn: &Connection, name: &str) -> rusqlite::Result<i64> {
+        if let Some(&id) = self.ids.get(name) {
+            return Ok(id);
+        }
+        let found = conn
+            .prepare_cached(FIND_MODEL_SQL)?
+            .query_row([name], |row| row.get(0))
+            .optional()?;
+        let id = match found {
+            Some(id) => id,
+            None => conn
+                .prepare_cached(ADD_MODEL_SQL)?
+                .query_row([name], |row| row.get(0))?,
+        };
+        if self.ids.len() >= MAX_CACHED_MODELS {
+            self.ids.clear();
+        }
+        self.ids.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    /// Forgets every id, for when a transaction that may have added one rolls back.
+    pub(crate) fn forget(&mut self) {
+        self.ids.clear();
+    }
+}
+
+/// What a writer has added, and the lines it was given that could not be parsed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LineCounts {
+    /// Message rows added.
+    pub(super) messages: u64,
+    /// Content block rows added.
+    pub(super) blocks: u64,
+    /// Lines that could not be parsed or read, written or not.
+    pub(super) bad_lines: u64,
+}
+
+/// Writes the rows of the lines of one transcript file. The session row is opened with
+/// the first message row. A writer whose transaction rolled back is not used again:
+/// its session and counts may name rows that are gone.
+pub(super) struct LineWriter<'f> {
+    file_id: i64,
+    session_uuid: &'f str,
+    session: Option<SessionRow>,
+    counts: LineCounts,
+}
+
+impl<'f> LineWriter<'f> {
+    /// A writer for the file row `file_id`, whose lines belong to the main session
+    /// `session_uuid`.
+    pub(super) fn new(file_id: i64, session_uuid: &'f str) -> Self {
+        Self {
+            file_id,
+            session_uuid,
+            session: None,
+            counts: LineCounts::default(),
+        }
+    }
+
+    /// Writes the rows of one line.
+    ///
+    /// # Errors
+    /// [`Halt::OutOfRange`] before anything of the line is written, or
+    /// [`Halt::Database`]; the transaction stays open either way.
+    pub(super) fn write(
+        &mut self,
+        tx: &Transaction<'_>,
+        row: LineRow,
+        models: &mut ModelIds,
+    ) -> Result<(), Halt> {
+        match row {
+            LineRow::Message(message) => self.write_message(tx, *message, models),
+            LineRow::Issue(_) => {
+                self.counts.bad_lines += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// What the writer has added so far.
+    pub(super) const fn counts(&self) -> LineCounts {
+        self.counts
+    }
+
+    /// Writes a message row and, when it is new, the rows of its blocks, which copy its
+    /// session, project, time and role.
+    fn write_message(
+        &mut self,
+        conn: &Connection,
+        row: MessageRow,
+        models: &mut ModelIds,
+    ) -> Result<(), Halt> {
+        let position = row.position;
+        let (line_no, offset) = (int(position.line_no)?, int(position.byte_offset)?);
+        let byte_len = int(position.byte_len)?;
+        let session = self.session(conn)?;
+        let (user, assistant) = match &row.record {
+            RecordFields::User(fields) => (Some(fields), None),
+            RecordFields::Assistant(fields) => (None, Some(fields)),
+            RecordFields::Title(..) => (None, None),
+        };
+        let model = assistant.and_then(|fields| fields.model.as_deref());
+        let model_id = model.map(|name| models.id(conn, name)).transpose()?;
+        let role = row.record.role();
+        let id: Option<i64> = conn
+            .prepare_cached(MESSAGE_SQL)?
+            .query_row(
+                params![
+                    session.id,
+                    self.file_id,
+                    line_no,
+                    offset,
+                    byte_len,
+                    position.line_hash,
+                    row.uuid,
+                    row.parent_uuid,
+                    row.record.type_name(),
+                    role,
+                    user.and_then(|fields| fields.origin_kind.as_deref()),
+                    row.is_sidechain,
+                    user.is_some_and(|fields| fields.is_meta),
+                    user.is_some_and(|fields| fields.is_compact_summary),
+                    row.ts,
+                    model_id,
+                    assistant.and_then(|fields| fields.effort.as_deref()),
+                    assistant.and_then(|fields| fields.api_message_id.as_deref()),
+                    assistant.and_then(|fields| fields.request_id.as_deref()),
+                    assistant.and_then(|fields| fields.in_tok),
+                    assistant.and_then(|fields| fields.out_tok),
+                    assistant.and_then(|fields| fields.cw_tok),
+                    assistant.and_then(|fields| fields.cr_tok),
+                    assistant.and_then(|fields| fields.stop_reason.as_deref()),
+                    assistant.is_some_and(|fields| fields.is_final),
+                ],
+                |found| found.get(0),
+            )
+            .optional()?;
+        let Some(message_id) = id else {
+            return Ok(());
+        };
+        self.counts.messages += 1;
+        let mut insert = conn.prepare_cached(BLOCK_SQL)?;
+        for block in row.blocks {
+            let text = block.text.as_ref().map(|text| text.expose().as_str());
+            let added = insert.execute(params![
+                message_id,
+                block.block_index,
+                block.kind.name(),
+                session.id,
+                session.project_id,
+                row.ts,
+                role,
+                block.tool_name,
+                block.tool_use_id,
+                block.is_error,
+                text,
+                block.text_len,
+                block.truncated,
+                block.text_hash,
+            ])?;
+            self.counts.blocks += u64::from(added == 1);
+        }
+        Ok(())
+    }
+
+    /// The session row, opened with the first message row of the writer.
+    fn session(&mut self, conn: &Connection) -> rusqlite::Result<SessionRow> {
+        if let Some(session) = self.session {
+            return Ok(session);
+        }
+        let session = session_row(conn, self.session_uuid, self.file_id)?;
+        self.session = Some(session);
+        Ok(session)
+    }
+}
