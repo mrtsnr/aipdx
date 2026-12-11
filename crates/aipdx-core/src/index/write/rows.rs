@@ -251,8 +251,8 @@ impl RowMapper {
         let record = RecordFields::Assistant(AssistantFields {
             model: message.model,
             effort: line.per_turn_effort.or(line.effort),
-            api_message_id: message.id,
-            request_id: line.request_id,
+            api_message_id: non_empty(message.id),
+            request_id: non_empty(line.request_id),
             stop_reason: message.stop_reason,
             in_tok: column_int(usage.input_tokens),
             out_tok: column_int(usage.output_tokens),
@@ -281,8 +281,8 @@ impl RowMapper {
         });
         LineRow::Message(Box::new(MessageRow {
             position,
-            uuid: envelope.uuid,
-            parent_uuid: envelope.parent_uuid,
+            uuid: non_empty(envelope.uuid),
+            parent_uuid: non_empty(envelope.parent_uuid),
             is_sidechain: is_set(envelope.is_sidechain),
             ts,
             record,
@@ -308,6 +308,12 @@ fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineR
         ts: None,
         record: RecordFields::Title(kind, line.text(kind).cloned()),
     }))
+}
+
+/// An id, or none when it is empty: an empty id names no record, response or request,
+/// so it must not match other empty ids.
+fn non_empty(id: Option<String>) -> Option<String> {
+    id.filter(|id| !id.is_empty())
 }
 
 /// Whether a flag holds `true`; a value of another type does not set it.

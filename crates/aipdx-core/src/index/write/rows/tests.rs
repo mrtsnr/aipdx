@@ -220,6 +220,33 @@ fn assistant_line_fills_its_columns() {
 }
 
 #[test]
+fn empty_ids_are_no_ids() {
+    let row = one_message(r#"{"type":"user","uuid":"","parentUuid":""}"#);
+    assert_eq!((&row.uuid, &row.parent_uuid), (&None, &None));
+    let row = one_message(
+        r#"{"type":"assistant","uuid":"","parentUuid":"p","requestId":"","message":{"id":""}}"#,
+    );
+    assert_eq!(
+        (row.uuid.as_deref(), row.parent_uuid.as_deref()),
+        (None, Some("p"))
+    );
+    let fields = assistant(&row);
+    assert_eq!((&fields.api_message_id, &fields.request_id), (&None, &None));
+    // Only the empty text is no id.
+    let row = one_message(
+        r#"{"type":"assistant","uuid":" ","parentUuid":" ","requestId":" ","message":{"id":" "}}"#,
+    );
+    let fields = assistant(&row);
+    let ids = [
+        &row.uuid,
+        &row.parent_uuid,
+        &fields.api_message_id,
+        &fields.request_id,
+    ];
+    assert_eq!(ids.map(Option::as_deref), [Some(" "); 4]);
+}
+
+#[test]
 fn flags_are_set_by_true_only() {
     let cases = [
         ("true", true),
