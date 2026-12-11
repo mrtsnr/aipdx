@@ -46,7 +46,8 @@ pub enum ListingState {
     /// Some entries of the transcript directory went unseen or unnamed: too many
     /// entries, links, denied entries, or entries that went away while it was listed.
     /// What is missing from a project directory this pass listed whole is still gone;
-    /// only of a project directory this pass did not see can nothing be told.
+    /// only of a project directory this pass did not see, or did not list whole (one
+    /// in `unlisted_slugs`), can nothing be told.
     Incomplete,
 }
 
