@@ -456,6 +456,30 @@ fn a_title_is_one_block_stored_like_text() {
     assert_no_text(&rows[4]);
 }
 
+#[test]
+fn tool_result_text_keeps_white_space_and_skips_bare_strings() {
+    let content = json!([
+        {"type": "tool_result", "content": "  padded output \n"},
+        {"type": "tool_result", "content": ["bare string", {"type": "text", "text": "kept"}, "another"]},
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_text(&rows[0], "  padded output \n", 17, false);
+    assert_text(&rows[1], "kept", 4, false);
+}
+
+#[test]
+fn ids_of_white_space_are_kept() {
+    let content = json!([
+        {"type": "tool_use", "id": " ", "name": "Bash", "input": {"command": "ls"}},
+        {"type": "tool_result", "tool_use_id": "\t"},
+    ]);
+    let rows = rows_of(&content.to_string());
+    assert_eq!(
+        tool_ids(&rows),
+        [(Some("Bash"), Some(" ")), (None, Some("\t"))]
+    );
+}
+
 /// A database with the index schema and two messages, for the constraints of
 /// `content_blocks`.
 fn schema() -> Connection {

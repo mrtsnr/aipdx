@@ -566,6 +566,29 @@ fn the_blocks_of_user_and_assistant_lines_are_counted() {
 }
 
 #[test]
+fn block_indexes_start_at_zero_in_each_message() {
+    let text = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking"},{"type":"text","text":"c"},{"type":"text","text":"d"}]}}"#,
+        r#"{"type":"user","message":{"content":"e"}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"f"}]}}"#,
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let indexes: Vec<Vec<i64>> = rows
+        .iter()
+        .map(|row| {
+            message(row)
+                .blocks
+                .iter()
+                .map(|block| block.block_index)
+                .collect()
+        })
+        .collect();
+    assert_eq!(indexes, [vec![0, 1], vec![0, 1, 2], vec![0], vec![0]]);
+}
+
+#[test]
 fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
     let depth = 100_000;
     let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));
