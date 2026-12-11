@@ -2283,6 +2283,9 @@ token_case character-of-a-backslash <<'RS'
 pub const C: char = '\\';
 pub const S: &str = "std::process::Command";
 RS
+token_case character-of-a-backslash-before-a-quote <<'RS'
+pub const C: (char, char, &str) = ('\\','"', " std::process::Command");
+RS
 token_case character-of-a-unicode-escape <<'RS'
 pub const C: char = '\u{22}';
 pub const S: &str = "std::process::Command";
@@ -2294,6 +2297,9 @@ RS
 token_case slash-and-star-characters <<'RS'
 pub const C: (char, char) = ('/', '*');
 pub const S: &str = "std::process::Command";
+RS
+token_case character-of-a-slash-before-an-apostrophe <<'RS'
+pub const C: (char, &str) = ('/', "' std::process::Command");
 RS
 token_case lifetime-and-character-apart <<'RS'
 pub fn f<'a>(x: &'a str) -> (char, &'a str) { ('a', x) }
