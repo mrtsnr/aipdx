@@ -118,6 +118,11 @@ pub(super) struct LineCounts {
 /// its session or project may name a row that is gone, or one that another writer
 /// added since, which would then silently get the lines or blocks; nothing in the
 /// types prevents it.
+///
+/// A session has one writer at a time: the caller writes its files one after the
+/// other. A writer that holds its session without a project keeps writing blocks
+/// without one after another writer gives the session a project, until a line of its
+/// own names a working directory; those blocks are not filled in later.
 pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,
@@ -166,7 +171,9 @@ impl<'f> LineWriter<'f> {
     }
 
     /// Writes to the session row the earliest and latest time and the title of the rows
-    /// added since the last call. Called before each commit of the transaction.
+    /// added since the last call. Called before each commit of the transaction: what a
+    /// batch committed without it took in waits for the writer's next call, and is
+    /// lost if the writer is dropped first.
     ///
     /// # Errors
     /// The database refused a statement; the transaction stays open.

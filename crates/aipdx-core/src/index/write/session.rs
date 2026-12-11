@@ -30,7 +30,7 @@ pub(super) const FILL_BLOCK_PROJECTS_SQL: &str =
 const SESSION_TIMES_SQL: &str = "UPDATE sessions SET first_ts = min(coalesce(first_ts, ?2), ?2), \
      last_ts = max(coalesce(last_ts, ?3), ?3) WHERE id = ?1";
 /// Titles a session, unless the session has a custom title and the title given is not
-/// one.
+/// one: a generated title replaces a title of any other source.
 const SESSION_TITLE_SQL: &str = "UPDATE sessions SET title = ?2, title_source = ?3 \
      WHERE id = ?1 AND (?3 = 'custom' OR title_source IS NULL OR title_source <> 'custom')";
 /// `title_source` of a title that the user set.
