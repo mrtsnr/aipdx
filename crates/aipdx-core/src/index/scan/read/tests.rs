@@ -4,13 +4,17 @@
 use std::io::{self, Cursor};
 
 use super::{
-    ANCHOR_WINDOW, AppendReader, FileState, HEAD_WINDOW, Limits, Piece, ReadError, ResumePoint,
-    RewriteReason, Start, Tail,
+    AppendReader, FileState, Limits, Piece, ReadError, ResumePoint, RewriteReason, Start, Tail,
 };
 use crate::index::hash::xxh3;
 use crate::safefs::SafeFsError;
 use crate::transcript::{FIRST_LINE, Lines};
 
+/// Sizes of the windows the index keeps hashes of: the bytes just before a resume
+/// point, and the first bytes of a file. Written out here, not taken from the reader,
+/// so that a change of either size fails the tests.
+const ANCHOR: usize = 4096;
+const HEAD: usize = 4096;
 /// Limits small enough to cross every one of them with a few hundred bytes.
 const SMALL: Limits = Limits {
     max_line: 64,
@@ -115,8 +119,8 @@ fn long_file() -> Vec<u8> {
 /// The resume point of the bytes before `offset`, computed independently of the reader.
 fn expected_point(bytes: &[u8], offset: usize, lines: u64) -> ResumePoint {
     let has_bytes = offset > 0;
-    let anchor = &bytes[offset.saturating_sub(ANCHOR_WINDOW)..offset];
-    let head = &bytes[..offset.min(HEAD_WINDOW)];
+    let anchor = &bytes[offset.saturating_sub(ANCHOR)..offset];
+    let head = &bytes[..offset.min(HEAD)];
     ResumePoint {
         offset: widen(offset),
         lines,
@@ -145,6 +149,13 @@ fn partial_last_line_is_not_consumed() {
     let (pieces, point) = read_all(b"a\nb\npartial\n", Start::Resume(point), SMALL);
     assert_eq!(pieces, [lines(4, 3, b"partial\n")]);
     assert_eq!(point, expected_point(b"a\nb\npartial\n", 12, 3));
+}
+
+#[test]
+fn resume_point_at_the_start_reads_from_the_start() {
+    let (_, point) = read_all(b"{\"a\"", Start::Beginning, SMALL);
+    let (pieces, _) = read_all(b"{\"a\":1}\n", Start::Resume(point), SMALL);
+    assert_eq!(pieces, [lines(0, FIRST_LINE, b"{\"a\":1}\n")]);
 }
 
 #[test]
@@ -218,6 +229,13 @@ fn anchor_is_the_hash_of_the_4096_bytes_before_the_offset() {
     }
     assert!(checked > 1);
     assert_eq!(tail.resume_point().offset, widen(bytes.len()));
+    // One piece longer than the window: its last 4096 bytes alone are the anchor.
+    let (pieces, point) = read_all(&bytes, Start::Beginning, Limits::DEFAULT);
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(
+        point,
+        expected_point(&bytes, bytes.len(), widen(LONG_FILE_LINES))
+    );
 }
 
 #[test]
@@ -248,12 +266,12 @@ fn head_is_fixed_once_the_offset_passes_4096() {
             "past the length: {}",
             point.offset
         );
-        if narrow(point.offset) >= HEAD_WINDOW {
+        if narrow(point.offset) >= HEAD {
             heads_past_the_window.push(point.head_hash);
         }
     }
     assert!(heads_past_the_window.len() > 1);
-    let head = Some(xxh3(&bytes[..HEAD_WINDOW]));
+    let head = Some(xxh3(&bytes[..HEAD]));
     assert!(heads_past_the_window.iter().all(|seen| *seen == head));
 }
 
@@ -291,16 +309,13 @@ fn changed_byte_before_the_offset_is_a_rewrite() {
     let bytes = long_file();
     let (_, point) = read_all(&bytes, Start::Beginning, MEDIUM);
     let offset = narrow(point.offset);
-    assert!(offset > HEAD_WINDOW + ANCHOR_WINDOW);
+    assert!(offset > HEAD + ANCHOR);
     let mismatch = Err(ReadError::Rewritten(RewriteReason::AnchorMismatch));
-    for index in [offset - 1, offset - ANCHOR_WINDOW] {
+    for index in [offset - 1, offset - ANCHOR] {
         assert_eq!(resume_changed(&bytes, point, index), mismatch, "{index}");
     }
     // Between the head and the anchor window nothing is checked.
-    assert_eq!(
-        resume_changed(&bytes, point, offset - ANCHOR_WINDOW - 1),
-        Ok(())
-    );
+    assert_eq!(resume_changed(&bytes, point, offset - ANCHOR - 1), Ok(()));
     let small = b"{\"a\":1}\n{\"b\":2}\n";
     let (_, point) = read_all(small, Start::Beginning, SMALL);
     assert_eq!(resume_changed(small, point, 0), mismatch);
@@ -311,10 +326,10 @@ fn changed_first_byte_of_a_long_file_is_a_head_mismatch() {
     let bytes = long_file();
     let (_, point) = read_all(&bytes, Start::Beginning, MEDIUM);
     let mismatch = Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
-    for index in [0, HEAD_WINDOW - 1] {
+    for index in [0, HEAD - 1] {
         assert_eq!(resume_changed(&bytes, point, index), mismatch, "{index}");
     }
-    assert_eq!(resume_changed(&bytes, point, HEAD_WINDOW), Ok(()));
+    assert_eq!(resume_changed(&bytes, point, HEAD), Ok(()));
 }
 
 #[test]
@@ -415,6 +430,23 @@ fn oversized_lines_in_a_row_and_lines_after_them_in_one_block() {
         ]
     );
     assert_eq!(point, expected_point(&bytes, 146, 4));
+}
+
+#[test]
+fn reading_ends_only_after_the_lines_left_behind_a_skipped_line() {
+    let bytes = [&[b'x'; 70][..], b"\na\n"].concat();
+    let limits = Limits {
+        read_block: 64,
+        ..SMALL
+    };
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, limits).expect("opened");
+    assert_eq!(
+        tail.next_piece().map(|piece| piece.map(seen)),
+        Ok(Some(Seen::Oversized { offset: 0, line: 1 }))
+    );
+    assert!(!tail.at_end());
+    assert_eq!(drain(&mut tail), [lines(71, 2, b"a\n")]);
+    assert!(tail.at_end());
 }
 
 #[test]
