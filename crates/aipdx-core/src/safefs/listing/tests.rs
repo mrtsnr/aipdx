@@ -548,6 +548,37 @@ fn lists_through_a_transcript_directory_that_is_a_link() {
 }
 
 #[test]
+fn judges_a_linked_transcript_directory_by_the_denied_directories_only() {
+    let fixture = Fixture::new();
+    let gate = fixture.gate();
+    let list = |dir: &Path| gate.list_dir(SourceKind::Transcript, dir);
+    // The transcript directory lives in a directory named like a certificate.
+    let store = fixture.home.join("store.pem");
+    fs::rename(&fixture.projects, &store).expect("move away");
+    symlink(&store, &fixture.projects).expect("link");
+    assert_eq!(list(&fixture.projects).expect("listed").dirs, [PROJECT]);
+    assert_eq!(names(&list(&fixture.project).expect("listed")), [SESSION]);
+    assert!(gate.open(&fixture.project.join(SESSION)).is_ok());
+    // A link into a denied directory, or below one, is still refused.
+    let ssh = fixture.home.join(".ssh");
+    let below = ssh.join("store");
+    fs::create_dir_all(below.join(PROJECT)).expect("directories");
+    fs::create_dir(ssh.join(PROJECT)).expect("directory");
+    for target in [&ssh, &below] {
+        fs::remove_file(&fixture.projects).expect("remove the link");
+        symlink(target, &fixture.projects).expect("link");
+        for dir in [&fixture.projects, &fixture.project] {
+            assert_eq!(
+                list(dir).err(),
+                Some(SafeFsError::Denied),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn refuses_a_denied_directory_alike_whether_or_not_it_exists() {
     let fixture = Fixture::new();
     let store = fixture.projects.join("anthropic");
