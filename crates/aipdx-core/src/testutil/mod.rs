@@ -106,10 +106,18 @@ pub(crate) fn take_reader(pool: &ReaderPool) -> PooledReader {
 /// it returns nothing within [`READER_TIMEOUT`], so that a pool that lost a connection
 /// fails the test instead of leaving it waiting; the request that still waits is left
 /// behind.
+///
+/// The thread drops its handle of the pool before it replies, so that once this
+/// returns, the thread holds nothing of the pool: what the caller drops after that
+/// decides alone when the connections close and the lock is released.
 pub(crate) fn ask_for_reader(pool: &ReaderPool) -> Result<PooledReader, DbError> {
     let pool = pool.clone();
     let (sender, taken) = mpsc::channel();
-    thread::spawn(move || sender.send(pool.get()).ok());
+    thread::spawn(move || {
+        let reply = pool.get();
+        drop(pool);
+        sender.send(reply).ok();
+    });
     taken
         .recv_timeout(READER_TIMEOUT)
         .expect("a reply within the time limit")

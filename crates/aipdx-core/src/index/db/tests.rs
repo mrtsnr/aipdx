@@ -217,9 +217,10 @@ impl Drop for LockProbe {
         let dir = DataDir::prepare(&self.dir).expect("prepare").0;
         let attempt = WriterLock::try_acquire(&dir).expect("try the lock").0;
         let held = matches!(attempt, LockAttempt::HeldElsewhere);
-        self.held
-            .send((self.name, held))
-            .expect("send the probe result");
+        // A probe dropped after its test stopped reading has no one to tell, and the
+        // connection drops it in a function that cannot unwind: a panic here would
+        // abort every test still running.
+        self.held.send((self.name, held)).ok();
     }
 }
 
