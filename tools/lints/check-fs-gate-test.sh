@@ -148,6 +148,19 @@ expect() {
     fi
 }
 
+# Checks that the last run of a case reported nothing on a file of its source
+# directory.
+not_reported() {
+    local name=$1 file=$2
+    if grep -qF -- "/src/$file:" "$work/$name.err"; then
+        echo "FAIL $name: $file is reported" >&2
+        sed 's/^/    /' "$work/$name.err" >&2
+        failures=$((failures + 1))
+    else
+        echo "ok   $name reports nothing on $file"
+    fi
+}
+
 # A case with a single `lib.rs` read from standard input.
 lib_case() {
     local name=$1 wanted=$2 dir
@@ -2663,9 +2676,20 @@ lib_case target-condition-in-the-cfg-macro "$FAIL" <<'RS'
 pub fn f() -> bool { cfg!(unix) }
 RS
 because "lib.rs:2: $TARGET_CODE"
-lib_case target-condition-in-a-macro-argument "$FAIL" <<'RS'
+lib_case target-condition-in-a-macro-call "$FAIL" <<'RS'
 macro_rules! item { ($($t:tt)*) => { $($t)* }; }
 item! { #[cfg(target_os = "linux")] pub fn f() {} }
+RS
+# The condition is only an argument of the macro call; `cfg` stands in the macro.
+because "lib.rs:2: $TARGET_CODE"
+lib_case target-condition-passed-as-a-macro-argument "$FAIL" <<'RS'
+macro_rules! on { ($c:meta) => { #[cfg($c)] pub fn f() {} }; }
+on!(unix);
+RS
+because "lib.rs:2: $TARGET_CODE"
+lib_case target-os-condition-passed-as-a-macro-argument "$FAIL" <<'RS'
+macro_rules! on { ($c:meta) => { #[cfg($c)] pub fn f() {} }; }
+on!(target_os = "macos");
 RS
 for condition in 'target_arch = "x86"' 'target_env = "msvc"' 'target_vendor = "apple"' \
     'target_abi = "eabi"' 'target_pointer_width = "32"' 'target_endian = "big"' \
@@ -2875,6 +2899,113 @@ printf 'pub fn f() {}\n' >"$dir/m.rs"
 because "lib.rs:0: $ROOT_BAN"
 as_written
 expect crate-root-missing "$FAIL" "$dir"
+
+# Each program that Cargo finds in the source directory is a crate root of its own,
+# which the bans of `lib.rs` do not reach; it must hold the two bans too.
+program_root_case() {
+    local name=$1 wanted=$2 root=$3 dir
+    dir=$(new_case "$name")
+    printf '%s\n' "$ROOT_BANS" >"$dir/lib.rs"
+    put "$dir/$root"
+    as_written
+    expect "$name" "$wanted" "$dir"
+}
+because "main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-root-without-bans "$FAIL" main.rs <<'RS'
+fn main() {}
+RS
+not_reported program-root-without-bans lib.rs
+program_root_case program-root-with-bans "$PASS" main.rs <<RS
+$ROOT_BANS
+fn main() {}
+RS
+because "bin/tool.rs:0: $ROOT_BAN: $ROOT_DENY"
+program_root_case program-in-the-bin-directory-without-bans "$FAIL" bin/tool.rs <<'RS'
+fn main() {}
+RS
+because "bin/tool/main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-in-a-directory-of-the-bin-directory-without-bans "$FAIL" bin/tool/main.rs <<'RS'
+fn main() {}
+RS
+because "main.rs:0: $ROOT_BAN: $ROOT_DENY"
+program_root_case program-root-with-the-linux-ban-only "$FAIL" main.rs <<<"$ROOT_FORBID
+fn main() {}"
+because "main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-root-with-the-ban-for-other-targets-only "$FAIL" main.rs <<<"$ROOT_DENY
+fn main() {}"
+because "bin/tool.rs:0: $ROOT_BAN"
+program_root_case program-root-that-calls-the-system-through-unsafe-code "$FAIL" bin/tool.rs <<'RS'
+fn main() {
+    let mut db = std::ptr::null_mut();
+    let _ = unsafe { rusqlite::ffi::sqlite3_open(c"/etc/x".as_ptr(), &mut db) };
+}
+RS
+because "main.rs:3: $TARGET_CODE"
+program_root_case target-condition-next-to-the-bans-of-a-program-root "$FAIL" main.rs <<RS
+$ROOT_BANS
+#[cfg(unix)]
+fn main() {}
+RS
+dir=$(new_case module-file-named-main-below-the-source-directory)
+put "$dir/lib.rs" <<'RS'
+pub mod sub;
+RS
+put "$dir/sub/mod.rs" <<'RS'
+pub mod main;
+RS
+put "$dir/sub/main.rs" <<'RS'
+pub fn f() {}
+RS
+expect module-file-named-main-below-the-source-directory "$PASS" "$dir"
+
+# Conditions of tools, which hold on every target, are not named by the rule on code
+# for particular targets.
+lib_case tool-conditions-are-not-target-conditions "$PASS" <<'RS'
+#[cfg(not(clippy))]
+pub fn f() {}
+#[cfg(clippy)]
+pub fn g() {}
+RS
+# Names of other things that read like a condition for particular targets fail outside
+# the gate and test code, and pass there.
+because "lib.rs:1: $TARGET_CODE"
+lib_case slice-method-named-like-a-target "$FAIL" <<'RS'
+pub fn pairs(v: &[u8]) -> usize { v.windows(2).count() }
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case variable-named-like-a-target "$FAIL" <<'RS'
+pub fn f() -> u8 { let unix = 1; unix }
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case function-named-like-a-target "$FAIL" <<'RS'
+pub fn windows() {}
+RS
+dir=$(new_case module-named-like-a-target)
+put "$dir/lib.rs" <<'RS'
+pub mod unix;
+RS
+put "$dir/unix.rs" <<'RS'
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+expect module-named-like-a-target "$FAIL" "$dir"
+because "lib.rs:1: $TARGET_CODE"
+lib_case path-of-a-module-for-one-target "$FAIL" <<'RS'
+use std::os::unix::ffi::OsStrExt;
+RS
+kind_case names-like-targets-in-the-gate "$PASS" gate <<'RS'
+use std::os::unix::ffi::OsStrExt;
+pub mod unix {}
+pub fn windows(v: &[u8]) -> usize { let unix = v.windows(2).count(); unix }
+RS
+lib_case names-like-targets-in-a-test-module "$PASS" <<'RS'
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStrExt;
+    mod unix {}
+    fn windows(v: &[u8]) -> usize { let unix = v.windows(2).count(); unix }
+}
+RS
 
 # Usage errors.
 dir=$(new_case usage)
