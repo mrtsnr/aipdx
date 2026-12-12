@@ -14,13 +14,18 @@
 //! repeats, its last value wins. The error of a failed read names the kind of value
 //! at most, never the value: a line can put any text there.
 //!
+//! A field of text that a person, a model or a tool wrote is read with
+//! [`lossy_text`]: an escape of an unpaired UTF-16 surrogate, which no Rust string
+//! holds, becomes U+FFFD there instead of costing the whole text. Ids, names, times
+//! and other fields that are not such text are read as they are or not at all.
+//!
 //! The visitor borrows the raw value of each field from the input, so these types can
 //! only be read from a complete line in memory (`serde_json::from_slice`), not from a
 //! reader.
 
 use std::borrow::Cow;
 use std::fmt;
-use std::ops::AddAssign;
+use std::ops::{AddAssign, RangeInclusive};
 
 use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, Unexpected, Visitor};
 use serde_json::value::RawValue;
@@ -35,6 +40,9 @@ const EXPECTED_OBJECT: &str = "a JSON object";
 
 /// The message for a value that could not be read in place.
 const UNREADABLE_VALUE: &str = "a field value could not be read";
+
+/// The bytes that go on a UTF-8 sequence after its lead byte.
+const CONTINUATION_BYTES: RangeInclusive<u8> = 0x80..=0xBF;
 
 /// Counts of the keys of an object that were not read into a field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +80,21 @@ pub(crate) trait Lenient: Sized {
 /// which can quote the value, are dropped.
 pub(crate) fn from_raw_json<T: DeserializeOwned>(raw: &RawValue) -> Option<T> {
     serde_json::from_str(raw.get()).ok()
+}
+
+/// Reads a JSON string with one U+FFFD in place of each escape of an unpaired
+/// surrogate; all else, paired surrogates too, is kept. `None` when the JSON is no
+/// string. A raw value that the line parser took always reads: it checks every
+/// escape but the surrogates.
+pub(crate) fn lossy_string(raw: &RawValue) -> Option<String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    // As bytes, the parser keeps an unpaired surrogate in its WTF-8 form.
+    deserializer.deserialize_bytes(LossyStringVisitor).ok()
+}
+
+/// [`lossy_string`] for a field of text that a person, a model or a tool wrote.
+pub(crate) fn lossy_text(raw: &RawValue) -> Option<Sensitive<String>> {
+    lossy_string(raw).map(Sensitive::new)
 }
 
 /// Implements [`Lenient`] through `Deserialize` for types that need nothing else.
@@ -147,13 +170,18 @@ impl<T: Lenient> Lenient for Checked<T> {
     }
 }
 
-/// Reads one field: `None` without a count for `null`; for a value of another type,
-/// `None`, or `Checked::Mismatched` in a [`Checked`] field, with a mismatch count.
-pub(crate) fn read_field<T: Lenient>(raw: &RawValue, tally: &mut FieldTally) -> Option<T> {
+/// Reads one field with `read`: `None` without a count for `null`; for a value of
+/// another type, `None`, or `Checked::Mismatched` in a [`Checked`] field, with a
+/// mismatch count.
+pub(crate) fn read_field<T: Lenient>(
+    raw: &RawValue,
+    tally: &mut FieldTally,
+    read: impl FnOnce(&RawValue) -> Option<T>,
+) -> Option<T> {
     if raw.get() == NULL {
         return None;
     }
-    let value = T::from_raw(raw);
+    let value = read(raw);
     if value.as_ref().is_none_or(Lenient::is_mismatched) {
         tally.mismatched = tally.mismatched.saturating_add(1);
     }
@@ -229,17 +257,55 @@ impl<'de> Deserialize<'de> for JsonStr<'de> {
     }
 }
 
+/// Reads the bytes of a JSON string for [`lossy_string`]; its errors, like those of
+/// [`reject_all_but_objects`], name the kind of value only.
+struct LossyStringVisitor;
+
+impl Visitor<'_> for LossyStringVisitor {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+        Ok(std::str::from_utf8(bytes).map_or_else(|_| replace_surrogates(bytes), str::to_owned))
+    }
+}
+
+/// The text of WTF-8 bytes with one U+FFFD for each surrogate in them, where
+/// `String::from_utf8_lossy` puts three. A surrogate is three bytes that are invalid
+/// one at a time: a lead byte and two continuation bytes; only the lead byte is
+/// replaced. U+FFFD takes three bytes too, so the text is as long as the bytes.
+fn replace_surrogates(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if chunk
+            .invalid()
+            .first()
+            .is_some_and(|byte| !CONTINUATION_BYTES.contains(byte))
+        {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    text
+}
+
 /// Declares a struct of optional fields that reads a JSON object tolerantly.
 ///
 /// Each field is written `name: Type = "jsonKey",` and becomes `pub name:
-/// Option<Type>`; `Type` must implement `Lenient`. The keys listed after `ignoring`
-/// belong to the object but are not read, so they are not counted as unknown. The
-/// generated `Debug` prints the tally only, never a field.
+/// Option<Type>`; `Type` must implement `Lenient`, whose `from_raw` reads the value
+/// unless `via reader` follows the key. The keys listed after `ignoring` belong to the
+/// object but are not read, so they are not counted as unknown. The generated `Debug`
+/// prints the tally only, never a field.
 macro_rules! lenient_struct {
+    (@reader) => { crate::transcript::envelope::Lenient::from_raw };
+    (@reader $reader:path) => { $reader };
     (
         $(#[$attr:meta])*
         pub struct $name:ident ignoring [$($ignored:literal),* $(,)?] {
-            $($(#[$field_attr:meta])* $field:ident: $ty:ty = $key:literal,)*
+            $($(#[$field_attr:meta])* $field:ident: $ty:ty = $key:literal $(via $reader:path)?,)*
         }
     ) => {
         $(#[$attr])*
@@ -310,7 +376,11 @@ macro_rules! lenient_struct {
                                 .next_value()
                                 .map_err(|_| unreadable_value::<A::Error>())?;
                             match key.as_str() {
-                                $($key => out.$field = read_field(raw, &mut out.tally),)*
+                                $($key => out.$field = read_field(
+                                    raw,
+                                    &mut out.tally,
+                                    crate::transcript::envelope::lenient_struct!(@reader $($reader)?),
+                                ),)*
                                 other if <$name>::IGNORED_KEYS.contains(&other) => {}
                                 _ => out.tally.unknown = out.tally.unknown.saturating_add(1),
                             }
