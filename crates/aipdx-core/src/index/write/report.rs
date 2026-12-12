@@ -8,6 +8,7 @@
 mod tests;
 
 use super::batch::{FileEnd, FileReport};
+use super::gone::Marked;
 use super::lines::LineCounts;
 use crate::index::scan::{ReadError, RewriteReason, ScanCounts};
 use crate::safefs::SafeFsError;
@@ -89,7 +90,9 @@ pub struct FileCounts {
     pub rewritten: RewriteCounts,
     /// Another file than the one listed when opened, or changed while opened.
     pub changed: u64,
-    /// Refused by the file gate for another reason than their size.
+    /// Refused by the file gate for another reason than their size, or not written
+    /// as their path is not one of a main transcript, which the discovery never hands
+    /// out.
     pub refused: u64,
     /// Refused by the file gate as larger than its limit.
     pub too_large: u64,
@@ -229,6 +232,16 @@ impl PassReport {
         self.unparsed_times += unparsed_times;
         self.lines.add_counts(parsed);
         self.files.add_end(*end);
+    }
+
+    /// Counts the rows that a marking changed: those marked gone as their transcript
+    /// is no longer listed, and those set back to pending as it is there again. A
+    /// transcript gone when opened counts through [`Self::add_open_error`] instead,
+    /// so that its row counts once.
+    pub(super) fn add_marked(&mut self, marked: Marked) {
+        let Marked { gone, back } = marked;
+        self.files.marked_gone += gone;
+        self.files.revived += back;
     }
 
     /// Counts a transcript that could not be opened: gone, if `marked_gone` tells

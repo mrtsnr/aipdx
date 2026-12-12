@@ -9,6 +9,7 @@ use super::{FileCounts, PassProgress, PassReport, RewriteCounts};
 use crate::index::scan::{DiscoveryCounts, ReadError, RewriteReason, ScanCounts};
 use crate::index::write::WriteError;
 use crate::index::write::batch::{FileEnd, FileReport};
+use crate::index::write::gone::Marked;
 use crate::index::write::lines::LineCounts;
 use crate::safefs::SafeFsError;
 use crate::transcript::ParseCounters;
@@ -461,6 +462,28 @@ fn a_second_plan_replaces_the_plan_counts_and_adds_its_rewrites_again() {
         invalid_state: 17,
     };
     assert_eq!(report.files.rewritten, both);
+}
+
+#[test]
+fn markings_count_each_changed_row_once() {
+    let mut report = PassReport::default();
+    report.add_marked(Marked { gone: 3, back: 5 });
+    report.add_marked(Marked { gone: 1, back: 0 });
+    report.add_open_error(ReadError::Gone, true);
+    report.add_open_error(ReadError::Gone, false);
+    let files = FileCounts {
+        marked_gone: 5,
+        revived: 5,
+        vanished_before_reading: 1,
+        ..FileCounts::default()
+    };
+    assert_eq!(
+        report,
+        PassReport {
+            files,
+            ..PassReport::default()
+        }
+    );
 }
 
 #[test]
