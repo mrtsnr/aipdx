@@ -158,7 +158,7 @@ envelope_record! {
         /// Whether Claude Code injected the line; hidden in the conversation view.
         is_meta: Checked<bool> = "isMeta",
         /// Whether the line is the summary written by a compaction.
-        is_compact_summary: bool = "isCompactSummary",
+        is_compact_summary: Checked<bool> = "isCompactSummary",
         /// Groups the lines of one human turn.
         prompt_id: String = "promptId",
         /// The assistant line whose tool call this line answers.

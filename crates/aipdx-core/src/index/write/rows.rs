@@ -247,7 +247,7 @@ impl RowMapper {
         };
         let record = RecordFields::User(UserFields {
             is_meta: is_set(line.is_meta),
-            is_compact_summary: line.is_compact_summary == Some(true),
+            is_compact_summary: is_set(line.is_compact_summary),
             origin_kind,
         });
         let blocks = line

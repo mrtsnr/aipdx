@@ -264,6 +264,7 @@ fn flags_are_set_by_true_only() {
         ("\"true\"", false),
         ("1", false),
         ("{}", false),
+        ("[true]", false),
     ];
     for (value, expected) in cases {
         let line = format!(r#"{{"type":"user","isSidechain":{value}}}"#);

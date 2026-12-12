@@ -5,6 +5,9 @@
 //! of that type reads it. Blocks of an unknown type are kept as [`Block::Unknown`]
 //! without their type name and counted, never an error.
 
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 
 use serde_json::value::RawValue;
@@ -20,14 +23,15 @@ use crate::sensitive::Sensitive;
 const HUMAN_ORIGIN: &str = "human";
 
 /// Starts of user text that Claude Code wrote, not the person: command and shell
-/// output and background task notices.
-const INJECTED_TEXT_PREFIXES: [&str; 6] = [
+/// output, background task notices and the marker of an interrupted request.
+const INJECTED_TEXT_PREFIXES: [&str; 7] = [
     "<local-command-stdout>",
     "<local-command-caveat>",
     "<bash-stdout>",
     "<bash-stderr>",
     "<command-message>",
     "<task-notification>",
+    "[Request interrupted by user",
 ];
 
 /// The content of a message.
@@ -198,12 +202,14 @@ impl UserLine {
     }
 
     /// Whether a person typed the line: prompt text that Claude Code did not
-    /// inject, no tool result, a human origin if any, and not in a side chain. A
-    /// flag or an origin of another type counts against it, and so do prompt text
-    /// of white space only and a content list item that is not a block.
+    /// inject, no tool result, a human origin if any, not a compaction summary and
+    /// not in a side chain. A flag or an origin of another type counts against it,
+    /// and so do prompt text of white space only and a content list item that is
+    /// not a block.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())
+            && is_unset(self.is_compact_summary.as_ref())
             && self.tool_use_result.is_none()
             && self.origin.as_ref().is_none_or(|origin| {
                 origin
