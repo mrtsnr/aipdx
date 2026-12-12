@@ -2,6 +2,7 @@
 
 pub mod db;
 pub mod fsmode;
+pub mod hash;
 mod lock;
 pub mod migrate;
 pub mod pool;
