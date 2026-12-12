@@ -380,6 +380,66 @@ fn lost_commit_leaves_rows_and_cursor_together() {
     assert_eq!(full_dump(&conn), whole);
 }
 
+/// Every parse error column but the version.
+const PARSE_ERROR_PLACES_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
+     e.column, e.code FROM parse_errors e JOIN files f ON f.id = e.file_id \
+     ORDER BY e.file_id, e.byte_offset";
+const VERSIONS_SQL: &str = "SELECT byte_offset, version FROM parse_errors ORDER BY byte_offset";
+
+/// Every table that a write fills, but the versions of the parse errors.
+fn dump_but_versions(conn: &Connection) -> Vec<Vec<String>> {
+    let mut tables = dump(conn).to_vec();
+    tables.push(table(conn, FILE_ROWS_SQL));
+    tables.push(table(conn, PARSE_ERROR_PLACES_SQL));
+    tables
+}
+
+#[test]
+fn a_read_from_a_stored_position_gives_earlier_parse_errors_no_version() {
+    // A line that names a version, a user line, then two bad lines around a user line;
+    // reading stops after the first two lines.
+    let lines = [
+        r#"{"type":"user","version":"2.1.0"}"#,
+        r#"{"type":"user","uuid":"u-2"}"#,
+        "oops",
+        r#"{"type":"user","uuid":"u-4"}"#,
+        "oops again",
+    ]
+    .map(str::to_owned);
+    let text = text_of(&lines, "");
+    let (bad, worse) = (lines[..2].concat().len() + 2, lines[..4].concat().len() + 4);
+    let mut conn = indexed_db(&[]);
+    write(&mut conn, &mut FakeSource::new(&text));
+    let in_one_go = dump_but_versions(&conn);
+    assert_eq!(
+        table(&conn, VERSIONS_SQL),
+        [format!("{bad} '2.1.0'"), format!("{worse} '2.1.0'")]
+    );
+    // The rest read after a read error, or written again after its commit was taken
+    // back: the same rows, but the bad lines before the first line of the read that
+    // names a version get none.
+    for refuse_first in [false, true] {
+        let mut conn = indexed_db(&[]);
+        let mut pass = pass();
+        let mut first = FakeSource::new(&text).failing_after(1);
+        write_at(&mut conn, &mut first, PATH, &mut pass).expect("first part");
+        if refuse_first {
+            count_commits(&mut conn, true);
+            let mut rest = FakeSource::resumed(&text, &conn, 1);
+            assert!(write_at(&mut conn, &mut rest, PATH, &mut pass).is_err());
+            conn.commit_hook(None::<fn() -> bool>).expect("no hook");
+        }
+        let mut rest = FakeSource::resumed(&text, &conn, 1);
+        write_at(&mut conn, &mut rest, PATH, &mut pass).expect("rest");
+        assert_eq!(dump_but_versions(&conn), in_one_go, "{refuse_first}");
+        assert_eq!(
+            table(&conn, VERSIONS_SQL),
+            [format!("{bad} NULL"), format!("{worse} NULL")],
+            "{refuse_first}"
+        );
+    }
+}
+
 #[test]
 fn a_failed_commit_forgets_new_model_ids() {
     let text = text_of(&transcript(), "");
