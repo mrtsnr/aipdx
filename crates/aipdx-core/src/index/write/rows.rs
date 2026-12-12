@@ -194,10 +194,17 @@ macro_rules! envelope {
 }
 
 impl RowMapper {
-    /// Adds the rows of a piece to `out`, in file order.
-    pub(super) fn map_piece(&mut self, piece: &Piece<'_>, out: &mut Vec<LineRow>) {
+    /// Hands the rows of a piece to `take` in file order, each as soon as its line is
+    /// read, so that no more than the rows of one line are held at once. The first
+    /// error of `take` ends the mapping: the lines after it are neither read nor
+    /// counted, and the error is returned.
+    pub(super) fn map_piece<E>(
+        &mut self,
+        piece: &Piece<'_>,
+        mut take: impl FnMut(LineRow) -> Result<(), E>,
+    ) -> Result<(), E> {
         match piece {
-            Piece::Lines(chunk) => self.map_chunk(chunk, out),
+            Piece::Lines(chunk) => self.map_chunk(chunk, &mut take),
             Piece::Oversized { offset, line } => {
                 self.oversized_lines += 1;
                 let issue = ParseIssue {
@@ -206,12 +213,16 @@ impl RowMapper {
                     column: NO_COLUMN,
                     code: IssueCode::ReadFailed,
                 };
-                out.push(self.issue_row(*offset, issue));
+                take(self.issue_row(*offset, issue))
             }
         }
     }
 
-    fn map_chunk(&mut self, chunk: &Chunk<'_>, out: &mut Vec<LineRow>) {
+    fn map_chunk<E>(
+        &mut self,
+        chunk: &Chunk<'_>,
+        take: &mut impl FnMut(LineRow) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut lines = Lines::new(chunk.bytes, chunk.first_line);
         let mut start = 0;
         for line in lines.by_ref() {
@@ -223,9 +234,12 @@ impl RowMapper {
                 line_hash: xxh3(bytes),
             };
             start = line.end;
-            out.extend(self.map_line(position, line.text));
+            if let Some(row) = self.map_line(position, line.text) {
+                take(row)?;
+            }
         }
         debug_assert_eq!(lines.consumed(), chunk.bytes.len(), "whole lines only");
+        Ok(())
     }
 
     fn map_line(&mut self, position: LinePosition, text: &[u8]) -> Option<LineRow> {

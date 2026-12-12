@@ -2,6 +2,8 @@
 //! transcripts are synthetic. The expected rows are written out by hand, apart from
 //! the offsets, lengths and hashes of the lines and the hashes of the stored texts.
 
+use std::convert::Infallible;
+
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use serde_json::json;
@@ -118,8 +120,16 @@ fn rows_of(lines: &[&str], offset: u64, first: u64) -> Vec<LineRow> {
         first_line: first,
     });
     let mut rows = Vec::new();
-    RowMapper::default().map_piece(&piece, &mut rows);
+    map_into(&mut RowMapper::default(), &piece, &mut rows);
     rows
+}
+
+/// Adds the rows of `piece` to `rows`.
+fn map_into(mapper: &mut RowMapper, piece: &Piece<'_>, rows: &mut Vec<LineRow>) {
+    let Ok(()) = mapper.map_piece(piece, |row| {
+        rows.push(row);
+        Ok::<_, Infallible>(())
+    });
 }
 
 /// Writes `rows` to the file row `file_id` of the session `uuid` in one transaction:
@@ -856,7 +866,8 @@ fn parse_error_rows_land_with_every_column() {
         r#"{"x":1}"#,
     ];
     let mut rows = rows_of(&lines, 40, 3);
-    RowMapper::default().map_piece(
+    map_into(
+        &mut RowMapper::default(),
         &Piece::Oversized {
             offset: 900,
             line: 20,
@@ -1032,7 +1043,8 @@ fn read_failures_count_toward_the_parse_error_limit() {
     let mut mapper = RowMapper::default();
     let mut rows = Vec::new();
     for line in 1..=60 {
-        mapper.map_piece(
+        map_into(
+            &mut mapper,
             &Piece::Oversized {
                 offset: line * 1000,
                 line,
