@@ -8,6 +8,7 @@ use serde_json::value::RawValue;
 use super::lossy_chunks;
 use crate::testutil::random::{SplitMix64, json_string, random_text};
 use crate::transcript::lossy_string;
+use crate::transcript::{Block, Record, parse_line, read_list};
 
 /// Random strings held to the lossy reading.
 const RANDOM_CASES: u64 = 2000;
@@ -174,4 +175,35 @@ fn each_lone_surrogate_in_a_run_is_one_replacement_character() {
         assert_eq!(pieces(&raw).0.concat(), *expected, "{json}");
         assert_eq!(lossy_string(&raw).as_ref(), Some(expected), "{json}");
     }
+}
+
+/// The raw content of the message of a user line; `None` when the line has none.
+fn message_content(line: &str) -> Option<Box<RawValue>> {
+    match parse_line(line.as_bytes(), 1) {
+        Ok(Some(Record::User(user))) => user
+            .message
+            .and_then(|message| message.content)
+            .map(|content| content.expose().to_owned()),
+        _ => None,
+    }
+}
+
+#[test]
+fn raw_values_read_from_a_line_hold_no_white_space_around_them() {
+    let string = r#"{"type":"user","message":{"content" :  "x"  , "role":"user"}}"#;
+    let content = message_content(string).expect("string content");
+    assert_eq!(content.get(), r#""x""#);
+    assert_eq!(pieces(&content).0.concat(), "x");
+    let list =
+        r#"{"type":"user","message":{"content":[ {"type":"tool_result","content" :  "y"  } ]}}"#;
+    let content = message_content(list).expect("list content");
+    let mut results = Vec::new();
+    read_list(&content, |item| {
+        if let Block::ToolResult(block) = Block::parse(item) {
+            results.extend(block.content.map(|content| content.expose().to_owned()));
+        }
+    });
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].get(), r#""y""#);
+    assert_eq!(pieces(&results[0]).0.concat(), "y");
 }
