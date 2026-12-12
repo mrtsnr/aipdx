@@ -1382,3 +1382,27 @@ fn project_directories_not_listed_whole_match_by_their_whole_name() {
         assert!(plan.gone.is_empty(), "row in {name:?}, not listed whole");
     }
 }
+
+#[test]
+fn another_device_number_is_another_file() {
+    // The inode number of the observed file under another device number, as after
+    // a mount that numbered the file system anew.
+    let other_device = format!("{}:{INODE}", DEVICE + 1);
+    for row in [part_read(), read_whole(), not_read()] {
+        let row = FileRow {
+            file_key: Some(other_device.clone()),
+            ..row
+        };
+        assert_eq!(
+            decide(&observed(), Some(&row)),
+            Decision::Rewritten(RewriteReason::KeyChanged),
+            "{row:?}"
+        );
+    }
+    // The same device and inode numbers are the same file.
+    assert_eq!(read_whole().file_key.as_deref(), Some(KEY_TEXT));
+    assert_eq!(
+        decide(&observed(), Some(&read_whole())),
+        Decision::Unchanged
+    );
+}
