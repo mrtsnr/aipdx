@@ -505,6 +505,30 @@ fn bad_lines_add_up_across_files_reads() {
 }
 
 #[test]
+fn a_resumed_read_reports_only_the_bytes_and_lines_it_read() {
+    let lines = transcript();
+    let text = text_of(&lines, "");
+    let sizes: Vec<u64> = lines.iter().map(|line| widen(line.len()) + 1).collect();
+    let mut conn = indexed_db(&[]);
+    let first = write(&mut conn, &mut FakeSource::new(&text).failing_after(1));
+    assert_eq!(
+        (first.bytes_read, first.lines_read),
+        (sizes[0] + sizes[1], 2)
+    );
+    // Lines 3 and 4, then a read error; then line 5.
+    let mut middle = FakeSource::resumed(&text, &conn, 1).failing_after(1);
+    let second = write(&mut conn, &mut middle);
+    assert_eq!(
+        (second.bytes_read, second.lines_read),
+        (sizes[2] + sizes[3], 2)
+    );
+    let mut last = FakeSource::resumed(&text, &conn, 1);
+    let third = write(&mut conn, &mut last);
+    assert_eq!((third.bytes_read, third.lines_read), (sizes[4], 1));
+    assert_eq!(third.end, FileEnd::ReadToEnd);
+}
+
+#[test]
 fn bad_lines_count_every_bad_line_past_the_parse_error_limit_and_again_when_read_again() {
     let mut lines = vec!["bad".to_owned(); 105];
     lines.push(r#"{"type":"user"}"#.to_owned());
