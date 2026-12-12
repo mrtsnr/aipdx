@@ -1,9 +1,10 @@
 //! Stored text of tool input: field choice, escaping, limits and reading it back.
 //! Expected texts are written out here instead of built from the module constants.
 
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use super::{flatten_tool_input, sorted_entries};
+use super::flatten_tool_input;
 use crate::sensitive::Sensitive;
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
@@ -12,9 +13,20 @@ const MARKER: &str = "\\\u{2026}";
 /// A tool that Claude Code does not have: its input keeps every string field.
 const OTHER_TOOL: &str = "mcp__notes__search";
 
+/// Flattens `input`, written out as JSON text, for `tool`.
 fn flatten_for(tool: &str, input: Value) -> (String, bool) {
-    let flat = flatten_tool_input(tool, &Sensitive::new(input));
+    flatten_text(tool, &input.to_string())
+}
+
+/// Flattens the JSON text `input` for `tool`.
+fn flatten_text(tool: &str, input: &str) -> (String, bool) {
+    let flat = flatten_tool_input(tool, &raw(input));
     (flat.text.into_inner(), flat.truncated)
+}
+
+/// The raw JSON value of `input`, as a transcript holds it.
+fn raw(input: &str) -> Sensitive<Box<RawValue>> {
+    Sensitive::new(RawValue::from_string(input.to_owned()).expect("JSON"))
 }
 
 /// Flattens the input of a known tool.
@@ -155,13 +167,9 @@ fn falls_back_to_every_string_in_key_order() {
 }
 
 #[test]
-fn the_fallback_order_does_not_depend_on_the_map_order() {
-    let (zeta, alpha, count) = (json!("z"), json!("a"), json!(1));
-    let unsorted = [("zeta", &zeta), ("count", &count), ("alpha", &alpha)];
-    assert_eq!(
-        sorted_entries(unsorted.into_iter()),
-        [("alpha", &alpha), ("count", &count), ("zeta", &zeta)]
-    );
+fn the_fallback_order_does_not_depend_on_the_input_order() {
+    let (text, truncated) = flatten_text(OTHER_TOOL, r#"{"zeta":"z","count":1,"alpha":"a"}"#);
+    assert_eq!((text.as_str(), truncated), ("alpha: a\nzeta: z", false));
 }
 
 #[test]
@@ -751,7 +759,9 @@ fn no_name_reads_as_the_marker() {
 
 #[test]
 fn deeply_nested_input_is_left_out() {
-    let deep = nested_leaf(1000);
+    // Far deeper than the nesting limit, yet within the JSON parser's recursion
+    // limit of 128.
+    let deep = nested_leaf(100);
     let (text, truncated) = flatten(json!({"command": "ls", "deep": deep.clone()}));
     assert_eq!((text.as_str(), truncated), ("command: ls", false));
     let (text, truncated) = flatten_for(OTHER_TOOL, json!({"query": "q", "deep": deep}));
@@ -785,6 +795,6 @@ fn non_object_input_gives_empty_text() {
 
 #[test]
 fn debug_output_hides_the_text() {
-    let flat = flatten_tool_input("Bash", &Sensitive::new(json!({"command": "canary-91e4"})));
+    let flat = flatten_tool_input("Bash", &raw(r#"{"command": "canary-91e4"}"#));
     assert!(!format!("{flat:?}").contains("canary-91e4"));
 }

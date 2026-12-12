@@ -52,6 +52,7 @@
 //! when the line feed and the marker line no longer fit after it, and a key does not
 //! tell how deep its string lay.
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::sensitive::Sensitive;
@@ -137,10 +138,13 @@ pub struct FlattenedToolInput {
 }
 
 /// Flattens the input of a `tool_use` block of the tool named `tool_name` into its
-/// stored text; see the module documentation for the format. Input that is not a
-/// JSON object gives empty text.
-pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> FlattenedToolInput {
-    let Some(fields) = input.expose().as_object() else {
+/// stored text; see the module documentation for the format. `input` is the input as
+/// the transcript holds it, raw JSON. Input that is not a JSON object gives empty
+/// text, and so does input that the JSON parser does not read into a tree: nested
+/// deeper than its recursion limit, or holding a number past the float range or an
+/// escape of an unpaired surrogate.
+pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> FlattenedToolInput {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input.expose().get()) else {
         return FlattenedToolInput {
             text: Sensitive::new(String::new()),
             truncated: false,
@@ -148,13 +152,13 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> Flattene
     };
     let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
     if KNOWN_TOOLS.contains(&tool_name) {
-        for (name, value) in known_fields(fields) {
+        for (name, value) in known_fields(&fields) {
             if !push_value(&mut text, name, value) {
                 break;
             }
         }
     } else {
-        push_object_strings(&mut text, fields, INPUT_DEPTH);
+        push_object_strings(&mut text, &fields, INPUT_DEPTH);
     }
     let (text, truncated) = text.finish();
     FlattenedToolInput {

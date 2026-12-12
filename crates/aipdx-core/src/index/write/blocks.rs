@@ -13,7 +13,6 @@
 
 use std::mem;
 
-use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::rows::non_empty;
@@ -233,14 +232,9 @@ fn push_text_items(text: &mut StoredTextBuilder, content: &RawValue) -> Option<u
     })
 }
 
-/// The stored input of a tool call: the input read into a JSON tree and flattened.
-/// Input that the parser does not read into a tree, such as input nested deeper than
-/// its recursion limit, stores no text.
+/// The stored input of a tool call: its raw JSON flattened.
 fn tool_input_text(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> StoredText {
-    let Ok(tree) = serde_json::from_str::<Value>(input.expose().get()) else {
-        return StoredText::NONE;
-    };
-    let flat = flatten_tool_input(tool_name, &Sensitive::new(tree));
+    let flat = flatten_tool_input(tool_name, input);
     StoredText::whole(flat.text.into_inner(), flat.truncated)
 }
 
