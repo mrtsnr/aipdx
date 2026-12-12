@@ -1314,6 +1314,71 @@ mod on_disk {
     }
 
     #[test]
+    fn progress_totals_count_the_planned_transcripts_only() {
+        let tree = Tree::new();
+        let (grown, unchanged) = (tree.default_file(ALPHA, 2), tree.default_file(ALPHA, 3));
+        tree.put(&grown, &conversation(ALPHA_CWD, 2, "Two"), 20);
+        tree.put(&unchanged, &conversation(ALPHA_CWD, 3, "Three"), 10);
+        let mut conn = empty_db();
+        run_whole(&tree, &mut conn);
+        let more = text_of(&[ai_title("Later")]);
+        append(&grown, &more, 21);
+        let new = conversation(ALPHA_CWD, 1, "One");
+        tree.put(&tree.default_file(ALPHA, 1), &new, 30);
+        let mut told = Vec::new();
+        let never = AtomicBool::new(false);
+        let report = run(&tree, &mut conn, ONE_BATCH, &never, &mut |now| {
+            told.push(*now)
+        })
+        .expect("a pass");
+        assert_eq!(report.plan.unchanged, 1);
+        let planned = bytes(&new) + bytes(&more);
+        let first = PassProgress {
+            files_total: 2,
+            bytes_total: planned,
+            ..PassProgress::default()
+        };
+        assert_eq!(told.first(), Some(&first));
+        let last = PassProgress {
+            files_done: 2,
+            bytes_done: planned,
+            ..first
+        };
+        assert_eq!(told.last(), Some(&last));
+    }
+
+    #[test]
+    fn a_transcript_that_cannot_be_opened_is_done_with_too() {
+        let tree = Tree::new();
+        let large = format!(
+            "{}{}",
+            conversation(ALPHA_CWD, 1, "One"),
+            text_of(&vec![unread_line(); 30])
+        );
+        let small = conversation(ALPHA_CWD, 2, "Two");
+        assert!(small.len() < large.len());
+        tree.put(&tree.default_file(ALPHA, 1), &large, 20);
+        tree.put(&tree.default_file(ALPHA, 2), &small, 10);
+        let (a, b) = (bytes(&large), bytes(&small));
+        let mut conn = empty_db();
+        let mut told = Vec::new();
+        let never = AtomicBool::new(false);
+        let gated = (ONE_BATCH, b);
+        let report =
+            run_gated(&tree, &mut conn, gated, &never, &mut |now| told.push(*now)).expect("a pass");
+        assert_eq!((report.files.too_large, report.files.read_to_end), (1, 1));
+        let at = |files_done, bytes_done| PassProgress {
+            files_done,
+            files_total: 2,
+            bytes_done,
+            bytes_total: a + b,
+            bad_lines: 0,
+        };
+        let expected = [at(0, 0), at(1, a), at(1, a + b), at(2, a + b)];
+        assert_eq!(told, expected);
+    }
+
+    #[test]
     fn a_cancel_before_the_pass_reads_nothing() {
         let tree = Tree::new();
         three_conversations(&tree);
