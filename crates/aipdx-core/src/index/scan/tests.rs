@@ -153,4 +153,24 @@ impl PassHome {
             })
             .collect()
     }
+
+    /// Writes `content` to the file at `path`, with the directories it needs.
+    pub(crate) fn write(&self, path: &Path, content: &[u8]) {
+        debug_assert!(path.starts_with(&self.0.home));
+        write(path, content);
+    }
+
+    /// The gate of a pass over `roots`, with `config_dir` as the configuration
+    /// directory.
+    pub(crate) fn gate(
+        &self,
+        roots: &[super::AcceptedRoot],
+        config_dir: Option<&Path>,
+    ) -> crate::safefs::SafeFs {
+        let real_paths: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| root.real_path().to_path_buf())
+            .collect();
+        crate::safefs::SafeFs::new(&real_paths, self.0.deny(config_dir)).expect("valid roots")
+    }
 }

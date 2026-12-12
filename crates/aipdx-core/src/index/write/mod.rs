@@ -30,6 +30,14 @@ mod error;
         reason = "the indexing pass that calls it is not in the crate yet"
     )
 )]
+mod gone;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the indexing pass that calls it is not in the crate yet"
+    )
+)]
 mod lines;
 #[cfg_attr(
     not(test),
