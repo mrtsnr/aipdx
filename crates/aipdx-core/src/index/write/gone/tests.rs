@@ -230,6 +230,27 @@ fn session_flags_go_through_the_session_file_index() {
     }
 }
 
+#[test]
+fn session_flags_follow_the_file_of_each_session_only() {
+    let mut conn = marked_db();
+    // Sessions near those of the marked rows: the same session id with another file
+    // or none, and two sessions of one project.
+    conn.execute_batch(&format!(
+        "INSERT INTO projects (cwd, display_name) VALUES ('/work', 'work'); \
+         UPDATE sessions SET project_id = last_insert_rowid() WHERE file_id IN ({OK}, {PENDING}); \
+         INSERT INTO sessions (session_uuid, agent_id, file_id, source_gone) VALUES \
+         ('session-{OK}', 'agent-a', {UNLISTED}, 0), ('session-{OK}', 'agent-b', NULL, 0), \
+         ('session-{GONE}', 'agent-c', {UNLISTED}, 1), ('session-{GONE}', 'agent-d', NULL, 1);"
+    ))
+    .expect("nearby sessions");
+    let marked = mark_files(&mut conn, &[OK], &[]).expect("marked gone");
+    assert_eq!(marked, Marked { gone: 1, back: 0 });
+    assert_eq!(flags(&conn), [1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1]);
+    let marked = mark_files(&mut conn, &[], &[GONE]).expect("marked back");
+    assert_eq!(marked, Marked { gone: 0, back: 1 });
+    assert_eq!(flags(&conn), [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
+}
+
 #[cfg(unix)]
 mod planned {
     use std::collections::BTreeMap;
