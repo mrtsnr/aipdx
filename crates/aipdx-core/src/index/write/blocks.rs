@@ -11,6 +11,8 @@
 //!
 //! [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
 
+use std::mem;
+
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -18,7 +20,9 @@ use super::rows::non_empty;
 use super::text::{StoredText, StoredTextBuilder, stored_text};
 use crate::index::schema::flatten_tool_input;
 use crate::sensitive::Sensitive;
-use crate::transcript::{Block, ParseCounters, ToolResultBlock, ToolUseBlock, read_list};
+use crate::transcript::{
+    Block, ParseCounters, ToolResultBlock, ToolUseBlock, read_list, text_block_text,
+};
 
 /// Separator between the text items of a tool result list.
 const RESULT_ITEM_SEPARATOR: &str = "\n";
@@ -184,51 +188,49 @@ fn tool_result_row(
     }
 }
 
-/// The stored text of a tool result: string content read as it is stored, or the
-/// text of the text items of a list, see [`result_list_text`]; none for content of
-/// another JSON type. Marked as cut when items of the list were skipped.
-fn result_stored(content: &Sensitive<Box<RawValue>>, counters: &mut ParseCounters) -> StoredText {
-    let mut text = StoredTextBuilder::new();
-    if text.push_json_str(content.expose()) {
-        return text.finish();
-    }
-    result_list_text(content, counters).map_or(StoredText::NONE, |(text, items_skipped)| {
-        let stored = stored_text(&text);
-        StoredText {
-            truncated: stored.truncated || items_skipped,
-            ..stored
-        }
-    })
-}
-
-/// The text of the text items of a tool result list, joined by
-/// [`RESULT_ITEM_SEPARATOR`], one item read at a time; images and other items are
-/// left out. Like a message, a list is read up to its first [`MAX_CONTENT_BLOCKS`]
-/// items, and the items after them are added to `counters`. Comes with whether any
-/// item was skipped; `None` for content that is no list.
+/// The stored text of a tool result: string content, or the text of the text items
+/// of a list joined by [`RESULT_ITEM_SEPARATOR`], one item read at a time, as the
+/// text of one string; images and other items are left out. None is stored for
+/// content of another JSON type. Like a message, a list is read up to its first
+/// [`MAX_CONTENT_BLOCKS`] items; the items after them are added to `counters` and
+/// mark the text as cut.
 ///
 /// [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
-fn result_list_text(
-    content: &Sensitive<Box<RawValue>>,
-    counters: &mut ParseCounters,
-) -> Option<(String, bool)> {
-    let mut joined: Option<String> = None;
-    let dropped = read_list(content.expose(), |item| {
-        let Block::Text(block) = Block::parse(item) else {
-            return;
-        };
-        let Some(text) = block.text else {
-            return;
-        };
-        if let Some(joined) = joined.as_mut() {
-            joined.push_str(RESULT_ITEM_SEPARATOR);
-            joined.push_str(text.expose());
-        } else {
-            joined = Some(text.into_inner());
-        }
-    })?;
+fn result_stored(content: &Sensitive<Box<RawValue>>, counters: &mut ParseCounters) -> StoredText {
+    let content = content.expose();
+    let mut text = StoredTextBuilder::new();
+    if text.push_json_str(content) {
+        return text.finish();
+    }
+    let Some(dropped) = push_text_items(&mut text, content) else {
+        return StoredText::NONE;
+    };
     counters.dropped_result_items += dropped;
-    Some((joined.unwrap_or_default(), dropped > 0))
+    let stored = text.finish();
+    StoredText {
+        truncated: stored.truncated || dropped > 0,
+        ..stored
+    }
+}
+
+/// Gives `text` the text of each text item of the list `content`, after a separator
+/// from the second on; an item with empty text counts as one. Returns the number of
+/// items skipped after the first [`MAX_CONTENT_BLOCKS`]; `None` when `content` is no
+/// list.
+///
+/// [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
+fn push_text_items(text: &mut StoredTextBuilder, content: &RawValue) -> Option<u64> {
+    let mut after_first = false;
+    read_list(content, |item| {
+        let Some(item_text) = text_block_text(item) else {
+            return;
+        };
+        if mem::replace(&mut after_first, true) {
+            text.push_str(RESULT_ITEM_SEPARATOR);
+        }
+        // The text of a text item is a string.
+        text.push_json_str(item_text);
+    })
 }
 
 /// The stored input of a tool call: the input read into a JSON tree and flattened.
@@ -247,5 +249,7 @@ fn text_of(text: Option<Sensitive<String>>) -> StoredText {
     text.map_or(StoredText::NONE, |text| stored_text(text.expose()))
 }
 
+#[cfg(test)]
+mod reference;
 #[cfg(test)]
 mod tests;

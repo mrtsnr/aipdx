@@ -73,6 +73,40 @@ const SHORT_ESCAPES: [(char, &str); 7] = [
     ('\u{8}', "\\b"),
     ('\u{c}', "\\f"),
 ];
+/// Items of a tool result list that are no text block with text, or that a text block
+/// reads in a way of its own: text missing, of another type or given twice, a type
+/// given twice, escaped or not a string, a key that no string holds, other blocks and
+/// values that are no block.
+const ODD_ITEMS: [&str; 24] = [
+    r#"{"type":"text","text":null}"#,
+    r#"{"type":"text","text":5}"#,
+    r#"{"type":"text"}"#,
+    r#"{"type":"text","text":"first","text":null}"#,
+    r#"{"type":"text","text":null,"text":"last"}"#,
+    r#"{"type":"text","text":"first","text":"last"}"#,
+    r#"{"type":"text","text":"text","text":["x"]}"#,
+    r#"{"type":"image","type":"text","text":"typed twice"}"#,
+    r#"{"type":"text","type":"image","text":"typed twice"}"#,
+    r#"{"type":"\u0074ext","text":"escaped type"}"#,
+    r#"{"type":"text","t\u0065xt":"escaped key"}"#,
+    r#"{"type":"text","\ud800":1,"text":"unpaired key"}"#,
+    r#"{"type":"text\ud800","text":"unpaired type"}"#,
+    r#"{"type":5,"text":"number type"}"#,
+    r#"{"text":"no type"}"#,
+    r#"{"type":"tool_reference","text":"other type"}"#,
+    r#"{"type":"image","source":{"type":"base64","data":"x"}}"#,
+    r#"{"type":"text","text":"","citations":[]}"#,
+    r#""bare string""#,
+    "7",
+    "null",
+    "[]",
+    "{}",
+    r#"[{"type":"text","text":"nested"}]"#,
+];
+/// Chance that an item is an odd one.
+const ODD_ITEM_PERCENT: u64 = 40;
+/// Most items of a random list.
+const MOST_ITEMS: usize = 12;
 /// Chance that an odd escape goes before a character.
 const ODD_PERCENT: u64 = 5;
 /// Chance that a character is written as its code units though it need not be.
@@ -192,5 +226,28 @@ fn push_units(rng: &mut SplitMix64, json: &mut String, character: char) {
         } else {
             write!(json, "\\u{unit:04x}").expect("a string takes any text");
         }
+    }
+}
+
+/// A tool result list of up to [`MOST_ITEMS`] items of [`random_item`].
+pub(crate) fn random_list(rng: &mut SplitMix64, limit: usize) -> String {
+    let items: Vec<String> = (0..rng.below(MOST_ITEMS + 1))
+        .map(|_| random_item(rng, limit))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// An item of a tool result list: a text block with a random JSON string of
+/// [`random_text`], its text before or after its type, or an odd item.
+pub(crate) fn random_item(rng: &mut SplitMix64, limit: usize) -> String {
+    if rng.chance(ODD_ITEM_PERCENT) {
+        return (*rng.pick(&ODD_ITEMS)).to_owned();
+    }
+    let text = random_text(rng, limit);
+    let text = json_string(rng, &text);
+    if rng.chance(PERCENT / 2) {
+        format!(r#"{{"type":"text","text":{text}}}"#)
+    } else {
+        format!(r#"{{"text":{text},"type":"text"}}"#)
     }
 }

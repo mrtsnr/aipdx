@@ -20,11 +20,11 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 
-pub(crate) use block::read_list;
 pub use block::{
     Block, Content, ImageBlock, MAX_CONTENT_BLOCKS, TextBlock, ThinkingBlock, ToolResultBlock,
     ToolUseBlock,
 };
+pub(crate) use block::{read_list, text_block_text};
 #[cfg(test)]
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};

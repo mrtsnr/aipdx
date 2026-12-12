@@ -5,13 +5,14 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use serde_json::value::RawValue;
 
+use super::reference::reference_result_text;
 use super::{BlockKind, BlockRow, content_rows, title_block};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::write::text::StoredText;
 use crate::index::write::text::reference::reference_stored_text;
 use crate::sensitive::Sensitive;
-use crate::testutil::random::{SplitMix64, json_string, random_text};
+use crate::testutil::random::{SplitMix64, json_string, random_list, random_text};
 use crate::transcript::{ParseCounters, lossy_string};
 
 /// The stored text limit, written out here so that a change of it fails the tests.
@@ -73,6 +74,39 @@ fn stores(row: &BlockRow, expected: &StoredText) -> bool {
         && row.text_len == i64::try_from(expected.len).expect("a length that fits")
         && row.truncated == expected.truncated
         && row.text_hash == expected.hash
+}
+
+/// The stored text of the tool result `content` and the items it skipped, made by
+/// the copying rules: its text decoded and joined whole, then stored.
+fn copied_result(content: &str) -> (StoredText, u64) {
+    let raw = Sensitive::new(RawValue::from_string(content.to_owned()).expect("JSON"));
+    let mut counters = ParseCounters::default();
+    let stored = reference_result_text(&raw, &mut counters).map_or(
+        StoredText::NONE,
+        |(text, items_skipped)| {
+            let stored = reference_stored_text(&text);
+            StoredText {
+                truncated: stored.truncated || items_skipped,
+                ..stored
+            }
+        },
+    );
+    (stored, counters.dropped_result_items)
+}
+
+/// Checks the row and counters of a message of one tool result with `content`
+/// against the copying rules; `case` names the case in a failure.
+fn assert_result_like_copied(content: &str, case: &str) {
+    let (expected, skipped) = copied_result(content);
+    let (rows, counters) = rows_and_counters(&tool_result_of(content));
+    assert_eq!(kinds(&rows), [BlockKind::ToolResult], "{case}");
+    assert!(stores(&rows[0], &expected), "{case}");
+    // Only the count of skipped items depends on the items of the list.
+    let expected_counters = ParseCounters {
+        dropped_result_items: skipped,
+        ..rows_and_counters(&tool_result_of("[]")).1
+    };
+    assert!(counters == expected_counters, "{case}");
 }
 
 /// A message content list of one tool result with `content`.
@@ -782,4 +816,20 @@ fn string_results_and_contents_match_the_copying_rules() {
         assert_eq!(kinds(&result), [BlockKind::ToolResult], "seed {seed}");
         assert!(stores(&result[0], &expected), "seed {seed}");
     }
+}
+
+#[test]
+fn tool_result_lists_match_the_copying_rules() {
+    for seed in 0..RANDOM_CASES {
+        let mut rng = SplitMix64::new(seed);
+        let list = random_list(&mut rng, LIMIT);
+        assert_result_like_copied(&list, &format!("seed {seed}"));
+    }
+    let item = |index: usize| format!(r#"{{"type":"text","text":"item {index}"}}"#);
+    for count in [4095, 4096, 4097, 5000] {
+        let items: Vec<String> = (0..count).map(item).collect();
+        assert_result_like_copied(&format!("[{}]", items.join(",")), &format!("{count} items"));
+    }
+    let skipped_only = format!("[{}{}]", "7,".repeat(4096), item(0));
+    assert_result_like_copied(&skipped_only, "a text item past the limit");
 }
