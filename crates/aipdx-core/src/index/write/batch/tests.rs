@@ -3,6 +3,8 @@
 //! is a migrated one in memory that enforces foreign keys.
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
 use serde_json::json;
@@ -338,6 +340,18 @@ fn read_error_mid_file_keeps_what_was_read() {
     );
 }
 
+/// Counts the commits of `conn` and takes each one back when `refuse` is set.
+fn count_commits(conn: &mut Connection, refuse: bool) -> Arc<AtomicUsize> {
+    let commits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&commits);
+    conn.commit_hook(Some(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        refuse
+    }))
+    .expect("hook");
+    commits
+}
+
 #[test]
 fn lost_commit_leaves_rows_and_cursor_together() {
     let text = text_of(&transcript(), "");
@@ -346,29 +360,24 @@ fn lost_commit_leaves_rows_and_cursor_together() {
         write(&mut conn, &mut FakeSource::new(&text));
         full_dump(&conn)
     };
-    // The first, second or third commit of the rest of the file is taken back.
-    for lost in 1..=3 {
-        let mut conn = indexed_db(&[]);
-        let mut pass = pass();
-        let mut first = FakeSource::new(&text).failing_after(1);
-        write_at(&mut conn, &mut first, PATH, &mut pass).expect("first part");
-        let before = full_dump(&conn);
-        let mut commits = 0;
-        conn.commit_hook(Some(move || {
-            commits += 1;
-            commits == lost
-        }))
-        .expect("hook");
-        let mut rest = FakeSource::resumed(&text, &conn, 1);
-        let result = write_at(&mut conn, &mut rest, PATH, &mut pass);
-        let found = full_dump(&conn);
-        assert!(found == before || found == whole, "commit {lost} lost");
-        assert_eq!(result.is_err(), found == before, "commit {lost} lost");
-        conn.commit_hook(None::<fn() -> bool>).expect("no hook");
-        let mut rest = FakeSource::resumed(&text, &conn, 1);
-        write_at(&mut conn, &mut rest, PATH, &mut pass).expect("written");
-        assert_eq!(full_dump(&conn), whole, "commit {lost} lost");
-    }
+    let mut conn = indexed_db(&[]);
+    let mut pass = pass();
+    let mut first = FakeSource::new(&text).failing_after(1);
+    write_at(&mut conn, &mut first, PATH, &mut pass).expect("first part");
+    let before = full_dump(&conn);
+    // The one commit of the rest of the file is taken back.
+    let refused = count_commits(&mut conn, true);
+    let mut rest = FakeSource::resumed(&text, &conn, 1);
+    let result = write_at(&mut conn, &mut rest, PATH, &mut pass);
+    assert!(matches!(result, Err(WriteError::Database(_))));
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+    assert_eq!(full_dump(&conn), before);
+    // Written again, the rest goes in with one commit and ends as a write in one go.
+    let kept = count_commits(&mut conn, false);
+    let mut rest = FakeSource::resumed(&text, &conn, 1);
+    write_at(&mut conn, &mut rest, PATH, &mut pass).expect("written");
+    assert_eq!(kept.load(Ordering::SeqCst), 1);
+    assert_eq!(full_dump(&conn), whole);
 }
 
 #[test]
