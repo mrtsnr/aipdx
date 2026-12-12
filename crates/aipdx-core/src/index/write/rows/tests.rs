@@ -679,6 +679,37 @@ fn list_items_after_the_first_4096_of_a_message_are_counted_not_written() {
 }
 
 #[test]
+fn items_skipped_in_messages_and_in_tool_results_are_counted_apart() {
+    let zeros = |count: usize| vec!["0"; count].join(",");
+    let result = format!(
+        r#"{{"type":"tool_result","tool_use_id":"t","content":[{}]}}"#,
+        zeros(4098)
+    );
+    let text = [
+        format!(
+            r#"{{"type":"user","message":{{"content":[{result},{}]}}}}"#,
+            zeros(4096)
+        ),
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{}]}}}}"#,
+            zeros(4100)
+        ),
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    assert_eq!(rows.len(), 2);
+    assert!(message(&rows[0]).blocks[0].truncated);
+    let counted = ParseCounters {
+        read: 2,
+        invalid_blocks: 4095 + 4096,
+        dropped_blocks: 1 + 4,
+        dropped_result_items: 2,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, counted);
+}
+
+#[test]
 fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
     let depth = 100_000;
     let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));
@@ -719,6 +750,7 @@ fn every_line_outcome_is_counted() {
         unknown_block_types: 0,
         invalid_blocks: 0,
         dropped_blocks: 0,
+        dropped_result_items: 0,
     };
     assert_eq!(mapper.parsed, expected);
     assert_eq!((mapper.oversized_lines, mapper.unparsed_times), (0, 0));

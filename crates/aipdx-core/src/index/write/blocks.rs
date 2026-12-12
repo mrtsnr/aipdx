@@ -223,7 +223,7 @@ fn result_text(
             joined = Some(text.into_inner());
         }
     })?;
-    counters.dropped_blocks += dropped;
+    counters.dropped_result_items += dropped;
     Some((joined.unwrap_or_default(), dropped > 0))
 }
 

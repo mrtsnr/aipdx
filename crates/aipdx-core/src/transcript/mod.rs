@@ -134,9 +134,12 @@ pub struct ParseCounters {
     pub unknown_block_types: u64,
     /// Content list items that are not an object with a string type.
     pub invalid_blocks: u64,
-    /// Items after the first [`MAX_CONTENT_BLOCKS`] of a content list, of a message or
-    /// of a tool result, which are skipped without being read.
+    /// Items after the first [`MAX_CONTENT_BLOCKS`] of the content list of a message,
+    /// which are skipped without being read and give no block.
     pub dropped_blocks: u64,
+    /// Items after the first [`MAX_CONTENT_BLOCKS`] of the content list of a tool
+    /// result, which are skipped without being read and give no text.
+    pub dropped_result_items: u64,
 }
 
 impl ParseCounters {

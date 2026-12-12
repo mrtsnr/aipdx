@@ -280,7 +280,7 @@ fn a_tool_result_list_gives_the_text_of_its_first_4096_items_only() {
         assert_eq!(rows.len(), 1, "{items} items");
         assert_text(&rows[0], &expected, len, dropped > 0);
         let expected = ParseCounters {
-            dropped_blocks: dropped,
+            dropped_result_items: dropped,
             ..ParseCounters::default()
         };
         assert_eq!(counters, expected, "{items} items");
@@ -318,7 +318,7 @@ fn a_tool_result_with_skipped_items_is_marked_as_cut() {
 }
 
 #[test]
-fn items_skipped_in_a_message_and_in_its_tool_results_are_added_up() {
+fn items_skipped_in_a_message_and_in_its_tool_results_are_counted_apart() {
     let result = |count: usize| {
         format!(
             r#"{{"type":"tool_result","tool_use_id":"t","content":[{}]}}"#,
@@ -339,7 +339,8 @@ fn items_skipped_in_a_message_and_in_its_tool_results_are_added_up() {
     );
     let expected = ParseCounters {
         invalid_blocks: 4093,
-        dropped_blocks: 4 + 1 + 1,
+        dropped_blocks: 1,
+        dropped_result_items: 4 + 1,
         ..ParseCounters::default()
     };
     assert_eq!(counters, expected);
