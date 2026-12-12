@@ -374,6 +374,25 @@ fn plan_rewrite_counts_fill_the_six_fields() {
 }
 
 #[test]
+fn plan_rewrite_counts_add_to_those_counted_before() {
+    let mut report = PassReport::default();
+    for reason in REASONS {
+        report.add_open_error(ReadError::Rewritten(reason), false);
+    }
+    report.add_open_error(ReadError::Rewritten(RewriteReason::Shrunk), false);
+    report.add_plan(&full_plan());
+    let added = RewriteCounts {
+        key_changed: 4,
+        shrunk: 7,
+        missing_anchor: 8,
+        anchor_mismatch: 12,
+        head_mismatch: 14,
+        invalid_state: 18,
+    };
+    assert_eq!(report.files.rewritten, added);
+}
+
+#[test]
 fn reports_print_numbers_only() {
     let mut report = PassReport {
         roots_left_out: 1,
