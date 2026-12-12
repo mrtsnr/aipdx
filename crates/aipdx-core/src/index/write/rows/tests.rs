@@ -2,6 +2,8 @@
 //! offsets and times were computed by hand or with other tools, not with the code
 //! under test.
 
+use std::convert::Infallible;
+
 use rusqlite::{Connection, params};
 
 use super::{
@@ -41,7 +43,10 @@ fn chunk(bytes: &[u8], offset: u64, first_line: u64) -> Piece<'_> {
 fn map(mapper: &mut RowMapper, pieces: &[Piece<'_>]) -> Vec<LineRow> {
     let mut out = Vec::new();
     for piece in pieces {
-        mapper.map_piece(piece, &mut out);
+        let Ok(()) = mapper.map_piece(piece, |row| {
+            out.push(row);
+            Ok::<_, Infallible>(())
+        });
     }
     out
 }
@@ -811,6 +816,56 @@ fn oversized_piece_is_a_read_failure_issue() {
     assert_eq!(row.version, None);
     assert_eq!(mapper.oversized_lines, 1);
     assert_eq!(mapper.parsed, ParseCounters::default());
+}
+
+/// Why a test stops taking rows.
+#[derive(Debug, PartialEq, Eq)]
+struct Refused;
+
+/// The offset of a row and whether it is a message row.
+fn place_of(row: &LineRow) -> (u64, bool) {
+    match row {
+        LineRow::Message(message) => (message.position.byte_offset, true),
+        LineRow::Issue(issue) => (issue.byte_offset, false),
+    }
+}
+
+#[test]
+fn piece_rows_are_handed_out_in_order_and_stop_at_an_error() {
+    // Lines 5 to 8 at offset 300: a user line of 15 bytes, text that is not JSON (4),
+    // an assistant line (20) and a user line.
+    let bytes = b"{\"type\":\"user\"}\noops\n{\"type\":\"assistant\"}\n{\"type\":\"user\"}\n";
+    let piece = chunk(bytes, 300, 5);
+    let mut all = Vec::new();
+    let taken = RowMapper::default().map_piece(&piece, |row| {
+        all.push(place_of(&row));
+        Ok::<_, Refused>(())
+    });
+    assert_eq!(taken, Ok(()));
+    assert_eq!(all, [(300, true), (316, false), (321, true), (342, true)]);
+
+    let mut mapper = RowMapper::default();
+    let mut seen = Vec::new();
+    let taken = mapper.map_piece(&piece, |row| {
+        seen.push(place_of(&row));
+        if seen.len() == 2 {
+            Err(Refused)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(taken, Err(Refused));
+    assert_eq!(seen, all[..2]);
+    // The lines after the refused row were not parsed.
+    assert_eq!((mapper.parsed.read, mapper.parsed.issues), (1, 1));
+
+    let mut mapper = RowMapper::default();
+    let oversized = Piece::Oversized {
+        offset: 4096,
+        line: 3,
+    };
+    assert_eq!(mapper.map_piece(&oversized, |_| Err(Refused)), Err(Refused));
+    assert_eq!(mapper.oversized_lines, 1);
 }
 
 #[test]

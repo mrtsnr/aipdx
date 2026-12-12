@@ -3,8 +3,17 @@
 //! The rules that turn the text of a transcript into the values of the index live
 //! here: the rows that its lines and content blocks become, the time of a record as
 //! Unix milliseconds and the stored form of its text. The rows of the lines go into
-//! the tables of the index inside a transaction of the caller.
+//! the tables of the index; a whole transcript goes in with where its reading
+//! stopped, in one transaction.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the indexing pass that calls it is not in the crate yet"
+    )
+)]
+mod batch;
 #[cfg_attr(
     not(test),
     expect(

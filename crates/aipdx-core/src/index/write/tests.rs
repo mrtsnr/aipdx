@@ -2,6 +2,8 @@
 //! transcripts are synthetic. The expected rows are written out by hand, apart from
 //! the offsets, lengths and hashes of the lines and the hashes of the stored texts.
 
+use std::convert::Infallible;
+
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use serde_json::json;
@@ -84,7 +86,7 @@ const CANARY: &str = "canary-7f3e-secret-value";
 
 /// A migrated database in memory that enforces foreign keys, with one source and a
 /// file row for each of `rel_paths`, numbered from 1.
-fn indexed_db(rel_paths: &[&str]) -> Connection {
+pub(super) fn indexed_db(rel_paths: &[&str]) -> Connection {
     let mut conn = Connection::open_in_memory().expect("in-memory database");
     migrate(&mut conn).expect("migration");
     conn.pragma_update(None, "foreign_keys", true)
@@ -118,8 +120,16 @@ fn rows_of(lines: &[&str], offset: u64, first: u64) -> Vec<LineRow> {
         first_line: first,
     });
     let mut rows = Vec::new();
-    RowMapper::default().map_piece(&piece, &mut rows);
+    map_into(&mut RowMapper::default(), &piece, &mut rows);
     rows
+}
+
+/// Adds the rows of `piece` to `rows`.
+fn map_into(mapper: &mut RowMapper, piece: &Piece<'_>, rows: &mut Vec<LineRow>) {
+    let Ok(()) = mapper.map_piece(piece, |row| {
+        rows.push(row);
+        Ok::<_, Infallible>(())
+    });
 }
 
 /// Writes `rows` to the file row `file_id` of the session `uuid` in one transaction:
@@ -163,7 +173,7 @@ fn render(value: &Value) -> String {
 }
 
 /// Every row that `sql` returns, its values rendered and joined by spaces.
-fn table(conn: &Connection, sql: &str) -> Vec<String> {
+pub(super) fn table(conn: &Connection, sql: &str) -> Vec<String> {
     let mut stmt = conn.prepare(sql).expect("query");
     let width = stmt.column_count();
     let rows = stmt
@@ -178,7 +188,7 @@ fn table(conn: &Connection, sql: &str) -> Vec<String> {
 }
 
 /// The rows of every table that the writer fills, ids replaced by what they lead to.
-fn dump(conn: &Connection) -> [Vec<String>; 8] {
+pub(super) fn dump(conn: &Connection) -> [Vec<String>; 8] {
     [
         table(conn, MESSAGE_ROWS_SQL),
         table(conn, BLOCK_ROWS_SQL),
@@ -191,7 +201,7 @@ fn dump(conn: &Connection) -> [Vec<String>; 8] {
     ]
 }
 
-fn count(conn: &Connection, table: &str) -> i64 {
+pub(super) fn count(conn: &Connection, table: &str) -> i64 {
     conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
         row.get(0)
     })
@@ -1055,7 +1065,7 @@ fn write_errors_keep_no_message() {
     }
 }
 
-const PARSE_ERROR_ROWS_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
+pub(super) const PARSE_ERROR_ROWS_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
      e.column, e.code, e.version FROM parse_errors e JOIN files f ON f.id = e.file_id \
      ORDER BY e.file_id, e.byte_offset";
 
@@ -1074,7 +1084,8 @@ fn parse_error_rows_land_with_every_column() {
         r#"{"x":1}"#,
     ];
     let mut rows = rows_of(&lines, 40, 3);
-    RowMapper::default().map_piece(
+    map_into(
+        &mut RowMapper::default(),
         &Piece::Oversized {
             offset: 900,
             line: 20,
@@ -1250,7 +1261,8 @@ fn read_failures_count_toward_the_parse_error_limit() {
     let mut mapper = RowMapper::default();
     let mut rows = Vec::new();
     for line in 1..=60 {
-        mapper.map_piece(
+        map_into(
+            &mut mapper,
             &Piece::Oversized {
                 offset: line * 1000,
                 line,

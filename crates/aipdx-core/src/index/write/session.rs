@@ -4,6 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::text::STORED_TEXT_LIMIT;
+use crate::safefs::SourceKind;
 use crate::sensitive::Sensitive;
 use crate::transcript::TitleKind;
 
@@ -37,6 +38,10 @@ const SESSION_TITLE_SQL: &str = "UPDATE sessions SET title = ?2, title_source = 
 const CUSTOM_TITLE: &str = "custom";
 /// `title_source` of a title that the model generated.
 const AI_TITLE: &str = "ai";
+/// Name ending of a transcript.
+const TRANSCRIPT_SUFFIX: &str = ".jsonl";
+/// Separator of the parts of a path below a source root, on every platform.
+const REL_PATH_SEPARATOR: char = '/';
 
 /// The ids of a session row that the rows of its lines copy.
 #[derive(Clone, Copy)]
@@ -150,6 +155,20 @@ pub(super) fn set_project(
     conn.prepare_cached(FILL_BLOCK_PROJECTS_SQL)?
         .execute(params![session_id, project_id])?;
     Ok(project_id)
+}
+
+/// The session id that the path of a main transcript below a source root,
+/// `projects/<project>/<id>.jsonl`, names, its letter case kept; `None` for any other
+/// path, and when the project or the id is empty.
+pub(super) fn session_uuid_of(rel_path: &str) -> Option<&str> {
+    let mut parts = rel_path.split(REL_PATH_SEPARATOR);
+    let (Some(dir), Some(project), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let id = name.strip_suffix(TRANSCRIPT_SUFFIX)?;
+    (dir == SourceKind::Transcript.dir() && !project.is_empty() && !id.is_empty()).then_some(id)
 }
 
 /// The name that a project is shown by: the last part of its working directory that
