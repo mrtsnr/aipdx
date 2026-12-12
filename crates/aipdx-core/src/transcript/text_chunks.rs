@@ -1,0 +1,172 @@
+//! The text of a JSON string in pieces, read without a copy of the whole text.
+//!
+//! The runs between escapes are lent from the raw value as they are; each escape
+//! gives one character. The rule for surrogates is that of [`lossy_string`]: an
+//! escape of an unpaired UTF-16 surrogate becomes one U+FFFD, a pair one character.
+//!
+//! [`lossy_string`]: super::envelope::lossy_string
+
+use std::ops::{ControlFlow, RangeInclusive};
+
+use serde_json::value::RawValue;
+
+/// Opens and closes a JSON string.
+const QUOTE: char = '"';
+/// Starts an escape.
+const ESCAPE: char = '\\';
+/// The escape of a UTF-16 code unit, before its hex digits.
+const UNIT_ESCAPE: &str = "u";
+/// Hex digits of a code unit.
+const UNIT_DIGITS: usize = 4;
+/// The radix of the digits.
+const HEX: u32 = 16;
+/// The escapes of one character, after the backslash, and what each stands for.
+const CHARACTER_ESCAPES: [(&str, &str); 8] = [
+    ("\"", "\""),
+    ("\\", "\\"),
+    ("/", "/"),
+    ("b", "\u{8}"),
+    ("f", "\u{c}"),
+    ("n", "\n"),
+    ("r", "\r"),
+    ("t", "\t"),
+];
+/// The surrogates that lead and those that trail a pair.
+const LEADING: RangeInclusive<u16> = 0xD800..=0xDBFF;
+const TRAILING: RangeInclusive<u16> = 0xDC00..=0xDFFF;
+/// The first code point that a pair stands for.
+const FIRST_PAIRED: u32 = 0x1_0000;
+/// The bits that each surrogate of a pair carries.
+const SURROGATE_BITS: u32 = 10;
+
+/// Gives the text of the JSON string `raw` to `take` in pieces, in order, until
+/// `take` breaks. `None` when `raw` is no string; `Some(Break)` when `take` broke.
+///
+/// A raw value that the line parser took holds no white space around the value and
+/// only escapes that the parser checked, all but the surrogates; an escape that is
+/// not one gives `None`, which such a value never reaches.
+pub(crate) fn lossy_chunks(
+    raw: &RawValue,
+    take: impl FnMut(&str) -> ControlFlow<()>,
+) -> Option<ControlFlow<()>> {
+    let body = raw.get().strip_prefix(QUOTE)?.strip_suffix(QUOTE)?;
+    let mut decoder = Decoder { take, lead: None };
+    match decoder.run(body) {
+        ControlFlow::Continue(()) => Some(ControlFlow::Continue(())),
+        ControlFlow::Break(Stop::Taken) => Some(ControlFlow::Break(())),
+        ControlFlow::Break(Stop::Invalid) => None,
+    }
+}
+
+/// Why a [`Decoder`] stopped early.
+enum Stop {
+    /// The taker broke.
+    Taken,
+    /// An escape that JSON does not have.
+    Invalid,
+}
+
+/// Reads escapes and hands the text on.
+struct Decoder<F> {
+    /// Takes each piece of the text.
+    take: F,
+    /// A leading surrogate whose pair may follow.
+    lead: Option<u16>,
+}
+
+impl<F: FnMut(&str) -> ControlFlow<()>> Decoder<F> {
+    /// Reads the body of a string, between its quotes.
+    fn run(&mut self, mut rest: &str) -> ControlFlow<Stop> {
+        while let Some(at) = rest.find(ESCAPE) {
+            if at > 0 {
+                self.text(&rest[..at])?;
+            }
+            rest = self.escape(&rest[at + ESCAPE.len_utf8()..])?;
+        }
+        if !rest.is_empty() {
+            self.text(rest)?;
+        }
+        self.unpaired()
+    }
+
+    /// Reads the escape at the start of `rest`, after its backslash, and returns what
+    /// follows it.
+    fn escape<'a>(&mut self, rest: &'a str) -> ControlFlow<Stop, &'a str> {
+        let Some((name, after)) = rest.split_at_checked(1) else {
+            return ControlFlow::Break(Stop::Invalid);
+        };
+        if name == UNIT_ESCAPE {
+            let Some((digits, after)) = after.split_at_checked(UNIT_DIGITS) else {
+                return ControlFlow::Break(Stop::Invalid);
+            };
+            let Some(unit) = hex_unit(digits) else {
+                return ControlFlow::Break(Stop::Invalid);
+            };
+            self.unit(unit)?;
+            return ControlFlow::Continue(after);
+        }
+        let Some((_, text)) = CHARACTER_ESCAPES.iter().find(|(escape, _)| *escape == name) else {
+            return ControlFlow::Break(Stop::Invalid);
+        };
+        self.text(text)?;
+        ControlFlow::Continue(after)
+    }
+
+    /// Reads one UTF-16 code unit: a leading surrogate waits for its pair.
+    fn unit(&mut self, unit: u16) -> ControlFlow<Stop> {
+        if let Some(lead) = self.lead.take() {
+            if TRAILING.contains(&unit) {
+                return self.character(paired(lead, unit));
+            }
+            self.character(char::REPLACEMENT_CHARACTER)?;
+        }
+        if LEADING.contains(&unit) {
+            self.lead = Some(unit);
+            return ControlFlow::Continue(());
+        }
+        // A trailing surrogate alone is no character.
+        self.character(char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER))
+    }
+
+    /// Hands on text that is not a trailing surrogate, after a lead that waited.
+    fn text(&mut self, text: &str) -> ControlFlow<Stop> {
+        self.unpaired()?;
+        self.hand_on(text)
+    }
+
+    /// A leading surrogate that waited gets no pair.
+    fn unpaired(&mut self) -> ControlFlow<Stop> {
+        if self.lead.take().is_some() {
+            return self.character(char::REPLACEMENT_CHARACTER);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn character(&mut self, character: char) -> ControlFlow<Stop> {
+        let mut buffer = [0; char::MAX_LEN_UTF8];
+        self.hand_on(character.encode_utf8(&mut buffer))
+    }
+
+    fn hand_on(&mut self, text: &str) -> ControlFlow<Stop> {
+        (self.take)(text).map_break(|()| Stop::Taken)
+    }
+}
+
+/// The code unit that four hex digits write; `None` for anything else.
+fn hex_unit(digits: &str) -> Option<u16> {
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(digits, HEX).ok()
+}
+
+/// The character of a surrogate pair.
+fn paired(lead: u16, trail: u16) -> char {
+    let high = u32::from(lead - LEADING.start());
+    let low = u32::from(trail - TRAILING.start());
+    char::from_u32(FIRST_PAIRED + (high << SURROGATE_BITS | low))
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+#[cfg(test)]
+mod tests;

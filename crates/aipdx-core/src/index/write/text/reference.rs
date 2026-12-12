@@ -10,7 +10,7 @@ use super::{REMINDER_END, REMINDER_START, STORED_TEXT_LIMIT, StoredText};
 /// start tag before it stays. A second start tag inside a reminder does not nest: the
 /// reminder still ends at the first end tag, and what follows, the outer end tag
 /// included, is stored. Only empty text stores nothing; white space is stored.
-pub(super) fn reference_stored_text(raw: &str) -> StoredText {
+pub(in crate::index::write) fn reference_stored_text(raw: &str) -> StoredText {
     let mut text = without_reminders(raw);
     let len = text.len();
     text.truncate(text.floor_char_boundary(STORED_TEXT_LIMIT));

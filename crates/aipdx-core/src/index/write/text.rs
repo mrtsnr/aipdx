@@ -9,8 +9,13 @@
 //! [`StoredTextBuilder`] takes the text in pieces, drops the reminders as it goes and
 //! keeps the first bytes of the rest, while it still counts the bytes after them.
 
+use std::ops::ControlFlow;
+
+use serde_json::value::RawValue;
+
 use crate::index::hash::xxh3;
 use crate::sensitive::Sensitive;
+use crate::transcript::lossy_chunks;
 
 /// Starts injected text; matched exactly, case included.
 const REMINDER_START: &str = "<system-reminder>";
@@ -113,6 +118,17 @@ impl StoredTextBuilder {
         while !text.is_empty() {
             text = self.step(text);
         }
+    }
+
+    /// Adds the text of the JSON string `raw`, read a piece at a time, with one U+FFFD
+    /// for each escape of an unpaired surrogate; returns `false`, having added
+    /// nothing, when `raw` is no string.
+    pub(super) fn push_json_str(&mut self, raw: &RawValue) -> bool {
+        lossy_chunks(raw, |text| {
+            self.push_str(text);
+            ControlFlow::Continue(())
+        })
+        .is_some()
     }
 
     /// The stored form of the text given. A start tag cut short by the end of the text
@@ -232,6 +248,6 @@ impl Matcher {
 }
 
 #[cfg(test)]
-mod reference;
+pub(super) mod reference;
 #[cfg(test)]
 mod tests;

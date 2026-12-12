@@ -8,8 +8,11 @@ use serde_json::value::RawValue;
 use super::{BlockKind, BlockRow, content_rows, title_block};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
+use crate::index::write::text::StoredText;
+use crate::index::write::text::reference::reference_stored_text;
 use crate::sensitive::Sensitive;
-use crate::transcript::ParseCounters;
+use crate::testutil::random::{SplitMix64, json_string, random_text};
+use crate::transcript::{ParseCounters, lossy_string};
 
 /// The stored text limit, written out here so that a change of it fails the tests.
 const LIMIT: usize = 65_536;
@@ -19,6 +22,8 @@ const INPUT_LIMIT: usize = 4096;
 const MARKER: &str = "\\\u{2026}";
 /// Text that must not be stored.
 const CANARY: &str = "canary-51d2";
+/// Random contents held to the copying rules.
+const RANDOM_CASES: u64 = 1000;
 
 /// The rows of `content` and the counters that its blocks moved.
 fn rows_and_counters(content: &str) -> (Vec<BlockRow>, ParseCounters) {
@@ -59,6 +64,20 @@ fn assert_no_tool_columns(row: &BlockRow) {
     assert_eq!(row.tool_name, None, "block {}", row.block_index);
     assert_eq!(row.tool_use_id, None, "block {}", row.block_index);
     assert_eq!(row.is_error, None, "block {}", row.block_index);
+}
+
+/// Whether the text columns of a row hold the stored form `expected`. The texts are
+/// not printed: a failure names its case only.
+fn stores(row: &BlockRow, expected: &StoredText) -> bool {
+    text(row) == expected.text.as_ref().map(|text| text.expose().as_str())
+        && row.text_len == i64::try_from(expected.len).expect("a length that fits")
+        && row.truncated == expected.truncated
+        && row.text_hash == expected.hash
+}
+
+/// A message content list of one tool result with `content`.
+fn tool_result_of(content: &str) -> String {
+    format!(r#"[{{"type":"tool_result","tool_use_id":"toolu-1","content":{content}}}]"#)
 }
 
 fn tool_ids(rows: &[BlockRow]) -> Vec<(Option<&str>, Option<&str>)> {
@@ -746,4 +765,21 @@ fn rows_fit_the_columns_of_the_schema() {
     let mut other = every_kind_of_row().remove(0);
     other.block_index = 100;
     assert!(insert(&conn, 1, &other, "texts").is_err());
+}
+
+#[test]
+fn string_results_and_contents_match_the_copying_rules() {
+    for seed in 0..RANDOM_CASES {
+        let mut rng = SplitMix64::new(seed);
+        let text = random_text(&mut rng, LIMIT);
+        let json = json_string(&mut rng, &text);
+        let raw = RawValue::from_string(json.clone()).expect("JSON");
+        let expected = reference_stored_text(&lossy_string(&raw).expect("a string"));
+        let message = rows_of(&json);
+        assert_eq!(kinds(&message), [BlockKind::Text], "seed {seed}");
+        assert!(stores(&message[0], &expected), "seed {seed}");
+        let result = rows_of(&tool_result_of(&json));
+        assert_eq!(kinds(&result), [BlockKind::ToolResult], "seed {seed}");
+        assert!(stores(&result[0], &expected), "seed {seed}");
+    }
 }

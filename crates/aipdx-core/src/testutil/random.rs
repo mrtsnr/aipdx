@@ -2,6 +2,8 @@
 //! generator has no dependency, and a seed always gives the same case, so a failure
 //! names its seed and can be run again.
 
+use std::fmt::Write as _;
+
 /// Added to the state at each step.
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 /// The multipliers and shifts of the output mix.
@@ -41,6 +43,42 @@ const LONG_SPREAD: usize = 32;
 const WIDE: &str = "\u{1F600}";
 /// Most places a text is split at.
 const MOST_SPLITS: usize = 8;
+/// Escapes that write no character of the text as it is: surrogates alone, in a pair,
+/// cut off by another escape or by a character, and the escapes of one character.
+const ODD_ESCAPES: [&str; 16] = [
+    "\\ud800",
+    "\\udc00",
+    "\\uDBFF",
+    "\\uDFFF",
+    "\\ud800\\ud83d\\ude00",
+    "\\ud800\\n",
+    "\\ud800x",
+    "\\uD83D\\uDE00",
+    "\\ufffd",
+    "\\/",
+    "\\b",
+    "\\f",
+    "\\r",
+    "\\t",
+    "\\\"",
+    "\\\\",
+];
+/// The characters with an escape of their own, and that escape.
+const SHORT_ESCAPES: [(char, &str); 7] = [
+    ('"', "\\\""),
+    ('\\', "\\\\"),
+    ('\n', "\\n"),
+    ('\r', "\\r"),
+    ('\t', "\\t"),
+    ('\u{8}', "\\b"),
+    ('\u{c}', "\\f"),
+];
+/// Chance that an odd escape goes before a character.
+const ODD_PERCENT: u64 = 5;
+/// Chance that a character is written as its code units though it need not be.
+const UNIT_PERCENT: u64 = 30;
+/// Most code units of a character.
+const MOST_UNITS: usize = 2;
 
 /// The SplitMix64 generator.
 pub(crate) struct SplitMix64 {
@@ -114,5 +152,45 @@ pub(crate) fn random_pieces<'a>(rng: &mut SplitMix64, text: &'a str) -> Vec<&'a 
 fn push_pieces(rng: &mut SplitMix64, text: &mut String) {
     for _ in 0..rng.below(SHORT_PIECES) {
         text.push_str(rng.pick(&TEXT_PIECES));
+    }
+}
+
+/// A JSON string, quotes included, of `text` with odd escapes put in at random. Each
+/// character is written as it is or as its code units, in hex digits of either case;
+/// one that must be escaped is written as its short escape, if it has one, or as its
+/// code units.
+pub(crate) fn json_string(rng: &mut SplitMix64, text: &str) -> String {
+    let mut json = String::from("\"");
+    for character in text.chars() {
+        if rng.chance(ODD_PERCENT) {
+            json.push_str(rng.pick(&ODD_ESCAPES));
+        }
+        let must_escape = character < ' ' || matches!(character, '"' | '\\');
+        let short = SHORT_ESCAPES
+            .iter()
+            .find(|(escaped, _)| *escaped == character)
+            .filter(|_| rng.chance(PERCENT / 2));
+        if let Some((_, escape)) = short {
+            json.push_str(escape);
+        } else if must_escape || rng.chance(UNIT_PERCENT) {
+            push_units(rng, &mut json, character);
+        } else {
+            json.push(character);
+        }
+    }
+    json.push('"');
+    json
+}
+
+/// Writes `character` as the escapes of its UTF-16 code units.
+fn push_units(rng: &mut SplitMix64, json: &mut String, character: char) {
+    let upper = rng.chance(PERCENT / 2);
+    let mut units = [0; MOST_UNITS];
+    for unit in character.encode_utf16(&mut units) {
+        if upper {
+            write!(json, "\\u{unit:04X}").expect("a string takes any text");
+        } else {
+            write!(json, "\\u{unit:04x}").expect("a string takes any text");
+        }
     }
 }
