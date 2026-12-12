@@ -608,18 +608,17 @@ fn model_ids_kept_past_a_rollback_break_the_contract() {
 /// Bytes of the longest model name whose id a pass keeps.
 const LONGEST_KEPT_NAME: usize = 256;
 
-/// Whether the id of a model name of `len` bytes is kept: the row of the name is
-/// renamed behind the pass, which then adds a row only when it looks the name up.
-fn name_is_kept(len: usize) -> bool {
+/// Whether the id of the model `name` is kept: the row of the name is renamed behind
+/// the pass, which then adds a row only when it looks the name up.
+fn name_is_kept(name: &str) -> bool {
     let mut conn = indexed_db(&[FILE]);
     let tx = conn.transaction().expect("transaction");
     let mut models = ModelIds::default();
-    let name = "m".repeat(len);
-    let first = models.id(&tx, &name).expect("added");
+    let first = models.id(&tx, name).expect("added");
     tx.execute("UPDATE models SET raw_name = 'renamed'", [])
         .expect("renamed");
-    let second = models.id(&tx, &name).expect("an id");
-    assert_eq!(models.id(&tx, &name), Ok(second), "the same id once more");
+    let second = models.id(&tx, name).expect("an id");
+    assert_eq!(models.id(&tx, name), Ok(second), "the same id once more");
     second == first
 }
 
@@ -631,7 +630,19 @@ fn model_names_past_the_longest_kept_are_looked_up_each_time() {
         LONGEST_KEPT_NAME + 1,
         4 * LONGEST_KEPT_NAME,
     ];
-    assert_eq!(lens.map(name_is_kept), [true, true, false, false]);
+    let kept = lens.map(|len| name_is_kept(&"m".repeat(len)));
+    assert_eq!(kept, [true, true, false, false]);
+}
+
+#[test]
+fn the_longest_kept_model_name_is_counted_in_bytes() {
+    let wide = "€";
+    // The fewest characters of three bytes each that are past the longest name kept
+    // when counted in bytes; counted in characters, they are not.
+    let past = LONGEST_KEPT_NAME / wide.len() + 1;
+    assert!(wide.repeat(past).len() > LONGEST_KEPT_NAME && past <= LONGEST_KEPT_NAME);
+    assert!(!name_is_kept(&wide.repeat(past)), "too many bytes");
+    assert!(name_is_kept(&wide.repeat(past - 1)), "few enough bytes");
 }
 
 #[test]
