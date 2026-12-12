@@ -148,6 +148,9 @@ impl BatchLimits {
 pub(crate) enum FileEnd {
     /// Read up to its length at opening; an unfinished last line stays unread.
     ReadToEnd,
+    /// The caller stopped the write after a commit, before the end of the file; what
+    /// was read before is committed.
+    Stopped,
     /// Reading failed; what was read before is committed.
     ReadFailed(ReadError),
     /// A position does not fit an index integer; nothing of the transaction it came up
@@ -195,6 +198,31 @@ impl FileReport {
     }
 }
 
+/// What the write of a transcript has committed so far, as its caller is told after
+/// each commit. Numbers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Committed {
+    /// Offset of the stored read position.
+    pub(crate) offset: u64,
+    /// Lines before the stored read position.
+    pub(crate) lines: u64,
+    /// Bytes read and committed past where the write started, skipped lines included.
+    pub(crate) bytes_read: u64,
+    /// Lines that could not be parsed or read, committed.
+    pub(crate) bad_lines: u64,
+    /// Whether the commit is the last one of a file read to its end.
+    pub(crate) at_end: bool,
+}
+
+/// Whether the write of a transcript goes on after a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// Read and write the next batch.
+    Continue,
+    /// End the write; the next one starts at the stored read position.
+    Stop,
+}
+
 /// Reads `source` to its end, or to its first read error, and writes the rows of its
 /// lines, the times and title they give their session and where reading stopped into
 /// the live row of `file`, opened when it is missing, batch by batch: each batch in an
@@ -208,6 +236,11 @@ impl FileReport {
 /// [`FileEnd::OutOfRange`] and nothing of its transaction kept. Whatever ends a
 /// transaction without its commit forgets the model ids of `pass`.
 ///
+/// After each commit, with no transaction open, `on_commit` is told what the write
+/// has committed so far. [`Flow::Stop`] after a commit before the end of the file ends
+/// the write with [`FileEnd::Stopped`] before anything more is read; after the last
+/// commit it changes nothing. A panic of `on_commit` leaves the commits as they are.
+///
 /// # Errors
 /// [`WriteError::Database`] when the database refused a statement or a commit;
 /// nothing of that transaction is kept, the commits before it stay.
@@ -216,6 +249,7 @@ pub(crate) fn index_file(
     source: &mut dyn PieceSource,
     file: &FileWrite<'_>,
     pass: &mut PassWrite,
+    on_commit: &mut dyn FnMut(&Committed) -> Flow,
 ) -> Result<FileReport, WriteError> {
     debug_assert!(conn.is_autocommit(), "a transaction is open already");
     let mut writing = Writing {
@@ -224,11 +258,15 @@ pub(crate) fn index_file(
         report: FileReport::rolled_back(FileEnd::OutOfRange),
     };
     let end = loop {
-        match writing.batch(conn, source, file, pass) {
-            Ok(Some(end)) => break end,
-            Ok(None) => {}
+        let (committed, end) = match writing.batch(conn, source, file, pass) {
+            Ok(batch) => batch,
             Err(Halt::OutOfRange) => break FileEnd::OutOfRange,
             Err(Halt::Database(error)) => return Err(error),
+        };
+        match (end, on_commit(&committed)) {
+            (Some(end), _) => break end,
+            (None, Flow::Stop) => break FileEnd::Stopped,
+            (None, Flow::Continue) => {}
         }
     };
     Ok(FileReport {
@@ -276,15 +314,16 @@ impl Writing {
     /// Writes the next batch of the file in a transaction and commits it: the rows of
     /// the pieces up to the end of the first that fills the batch, the end of the file
     /// or its first read error, then the times and title of the session and where
-    /// reading stopped. Returns how the write ended when it ended with the commit. On
-    /// an error the transaction is dropped, which rolls it back, with its writer.
+    /// reading stopped. Returns what the write has committed, and how it ended when it
+    /// ended with the commit. On an error the transaction is dropped, which rolls it
+    /// back, with its writer.
     fn batch(
         &mut self,
         conn: &mut Connection,
         source: &mut dyn PieceSource,
         file: &FileWrite<'_>,
         pass: &mut PassWrite,
-    ) -> Result<Option<FileEnd>, Halt> {
+    ) -> Result<(Committed, Option<FileEnd>), Halt> {
         let mut models = BatchModels {
             models: &mut pass.models,
             committed: false,
@@ -315,7 +354,14 @@ impl Writing {
         tx.commit()?;
         models.committed = true;
         self.committed(file_id, &to, rows);
-        Ok(end)
+        let committed = Committed {
+            offset: to.offset,
+            lines: to.lines,
+            bytes_read: self.report.bytes_read,
+            bad_lines: self.report.rows.bad_lines,
+            at_end,
+        };
+        Ok((committed, end))
     }
 
     /// Takes in a commit of the file row `file_id` that wrote `rows` and stored `to`.

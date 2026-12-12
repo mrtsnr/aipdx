@@ -12,8 +12,8 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use super::{
-    BatchLimits, FileEnd, FileReport, FileWrite, PassWrite, PieceSource, WriteError, index_file,
-    unix_now_ms,
+    BatchLimits, Committed, FileEnd, FileReport, FileWrite, Flow, PassWrite, PieceSource,
+    WriteError, index_file, unix_now_ms,
 };
 use crate::index::hash::xxh3;
 use crate::index::scan::{Chunk, FileState, Piece, ReadError, ResumePoint};
@@ -225,7 +225,7 @@ fn write_at(
     pass: &mut PassWrite,
 ) -> Result<FileReport, WriteError> {
     let file = FileWrite::main(SOURCE_ID, path).expect("a main transcript path");
-    index_file(conn, source, &file, pass)
+    index_file(conn, source, &file, pass, &mut |_| Flow::Continue)
 }
 
 /// Writes `source` as the transcript [`PATH`] in a pass of its own.
@@ -724,6 +724,27 @@ fn pass_in(limits: BatchLimits) -> PassWrite {
     PassWrite::new(limits, fixed_clock)
 }
 
+/// Writes `source` as [`PATH`] and stops after the commit numbered `stop_after`,
+/// counting from 1; returns the report and what the write was told after each commit.
+fn write_stopping(
+    conn: &mut Connection,
+    source: &mut FakeSource,
+    pass: &mut PassWrite,
+    stop_after: usize,
+) -> (FileReport, Vec<Committed>) {
+    let file = FileWrite::main(SOURCE_ID, PATH).expect("a main transcript path");
+    let mut told = Vec::new();
+    let report = index_file(conn, source, &file, pass, &mut |committed| {
+        told.push(*committed);
+        if told.len() == stop_after {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    });
+    (report.expect("written"), told)
+}
+
 /// The same transcript, in pieces of `per_piece` lines.
 fn in_pieces(text: &str, per_piece: usize) -> FakeSource {
     let mut source = FakeSource::new(text);
@@ -764,20 +785,24 @@ fn batch_closes_at_each_limit() {
         age: Duration::ZERO,
         ..ONE_BATCH
     };
-    // Limits, lines per piece and commits: after lines 2 and 4, then at the end; after
-    // lines 2 and 5, then at the end; after each piece of two lines, then at the end.
+    // Limits, lines per piece and the lines before the read position of each commit:
+    // after lines 2 and 4, then at the end; after lines 2 and 5, then at the end; after
+    // each piece of two lines, then at the end.
     let cases = [
-        (by_lines, 1, 3),
-        (by_bytes, 1, 3),
-        (by_age, 2, 4),
-        (ONE_BATCH, 1, 1),
+        (by_lines, 1, vec![2, 4, 5]),
+        (by_bytes, 1, vec![2, 5, 5]),
+        (by_age, 2, vec![2, 4, 5, 5]),
+        (ONE_BATCH, 1, vec![5]),
     ];
-    for (limits, per_piece, commits) in cases {
+    for (limits, per_piece, positions) in cases {
         let mut conn = indexed_db(&[]);
         let counted = count_commits(&mut conn, false);
         let mut source = in_pieces(&text, per_piece);
-        let report = write_at(&mut conn, &mut source, PATH, &mut pass_in(limits));
-        let report = report.expect("written");
+        let (report, told) =
+            write_stopping(&mut conn, &mut source, &mut pass_in(limits), usize::MAX);
+        let told: Vec<u64> = told.iter().map(|committed| committed.lines).collect();
+        assert_eq!(told, positions, "{limits:?}");
+        let commits = widen(positions.len());
         assert_eq!(report.commits, commits, "{limits:?}");
         let counted = widen(counted.load(Ordering::SeqCst));
         assert_eq!(counted, commits, "{limits:?}");
@@ -925,6 +950,219 @@ fn a_position_past_the_integer_range_keeps_the_commits_before_it() {
     );
     assert_eq!(full_dump(&conn), committed);
     assert!(conn.is_autocommit());
+}
+
+#[test]
+fn interim_commit_writes_no_size_or_time() {
+    let lines = transcript();
+    let text = text_of(&lines, "");
+    let mut conn = indexed_db(&[]);
+    let mut source = FakeSource::new(&text);
+    let mut pass = pass_in(BatchLimits {
+        lines: 2,
+        ..ONE_BATCH
+    });
+    let (report, told) = write_stopping(&mut conn, &mut source, &mut pass, 1);
+    let offset = lines[0].len() + lines[1].len() + 2;
+    let hash = xxh3(&text.as_bytes()[..offset]);
+    assert_eq!(
+        table(&conn, FILE_ROWS_SQL),
+        [format!(
+            "1 '{PATH}' 'main' 'partial' NULL NULL {KEY} {hash} {offset} 2 {hash} 0 {NOW}"
+        )]
+    );
+    // The times of the session went into the transaction before its commit.
+    assert_eq!(
+        table(&conn, SESSION_SQL),
+        [format!(
+            "'{SESSION_ID}' 1767369601000 1767369603000 NULL NULL"
+        )]
+    );
+    assert_eq!(report.end, FileEnd::Stopped);
+    assert_eq!((report.commits, report.lines_read), (1, 2));
+    assert_eq!(told.len(), 1);
+    // Nothing past the commit was read, and no transaction is left open.
+    assert_eq!(source.pos, offset);
+    assert!(conn.is_autocommit());
+}
+
+#[test]
+fn small_file_keeps_its_head_hash_in_every_commit() {
+    let lines = &transcript()[..4];
+    let text = text_of(lines, "");
+    assert!(text.len() < HASH_WINDOW);
+    let stored = "SELECT indexed_offset, head_hash, anchor_hash, status FROM files";
+    // A commit after each line, then one at the end; the write stops after each of the
+    // first four in turn.
+    for stop_after in 1..=4 {
+        let mut conn = indexed_db(&[]);
+        let mut pass = pass_in(BatchLimits {
+            lines: 1,
+            ..ONE_BATCH
+        });
+        let mut source = in_pieces(&text, 1);
+        write_stopping(&mut conn, &mut source, &mut pass, stop_after);
+        let offset: usize = lines[..stop_after].iter().map(|line| line.len() + 1).sum();
+        let hash = xxh3(&text.as_bytes()[..offset]);
+        assert_eq!(
+            table(&conn, stored),
+            [format!("{offset} {hash} {hash} 'partial'")],
+            "{stop_after}"
+        );
+    }
+}
+
+#[test]
+fn stopped_transcript_resumes_to_the_same_rows() {
+    let text = text_of(&transcript(), "");
+    let whole = {
+        let mut conn = indexed_db(&[]);
+        write(&mut conn, &mut FakeSource::new(&text));
+        full_dump(&conn)
+    };
+    let batches = BatchLimits {
+        lines: 1,
+        ..ONE_BATCH
+    };
+    // A commit after each of the five lines, then one at the end. The write stops after
+    // each commit before the end in turn; a second write goes on from where it stopped.
+    for stop_after in 1..=5 {
+        let mut conn = indexed_db(&[]);
+        let mut pass = pass_in(batches);
+        let mut source = in_pieces(&text, 1);
+        let (first, _) = write_stopping(&mut conn, &mut source, &mut pass, stop_after);
+        assert_eq!(first.end, FileEnd::Stopped, "{stop_after}");
+        assert_eq!(first.commits, widen(stop_after));
+        let mut rest = FakeSource::resumed(&text, &conn, 1);
+        rest.per_piece = 1;
+        let (second, _) = write_stopping(&mut conn, &mut rest, &mut pass, usize::MAX);
+        assert_eq!(second.end, FileEnd::ReadToEnd, "{stop_after}");
+        assert_eq!(first.lines_read + second.lines_read, 5);
+        assert_eq!(first.rows.messages + second.rows.messages, 4);
+        assert_eq!(full_dump(&conn), whole, "{stop_after}");
+    }
+}
+
+#[test]
+fn a_stopped_transcript_read_on_gives_earlier_parse_errors_no_version() {
+    // A line that names a version, a user line, then two bad lines around a user line.
+    let lines = [
+        r#"{"type":"user","version":"2.1.0"}"#,
+        r#"{"type":"user","uuid":"u-2"}"#,
+        "oops",
+        r#"{"type":"user","uuid":"u-4"}"#,
+        "oops again",
+    ]
+    .map(str::to_owned);
+    let text = text_of(&lines, "");
+    let (bad, worse) = (lines[..2].concat().len() + 2, lines[..4].concat().len() + 4);
+    let mut conn = indexed_db(&[]);
+    write(&mut conn, &mut FakeSource::new(&text));
+    let in_one_go = dump_but_versions(&conn);
+    let named = "'2.1.0'";
+    // Where the write stops, after each of the five lines, and the version that each
+    // bad line gets. A bad line read before the stop gets the version named before it;
+    // one read after the stop gets none, as the read that goes on names no version.
+    let cases = [
+        (1, "NULL", "NULL"),
+        (2, "NULL", "NULL"),
+        (3, named, "NULL"),
+        (4, named, "NULL"),
+        (5, named, named),
+    ];
+    for (stop_after, first, second) in cases {
+        let mut conn = indexed_db(&[]);
+        let mut pass = pass_in(BatchLimits {
+            lines: 1,
+            ..ONE_BATCH
+        });
+        write_stopping(&mut conn, &mut in_pieces(&text, 1), &mut pass, stop_after);
+        let mut rest = FakeSource::resumed(&text, &conn, 1);
+        write_stopping(&mut conn, &mut rest, &mut pass, usize::MAX);
+        assert_eq!(dump_but_versions(&conn), in_one_go, "{stop_after}");
+        assert_eq!(
+            table(&conn, VERSIONS_SQL),
+            [format!("{bad} {first}"), format!("{worse} {second}")],
+            "{stop_after}"
+        );
+    }
+}
+
+#[test]
+fn commits_are_reported_in_order() {
+    let lines = transcript();
+    let text = text_of(&lines, "");
+    let ends: Vec<u64> = lines
+        .iter()
+        .scan(0, |end, line| {
+            *end += widen(line.len()) + 1;
+            Some(*end)
+        })
+        .collect();
+    let mut conn = indexed_db(&[]);
+    let counted = count_commits(&mut conn, false);
+    let file = FileWrite::main(SOURCE_ID, PATH).expect("a main transcript path");
+    let mut pass = pass_in(BatchLimits {
+        lines: 2,
+        ..ONE_BATCH
+    });
+    // Each notice comes with the number of commits made by then; the first write stops
+    // after its first commit, a second one goes on to the end.
+    let mut told = Vec::new();
+    let mut note = |committed: &Committed| {
+        told.push((counted.load(Ordering::SeqCst), *committed));
+        if told.len() == 1 {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    };
+    let first = index_file(
+        &mut conn,
+        &mut in_pieces(&text, 1),
+        &file,
+        &mut pass,
+        &mut note,
+    );
+    let mut rest = FakeSource::resumed(&text, &conn, 1);
+    rest.per_piece = 1;
+    let second = index_file(&mut conn, &mut rest, &file, &mut pass, &mut note);
+    let commits = (
+        first.map(|report| report.commits),
+        second.map(|r| r.commits),
+    );
+    assert_eq!(commits, (Ok(1), Ok(2)));
+    let commit = |lines: usize, from: u64, bad_lines: u64, at_end: bool| Committed {
+        offset: ends[lines - 1],
+        lines: widen(lines),
+        bytes_read: ends[lines - 1] - from,
+        bad_lines,
+        at_end,
+    };
+    assert_eq!(
+        told,
+        [
+            (1, commit(2, 0, 0, false)),
+            (2, commit(4, ends[1], 1, false)),
+            (3, commit(5, ends[1], 1, true)),
+        ]
+    );
+}
+
+#[test]
+fn a_stop_after_the_last_commit_changes_nothing() {
+    let text = text_of(&transcript(), "");
+    let mut conn = indexed_db(&[]);
+    let mut source = FakeSource::new(&text);
+    let (report, told) = write_stopping(&mut conn, &mut source, &mut pass(), 1);
+    assert_eq!((report.end, report.commits), (FileEnd::ReadToEnd, 1));
+    assert!(told[0].at_end);
+    let mut conn = indexed_db(&[]);
+    let mut failing = FakeSource::new(&text).failing_after(1);
+    let (report, told) = write_stopping(&mut conn, &mut failing, &mut pass(), 1);
+    let failed = ReadError::Io(io::ErrorKind::TimedOut);
+    assert_eq!(report.end, FileEnd::ReadFailed(failed));
+    assert!(!told[0].at_end);
 }
 
 #[test]
