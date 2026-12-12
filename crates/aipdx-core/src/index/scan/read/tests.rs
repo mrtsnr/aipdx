@@ -4,7 +4,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::{
-    AppendReader, FileState, Limits, Piece, ReadError, ResumePoint, RewriteReason, Start, Tail,
+    AppendReader, FileState, Limits, MAX_LINE_BYTES, Piece, ReadError, ResumePoint, RewriteReason,
+    Start, Tail,
 };
 use crate::index::hash::xxh3;
 use crate::safefs::SafeFsError;
@@ -15,6 +16,10 @@ use crate::transcript::{FIRST_LINE, Lines};
 /// so that a change of either size fails the tests.
 const ANCHOR: usize = 4096;
 const HEAD: usize = 4096;
+/// Longest line the reader hands out, written out for the same reason.
+const LINE_LIMIT: usize = 64 * 1024 * 1024;
+/// A line length past several read blocks of 1 MiB and far below the line limit.
+const SEVERAL_BLOCKS: usize = 3 * 1024 * 1024;
 /// Limits small enough to cross every one of them with a few hundred bytes.
 const SMALL: Limits = Limits {
     max_line: 64,
@@ -414,6 +419,47 @@ fn line_at_the_limit_is_kept_and_one_byte_more_is_skipped() {
     let (pieces, point) = read_all(&over, Start::Beginning, SMALL);
     assert_eq!(pieces, [Seen::Oversized { offset: 0, line: 1 }]);
     assert_eq!(point, expected_point(&over, over.len(), 1));
+}
+
+#[test]
+fn line_at_the_limit_is_kept_with_every_block_size() {
+    let at_limit = [vec![b'x'; SMALL.max_line - 1], vec![b'\n']].concat();
+    let over = line_over(SMALL);
+    for read_block in 1..=SMALL.max_line {
+        let limits = Limits {
+            read_block,
+            ..SMALL
+        };
+        let (pieces, _) = read_all(&at_limit, Start::Beginning, limits);
+        assert_eq!(pieces, [lines(0, FIRST_LINE, &at_limit)], "{read_block}");
+        let (pieces, _) = read_all(&over, Start::Beginning, limits);
+        assert_eq!(
+            pieces,
+            [Seen::Oversized { offset: 0, line: 1 }],
+            "{read_block}"
+        );
+    }
+}
+
+#[test]
+fn line_limit_is_64_mib() {
+    assert_eq!(MAX_LINE_BYTES, LINE_LIMIT);
+    assert_eq!(Limits::DEFAULT.max_line, LINE_LIMIT);
+}
+
+#[test]
+fn line_longer_than_a_read_block_is_handed_out_with_the_default_limits() {
+    let long_line = [vec![b'x'; SEVERAL_BLOCKS], vec![b'\n']].concat();
+    let bytes = [&b"a\n"[..], &long_line, b"b\n"].concat();
+    let (pieces, point) = read_all(&bytes, Start::Beginning, Limits::DEFAULT);
+    assert!(
+        pieces
+            .iter()
+            .all(|piece| matches!(piece, Seen::Lines { .. })),
+        "a line was skipped"
+    );
+    assert_eq!(joined(&pieces), bytes);
+    assert_eq!(point.lines, 3);
 }
 
 #[test]
