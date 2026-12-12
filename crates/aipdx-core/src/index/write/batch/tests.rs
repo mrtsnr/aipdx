@@ -3,6 +3,7 @@
 //! is a migrated one in memory that enforces foreign keys.
 
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -32,6 +33,8 @@ const KEY: &str = "'7:42'";
 const MTIME_NS: i64 = 1_767_369_601_000_000_000;
 /// Bytes the hashes of a resume point are taken of, as the reader takes them.
 const HASH_WINDOW: usize = 4096;
+/// What a made-up source that panics says; no transcript text.
+const SOURCE_PANIC: &str = "the made-up source panics";
 /// A time earlier than any run of these tests: 2025-12-06T05:33:20Z.
 const WRITTEN_BEFORE: i64 = 1_765_000_000_000;
 /// The progress columns of every file row.
@@ -94,6 +97,8 @@ struct FakeSource {
     per_piece: usize,
     oversized: Vec<u64>,
     pieces_left: Option<usize>,
+    /// Whether it fails by panicking instead of with an error.
+    panics: bool,
     state: FileState,
 }
 
@@ -108,6 +113,7 @@ impl FakeSource {
             per_piece: 2,
             oversized: Vec::new(),
             pieces_left: None,
+            panics: false,
             state: FileState {
                 len: widen(text.len()),
                 modified_ns: Some(MTIME_NS),
@@ -146,6 +152,7 @@ impl FakeSource {
 impl PieceSource for FakeSource {
     fn next_piece(&mut self) -> Result<Option<Piece<'_>>, ReadError> {
         if self.pieces_left == Some(0) {
+            assert!(!self.panics, "{SOURCE_PANIC}");
             return Err(ReadError::Io(io::ErrorKind::TimedOut));
         }
         let Some(mut end) = self.line_end(self.pos) else {
@@ -454,6 +461,41 @@ fn a_failed_commit_forgets_new_model_ids() {
     assert_eq!(report.map(|report| report.rows.messages), Ok(4));
     let models = "SELECT d.raw_name FROM messages m JOIN models d ON d.id = m.model_id";
     assert_eq!(table(&conn, models), ["'model-x'"]);
+}
+
+#[test]
+fn a_panic_mid_write_takes_the_transaction_back_and_forgets_new_model_ids() {
+    let model = |name: &str| {
+        json!({"type": "assistant", "message": {"model": name, "content": "x"}}).to_string()
+    };
+    let other = "projects/q/0b0c2c8e-1d2a-4f00-9a3b-5c6d7e8f9a0c.jsonl";
+    let text = text_of(&[model("model-z"), model("model-z")], "");
+    let mut conn = indexed_db(&[]);
+    let mut pass = pass();
+    let before = full_dump(&conn);
+    // The first line, of a new model, is written; reading the second panics.
+    let mut source = FakeSource::new(&text).failing_after(1);
+    (source.per_piece, source.panics) = (1, true);
+    let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+        write_at(&mut conn, &mut source, PATH, &mut pass)
+    }));
+    assert!(caught.is_err());
+    assert!(conn.is_autocommit());
+    assert_eq!(full_dump(&conn), before);
+    // Another model takes the id that the panic took back, then the first is written.
+    let mut another = FakeSource::new(&text_of(&[model("model-y")], ""));
+    write_at(&mut conn, &mut another, other, &mut pass).expect("another model");
+    write_at(&mut conn, &mut FakeSource::new(&text), PATH, &mut pass).expect("written");
+    let models = "SELECT f.rel_path, d.raw_name FROM messages m JOIN files f ON f.id = \
+         m.file_id JOIN models d ON d.id = m.model_id ORDER BY m.id";
+    assert_eq!(
+        table(&conn, models),
+        [
+            format!("'{other}' 'model-y'"),
+            format!("'{PATH}' 'model-z'"),
+            format!("'{PATH}' 'model-z'"),
+        ]
+    );
 }
 
 #[test]
