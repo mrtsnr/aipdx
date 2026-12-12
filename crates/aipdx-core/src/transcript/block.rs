@@ -260,7 +260,7 @@ fn is_unset(flag: Option<&Checked<bool>>) -> bool {
 /// items to `read`, then skips the items after them, which the parser still checks,
 /// without keeping them. Returns the number of the skipped items; `None` when the
 /// value is not a list.
-fn read_list<'a>(raw: &'a RawValue, read: impl FnMut(&'a RawValue)) -> Option<u64> {
+pub(crate) fn read_list<'a>(raw: &'a RawValue, read: impl FnMut(&'a RawValue)) -> Option<u64> {
     let mut deserializer = serde_json::Deserializer::from_str(raw.get());
     let dropped = deserializer.deserialize_seq(ListItems(read)).ok()?;
     deserializer.end().ok()?;

@@ -262,6 +262,60 @@ fn a_list_gives_rows_for_its_first_4096_items_only() {
 }
 
 #[test]
+fn a_tool_result_list_gives_the_text_of_its_first_4096_items_only() {
+    for (items, kept, dropped) in [
+        (4095, 4095, 0),
+        (4096, 4096, 0),
+        (4097, 4096, 1),
+        (6000, 4096, 1904),
+    ] {
+        let list = format!(
+            r#"[{{"type":"tool_result","tool_use_id":"t","content":{}}}]"#,
+            numbered_text_list(items)
+        );
+        let (rows, counters) = rows_and_counters(&list);
+        let expected: Vec<String> = (0..kept).map(|index: usize| index.to_string()).collect();
+        let expected = expected.join("\n");
+        let len = i64::try_from(expected.len()).expect("a length");
+        assert_eq!(rows.len(), 1, "{items} items");
+        assert_text(&rows[0], &expected, len, false);
+        let expected = ParseCounters {
+            dropped_blocks: dropped,
+            ..ParseCounters::default()
+        };
+        assert_eq!(counters, expected, "{items} items");
+    }
+}
+
+#[test]
+fn items_skipped_in_a_message_and_in_its_tool_results_are_added_up() {
+    let result = |count: usize| {
+        format!(
+            r#"{{"type":"tool_result","tool_use_id":"t","content":[{}]}}"#,
+            vec!["0"; count].join(",")
+        )
+    };
+    let mut items = vec![result(4100), result(4097), result(4096)];
+    items.extend(std::iter::repeat_n(String::from("0"), 4093));
+    // Skipped whole: the items of its own list are not counted.
+    items.push(result(5000));
+    let (rows, counters) = rows_and_counters(&format!("[{}]", items.join(",")));
+    assert_eq!(rows.len(), 4096);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.kind == BlockKind::ToolResult)
+            .count(),
+        3
+    );
+    let expected = ParseCounters {
+        invalid_blocks: 4093,
+        dropped_blocks: 4 + 1 + 1,
+        ..ParseCounters::default()
+    };
+    assert_eq!(counters, expected);
+}
+
+#[test]
 fn text_blocks_are_stored_without_reminders_and_cut() {
     let long = "x".repeat(LIMIT + 10);
     let content = json!([

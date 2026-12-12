@@ -17,6 +17,7 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 
+pub(crate) use block::read_list;
 pub use block::{
     Block, Content, ImageBlock, MAX_CONTENT_BLOCKS, TextBlock, ThinkingBlock, ToolResultBlock,
     ToolUseBlock,
@@ -133,8 +134,8 @@ pub struct ParseCounters {
     pub unknown_block_types: u64,
     /// Content list items that are not an object with a string type.
     pub invalid_blocks: u64,
-    /// Content list items after the first [`MAX_CONTENT_BLOCKS`] of a list, which are
-    /// skipped without being read.
+    /// Items after the first [`MAX_CONTENT_BLOCKS`] of a content list, of a message or
+    /// of a tool result, which are skipped without being read.
     pub dropped_blocks: u64,
 }
 
