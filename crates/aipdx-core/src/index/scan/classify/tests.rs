@@ -1308,3 +1308,77 @@ mod on_disk {
         }
     }
 }
+
+/// Pairs of project directory names that are not the same name: the first begins the
+/// second, the second begins the first, they differ in case only, in a separator only,
+/// by a trailing slash, by being empty, or the first ends the second.
+const OTHER_NAMES: [(&str, &str); 8] = [
+    ("app", "app-2"),
+    ("app-2", "app"),
+    ("App", "app"),
+    ("app", "APP"),
+    ("app_2", "app-2"),
+    ("app/", "app"),
+    ("", "app"),
+    ("app", "my-app"),
+];
+/// Names of project directories that a row lies in, as discovery lists them.
+const SAME_NAMES: [&str; 4] = ["app", "app-2", "App", "-home-user-app"];
+
+/// The discovery of [`SOURCE`] in `state` that saw the project directories `seen` and
+/// did not list those of `unlisted` whole; no transcript was found.
+fn seen_in(state: ListingState, seen: &[&str], unlisted: &[&str]) -> SourceDiscovery {
+    let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    SourceDiscovery {
+        seen_slugs: owned(seen),
+        unlisted_slugs: owned(unlisted),
+        ..source(SOURCE, state, Vec::new())
+    }
+}
+
+#[test]
+fn project_directories_listed_whole_match_by_their_whole_name() {
+    // A transcript directory listed in part: only a project directory listed whole
+    // can lose a row, and none of these is the one of the row.
+    for (seen, other) in OTHER_NAMES {
+        let conn = database();
+        insert_path(&conn, SOURCE, "main", "partial", &path_in(other, SESSION));
+        let plan = classified(&conn, vec![seen_in(ListingState::Incomplete, &[seen], &[])]);
+        assert!(
+            plan.gone.is_empty(),
+            "row in {other:?}, {seen:?} listed whole"
+        );
+    }
+    for name in SAME_NAMES {
+        let conn = database();
+        let id = insert_path(&conn, SOURCE, "main", "partial", &path_in(name, SESSION));
+        let plan = classified(&conn, vec![seen_in(ListingState::Incomplete, &[name], &[])]);
+        assert_eq!(plan.gone, [id], "row in {name:?}, listed whole");
+    }
+}
+
+#[test]
+fn project_directories_not_listed_whole_match_by_their_whole_name() {
+    // A transcript directory listed whole: a row is kept only in a project directory
+    // not listed whole, and none of these is the one of the row.
+    for (unlisted, other) in OTHER_NAMES {
+        let conn = database();
+        let id = insert_path(&conn, SOURCE, "main", "partial", &path_in(other, SESSION));
+        let listing = seen_in(ListingState::Complete, &[unlisted, other], &[unlisted]);
+        let plan = classified(&conn, vec![listing]);
+        assert_eq!(
+            plan.gone,
+            [id],
+            "row in {other:?}, {unlisted:?} not listed whole"
+        );
+    }
+    for name in SAME_NAMES {
+        let conn = database();
+        insert_path(&conn, SOURCE, "main", "partial", &path_in(name, SESSION));
+        let plan = classified(
+            &conn,
+            vec![seen_in(ListingState::Complete, &[name], &[name])],
+        );
+        assert!(plan.gone.is_empty(), "row in {name:?}, not listed whole");
+    }
+}
