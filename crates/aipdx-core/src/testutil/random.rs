@@ -77,7 +77,7 @@ const SHORT_ESCAPES: [(char, &str); 7] = [
 /// reads in a way of its own: text missing, of another type or given twice, a type
 /// given twice, escaped or not a string, a key that no string holds, other blocks and
 /// values that are no block.
-const ODD_ITEMS: [&str; 24] = [
+pub(crate) const ODD_ITEMS: [&str; 24] = [
     r#"{"type":"text","text":null}"#,
     r#"{"type":"text","text":5}"#,
     r#"{"type":"text"}"#,

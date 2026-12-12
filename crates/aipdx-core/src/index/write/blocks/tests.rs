@@ -12,7 +12,7 @@ use crate::index::migrate::migrate;
 use crate::index::write::text::StoredText;
 use crate::index::write::text::reference::reference_stored_text;
 use crate::sensitive::Sensitive;
-use crate::testutil::random::{SplitMix64, json_string, random_list, random_text};
+use crate::testutil::random::{ODD_ITEMS, SplitMix64, json_string, random_list, random_text};
 use crate::transcript::{ParseCounters, lossy_string};
 
 /// The stored text limit, written out here so that a change of it fails the tests.
@@ -23,8 +23,9 @@ const INPUT_LIMIT: usize = 4096;
 const MARKER: &str = "\\\u{2026}";
 /// Text that must not be stored.
 const CANARY: &str = "canary-51d2";
-/// Random contents held to the copying rules.
-const RANDOM_CASES: u64 = 1000;
+/// Random contents held to the copying rules; each test counts that the cases still
+/// give every kind of row it holds to them, and fixed cases add every odd list item.
+const RANDOM_CASES: u64 = 200;
 
 /// The rows of `content` and the counters that its blocks moved.
 fn rows_and_counters(content: &str) -> (Vec<BlockRow>, ParseCounters) {
@@ -96,7 +97,7 @@ fn copied_result(content: &str) -> (StoredText, u64) {
 
 /// Checks the row and counters of a message of one tool result with `content`
 /// against the copying rules; `case` names the case in a failure.
-fn assert_result_like_copied(content: &str, case: &str) {
+fn assert_result_like_copied(content: &str, case: &str) -> StoredText {
     let (expected, skipped) = copied_result(content);
     let (rows, counters) = rows_and_counters(&tool_result_of(content));
     assert_eq!(kinds(&rows), [BlockKind::ToolResult], "{case}");
@@ -107,6 +108,43 @@ fn assert_result_like_copied(content: &str, case: &str) {
         ..rows_and_counters(&tool_result_of("[]")).1
     };
     assert!(counters == expected_counters, "{case}");
+    expected
+}
+
+/// Counts of the kinds of stored text that random cases gave.
+#[derive(Default)]
+struct Kinds {
+    /// Text that was cut.
+    cut: u32,
+    /// Text stored whole.
+    whole: u32,
+    /// No text.
+    none: u32,
+    /// Text with a U+FFFD, which an escape of an unpaired surrogate gives.
+    replaced: u32,
+}
+
+impl Kinds {
+    fn add(&mut self, stored: &StoredText) {
+        let text = stored.text.as_ref().map(|text| text.expose().as_str());
+        match (text, stored.truncated) {
+            (None, _) => self.none += 1,
+            (Some(_), true) => self.cut += 1,
+            (Some(_), false) => self.whole += 1,
+        }
+        if text.is_some_and(|text| text.contains(char::REPLACEMENT_CHARACTER)) {
+            self.replaced += 1;
+        }
+    }
+
+    /// Checks that every kind came up.
+    fn assert_all_seen(&self) {
+        let counts = [self.cut, self.whole, self.none, self.replaced];
+        assert!(
+            counts.iter().all(|count| *count > 0),
+            "cut, whole, none, replaced: {counts:?}"
+        );
+    }
 }
 
 /// A message content list of one tool result with `content`.
@@ -803,6 +841,7 @@ fn rows_fit_the_columns_of_the_schema() {
 
 #[test]
 fn string_results_and_contents_match_the_copying_rules() {
+    let mut seen = Kinds::default();
     for seed in 0..RANDOM_CASES {
         let mut rng = SplitMix64::new(seed);
         let text = random_text(&mut rng, LIMIT);
@@ -815,16 +854,28 @@ fn string_results_and_contents_match_the_copying_rules() {
         let result = rows_of(&tool_result_of(&json));
         assert_eq!(kinds(&result), [BlockKind::ToolResult], "seed {seed}");
         assert!(stores(&result[0], &expected), "seed {seed}");
+        seen.add(&expected);
     }
+    seen.assert_all_seen();
 }
 
 #[test]
 fn tool_result_lists_match_the_copying_rules() {
+    let mut seen = Kinds::default();
     for seed in 0..RANDOM_CASES {
         let mut rng = SplitMix64::new(seed);
         let list = random_list(&mut rng, LIMIT);
-        assert_result_like_copied(&list, &format!("seed {seed}"));
+        seen.add(&assert_result_like_copied(&list, &format!("seed {seed}")));
     }
+    seen.assert_all_seen();
+    // Every odd item once, each after a text item; a reminder spans the last two.
+    let text = r#"{"type":"text","text":"t"}"#;
+    let mut items: Vec<&str> = ODD_ITEMS.iter().flat_map(|odd| [text, *odd]).collect();
+    items.extend([
+        r#"{"type":"text","text":"a <system-reminder>b"}"#,
+        r#"{"type":"text","text":"c</system-reminder> d"}"#,
+    ]);
+    assert_result_like_copied(&format!("[{}]", items.join(",")), "every odd item");
     let item = |index: usize| format!(r#"{{"type":"text","text":"item {index}"}}"#);
     for count in [4095, 4096, 4097, 5000] {
         let items: Vec<String> = (0..count).map(item).collect();

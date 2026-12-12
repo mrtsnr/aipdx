@@ -6,7 +6,7 @@ use serde_json::value::RawValue;
 use super::{
     Block, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock, text_block_text,
 };
-use crate::testutil::random::{SplitMix64, random_item};
+use crate::testutil::random::{ODD_ITEMS, SplitMix64, random_item};
 use crate::transcript::lossy_string;
 
 /// Random list items held to the reading of a block.
@@ -48,6 +48,11 @@ fn text_block_text_finds_what_block_parse_reads() {
         let item = RawValue::from_string(random_item(&mut rng, TEXT_SIZE)).expect("JSON");
         let found = text_block_text(&item).map(|text| lossy_string(text).expect("a string"));
         assert!(found == parsed_text(&item), "seed {seed}");
+    }
+    for (index, json) in ODD_ITEMS.iter().enumerate() {
+        let item = RawValue::from_string((*json).to_owned()).expect("JSON");
+        let found = text_block_text(&item).map(|text| lossy_string(text).expect("a string"));
+        assert!(found == parsed_text(&item), "odd item {index}");
     }
 }
 
