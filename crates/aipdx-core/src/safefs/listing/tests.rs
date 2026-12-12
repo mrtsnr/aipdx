@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 use super::super::sys::FileId;
-use super::super::tests::temp_dir;
+use super::super::tests::{make_fifo, temp_dir};
 use super::super::walk::walk;
 use super::{DirState, Listing, named_id, open_dir, read_between_looks, resolve_root};
 use crate::safefs::{DenyContext, DenyList, FileKey, SafeFs, SafeFsError, SourceKind};
@@ -213,11 +213,14 @@ fn counts_links_without_following_them() {
     let projects = fixture.list(&fixture.projects);
     assert_eq!(projects.dirs, [PROJECT]);
     assert_eq!(projects.links, 1);
+    assert_eq!(projects.withheld, 0);
     let project = fixture.list(&fixture.project);
     assert_eq!(names(&project), [SESSION]);
     assert!(project.dirs.is_empty());
     assert_eq!(project.links, 3);
     assert_eq!((project.other, project.vanished, project.denied), (0, 0, 0));
+    // The two links named like a transcript, not the one to a directory.
+    assert_eq!(project.withheld, 2);
 }
 
 #[test]
@@ -231,6 +234,7 @@ fn lists_only_names_of_the_kind_closer() {
     assert_eq!(names(&listing), [SESSION]);
     assert_eq!(listing.dirs, ["tool-results"]);
     assert_eq!(listing.other, 4);
+    assert_eq!(listing.withheld, 0);
 }
 
 #[test]
@@ -254,11 +258,72 @@ fn counts_denied_entries_without_naming_them() {
         .expect("listed");
     assert_eq!(projects.dirs, [PROJECT]);
     assert_eq!(projects.denied, 1);
+    assert_eq!(projects.withheld, 0);
     let project = gate
         .list_dir(SourceKind::Transcript, &fixture.project)
         .expect("listed");
     assert_eq!(names(&project), [SESSION]);
     assert_eq!(project.denied, 2);
+    assert_eq!(project.withheld, 2);
+}
+
+#[test]
+fn counts_the_entries_named_like_a_source_that_it_does_not_return() {
+    let fixture = Fixture::new();
+    let outside = fixture.home.join("outside");
+    // A directory named like a source comes back by name, a file of another name with
+    // a second name is another file, and a file named like a source with a second
+    // name is refused.
+    fs::create_dir(fixture.project.join("dir.jsonl")).expect("directory");
+    write(&outside.join("notes.txt"), CONTENT);
+    fs::hard_link(outside.join("notes.txt"), fixture.project.join("notes.txt")).expect("link");
+    fs::hard_link(
+        outside.join("notes.jsonl"),
+        fixture.project.join("twin.jsonl"),
+    )
+    .expect("link");
+    let project = fixture.list(&fixture.project);
+    assert_eq!(names(&project), [SESSION]);
+    assert_eq!(project.dirs, ["dir.jsonl"]);
+    assert_eq!((project.other, project.denied, project.withheld), (1, 1, 1));
+    // A denied directory named like a source.
+    let store = fixture.projects.join("keys.jsonl");
+    fs::create_dir(&store).expect("directory");
+    let mut context = fixture.context();
+    context.anthropic_config_dir = Some(store);
+    let projects = fixture
+        .gate_with(&context)
+        .list_dir(SourceKind::Transcript, &fixture.projects)
+        .expect("listed");
+    assert_eq!(projects.dirs, [PROJECT]);
+    assert_eq!((projects.denied, projects.withheld), (1, 1));
+}
+
+#[test]
+fn counts_a_named_pipe_named_like_a_source_as_withheld() {
+    let fixture = Fixture::new();
+    // Both pipes are other entries; only the one named like a source is held back. The
+    // listing looks at the entries without opening them, so no pipe blocks it.
+    make_fifo(&fixture.project.join("pipe.jsonl"));
+    make_fifo(&fixture.project.join("pipe"));
+    let project = fixture.list(&fixture.project);
+    assert_eq!(names(&project), [SESSION]);
+    assert!(project.dirs.is_empty());
+    assert_eq!((project.other, project.withheld), (2, 1));
+}
+
+#[test]
+fn reports_the_identity_of_the_listed_directory() {
+    let fixture = Fixture::new();
+    let alias = fixture.projects.join("alias");
+    symlink(&fixture.project, &alias).expect("link");
+    for (dir, real) in [
+        (&fixture.projects, &fixture.projects),
+        (&fixture.project, &fixture.project),
+        (&alias, &fixture.project),
+    ] {
+        assert_eq!(fixture.list(dir).key.to_string(), key_of(real));
+    }
 }
 
 #[test]
@@ -1025,7 +1090,7 @@ fn reads_the_opened_directory_after_its_path_was_swapped() {
         patterns.denies_hop(location, hop)
     })
     .expect("resolves");
-    let handle = open_dir(&walked).expect("opened");
+    let (handle, _) = open_dir(&walked).expect("opened");
     // Another directory with another transcript takes the name after the opening.
     fs::rename(&fixture.project, fixture.projects.join("moved")).expect("move away");
     fs::create_dir(&fixture.project).expect("another directory");

@@ -129,6 +129,11 @@ impl AcceptedRoot {
     pub const fn is_link(&self) -> bool {
         self.root.is_link
     }
+
+    /// Identity of the transcript directory when the root was accepted, if it had one.
+    pub(super) fn transcript_dir_key(&self) -> Option<FileKey> {
+        RootKeys::of(&self.root).transcript_dir
+    }
 }
 
 /// Resolves the candidates in order and refuses a later one that reaches the root

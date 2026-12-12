@@ -226,7 +226,7 @@ fn identity_and_earlier_holder(path: &Path) -> (FileId, FileId) {
     (id, FileId::made_up(device, inode, Some(earlier)))
 }
 
-fn make_fifo(path: &Path) {
+pub(super) fn make_fifo(path: &Path) {
     let status = Command::new("mkfifo")
         .arg(path)
         .status()
