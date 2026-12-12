@@ -19,6 +19,12 @@ const ITEMS: usize = 2;
 /// the same tool result: the 64 KiB it keeps and some more, but not a copy of a
 /// text item.
 const STORE_ALLOWANCE: usize = 1 << 20;
+/// Most bytes the heap may hold at the peak of any of the passes. Reading the line
+/// takes about 32 MiB of it, four times the text, before anything is stored: the
+/// reader's buffer and the raw content of the message and of the tool result. Storing
+/// adds the 64 KiB it keeps. The 4 MiB of room above that holds no more copy of the
+/// text, nor room reserved for one, in the pass that stores no text either.
+const PEAK_BOUND: usize = 36 << 20;
 /// The project directory and the transcript in it.
 const PROJECT: &str = "-work-alpha";
 const TRANSCRIPT: &str = "00000001-0000-4000-8000-000000000000.jsonl";
@@ -120,6 +126,10 @@ fn storing_a_large_tool_result_copies_it_whole_no_more() {
     let (unstored, unstored_len) =
         peak_of_indexing(&tool_result_line(&format!(r#"{{"data":"{text}"}}"#)));
     assert_eq!(unstored_len, 0);
+    assert!(
+        unstored < PEAK_BOUND,
+        "{unstored} bytes at the peak without stored text"
+    );
     // Each text ends with an escape, after a run of text that is lent, not copied.
     let item = format!(
         r#"{{"type":"text","text":"{}\n"}}"#,
@@ -137,5 +147,6 @@ fn storing_a_large_tool_result_copies_it_whole_no_more() {
             added < STORE_ALLOWANCE,
             "{added} bytes more at the peak than without stored text"
         );
+        assert!(peak < PEAK_BOUND, "{peak} bytes at the peak");
     }
 }
