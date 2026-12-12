@@ -4,7 +4,7 @@
 //! here: the rows that its lines and content blocks become, the time of a record as
 //! Unix milliseconds and the stored form of its text. The rows of the lines go into
 //! the tables of the index; a whole transcript goes in with where its reading
-//! stopped, in one transaction.
+//! stopped, batch by batch, each batch in a transaction of its own.
 
 #[cfg_attr(
     not(test),
