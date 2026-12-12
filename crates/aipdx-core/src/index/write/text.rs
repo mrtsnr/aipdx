@@ -121,8 +121,10 @@ impl StoredTextBuilder {
     }
 
     /// Adds the text of the JSON string `raw`, read a piece at a time, with one U+FFFD
-    /// for each escape of an unpaired surrogate; returns `false`, having added
-    /// nothing, when `raw` is no string.
+    /// for each escape of an unpaired surrogate, and returns `true`. Returns `false`
+    /// when `raw` is no string, having added nothing, and at an escape that JSON does
+    /// not have, having added the text before it but for an unpaired surrogate right
+    /// before it; a raw value that the line parser took holds no such escape.
     pub(super) fn push_json_str(&mut self, raw: &RawValue) -> bool {
         lossy_chunks(raw, |text| {
             self.push_str(text);

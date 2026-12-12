@@ -43,8 +43,9 @@ const SURROGATE_BITS: u32 = 10;
 /// `take` breaks. `None` when `raw` is no string; `Some(Break)` when `take` broke.
 ///
 /// A raw value that the line parser took holds no white space around the value and
-/// only escapes that the parser checked, all but the surrogates; an escape that is
-/// not one gives `None`, which such a value never reaches.
+/// only escapes that the parser checked, all but the surrogates. An escape that is
+/// not one gives `None` once the text before it was given, but for an unpaired
+/// leading surrogate right before it; such a value never reaches one.
 pub(crate) fn lossy_chunks(
     raw: &RawValue,
     take: impl FnMut(&str) -> ControlFlow<()>,
