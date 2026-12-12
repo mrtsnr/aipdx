@@ -206,9 +206,11 @@ pub(crate) struct Committed {
     pub(crate) offset: u64,
     /// Lines before the stored read position.
     pub(crate) lines: u64,
-    /// Bytes read and committed past where the write started, skipped lines included.
+    /// Bytes read past where the write started, skipped lines included: the total
+    /// that this write has committed so far.
     pub(crate) bytes_read: u64,
-    /// Lines that could not be parsed or read, committed.
+    /// Lines that could not be parsed or read: the total that this write has committed
+    /// so far, not the count stored for the file.
     pub(crate) bad_lines: u64,
     /// Whether the commit is the last one of a file read to its end.
     pub(crate) at_end: bool,
