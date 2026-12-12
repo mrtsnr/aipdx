@@ -1,4 +1,4 @@
-//! Listing of a source directory.
+//! Listing of a source directory, and resolution of a configuration root.
 //!
 //! A listing tells what one directory holds without following the links in it: a
 //! link is counted, never entered or described. The directory itself is reached like
@@ -19,17 +19,20 @@
 //! sizes, times and keys of its files named like a source can come back, those of a
 //! denied directory too, because the deny rules for the entries are applied to the
 //! checked path, not to the directory actually read. No file is opened.
+//!
+//! Resolving a root follows its links to the directory it reaches, before the gate is
+//! built from the real paths of the roots. It reads no file, and no directory either.
 
 use std::fmt;
 use std::fs::{self, DirEntry, File, ReadDir};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::deny::{Patterns, same_location};
 use super::walk::{Hop, Walked, walk};
 use super::{
-    FileKey, SafeFs, SafeFsError, SourceKind, changed_since_resolution, from_io, modified_ns,
-    normalize, sys,
+    DenyList, FileKey, SafeFs, SafeFsError, SourceKind, changed_since_resolution, covers_root,
+    from_io, modified_ns, normalize, sys,
 };
 
 #[cfg(all(test, unix))]
@@ -99,6 +102,96 @@ impl fmt::Debug for Listing {
             .field("truncated", &self.truncated)
             .finish()
     }
+}
+
+/// State of a directory that a configuration root holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DirState {
+    /// The directory, links followed.
+    Present {
+        /// Identity of the directory reached.
+        key: FileKey,
+        /// The name in the root is a symbolic link.
+        is_link: bool,
+    },
+    /// Nothing carries the name; a link whose target is missing is unavailable instead.
+    Missing,
+    /// The directory cannot be reached or is not a directory.
+    Unavailable(SafeFsError),
+}
+
+/// A configuration root resolved once per pass: its real path and identity, and the
+/// state of its transcript directory, as they were when it was resolved.
+pub(crate) struct ResolvedRoot {
+    /// The path with every link resolved, as the gate wants its roots.
+    pub(crate) real_path: PathBuf,
+    /// Identity of the directory reached.
+    pub(crate) key: FileKey,
+    /// The last component of the given path is a symbolic link.
+    pub(crate) is_link: bool,
+    /// The directory of the transcripts below the real path.
+    pub(crate) transcript_dir: DirState,
+}
+
+impl fmt::Debug for ResolvedRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedRoot")
+            .field("key", &self.key)
+            .field("is_link", &self.is_link)
+            .field("transcript_dir", &self.transcript_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolves a configuration root: checks the form of the path, follows its links and
+/// reads the real path and identity of the directory it reaches, and the identity of
+/// the transcript directory in it. Reads no file.
+///
+/// This is not a gate. For any path it is given, it tells whether something exists
+/// there, whether that is a directory and, if so, its real path and identity, and the
+/// state and identity of the transcript directory in it. It does not consult the deny
+/// list: call it only with the configuration roots, ask [`refuses_root`] whether the
+/// gate refuses one, and build the gate, which applies the deny list, from the real
+/// paths it returns.
+///
+/// # Errors
+/// The path form errors ([`SafeFsError::InvalidPath`], [`SafeFsError::NonUtf8Path`],
+/// [`SafeFsError::PathTooLong`]), also for the real path; [`SafeFsError::NotFound`]
+/// when the root or the target of its link is missing;
+/// [`SafeFsError::PermissionDenied`]; [`SafeFsError::SymlinkLoop`];
+/// [`SafeFsError::Io`] with [`io::ErrorKind::NotADirectory`];
+/// [`SafeFsError::Unsupported`] where the platform reports no file identities.
+pub(crate) fn resolve_root(path: &Path) -> Result<ResolvedRoot, SafeFsError> {
+    let root = resolve_dir(&normalize(path)?)?;
+    let transcript_dir = dir_state(&root.real_path.join(SourceKind::Transcript.dir()));
+    Ok(ResolvedRoot {
+        real_path: root.real_path,
+        key: root.key,
+        is_link: root.is_link,
+        transcript_dir,
+    })
+}
+
+/// Tells whether the gate refuses a configuration root, given by its real path, by the
+/// checks the gate makes: [`SafeFs::new`] refuses a gate built from it, or
+/// [`SafeFs::list_dir`] refuses its transcript directory for a denied location on the
+/// way there or a link there named like a denied file. Like the gate, it does not judge
+/// the root or the transcript directory itself by the name rules for files. It
+/// resolves the way to the transcript directory again and reads no file or directory.
+///
+/// The answer is the gate's on one condition: `deny` comes from a context that names
+/// every candidate root among its configuration roots. [`SafeFs::new`] adds the roots
+/// it is built from to the configuration roots of its deny list, which denies their
+/// secret directories (such as `state`); this function adds nothing. When the context
+/// leaves out a root that is then accepted, a root whose transcript directory leads
+/// into a secret directory of that root, its own included, is not refused here, and
+/// [`SafeFs::new`] then refuses the gate built from the accepted roots: no root is
+/// read.
+pub(crate) fn refuses_root(deny: &DenyList, real_path: &Path) -> bool {
+    let patterns = deny.resolve();
+    let transcript_dir = real_path.join(SourceKind::Transcript.dir());
+    covers_root(&patterns, real_path)
+        || walk_to_dir(&transcript_dir, &patterns).is_err_and(|error| error == SafeFsError::Denied)
 }
 
 impl SafeFs {
@@ -192,13 +285,8 @@ impl SafeFs {
             .map(|root| root.join(kind.dir()))
             .find(|kind_dir| logical.starts_with(kind_dir))
             .ok_or(SafeFsError::NotAllowed)?;
-        // The name rules are for files: the directory itself is judged like every
-        // directory on the way, by the denied directories only.
-        if patterns.denies_hop(&logical, Hop::Directory) {
-            return Err(SafeFsError::Denied);
-        }
+        let walked = walk_to_dir(&logical, patterns)?;
         let denied = |location: &Path, hop| patterns.denies_hop_to_dir(location, hop);
-        let walked = walk(&logical, denied)?;
         if !walked.path.starts_with(walk(&kind_dir, denied)?.path) {
             return Err(SafeFsError::NotAllowed);
         }
@@ -273,6 +361,18 @@ impl SafeFs {
     }
 }
 
+/// Resolves a requested directory, a checked absolute path, with the deny list applied
+/// to every location on the way. The name rules are for files: the directory itself is
+/// judged like every directory on the way, by the denied directories only.
+fn walk_to_dir(logical: &Path, patterns: &Patterns) -> Result<Walked, SafeFsError> {
+    if patterns.denies_hop(logical, Hop::Directory) {
+        return Err(SafeFsError::Denied);
+    }
+    walk(logical, |location, hop| {
+        patterns.denies_hop_to_dir(location, hop)
+    })
+}
+
 /// Opens the directory a resolution ended at without following a link in its last
 /// component, and checks that the handle is the directory the resolution found, at
 /// the real path it checked.
@@ -314,4 +414,47 @@ fn read_between_looks<T>(
 fn named_id(path: &Path) -> Result<sys::FileId, SafeFsError> {
     let meta = fs::symlink_metadata(path).map_err(changed_since_resolution)?;
     Ok(sys::facts(&meta).map_err(from_io)?.id)
+}
+
+/// A directory reached with its links followed.
+struct ResolvedDir {
+    real_path: PathBuf,
+    key: FileKey,
+    is_link: bool,
+}
+
+/// Follows the links of a checked absolute path to a directory.
+fn resolve_dir(path: &Path) -> Result<ResolvedDir, SafeFsError> {
+    let is_link = fs::symlink_metadata(path)
+        .map_err(from_io)?
+        .file_type()
+        .is_symlink();
+    let real_path = normalize(&fs::canonicalize(path).map_err(from_io)?)?;
+    let meta = fs::metadata(&real_path).map_err(from_io)?;
+    if !meta.is_dir() {
+        return Err(SafeFsError::Io(io::ErrorKind::NotADirectory));
+    }
+    let key = FileKey::of(sys::facts(&meta).map_err(from_io)?.id);
+    Ok(ResolvedDir {
+        real_path,
+        key,
+        is_link,
+    })
+}
+
+/// The state of a directory of a root: missing only when nothing carries its name.
+fn dir_state(path: &Path) -> DirState {
+    match resolve_dir(path) {
+        Ok(dir) => DirState::Present {
+            key: dir.key,
+            is_link: dir.is_link,
+        },
+        Err(SafeFsError::NotFound)
+            if fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            DirState::Missing
+        }
+        Err(error) => DirState::Unavailable(error),
+    }
 }

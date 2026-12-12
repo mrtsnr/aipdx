@@ -41,6 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use deny::Patterns;
 pub use deny::{DenyContext, DenyList};
+pub(crate) use listing::{DirState, ResolvedRoot, refuses_root, resolve_root};
 pub use listing::{ListedFile, Listing, MAX_LIST_ENTRIES};
 pub use source::SourceKind;
 use walk::{Walked, ends_as_directory, walk};
@@ -137,6 +138,16 @@ impl FileKey {
             device,
             inode,
             born: id.born(),
+        }
+    }
+
+    /// A key with the given numbers and birth time, for tests that need no file.
+    #[cfg(test)]
+    pub(crate) const fn made_up(device: u64, inode: u64, born: Option<SystemTime>) -> Self {
+        Self {
+            device,
+            inode,
+            born,
         }
     }
 }
@@ -292,11 +303,7 @@ impl SafeFs {
             .collect::<Result<_, _>>()?;
         deny.add_config_dirs(&roots);
         let patterns = deny.resolve();
-        let mut source_dirs = roots.iter().flat_map(|root| {
-            let dirs = SourceKind::ALL.iter().map(|kind| root.join(kind.dir()));
-            std::iter::once(root.clone()).chain(dirs)
-        });
-        if source_dirs.any(|dir| patterns.covers(&dir)) {
+        if roots.iter().any(|root| covers_root(&patterns, root)) {
             return Err(SafeFsError::InvalidContext);
         }
         Ok(Self {
@@ -436,6 +443,16 @@ struct Handle {
     len: u64,
     modified_ns: Option<i64>,
     facts: sys::FileFacts,
+}
+
+/// Tells whether a denied location covers a root or the directory of a source kind in
+/// it, as given or with its links resolved: the gate refuses to be built for such a
+/// root. The name rules for files do not apply.
+fn covers_root(patterns: &Patterns, root: &Path) -> bool {
+    let dirs = SourceKind::ALL.iter().map(|kind| root.join(kind.dir()));
+    std::iter::once(root.to_path_buf())
+        .chain(dirs)
+        .any(|dir| patterns.covers(&dir))
 }
 
 /// Opens a checked handle for reading and confirms that the opened file still lives

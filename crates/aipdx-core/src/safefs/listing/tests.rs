@@ -1,10 +1,10 @@
-//! Tests of directory listing, file keys and seeking in an opened file, on synthetic
-//! trees in temporary directories.
+//! Tests of directory listing, root resolution, file keys and seeking in an opened
+//! file, on synthetic trees in temporary directories.
 
 use std::cell::Cell;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use super::super::sys::FileId;
 use super::super::tests::temp_dir;
 use super::super::walk::walk;
-use super::{Listing, named_id, open_dir, read_between_looks};
+use super::{DirState, Listing, named_id, open_dir, read_between_looks, resolve_root};
 use crate::safefs::{DenyContext, DenyList, FileKey, SafeFs, SafeFsError, SourceKind};
 
 const CONTENT: &[u8] = b"{\"type\":\"user\"}\n";
@@ -42,6 +42,11 @@ const NAMED_LIKE_SECRETS: &[&str] = &[
     ".credentials.json.d",
     "SERVER.KEY",
 ];
+/// Permissions that grant nobody access, ones that let the owner list a directory but
+/// not look up the names in it, and ones that give the owner all of it back.
+const NO_ACCESS: u32 = 0o000;
+const NO_SEARCH: u32 = 0o600;
+const OWNER_ONLY: u32 = 0o700;
 
 /// A home directory with a Claude configuration root, a project, secrets and a data
 /// directory.
@@ -431,6 +436,182 @@ fn counts_names_that_are_not_utf8() {
 }
 
 #[test]
+fn resolves_a_root_and_its_transcript_directory() {
+    let fixture = Fixture::new();
+    let resolved = resolve_root(&fixture.root).expect("resolved");
+    assert_eq!(resolved.real_path, fixture.root);
+    assert!(!resolved.is_link);
+    assert_eq!(resolved.key.to_string(), key_of(&fixture.root));
+    let DirState::Present { key, is_link } = resolved.transcript_dir else {
+        panic!("a transcript directory");
+    };
+    assert_eq!(key.to_string(), key_of(&fixture.projects));
+    assert!(!is_link);
+}
+
+#[test]
+fn resolves_a_linked_root_and_its_transcript_directory() {
+    let fixture = Fixture::new();
+    let elsewhere = fixture.home.join("elsewhere");
+    let real_root = elsewhere.join("claude");
+    let store = elsewhere.join("store");
+    fs::create_dir_all(&real_root).expect("directory");
+    fs::create_dir_all(store.join(PROJECT)).expect("directory");
+    write(&store.join(PROJECT).join(SESSION), CONTENT);
+    symlink(&store, real_root.join(SourceKind::Transcript.dir())).expect("link");
+    let linked = fixture.home.join(".claude-linked");
+    symlink(&real_root, &linked).expect("link");
+    let resolved = resolve_root(&linked).expect("resolved");
+    assert_eq!(resolved.real_path, real_root);
+    assert!(resolved.is_link);
+    assert_eq!(resolved.key.to_string(), key_of(&real_root));
+    let DirState::Present { key, is_link } = &resolved.transcript_dir else {
+        panic!("a transcript directory");
+    };
+    assert_eq!(key.to_string(), key_of(&store));
+    assert!(is_link);
+    // A gate built from the real path lists through the linked transcript directory.
+    let deny = DenyList::new(&fixture.context()).expect("valid context");
+    let gate = SafeFs::new(std::slice::from_ref(&resolved.real_path), deny).expect("valid root");
+    let projects = real_root.join(SourceKind::Transcript.dir());
+    let listing = gate
+        .list_dir(SourceKind::Transcript, &projects.join(PROJECT))
+        .expect("listed");
+    assert_eq!(names(&listing), [SESSION]);
+}
+
+#[test]
+fn reports_a_missing_or_unusable_transcript_directory() {
+    let fixture = Fixture::new();
+    let root = fixture.home.join("bare");
+    fs::create_dir(&root).expect("directory");
+    let transcript_dir = || resolve_root(&root).expect("resolved").transcript_dir;
+    assert_eq!(transcript_dir(), DirState::Missing);
+    let projects = root.join(SourceKind::Transcript.dir());
+    symlink(fixture.home.join("gone"), &projects).expect("link");
+    assert_eq!(
+        transcript_dir(),
+        DirState::Unavailable(SafeFsError::NotFound)
+    );
+    fs::remove_file(&projects).expect("remove the link");
+    write(&projects, CONTENT);
+    assert_eq!(
+        transcript_dir(),
+        DirState::Unavailable(SafeFsError::Io(io::ErrorKind::NotADirectory))
+    );
+}
+
+#[test]
+fn reports_a_transcript_directory_it_may_not_look_up_where_permissions_apply() {
+    let fixture = Fixture::new();
+    // The root can be listed but the names in it cannot be looked up.
+    fs::set_permissions(&fixture.root, fs::Permissions::from_mode(NO_SEARCH)).expect("chmod");
+    let applies = fs::symlink_metadata(&fixture.projects).is_err();
+    let result = resolve_root(&fixture.root).map(|root| root.transcript_dir);
+    fs::set_permissions(&fixture.root, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
+    if applies {
+        assert_eq!(
+            result,
+            Ok(DirState::Unavailable(SafeFsError::PermissionDenied))
+        );
+    }
+}
+
+#[test]
+fn refuses_a_root_that_is_a_file() {
+    let fixture = Fixture::new();
+    let refused = |path: &Path| resolve_root(path).err();
+    let file = fixture.home.join("outside").join("notes.jsonl");
+    assert_eq!(
+        refused(&file),
+        Some(SafeFsError::Io(io::ErrorKind::NotADirectory))
+    );
+    let to_file = fixture.home.join("to-file");
+    symlink(&file, &to_file).expect("link");
+    assert_eq!(
+        refused(&to_file),
+        Some(SafeFsError::Io(io::ErrorKind::NotADirectory))
+    );
+}
+
+#[test]
+fn refuses_roots_that_are_missing_malformed_or_cyclic() {
+    let fixture = Fixture::new();
+    let refused = |path: &Path| resolve_root(path).err();
+    assert_eq!(
+        refused(&fixture.home.join("missing")),
+        Some(SafeFsError::NotFound)
+    );
+    let dangling = fixture.home.join("dangling");
+    symlink(fixture.home.join("gone"), &dangling).expect("link");
+    assert_eq!(refused(&dangling), Some(SafeFsError::NotFound));
+    let cycle = fixture.home.join("cycle");
+    symlink(&cycle, &cycle).expect("link");
+    assert_eq!(refused(&cycle), Some(SafeFsError::SymlinkLoop));
+    assert_eq!(
+        refused(Path::new(".claude")),
+        Some(SafeFsError::InvalidPath)
+    );
+    let parent = fixture.root.join("..").join(".claude");
+    assert_eq!(refused(&parent), Some(SafeFsError::InvalidPath));
+}
+
+#[test]
+fn refuses_a_root_it_may_not_enter_where_permissions_apply() {
+    let fixture = Fixture::new();
+    let locked = fixture.home.join("locked");
+    let root = locked.join("claude");
+    fs::create_dir_all(&root).expect("directory");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
+    let applies = fs::read_dir(&locked).is_err();
+    let result = resolve_root(&root).err();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
+    if applies {
+        assert_eq!(result, Some(SafeFsError::PermissionDenied));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refuses_a_root_whose_real_path_is_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    let real = fixture.home.join(OsStr::from_bytes(b"\xff"));
+    fs::create_dir_all(real.join(SourceKind::Transcript.dir())).expect("directories");
+    let linked = fixture.home.join("linked");
+    symlink(&real, &linked).expect("link");
+    assert_eq!(resolve_root(&linked).err(), Some(SafeFsError::NonUtf8Path));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refuses_a_root_whose_real_path_is_too_long() {
+    /// Longest path and longest path component the gate accepts, in bytes.
+    const MAX_PATH: usize = 4096;
+    const MAX_NAME: usize = 255;
+    let fixture = Fixture::new();
+    // Each directory is made through a short link to the one before it, so every path
+    // given stays short while the real path grows past the longest accepted path.
+    let name = "d".repeat(MAX_NAME);
+    let mut real_len = fixture.home.as_os_str().len();
+    let mut given = fixture.home.clone();
+    let mut target = PathBuf::new();
+    let mut step = 0;
+    while real_len <= MAX_PATH {
+        fs::create_dir(given.join(&name)).expect("directory");
+        target.push(&name);
+        given = fixture.home.join(format!("step-{step}"));
+        symlink(&target, &given).expect("link");
+        target = PathBuf::from(format!("step-{step}"));
+        real_len += name.len() + 1;
+        step += 1;
+    }
+    assert_eq!(resolve_root(&given).err(), Some(SafeFsError::PathTooLong));
+}
+
+#[test]
 fn opened_file_seeks_and_reads_from_an_offset() {
     const TEXT: &[u8] = b"0123456789\n";
     let fixture = Fixture::new();
@@ -514,9 +695,10 @@ fn a_name_that_leads_elsewhere_since_the_listing_opens_with_another_key() {
 }
 
 #[test]
-fn listing_types_print_no_path() {
+fn listing_and_root_types_print_no_path() {
     let fixture = Fixture::new();
     let listing = fixture.list(&fixture.project);
+    let resolved = resolve_root(&fixture.root).expect("resolved");
     let file = listing.files.first().expect("one file");
     let parts = fixture.parts_of(&[&fixture.project.join(SESSION)]);
     let shown = [
@@ -524,6 +706,8 @@ fn listing_types_print_no_path() {
         format!("{listing:#?}"),
         format!("{file:?}"),
         format!("{file:#?}"),
+        format!("{resolved:?}"),
+        format!("{resolved:#?}"),
         format!("{} {:?}", file.key, file.key),
     ];
     for text in &shown {
