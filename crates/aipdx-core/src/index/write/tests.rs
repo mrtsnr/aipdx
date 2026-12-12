@@ -768,7 +768,7 @@ fn a_failed_write_leaves_the_transaction_to_the_caller() {
     let Err(Halt::Database(_)) = writer.write(&tx, second, &mut models) else {
         panic!("the trigger refuses the second block");
     };
-    // The rows written before the error stay in the open transaction.
+    // A refused row leaves the rows written before it in the open transaction.
     assert!(!tx.is_autocommit());
     let held = ["sessions", "models", "messages", "content_blocks"].map(|table| count(&tx, table));
     assert_eq!(held, [1, 1, 2, 2]);
