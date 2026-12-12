@@ -778,6 +778,104 @@ fn a_failed_write_leaves_the_transaction_to_the_caller() {
     assert_eq!(left, [0; 4]);
 }
 
+/// Every table that the writer fills.
+const WRITTEN_TABLES: [&str; 5] = [
+    "sessions",
+    "models",
+    "messages",
+    "content_blocks",
+    "parse_errors",
+];
+/// Pages that the database may grow by, past its size with the schema, before its
+/// disk counts as full.
+const SPARE_PAGES: i64 = 4;
+/// Bytes of the text of each line that fills the disk, and the bytes between the
+/// starts of two such lines.
+const FILL_TEXT: usize = 900;
+const FILL_STRIDE: u64 = 1000;
+/// Lines that fill the disk, at most; a test that writes them all fails.
+const MAX_FILL_LINES: u64 = 1000;
+
+/// Lets the database of `conn` grow by [`SPARE_PAGES`] pages only, then writes in a
+/// new transaction an assistant line with a model, a bad line and lines of long text
+/// until the disk is full. Returns the transaction, its writer and the error.
+fn filled_disk(conn: &mut Connection) -> (rusqlite::Transaction<'_>, LineWriter<'static>, Halt) {
+    let pages: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("page count");
+    let most: i64 = conn
+        .pragma_update_and_check(None, "max_page_count", pages + SPARE_PAGES, |row| {
+            row.get(0)
+        })
+        .expect("page limit");
+    assert_eq!(most, pages + SPARE_PAGES);
+    let tx = conn.transaction().expect("transaction");
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut models = ModelIds::default();
+    for row in rows_of(&[TWO_LINES[1], "bad"], 0, FIRST_LINE) {
+        writer.write(&tx, row, &mut models).expect("fits");
+    }
+    let held = WRITTEN_TABLES.map(|table| count(&tx, table));
+    assert_eq!(held, [1, 1, 1, 2, 1], "every table holds a row");
+    let line = format!(
+        r#"{{"type":"user","message":{{"content":"{}"}}}}"#,
+        "z".repeat(FILL_TEXT)
+    );
+    for number in 1..=MAX_FILL_LINES {
+        for row in rows_of(&[&line], number * FILL_STRIDE, number + 2) {
+            if let Err(halt) = writer.write(&tx, row, &mut models) {
+                return (tx, writer, halt);
+            }
+        }
+    }
+    panic!("the disk did not fill within {MAX_FILL_LINES} lines");
+}
+
+#[test]
+fn a_full_disk_stops_the_write_with_a_database_error() {
+    let mut conn = indexed_db(&[FILE]);
+    let (_, _, halt) = filled_disk(&mut conn);
+    let Halt::Database(super::WriteError::Database(failure)) = halt else {
+        panic!("a database error, not {halt:?}");
+    };
+    assert_eq!(failure.code, Some(rusqlite::ErrorCode::DiskFull));
+}
+
+#[test]
+fn a_full_disk_can_end_the_transaction_with_every_row_taken_back() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, _, _) = filled_disk(&mut conn);
+    assert!(tx.is_autocommit(), "SQLite ended the transaction");
+    drop(tx);
+    assert_eq!(WRITTEN_TABLES.map(|table| count(&conn, table)), [0; 5]);
+}
+
+/// Breaks the contract on purpose, to show why nothing more is written through a
+/// transaction after a database error: once SQLite has ended it, a line written
+/// through it is committed on its own, and stays when the transaction is dropped.
+#[test]
+fn writing_on_after_a_full_disk_breaks_the_contract() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, mut writer, _) = filled_disk(&mut conn);
+    for row in bad_lines(1, 0) {
+        writer
+            .write(&tx, row, &mut ModelIds::default())
+            .expect("no error");
+    }
+    drop(tx);
+    assert_eq!(count(&conn, "parse_errors"), 1);
+}
+
+#[test]
+fn a_rollback_fails_once_a_full_disk_ended_the_transaction() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, _, _) = filled_disk(&mut conn);
+    assert!(
+        tx.rollback().is_err(),
+        "no transaction is left to roll back"
+    );
+}
+
 #[test]
 fn write_errors_keep_no_message() {
     let mut conn = indexed_db(&[FILE]);
