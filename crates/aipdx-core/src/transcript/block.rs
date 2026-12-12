@@ -9,7 +9,9 @@ use std::fmt;
 
 use serde_json::value::RawValue;
 
-use super::envelope::{Checked, FieldTally, from_raw_json, lenient_struct};
+use super::envelope::{
+    Checked, FieldTally, from_raw_json, lenient_struct, lossy_string, lossy_text,
+};
 use super::probe::TypeProbe;
 use super::records::UserLine;
 use crate::sensitive::Sensitive;
@@ -38,9 +40,10 @@ pub enum Content {
 
 impl Content {
     /// Reads the content of a message; `None` when it is neither a string nor a
-    /// list.
+    /// list. An escape of an unpaired surrogate in string content becomes U+FFFD, as
+    /// in the text of a block.
     pub fn parse(raw: &RawValue) -> Option<Self> {
-        if let Some(text) = from_raw_json::<String>(raw) {
+        if let Some(text) = lossy_string(raw) {
             return Some(Self::Text(Sensitive::new(text)));
         }
         let items: Vec<&RawValue> = serde_json::from_str(raw.get()).ok()?;
@@ -125,7 +128,7 @@ lenient_struct! {
     /// A `text` block.
     pub struct TextBlock ignoring ["type", "citations"] {
         /// The text.
-        text: Sensitive<String> = "text",
+        text: Sensitive<String> = "text" via lossy_text,
     }
 }
 
@@ -134,7 +137,7 @@ lenient_struct! {
     /// by the API.
     pub struct ThinkingBlock ignoring ["type", "signature"] {
         /// The thinking text.
-        thinking: Sensitive<String> = "thinking",
+        thinking: Sensitive<String> = "thinking" via lossy_text,
     }
 }
 

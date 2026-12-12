@@ -512,10 +512,10 @@ fn message_lines_carry_their_content_blocks() {
     assert_eq!(block_kinds(&row), [BlockKind::Text]);
     assert_eq!(block_text(&row.blocks[0]), Some("a prompt"));
 
-    // String content with an unpaired surrogate escape keeps its block, without text.
+    // An unpaired surrogate escape becomes U+FFFD; the rest of the text is kept.
     let row = one_message(r#"{"type":"user","message":{"content":"a\ud800b"}}"#);
     assert_eq!(block_kinds(&row), [BlockKind::Text]);
-    assert_eq!(block_text(&row.blocks[0]), None);
+    assert_eq!(block_text(&row.blocks[0]), Some("a\u{FFFD}b"));
 
     let row = one_message(
         r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu-u"},{"type":"text","text":"user text"}]}}"#,
@@ -541,6 +541,49 @@ fn message_lines_carry_their_content_blocks() {
     ] {
         assert!(one_message(line).blocks.is_empty(), "{line}");
     }
+}
+
+#[test]
+fn unpaired_surrogate_escapes_in_text_become_replacement_characters() {
+    let text = [
+        r#"{"type":"user","uuid":"u\ud800","message":{"content":"say \ud83d"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"\ud800"},{"type":"text","text":"\udc00ok"}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t-1","content":"out\ud83d"},{"type":"tool_result","tool_use_id":"t-2","content":[{"type":"text","text":"x"},{"type":"text","text":"y\ud83d"},{"type":"text","text":"z"}]}]}}"#,
+        r#"{"type":"ai-title","aiTitle":"T\udc00"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    let rows: Vec<&MessageRow> = rows.iter().map(message).collect();
+    let found: Vec<Vec<(BlockKind, Option<&str>, i64)>> = rows
+        .iter()
+        .map(|row| {
+            row.blocks
+                .iter()
+                .map(|block| (block.kind, block_text(block), block.text_len))
+                .collect()
+        })
+        .collect();
+    let expected = [
+        vec![(BlockKind::Text, Some("say \u{FFFD}"), 7)],
+        vec![
+            (BlockKind::Thinking, None, 0),
+            (BlockKind::Text, Some("\u{FFFD}ok"), 5),
+        ],
+        vec![
+            (BlockKind::ToolResult, Some("out\u{FFFD}"), 6),
+            (BlockKind::ToolResult, Some("x\ny\u{FFFD}\nz"), 8),
+        ],
+        vec![(BlockKind::Title, Some("T\u{FFFD}"), 4)],
+    ];
+    assert_eq!(found, expected);
+    // The id is not text: it still turns the escape down.
+    assert_eq!(rows[0].uuid, None);
+    let counted = ParseCounters {
+        read: 4,
+        mismatched_fields: 1,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, counted);
 }
 
 #[test]
