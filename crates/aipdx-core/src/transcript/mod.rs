@@ -12,14 +12,19 @@ mod envelope;
 mod lines;
 mod probe;
 mod records;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
 use serde::de::DeserializeOwned;
 
+pub(crate) use block::read_list;
 pub use block::{
-    Block, Content, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock,
+    Block, Content, ImageBlock, MAX_CONTENT_BLOCKS, TextBlock, ThinkingBlock, ToolResultBlock,
+    ToolUseBlock,
 };
+pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
@@ -127,10 +132,18 @@ pub struct ParseCounters {
     /// Known keys with a value of an unexpected type, over all read records and
     /// added blocks.
     pub mismatched_fields: u64,
-    /// Content blocks of a type that this version does not know.
+    /// Items read of the content list of a message that are blocks of a type this
+    /// version does not know; the items of a tool result list are not counted.
     pub unknown_block_types: u64,
-    /// Content list items that are not an object with a string type.
+    /// Items read of the content list of a message that are not an object with a
+    /// string type; the items of a tool result list are not counted.
     pub invalid_blocks: u64,
+    /// Items after the first [`MAX_CONTENT_BLOCKS`] of the content list of a message,
+    /// which are skipped without being read and give no block.
+    pub dropped_blocks: u64,
+    /// Items after the first [`MAX_CONTENT_BLOCKS`] of the content list of a tool
+    /// result, which are skipped without being read and give no text.
+    pub dropped_result_items: u64,
 }
 
 impl ParseCounters {
@@ -148,8 +161,10 @@ impl ParseCounters {
         }
     }
 
-    /// Adds the content blocks of one message, once they are read.
-    pub fn add_blocks(&mut self, blocks: &[Block]) {
+    /// Adds the content blocks of one message, once they are read, and the number of
+    /// the list items skipped after them.
+    pub fn add_blocks(&mut self, blocks: &[Block], dropped: u64) {
+        self.dropped_blocks += dropped;
         for block in blocks {
             match block {
                 Block::Unknown => self.unknown_block_types += 1,
@@ -157,6 +172,35 @@ impl ParseCounters {
                 known => self.add_tally(known.field_tally()),
             }
         }
+    }
+
+    /// Adds the counts of other lines, field by field, such as those of another
+    /// transcript.
+    pub fn add_counts(&mut self, other: &Self) {
+        let Self {
+            read,
+            unread,
+            blank,
+            issues,
+            unknown_types,
+            unknown_fields,
+            mismatched_fields,
+            unknown_block_types,
+            invalid_blocks,
+            dropped_blocks,
+            dropped_result_items,
+        } = *other;
+        self.read += read;
+        self.unread += unread;
+        self.blank += blank;
+        self.issues += issues;
+        self.unknown_types += unknown_types;
+        self.unknown_fields += unknown_fields;
+        self.mismatched_fields += mismatched_fields;
+        self.unknown_block_types += unknown_block_types;
+        self.invalid_blocks += invalid_blocks;
+        self.dropped_blocks += dropped_blocks;
+        self.dropped_result_items += dropped_result_items;
     }
 
     /// Adds the key counts of one object.
