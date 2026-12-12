@@ -16,6 +16,11 @@ readonly USAGE_ERROR=2
 # Seconds a case may take: every rule must take time in proportion to its input, and
 # the large cases below take far longer than this with a rule that does not.
 readonly TIME_LIMIT=10
+# The two bans of unsafe code that the check asks of the crate root, `lib.rs`. `expect`
+# adds them at the end of `lib.rs` of each case, creating a missing one, where they
+# move no line of the case.
+readonly ROOT_BANS='#![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]'
 # The reasons the check gives, one per rule: a failing case must give the reason of
 # the rule it was written for, not just fail.
 readonly FILE_SYSTEM="the file system module, under any name"
@@ -100,6 +105,9 @@ expect() {
     local name=$1 wanted=$2 status=0 wanted_reason=$reason
     reason=""
     shift 2
+    if [[ -d ${1-} ]]; then
+        printf '\n%s\n' "$ROOT_BANS" >>"$1/lib.rs"
+    fi
     timeout "$TIME_LIMIT" "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
     if ((status != wanted)); then
         echo "FAIL $name: exit $status, expected $wanted" >&2

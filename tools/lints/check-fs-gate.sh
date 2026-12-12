@@ -115,12 +115,19 @@
 #   inside `any`, `all` and `not`, in the condition of `cfg_attr(...)`, in `cfg!(...)`
 #   and in a macro argument alike, also split over lines. clippy runs on Linux only,
 #   so the code under such a condition may be code that it never reads; the gate is
-#   the one place for it. Test code is exempt (see below), and so are, in `lib.rs` at
-#   the level of the file, the two attributes by which the crate root bans unsafe
-#   code, `#![cfg_attr(target_os = "linux", forbid(unsafe_code))]` and
-#   `#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]`, where further lints
-#   may follow `unsafe_code`. The integration tests next to the source directory are
-#   test code, and this check does not read them.
+#   the one place for it. Test code is exempt (see below), and so are the two bans of
+#   unsafe code of the crate root that the next rule asks for, and only where it
+#   finds them. The integration tests next to the source directory are test code,
+#   and this check does not read them;
+# - a crate root, `lib.rs` of the source directory, without both of its bans of
+#   unsafe code, `#![cfg_attr(target_os = "linux", forbid(unsafe_code))]` and
+#   `#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]`, in code at the level
+#   of the file: outside comments and strings, and outside every macro call, macro
+#   definition and inline module. White space and comments between their tokens do
+#   not matter, and further lints may follow `unsafe_code`; a ban turned into `allow`,
+#   put under another condition, left out or kept for one of the two conditions only
+#   fails, and so does a missing `lib.rs`. The rules on foreign code rely on that ban
+#   to stop a call such as `unsafe { rusqlite::ffi::sqlite3_open(...) }`.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
 # The check finds them as the compiler does, token by token: names, lifetimes,
@@ -183,10 +190,6 @@
 # - foreign code, unsafe code and file functions in code that a macro of another crate
 #   generates, such as the test that the ts-rs derive adds for `#[ts(export)]`, which
 #   writes the bindings in test builds with the `ts` feature;
-# - whether the crate root bans unsafe code at all: the rules on foreign code rely on
-#   that ban (`#![forbid(unsafe_code)]` in `lib.rs`) to stop a call such as
-#   `unsafe { rusqlite::ffi::sqlite3_open(...) }`, and a crate root without it, or
-#   with it only under a `cfg_attr` whose condition never holds, passes this check;
 # - a file function of a dependency under any other name, or behind a function of
 #   another crate: a new dependency, or a new feature of one, must be read for them;
 # - a file function of a dependency called through a macro of the crate that puts the
@@ -281,7 +284,10 @@
 #   `std::os::unix`, though not one that only holds the name (`unix_time`); and a
 #   condition in `cfg!(...)`, though every target builds the code of both of its
 #   branches. Renaming the identifier, or moving the code into the gate, is the way
-#   out.
+#   out;
+# - a crate root that bans unsafe code in any other way than its two bans, even a
+#   stronger one such as `#![forbid(unsafe_code)]` for every target. Writing the two
+#   bans as they are, next to it, is the way out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -347,13 +353,19 @@ my $TARGET_CONDITION = qr/
     |target_pointer_width|target_endian|target_has_atomic|unix|windows)\b
 /x;
 # The crate root, and the two inner attributes by which it bans unsafe code: forbidden
-# on Linux, where clippy and the tests run, and denied on every other target. They are
-# matched written without white space and with their strings in place; further lints
-# may follow `unsafe_code` in the same ban.
+# on Linux, where clippy and the tests run, and denied on every other target. Each is
+# matched written without white space and with its string in place, and further lints
+# may follow `unsafe_code` in the same ban; the text after it is the one to write.
 my $CRATE_ROOT = "lib.rs";
 my @ROOT_BANS = (
-    qr/\A\#!\[cfg_attr\(target_os="linux",forbid\(unsafe_code(?:,[\w:]+)*,?\),?\)\]\z/,
-    qr/\A\#!\[cfg_attr\(not\(target_os="linux"\),deny\(unsafe_code(?:,[\w:]+)*,?\),?\)\]\z/,
+    [
+        qr/\A\#!\[cfg_attr\(target_os="linux",forbid\(unsafe_code(?:,[\w:]+)*,?\),?\)\]\z/,
+        '#![cfg_attr(target_os = "linux", forbid(unsafe_code))]',
+    ],
+    [
+        qr/\A\#!\[cfg_attr\(not\(target_os="linux"\),deny\(unsafe_code(?:,[\w:]+)*,?\),?\)\]\z/,
+        '#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]',
+    ],
 );
 # Characters outside ASCII. Rust takes some of them for white space, such as the
 # left-to-right mark (U+200E), and others into names, such as the middle dot (U+00B7),
@@ -467,7 +479,7 @@ for my $path (@files) {
     $sources{$relative} = parse_source($path);
 }
 my %test_only = test_only_files(\%sources);
-find_root_bans($sources{$CRATE_ROOT}) if $sources{$CRATE_ROOT};
+check_root_bans($sources{$CRATE_ROOT});
 for my $relative (sort keys %sources) {
     next if $test_only{$relative};
     check_file("$dir/$relative", kind_of($relative) // "", $sources{$relative});
@@ -842,25 +854,35 @@ sub file_sql_at {
     return min(@starts);
 }
 
-# Finds the bans of unsafe code of the crate root, the attributes of @ROOT_BANS at the
-# level of the file: outside every bracket, so outside every macro call, macro
-# definition and inline module. Keeps their spans in the source.
-sub find_root_bans {
+# Checks that the crate root holds both bans of unsafe code of @ROOT_BANS at the level
+# of the file: in code, so not in a comment or string, and outside every bracket, so
+# outside every macro call, macro definition and inline module. A crate root that is
+# missing holds neither. Keeps the spans of the bans in the source.
+sub check_root_bans {
     my ($source) = @_;
-    my $code = $source->{code};
-    my ($depth, @spans) = (0);
-    while ($code =~ /\#\s*!\s*$BRACKETS|[(){}\[\]]/g) {
-        my ($token, $start) = ($&, $-[0]);
-        if (length($token) == 1) {
-            $depth += $token =~ /[({\[]/ ? 1 : -1;
-            next;
+    my %found;
+    if ($source) {
+        my $code = $source->{code};
+        my ($depth, @spans) = (0);
+        while ($code =~ /\#\s*!\s*$BRACKETS|[(){}\[\]]/g) {
+            my ($token, $start) = ($&, $-[0]);
+            if (length($token) == 1) {
+                $depth += $token =~ /[({\[]/ ? 1 : -1;
+                next;
+            }
+            next if $depth != 0;
+            (my $flat = $token) =~ s/\s+//g;
+            $flat =~ s/"S(\d+)"/"$source->{strings}[$1]"/g;
+            my @bans = grep { $flat =~ $_->[0] } @ROOT_BANS;
+            next if !@bans;
+            $found{ $_->[1] } = 1 for @bans;
+            push @spans, [$start, length $token];
         }
-        next if $depth != 0;
-        (my $flat = $token) =~ s/\s+//g;
-        $flat =~ s/"S(\d+)"/"$source->{strings}[$1]"/g;
-        push @spans, [$start, length $token] if grep { $flat =~ $_ } @ROOT_BANS;
+        $source->{root_bans} = \@spans;
     }
-    $source->{root_bans} = \@spans;
+    for my $ban (grep { !$found{ $_->[1] } } @ROOT_BANS) {
+        report("$dir/$CRATE_ROOT", 0, "the crate root must ban unsafe code with this attribute", $ban->[1]);
+    }
 }
 
 # The code with the path of each call of the file creation mask blanked, outside macro
