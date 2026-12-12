@@ -86,10 +86,12 @@ pub struct DiscoveryCounts {
     /// Directories next to the transcripts of a project, not entered: those of the
     /// subagents and tool results of a session, and memory.
     pub side_dirs: u64,
-    /// Set-aside copies of a transcript.
+    /// Set-aside copies of a transcript named `<session id>.orphaned-<…>.jsonl`. A copy
+    /// named `<session id>.jsonl.superseded-<…>` does not end like a transcript, so the
+    /// gate lists it without its name, and it counts among `other_files`.
     pub backup_copies: u64,
-    /// Other files: other names, files directly in the transcript directory, FIFOs,
-    /// sockets and devices.
+    /// Other files: other names, set-aside copies the gate lists without their names,
+    /// files directly in the transcript directory, FIFOs, sockets and devices.
     pub other_files: u64,
     /// Symbolic links, which are not followed.
     pub links: u64,

@@ -14,6 +14,10 @@ use crate::safefs::{DenyContext, DenyList, SafeFsError};
 const SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev"];
 /// Where temporary directories go when the one of the environment is no use.
 const FALLBACK_TEMP_DIR: &str = "/tmp";
+/// Longest path the gate accepts, in bytes.
+pub(super) const MAX_PATH: usize = 4096;
+/// Longest name in a path the gate accepts, in bytes.
+pub(super) const MAX_NAME: usize = 255;
 pub(super) const CONTENT: &[u8] = b"{\"type\":\"user\"}\n";
 pub(super) const PROJECT: &str = "-home-user-app";
 pub(super) const SESSION: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789.jsonl";
@@ -61,27 +65,45 @@ impl Home {
         self.home.join(".config").join("claude")
     }
 
-    /// The deny list of the home directory, the configuration directory among the
-    /// configuration roots when it is absolute and without `..`.
+    /// The deny list of the home directory, built from the same directories as the
+    /// candidates: every candidate whose path the context takes among its configuration
+    /// roots, as the candidates are documented to need.
     pub(super) fn deny(&self, config_dir: Option<&Path>) -> DenyList {
-        let mut claude_config_dirs = vec![self.default_root(), self.legacy_root()];
-        let checked = |dir: &&Path| {
-            dir.is_absolute() && !dir.components().any(|part| part == Component::ParentDir)
-        };
-        claude_config_dirs.extend(config_dir.filter(checked).map(Path::to_path_buf));
-        DenyList::new(&DenyContext {
+        let claude_config_dirs = default_candidates(&self.home, config_dir.map(Path::as_os_str))
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .filter(|path| fits_context(path))
+            .collect();
+        DenyList::new(&self.context(claude_config_dirs)).expect("valid context")
+    }
+
+    /// The deny list context of the home directory with the given configuration roots.
+    pub(super) fn context(&self, claude_config_dirs: Vec<PathBuf>) -> DenyContext {
+        DenyContext {
             home: self.home.clone(),
             claude_config_dirs,
             anthropic_config_dir: self.anthropic_config_dir.clone(),
             data_dirs: vec![self.data.clone()],
-        })
-        .expect("valid context")
+        }
     }
 
     pub(super) fn resolve(&self, config_dir: Option<&Path>) -> Vec<RootReport> {
         let candidates = default_candidates(&self.home, config_dir.map(Path::as_os_str));
         resolve_roots(&candidates, &self.deny(config_dir))
     }
+}
+
+/// Tells whether the deny list context takes a path: absolute, without `..`, UTF-8,
+/// within the length limits, and not the file system root.
+fn fits_context(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| text.len() <= MAX_PATH)
+        && path.is_absolute()
+        && path.file_name().is_some()
+        && path.components().all(|part| match part {
+            Component::ParentDir => false,
+            Component::Normal(name) => name.len() <= MAX_NAME,
+            _ => true,
+        })
 }
 
 /// A temporary directory that no location of the deny list covers.
