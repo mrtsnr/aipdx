@@ -314,3 +314,24 @@ fn a_four_byte_character_at_the_limit_is_left_out_whole() {
         assert_stored(&stored_text(&raw), &before, raw.len(), true);
     }
 }
+
+#[test]
+fn a_start_tag_cut_short_at_the_limit_counts_as_cut_text() {
+    let tail = "<sys";
+    // The text ends before the limit, at it, or past it by one, two or four bytes.
+    for (before, kept) in [
+        (LIMIT - 5, tail.len()),
+        (LIMIT - 4, tail.len()),
+        (LIMIT - 3, 3),
+        (LIMIT - 2, 2),
+        (LIMIT, 0),
+    ] {
+        let head = "a".repeat(before);
+        let raw = format!("{head}{tail}");
+        let expected = format!("{head}{}", &tail[..kept]);
+        let cut = raw.len() > LIMIT;
+        assert_stored(&stored_text(&raw), &expected, raw.len(), cut);
+        assert_stored(&built(&[&head, tail]), &expected, raw.len(), cut);
+        assert_stored(&built(&[&head, "<", "sys"]), &expected, raw.len(), cut);
+    }
+}

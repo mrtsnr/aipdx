@@ -154,3 +154,24 @@ fn only_a_json_string_has_chunks() {
     assert_eq!(spaced.get(), "\"x\"");
     assert_eq!(pieces(&spaced).0.concat(), "x");
 }
+
+#[test]
+fn each_lone_surrogate_in_a_run_is_one_replacement_character() {
+    const R: char = char::REPLACEMENT_CHARACTER;
+    let cases = [
+        // Two trailing surrogates, a trailing before a leading one, two leading ones.
+        (r#""\udc00\udfff""#, format!("{R}{R}")),
+        (r#""\udc00\ud800""#, format!("{R}{R}")),
+        (r#""\ud800\udbff""#, format!("{R}{R}")),
+        // Two trailing surrogates before another escape, and before text.
+        (r#""\udc00\udc00\n""#, format!("{R}{R}\n")),
+        (r#""\udfff\udc00x""#, format!("{R}{R}x")),
+        // Three trailing surrogates.
+        (r#""\udc00\udc00\udc00""#, format!("{R}{R}{R}")),
+    ];
+    for (json, expected) in &cases {
+        let raw = parsed(json);
+        assert_eq!(pieces(&raw).0.concat(), *expected, "{json}");
+        assert_eq!(lossy_string(&raw).as_ref(), Some(expected), "{json}");
+    }
+}
