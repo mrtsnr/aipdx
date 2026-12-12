@@ -1,16 +1,16 @@
 //! Writes one transcript into the index: the rows of the lines read and where reading
-//! stopped, in one transaction.
+//! stopped, batch by batch, each batch in a transaction of its own.
 //!
 //! The file row holds where reading stopped (offset, line count and the hashes of the
-//! bytes before it). It is written in the transaction that writes the rows of the
-//! lines before that point, and the times and title of their session, so whatever
-//! was committed, a crash included, the stored read position and the stored rows
-//! match: reading goes on where the rows end. A transaction that does not commit
-//! takes all of it back, and the model ids that the pass looked up are forgotten with
-//! it, so no id of a row that the rollback removed is used again.
+//! bytes before it). Each transaction writes it after the rows of the lines it read,
+//! and the times and title these give their session, so whatever was committed, a
+//! crash included, the stored read position and the stored rows match: reading goes
+//! on where the rows end. A transaction that does not commit takes all of it back, the
+//! commits before it stay, and the model ids that the pass looked up are forgotten,
+//! so no id of a row that the rollback removed is used again.
 
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -40,6 +40,12 @@ const PROGRESS_SQL: &str = "UPDATE files SET indexed_offset = ?2, indexed_lines 
 const STATUS_OK: &str = "ok";
 /// `status` of a file read in part.
 const STATUS_PARTIAL: &str = "partial";
+/// Lines after which a transaction commits, unless the pass sets other limits.
+const DEFAULT_BATCH_LINES: u64 = 5_000;
+/// Bytes after which a transaction commits: 8 MiB.
+const DEFAULT_BATCH_BYTES: u64 = 8 << 20;
+/// Time after which a transaction commits.
+const DEFAULT_BATCH_AGE: Duration = Duration::from_millis(250);
 
 /// What the writer reads a transcript from: the reader, or a made-up source in tests.
 pub(crate) trait PieceSource {
@@ -89,6 +95,8 @@ impl<'a> FileWrite<'a> {
 
 /// What a pass keeps from one transcript to the next.
 pub(crate) struct PassWrite {
+    /// When a transaction commits.
+    limits: BatchLimits,
     /// Now, in Unix milliseconds: the time stored as when a file was last indexed.
     clock: fn() -> i64,
     /// The model ids looked up in the pass.
@@ -96,12 +104,42 @@ pub(crate) struct PassWrite {
 }
 
 impl PassWrite {
-    /// A pass that reads the time from `clock`, [`unix_now_ms`] outside tests.
-    pub(crate) fn new(clock: fn() -> i64) -> Self {
+    /// A pass whose transactions commit at `limits`, [`BatchLimits::DEFAULT`] outside
+    /// tests, and that reads the time from `clock`, [`unix_now_ms`] outside tests.
+    pub(crate) fn new(limits: BatchLimits, clock: fn() -> i64) -> Self {
         Self {
+            limits,
             clock,
             models: ModelIds::default(),
         }
+    }
+}
+
+/// When the transaction of a batch commits: at the end of the first piece after which
+/// it holds this many lines or bytes, or has been open this long, whichever comes
+/// first. The lines of a piece are never split between two transactions, so a batch
+/// goes past a limit by at most one piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchLimits {
+    /// Lines read, skipped lines included.
+    pub(crate) lines: u64,
+    /// Bytes read, those of skipped lines included.
+    pub(crate) bytes: u64,
+    /// Time since the transaction began, reading included.
+    pub(crate) age: Duration,
+}
+
+impl BatchLimits {
+    /// 5000 lines, 8 MiB or 250 ms.
+    pub(crate) const DEFAULT: Self = Self {
+        lines: DEFAULT_BATCH_LINES,
+        bytes: DEFAULT_BATCH_BYTES,
+        age: DEFAULT_BATCH_AGE,
+    };
+
+    /// Whether a batch that read `lines` lines and `bytes` bytes in `age` is full.
+    fn reached(&self, lines: u64, bytes: u64, age: Duration) -> bool {
+        lines >= self.lines || bytes >= self.bytes || age >= self.age
     }
 }
 
@@ -112,7 +150,8 @@ pub(crate) enum FileEnd {
     ReadToEnd,
     /// Reading failed; what was read before is committed.
     ReadFailed(ReadError),
-    /// A position does not fit an index integer; nothing of the transaction is kept.
+    /// A position does not fit an index integer; nothing of the transaction it came up
+    /// in is kept, the commits before it stay.
     OutOfRange,
 }
 
@@ -158,18 +197,20 @@ impl FileReport {
 
 /// Reads `source` to its end, or to its first read error, and writes the rows of its
 /// lines, the times and title they give their session and where reading stopped into
-/// the live row of `file`, opened when it is missing, in one `IMMEDIATE` transaction.
+/// the live row of `file`, opened when it is missing, batch by batch: each batch in an
+/// `IMMEDIATE` transaction that commits at the limits of `pass`. A file row committed
+/// before the end of the file is `partial`, without size and time.
 ///
 /// The caller writes the files of a session one after the other, and opens `source`
 /// at the read position stored for the file, or at the start of a file read again
 /// from its start, never on a rewritten file: a line in the place of a stored line
 /// adds nothing. A position past the integer range ends the write with
-/// [`FileEnd::OutOfRange`] and nothing of it kept. Whatever ends the transaction
-/// without its commit forgets the model ids of `pass`.
+/// [`FileEnd::OutOfRange`] and nothing of its transaction kept. Whatever ends a
+/// transaction without its commit forgets the model ids of `pass`.
 ///
 /// # Errors
-/// [`WriteError::Database`] when the database refused a statement or the commit;
-/// nothing of the transaction is kept.
+/// [`WriteError::Database`] when the database refused a statement or a commit;
+/// nothing of that transaction is kept, the commits before it stay.
 pub(crate) fn index_file(
     conn: &mut Connection,
     source: &mut dyn PieceSource,
@@ -177,28 +218,23 @@ pub(crate) fn index_file(
     pass: &mut PassWrite,
 ) -> Result<FileReport, WriteError> {
     debug_assert!(conn.is_autocommit(), "a transaction is open already");
-    let now = pass.clock;
-    let mut models = BatchModels {
-        models: &mut pass.models,
-        committed: false,
+    let mut writing = Writing {
+        mapper: RowMapper::default(),
+        from: source.resume_point(),
+        report: FileReport::rolled_back(FileEnd::OutOfRange),
     };
-    let mut mapper = RowMapper::default();
-    let written = write_file(conn, source, file, &mut mapper, &mut models, now);
-    match written {
-        Ok(written) => Ok(FileReport {
-            file_id: Some(written.file_id),
-            end: written.end,
-            commits: 1,
-            bytes_read: written.to.offset.saturating_sub(written.from.offset),
-            lines_read: written.to.lines.saturating_sub(written.from.lines),
-            rows: written.rows,
-            parsed: mapper.parsed,
-            oversized_lines: mapper.oversized_lines,
-            unparsed_times: mapper.unparsed_times,
-        }),
-        Err(Halt::OutOfRange) => Ok(FileReport::rolled_back(FileEnd::OutOfRange)),
-        Err(Halt::Database(error)) => Err(error),
-    }
+    let end = loop {
+        match writing.batch(conn, source, file, pass) {
+            Ok(Some(end)) => break end,
+            Ok(None) => {}
+            Err(Halt::OutOfRange) => break FileEnd::OutOfRange,
+            Err(Halt::Database(error)) => return Err(error),
+        }
+    };
+    Ok(FileReport {
+        end,
+        ..writing.report
+    })
 }
 
 /// Now in Unix milliseconds; 0 before the epoch, and past the integer range.
@@ -210,8 +246,10 @@ pub(crate) fn unix_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The model ids of a pass while its transaction is open. Dropped before the commit
-/// went through, on any path out, it forgets them.
+/// The model ids of a pass while one transaction is open; each transaction gets its
+/// own. Dropped before its commit went through, on any path out, it forgets them all:
+/// those of the transaction may name rows that the rollback removed, those of earlier
+/// commits are looked up again.
 struct BatchModels<'p> {
     models: &'p mut ModelIds,
     committed: bool,
@@ -225,70 +263,97 @@ impl Drop for BatchModels<'_> {
     }
 }
 
-/// What a committed write of a file did.
-struct Written {
-    file_id: i64,
-    end: FileEnd,
+/// A write of one transcript: the mapper of its reading, where the reading began and
+/// what its commits hold so far.
+struct Writing {
+    mapper: RowMapper,
     from: ResumePoint,
-    to: ResumePoint,
-    rows: LineCounts,
+    /// What the commits so far hold; its `end` is set when the write ends.
+    report: FileReport,
 }
 
-/// Writes the file in one transaction and commits it. On an error the transaction is
-/// dropped, which rolls it back, and the writer with it.
-fn write_file(
-    conn: &mut Connection,
-    source: &mut dyn PieceSource,
-    file: &FileWrite<'_>,
-    mapper: &mut RowMapper,
-    models: &mut BatchModels<'_>,
-    now: fn() -> i64,
-) -> Result<Written, Halt> {
-    let from = source.resume_point();
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let file_id = tx
-        .prepare_cached(&FILE_ROW_SQL)?
-        .query_row(params![file.source_id, file.rel_path], |row| row.get(0))?;
-    let mut writer = LineWriter::new(&tx, file_id, file.session_uuid).map_err(Halt::Database)?;
-    let end = write_pieces(&tx, source, mapper, &mut writer, models.models)?;
-    let to = source.resume_point();
-    writer.end_batch(&tx).map_err(Halt::Database)?;
-    let at_end = end == FileEnd::ReadToEnd;
-    let bad_lines = writer.counts().bad_lines;
-    write_progress(
-        &tx,
-        file_id,
-        (&to, source.file_state(), at_end),
-        bad_lines,
-        now,
-    )?;
-    tx.commit()?;
-    models.committed = true;
-    Ok(Written {
-        file_id,
-        end,
-        from,
-        to,
-        rows: writer.counts(),
-    })
+impl Writing {
+    /// Writes the next batch of the file in a transaction and commits it: the rows of
+    /// the pieces up to the end of the first that fills the batch, the end of the file
+    /// or its first read error, then the times and title of the session and where
+    /// reading stopped. Returns how the write ended when it ended with the commit. On
+    /// an error the transaction is dropped, which rolls it back, with its writer.
+    fn batch(
+        &mut self,
+        conn: &mut Connection,
+        source: &mut dyn PieceSource,
+        file: &FileWrite<'_>,
+        pass: &mut PassWrite,
+    ) -> Result<Option<FileEnd>, Halt> {
+        let mut models = BatchModels {
+            models: &mut pass.models,
+            committed: false,
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let file_id = match self.report.file_id {
+            Some(id) => id,
+            None => tx
+                .prepare_cached(&FILE_ROW_SQL)?
+                .query_row(params![file.source_id, file.rel_path], |row| row.get(0))?,
+        };
+        let mut writer =
+            LineWriter::new(&tx, file_id, file.session_uuid).map_err(Halt::Database)?;
+        let lines = (&mut self.mapper, &mut writer, &mut *models.models);
+        let end = write_pieces(&tx, source, lines, &pass.limits)?;
+        let to = source.resume_point();
+        writer.end_batch(&tx).map_err(Halt::Database)?;
+        let at_end = end == Some(FileEnd::ReadToEnd);
+        let rows = writer.counts();
+        let state = source.file_state();
+        write_progress(
+            &tx,
+            file_id,
+            (&to, state, at_end),
+            rows.bad_lines,
+            pass.clock,
+        )?;
+        tx.commit()?;
+        models.committed = true;
+        self.committed(file_id, &to, rows);
+        Ok(end)
+    }
+
+    /// Takes in a commit of the file row `file_id` that wrote `rows` and stored `to`.
+    fn committed(&mut self, file_id: i64, to: &ResumePoint, rows: LineCounts) {
+        let report = &mut self.report;
+        report.file_id = Some(file_id);
+        report.commits += 1;
+        report.bytes_read = to.offset.saturating_sub(self.from.offset);
+        report.lines_read = to.lines.saturating_sub(self.from.lines);
+        report.rows += rows;
+        report.parsed = self.mapper.parsed.clone();
+        report.oversized_lines = self.mapper.oversized_lines;
+        report.unparsed_times = self.mapper.unparsed_times;
+    }
 }
 
-/// Writes the rows of every piece of `source`, one line at a time, until its end or
-/// its first read error.
+/// Writes the rows of the pieces of `source`, one line at a time, until a piece fills
+/// the batch (`None`), the end of the file or its first read error.
 fn write_pieces(
     tx: &Transaction<'_>,
     source: &mut dyn PieceSource,
-    mapper: &mut RowMapper,
-    writer: &mut LineWriter<'_>,
-    models: &mut ModelIds,
-) -> Result<FileEnd, Halt> {
+    (mapper, writer, models): (&mut RowMapper, &mut LineWriter<'_>, &mut ModelIds),
+    limits: &BatchLimits,
+) -> Result<Option<FileEnd>, Halt> {
+    let (from, opened) = (source.resume_point(), Instant::now());
     loop {
         let piece = match source.next_piece() {
             Ok(Some(piece)) => piece,
-            Ok(None) => return Ok(FileEnd::ReadToEnd),
-            Err(error) => return Ok(FileEnd::ReadFailed(error)),
+            Ok(None) => return Ok(Some(FileEnd::ReadToEnd)),
+            Err(error) => return Ok(Some(FileEnd::ReadFailed(error))),
         };
         mapper.map_piece(&piece, |row| writer.write(tx, row, models))?;
+        let to = source.resume_point();
+        let lines = to.lines.saturating_sub(from.lines);
+        let bytes = to.offset.saturating_sub(from.offset);
+        if limits.reached(lines, bytes, opened.elapsed()) {
+            return Ok(None);
+        }
     }
 }
 

@@ -10,6 +10,7 @@
 //! kept name is stored with that model without an error.
 
 use std::collections::HashMap;
+use std::ops::AddAssign;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -111,6 +112,15 @@ pub(crate) struct LineCounts {
     pub(crate) bad_lines: u64,
     /// Parse error rows added.
     pub(crate) issues_kept: u64,
+}
+
+impl AddAssign for LineCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.messages += other.messages;
+        self.blocks += other.blocks;
+        self.bad_lines += other.bad_lines;
+        self.issues_kept += other.issues_kept;
+    }
 }
 
 /// Writes the rows of the lines of one transcript file. The session row is opened with
