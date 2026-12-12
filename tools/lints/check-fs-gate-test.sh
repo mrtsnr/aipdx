@@ -16,9 +16,10 @@ readonly USAGE_ERROR=2
 # Seconds a case may take: every rule must take time in proportion to its input, and
 # the large cases below take far longer than this with a rule that does not.
 readonly TIME_LIMIT=10
-# The two bans of unsafe code that the check asks of the crate root, `lib.rs`. `expect`
-# adds them at the end of `lib.rs` of each case, creating a missing one, where they
-# move no line of the case; a case about the crate root itself calls `as_written`.
+# The two bans of unsafe code that the check asks of each crate root, `lib.rs` and the
+# programs (`main.rs`, `bin/*.rs`, `bin/*/main.rs`). `expect` adds them at the end of
+# each crate root of a case, creating a missing `lib.rs`, where they move no line of
+# the case; a case about the crate roots themselves calls `as_written`.
 readonly ROOT_FORBID='#![cfg_attr(target_os = "linux", forbid(unsafe_code))]'
 readonly ROOT_DENY='#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]'
 readonly ROOT_BANS="$ROOT_FORBID
@@ -106,7 +107,18 @@ because() {
     reason=$1
 }
 
-# Has the next case checked with its crate root as written, without the bans that
+# Adds the bans of a crate root at the end of `lib.rs` of a source directory, creating
+# a missing one, and of each program root that it holds.
+add_root_bans_to() {
+    local root
+    for root in "$1/lib.rs" "$1/main.rs" "$1"/bin/*.rs "$1"/bin/*/main.rs; do
+        if [[ $root == "$1/lib.rs" || -f $root ]]; then
+            printf '\n%s\n' "$ROOT_BANS" >>"$root"
+        fi
+    done
+}
+
+# Has the next case checked with its crate roots as written, without the bans that
 # `expect` adds.
 as_written() {
     add_root_bans=0
@@ -120,7 +132,7 @@ expect() {
     add_root_bans=1
     shift 2
     if ((add)) && [[ -d ${1-} ]]; then
-        printf '\n%s\n' "$ROOT_BANS" >>"$1/lib.rs"
+        add_root_bans_to "$1"
     fi
     timeout "$TIME_LIMIT" "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
     if ((status != wanted)); then

@@ -116,18 +116,21 @@
 #   and in a macro argument alike, also split over lines. clippy runs on Linux only,
 #   so the code under such a condition may be code that it never reads; the gate is
 #   the one place for it. Test code is exempt (see below), and so are the two bans of
-#   unsafe code of the crate root that the next rule asks for, and only where it
-#   finds them. The integration tests next to the source directory are test code,
-#   and this check does not read them;
-# - a crate root, `lib.rs` of the source directory, without both of its bans of
-#   unsafe code, `#![cfg_attr(target_os = "linux", forbid(unsafe_code))]` and
+#   unsafe code that the next rule asks of each crate root, only in that root and
+#   only where it finds them. The integration tests next to the source directory are
+#   test code, and this check does not read them;
+# - a crate root without both of its bans of unsafe code,
+#   `#![cfg_attr(target_os = "linux", forbid(unsafe_code))]` and
 #   `#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]`, in code at the level
 #   of the file: outside comments and strings, and outside every macro call, macro
-#   definition and inline module. White space and comments between their tokens do
-#   not matter, and further lints may follow `unsafe_code`; a ban turned into `allow`,
-#   put under another condition, left out or kept for one of the two conditions only
-#   fails, and so does a missing `lib.rs`. The rules on foreign code rely on that ban
-#   to stop a call such as `unsafe { rusqlite::ffi::sqlite3_open(...) }`.
+#   definition and inline module. The crate roots are those that Cargo finds in the
+#   source directory by itself: `lib.rs`, the library, and each program, `main.rs`,
+#   `bin/*.rs` and `bin/*/main.rs`, a crate of its own that the bans of `lib.rs` do
+#   not reach. White space and comments between their tokens do not matter, and
+#   further lints may follow `unsafe_code`; a ban turned into `allow`, put under
+#   another condition, left out or kept for one of the two conditions only fails, and
+#   so does a missing `lib.rs`. The rules on foreign code rely on that ban to stop a
+#   call such as `unsafe { rusqlite::ffi::sqlite3_open(...) }`.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
 # The check finds them as the compiler does, token by token: names, lifetimes,
@@ -177,6 +180,12 @@
 #   not seen;
 # - code of other crates, such as a new workspace crate or a path dependency: only the
 #   source directory of the core crate is read;
+# - whether a crate root outside the source directory bans unsafe code, and what its
+#   code does: the integration tests (`tests/*.rs` next to the source directory) are
+#   crates of their own that this check does not read, and so would be the roots that
+#   a target path of the manifest, an `examples` or `benches` directory or a build
+#   script adds, which fail the rules above. A crate root without the ban lets
+#   `unsafe { ... }` call the system;
 # - sockets, which are not files: clippy's disallowed types and methods forbid them in
 #   every crate;
 # - build flags and compilers given outside the files above: the environment variables
@@ -352,8 +361,9 @@ my $TARGET_CONDITION = qr/
     \b(?:target_os|target_family|target_arch|target_env|target_vendor|target_abi
     |target_pointer_width|target_endian|target_has_atomic|unix|windows)\b
 /x;
-# The crate root, and the two inner attributes by which it bans unsafe code: forbidden
-# on Linux, where clippy and the tests run, and denied on every other target. Each is
+# The root of the library crate, and the two inner attributes by which it and every
+# program root (`$PROGRAM_ROOT`) ban unsafe code: forbidden on Linux, where clippy and
+# the tests run, and denied on every other target. Each is
 # matched written without white space and with its string in place, and further lints
 # may follow `unsafe_code` in the same ban; the text after it is the one to write.
 my $CRATE_ROOT = "lib.rs";
@@ -479,7 +489,7 @@ for my $path (@files) {
     $sources{$relative} = parse_source($path);
 }
 my %test_only = test_only_files(\%sources);
-check_root_bans($sources{$CRATE_ROOT});
+check_root_bans($_, $sources{$_}) for $CRATE_ROOT, sort grep { $_ =~ $PROGRAM_ROOT } keys %sources;
 for my $relative (sort keys %sources) {
     next if $test_only{$relative};
     check_file("$dir/$relative", kind_of($relative) // "", $sources{$relative});
@@ -775,7 +785,7 @@ sub check_file {
     }
     if (!lifts($kind, "target_code")) {
         # The attributes of a test module declaration are test code too, and so are
-        # the bans of unsafe code of the crate root.
+        # the bans of unsafe code of a crate root.
         my $targets = $code;
         substr($targets, $_->[0], $_->[1]) = blank(substr($targets, $_->[0], $_->[1]))
             for @{ $source->{test_declarations} }, @{ $source->{root_bans} // [] };
@@ -854,12 +864,12 @@ sub file_sql_at {
     return min(@starts);
 }
 
-# Checks that the crate root holds both bans of unsafe code of @ROOT_BANS at the level
+# Checks that a crate root holds both bans of unsafe code of @ROOT_BANS at the level
 # of the file: in code, so not in a comment or string, and outside every bracket, so
 # outside every macro call, macro definition and inline module. A crate root that is
-# missing holds neither. Keeps the spans of the bans in the source.
+# missing holds neither. Keeps the spans of the bans in the source of that root.
 sub check_root_bans {
-    my ($source) = @_;
+    my ($relative, $source) = @_;
     my %found;
     if ($source) {
         my $code = $source->{code};
@@ -881,7 +891,7 @@ sub check_root_bans {
         $source->{root_bans} = \@spans;
     }
     for my $ban (grep { !$found{ $_->[1] } } @ROOT_BANS) {
-        report("$dir/$CRATE_ROOT", 0, "the crate root must ban unsafe code with this attribute", $ban->[1]);
+        report("$dir/$relative", 0, "the crate root must ban unsafe code with this attribute", $ban->[1]);
     }
 }
 
