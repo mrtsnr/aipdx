@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::error::WriteError;
 use super::rows::{IssueRow, LineRow, MessageRow, RecordFields};
-use super::session::{SessionRow, session_row};
+use super::session::{SessionDelta, SessionRow, session_row, set_project};
 
 /// Inserts a message row unless its place holds one, and returns its id when it does
 /// not.
@@ -129,14 +129,21 @@ pub(super) struct LineCounts {
 
 /// Writes the rows of the lines of one transcript file. The session row is opened with
 /// the first message row. A writer whose transaction rolled back is not used again:
-/// its session may name a row that is gone, or one that another writer opened since,
-/// whose session would then silently get the lines; nothing in the types prevents it.
+/// its session or project may name a row that is gone, or one that another writer
+/// added since, which would then silently get the lines or blocks; nothing in the
+/// types prevents it.
+///
+/// A session has one writer at a time: the caller writes its files one after the
+/// other. A writer that holds its session without a project keeps writing blocks
+/// without one after another writer gives the session a project, until a line of its
+/// own names a working directory; those blocks are not filled in later.
 pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,
     session: Option<SessionRow>,
     stored_issues: i64,
     counts: LineCounts,
+    delta: SessionDelta,
 }
 
 impl<'f> LineWriter<'f> {
@@ -156,6 +163,7 @@ impl<'f> LineWriter<'f> {
             session: None,
             stored_issues,
             counts: LineCounts::default(),
+            delta: SessionDelta::default(),
         })
     }
 
@@ -178,13 +186,29 @@ impl<'f> LineWriter<'f> {
         }
     }
 
+    /// Writes to the session row the earliest and latest time and the title of the rows
+    /// added since the last call. Called before each commit of the transaction: what a
+    /// batch committed without it took in waits for the writer's next call, and is
+    /// lost if the writer is dropped first.
+    ///
+    /// # Errors
+    /// The database refused a statement; the transaction stays open.
+    pub(super) fn end_batch(&mut self, tx: &Transaction<'_>) -> Result<(), WriteError> {
+        if let Some(session) = self.session {
+            self.delta.flush(tx, session.id)?;
+        }
+        Ok(())
+    }
+
     /// What the writer has added so far.
     pub(super) const fn counts(&self) -> LineCounts {
         self.counts
     }
 
     /// Writes a message row and, when it is new, the rows of its blocks, which copy its
-    /// session, project, time and role.
+    /// session, project, time and role. A new row with a working directory first gives
+    /// a session without a project the project of that directory; later directories
+    /// change nothing.
     fn write_message(
         &mut self,
         conn: &Connection,
@@ -194,7 +218,7 @@ impl<'f> LineWriter<'f> {
         let position = row.position;
         let (line_no, offset) = (int(position.line_no)?, int(position.byte_offset)?);
         let byte_len = int(position.byte_len)?;
-        let session = self.session(conn)?;
+        let mut session = self.session(conn)?;
         let (user, assistant) = match &row.record {
             RecordFields::User(fields) => (Some(fields), None),
             RecordFields::Assistant(fields) => (None, Some(fields)),
@@ -240,6 +264,14 @@ impl<'f> LineWriter<'f> {
             return Ok(());
         };
         self.counts.messages += 1;
+        if let (None, Some(cwd)) = (session.project_id, &row.cwd) {
+            session.project_id = Some(set_project(conn, session.id, cwd)?);
+            self.session = Some(session);
+        }
+        self.delta.add_time(row.ts);
+        if let RecordFields::Title(kind, text) = row.record {
+            self.delta.add_title(kind, text);
+        }
         let mut insert = conn.prepare_cached(BLOCK_SQL)?;
         for block in row.blocks {
             let text = block.text.as_ref().map(|text| text.expose().as_str());
