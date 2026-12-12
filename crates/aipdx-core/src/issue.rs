@@ -23,6 +23,18 @@ pub enum IssueCategory {
     Eof,
 }
 
+impl IssueCategory {
+    /// The name stored in the index, the same as the serialized one.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::Syntax => "syntax",
+            Self::Data => "data",
+            Self::Eof => "eof",
+        }
+    }
+}
+
 /// Stable code of the failure, kept in the index and shown in the parse issue list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
