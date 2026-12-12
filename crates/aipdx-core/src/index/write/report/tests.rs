@@ -393,6 +393,29 @@ fn plan_rewrite_counts_add_to_those_counted_before() {
 }
 
 #[test]
+fn a_second_plan_replaces_the_plan_counts_and_adds_its_rewrites_again() {
+    let second = ScanCounts {
+        unchanged: 5,
+        rewritten: BTreeMap::from([(RewriteReason::Shrunk, 2), (RewriteReason::KeyChanged, 1)]),
+        gone: 1,
+        ..ScanCounts::default()
+    };
+    let mut report = PassReport::default();
+    report.add_plan(&full_plan());
+    report.add_plan(&second);
+    assert_eq!(report.plan, second);
+    let both = RewriteCounts {
+        key_changed: 4,
+        shrunk: 7,
+        missing_anchor: 7,
+        anchor_mismatch: 11,
+        head_mismatch: 13,
+        invalid_state: 17,
+    };
+    assert_eq!(report.files.rewritten, both);
+}
+
+#[test]
 fn reports_print_numbers_only() {
     let mut report = PassReport {
         roots_left_out: 1,
