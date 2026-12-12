@@ -285,6 +285,54 @@ fn each_open_error_is_counted_where_it_belongs() {
 }
 
 #[test]
+fn outcomes_seen_twice_are_counted_twice() {
+    let mut report = PassReport::default();
+    let ends = [
+        FileEnd::ReadToEnd,
+        FileEnd::Stopped,
+        FileEnd::ReadFailed(ReadError::Io(ErrorKind::UnexpectedEof)),
+        FileEnd::OutOfRange,
+    ];
+    let errors = [
+        (ReadError::Gone, true),
+        (ReadError::Gone, false),
+        (ReadError::Changed, false),
+        (ReadError::Rewritten(RewriteReason::HeadMismatch), false),
+        (ReadError::Refused(SafeFsError::TooLarge), false),
+        (ReadError::Refused(SafeFsError::Denied), false),
+        (ReadError::Unsupported, false),
+        (ReadError::Io(ErrorKind::PermissionDenied), false),
+    ];
+    for _ in 0..2 {
+        for end in ends {
+            report.add_file(&ended(end));
+        }
+        for (error, marked_gone) in errors {
+            report.add_open_error(error, marked_gone);
+        }
+    }
+    let twice = FileCounts {
+        read_to_end: 2,
+        left_partial: 2,
+        // Two reads that failed after opening and two openings that failed.
+        read_failed: 4,
+        out_of_range: 2,
+        marked_gone: 2,
+        revived: 0,
+        vanished_before_reading: 2,
+        rewritten: RewriteCounts {
+            head_mismatch: 2,
+            ..RewriteCounts::default()
+        },
+        changed: 2,
+        refused: 2,
+        too_large: 2,
+        unsupported: 2,
+    };
+    assert_eq!(report.files, twice);
+}
+
+#[test]
 fn committed_numbers_add_up_over_transcripts() {
     let mut report = PassReport::default();
     for write in two_writes() {
