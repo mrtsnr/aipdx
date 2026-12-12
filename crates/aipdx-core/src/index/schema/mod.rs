@@ -191,12 +191,13 @@ pub const SCHEMA_OBJECTS: [ObjectGroup; 4] = [
 ];
 
 /// Writes the condition of the live rows of `files`, so that the constants below
-/// can be put together at compile time.
+/// and the queries of the crate can be put together at compile time.
 macro_rules! live_file_condition {
     () => {
         "status <> 'superseded'"
     };
 }
+pub(crate) use live_file_condition;
 
 /// Condition that keeps the live row of each path in `files`: every row except the
 /// superseded generations, `gone` rows included. It is the condition of the partial
