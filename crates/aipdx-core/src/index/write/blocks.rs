@@ -168,7 +168,9 @@ fn tool_use_row(block_index: i64, block: ToolUseBlock) -> BlockRow {
     }
 }
 
-/// The row of a tool result.
+/// The row of a tool result. Its text is marked as cut when it is longer than the
+/// stored limit, or when items of its list were skipped; `text_len` counts the joined
+/// text of the items read only.
 fn tool_result_row(
     block_index: i64,
     block: ToolResultBlock,
@@ -177,7 +179,13 @@ fn tool_result_row(
     let text = block
         .content
         .and_then(|content| result_text(&content, counters))
-        .map_or(StoredText::NONE, |text| stored_text(&text));
+        .map_or(StoredText::NONE, |(text, items_skipped)| {
+            let stored = stored_text(&text);
+            StoredText {
+                truncated: stored.truncated || items_skipped,
+                ..stored
+            }
+        });
     BlockRow {
         tool_use_id: non_empty(block.tool_use_id),
         is_error: Some(block.is_error == Some(true)),
@@ -189,12 +197,16 @@ fn tool_result_row(
 /// text of the text items of a list joined by [`RESULT_ITEM_SEPARATOR`], one item
 /// read at a time; images and other items are left out. Like a message, a list is
 /// read up to its first [`MAX_CONTENT_BLOCKS`] items, and the items after them are
-/// added to `counters`. `None` for content of another JSON type.
+/// added to `counters`. Comes with whether any item was skipped; `None` for content
+/// of another JSON type.
 ///
 /// [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
-fn result_text(content: &Sensitive<Box<RawValue>>, counters: &mut ParseCounters) -> Option<String> {
+fn result_text(
+    content: &Sensitive<Box<RawValue>>,
+    counters: &mut ParseCounters,
+) -> Option<(String, bool)> {
     if let Some(text) = lossy_string(content.expose()) {
-        return Some(text);
+        return Some((text, false));
     }
     let mut joined: Option<String> = None;
     let dropped = read_list(content.expose(), |item| {
@@ -212,7 +224,7 @@ fn result_text(content: &Sensitive<Box<RawValue>>, counters: &mut ParseCounters)
         }
     })?;
     counters.dropped_blocks += dropped;
-    Some(joined.unwrap_or_default())
+    Some((joined.unwrap_or_default(), dropped > 0))
 }
 
 /// The stored input of a tool call: the input read into a JSON tree and flattened.

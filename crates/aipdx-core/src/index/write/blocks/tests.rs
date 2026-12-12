@@ -278,12 +278,42 @@ fn a_tool_result_list_gives_the_text_of_its_first_4096_items_only() {
         let expected = expected.join("\n");
         let len = i64::try_from(expected.len()).expect("a length");
         assert_eq!(rows.len(), 1, "{items} items");
-        assert_text(&rows[0], &expected, len, false);
+        assert_text(&rows[0], &expected, len, dropped > 0);
         let expected = ParseCounters {
             dropped_blocks: dropped,
             ..ParseCounters::default()
         };
         assert_eq!(counters, expected, "{items} items");
+    }
+}
+
+#[test]
+fn a_tool_result_with_skipped_items_is_marked_as_cut() {
+    let result = |items: &str| {
+        format!(r#"[{{"type":"tool_result","tool_use_id":"t","content":[{items}]}}]"#)
+    };
+    // Nothing but skipped items: no text, but cut.
+    let rows = rows_of(&result(&vec!["0"; 4097].join(",")));
+    assert_eq!(text(&rows[0]), None);
+    assert_eq!((rows[0].text_len, rows[0].truncated), (0, true));
+    let rows = rows_of(&result(&vec!["0"; 4096].join(",")));
+    assert_eq!((text(&rows[0]), rows[0].truncated), (None, false));
+
+    // 4096 items of 20 bytes and their separators: 86 015 bytes, cut at 64 KiB.
+    let item = format!(r#"{{"type":"text","text":"{}"}}"#, "y".repeat(20));
+    let long = "y".repeat(20);
+    for (items, truncated) in [(4096, true), (4097, true)] {
+        let rows = rows_of(&result(&vec![item.as_str(); items].join(",")));
+        let stored: String = vec![long.as_str(); 4096].join("\n");
+        assert_text(&rows[0], &stored[..LIMIT], 86_015, truncated);
+    }
+    // A short text with one skipped item is cut, one without is not.
+    for (items, truncated) in [(4096, false), (4097, true)] {
+        let rows = rows_of(&result(
+            &vec![r#"{"type":"text","text":"a"}"#; items].join(","),
+        ));
+        assert_eq!(rows[0].truncated, truncated, "{items} items");
+        assert_eq!(rows[0].text_len, 8191, "{items} items");
     }
 }
 
