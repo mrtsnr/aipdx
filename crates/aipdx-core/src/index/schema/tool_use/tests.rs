@@ -5,13 +5,20 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::flatten_tool_input;
+use super::reference::reference_flatten;
+use crate::index::schema::KNOWN_TOOLS;
 use crate::sensitive::Sensitive;
+use crate::testutil::random::{SplitMix64, random_tool_input};
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
 const MARKER: &str = "\\\u{2026}";
 
 /// A tool that Claude Code does not have: its input keeps every string field.
 const OTHER_TOOL: &str = "mcp__notes__search";
+
+/// Random tool inputs held to the tree flattening; the test counts that they still
+/// give every kind of input and text it checks.
+const RANDOM_INPUTS: u64 = 1000;
 
 /// Flattens `input`, written out as JSON text, for `tool`.
 fn flatten_for(tool: &str, input: Value) -> (String, bool) {
@@ -27,6 +34,14 @@ fn flatten_text(tool: &str, input: &str) -> (String, bool) {
 /// The raw JSON value of `input`, as a transcript holds it.
 fn raw(input: &str) -> Sensitive<Box<RawValue>> {
     Sensitive::new(RawValue::from_string(input.to_owned()).expect("JSON"))
+}
+
+/// What the flattening that read the input into a JSON tree made of the JSON text
+/// `input` for `tool`; `None` when the parser reads no tree from it.
+fn tree_flatten(tool: &str, input: &str) -> Option<(String, bool)> {
+    let tree = serde_json::from_str::<Value>(input).ok()?;
+    let flat = reference_flatten(tool, &Sensitive::new(tree));
+    Some((flat.text.into_inner(), flat.truncated))
 }
 
 /// Flattens the input of a known tool.
@@ -797,4 +812,108 @@ fn non_object_input_gives_empty_text() {
 fn debug_output_hides_the_text() {
     let flat = flatten_tool_input("Bash", &raw(r#"{"command": "canary-91e4"}"#));
     assert!(!format!("{flat:?}").contains("canary-91e4"));
+}
+
+#[test]
+fn the_reference_is_the_tree_flattening_as_it_was() {
+    let edits = json!({
+        "file_path": "f.rs",
+        "edits": [
+            {"old_string": "a", "new_string": "b", "replace_all": true},
+            "not an edit",
+            {"old_string": "c", "new_string": ""},
+            {"new_string": "e\nf"},
+        ],
+    });
+    let cases = [
+        (
+            "Bash",
+            json!({"new_string": "b", "timeout": 5, "command": "git status", "extra": "x"}),
+            "command: git status\nnew_string: b".to_owned(),
+            false,
+        ),
+        (
+            "MultiEdit",
+            edits,
+            "file_path: f.rs\nold_string: a\nnew_string: b\nold_string: c\nnew_string: e\\nf"
+                .to_owned(),
+            false,
+        ),
+        (
+            "Edit",
+            json!({"old_string": "x".repeat(1500)}),
+            format!("old_string: {}{MARKER}", "x".repeat(1024)),
+            true,
+        ),
+        (
+            OTHER_TOOL,
+            json!({"q": {"text": "x"}, "a": ["y", "", 1, {"b": "z"}], "n": null}),
+            "a: y\nb: z\ntext: x".to_owned(),
+            false,
+        ),
+        (OTHER_TOOL, nested_leaf(9), format!("inner: {MARKER}"), true),
+        (
+            "Read",
+            json!({"command": "x".repeat(5000)}),
+            format!("command: {}{MARKER}", "x".repeat(4096 - 13)),
+            true,
+        ),
+    ];
+    for (index, (tool, input, text, truncated)) in cases.into_iter().enumerate() {
+        let tree = tree_flatten(tool, &input.to_string());
+        assert!(tree == Some((text, truncated)), "case {index}");
+    }
+}
+
+/// Counts of the kinds of input and stored text that random cases gave.
+#[derive(Default)]
+struct InputKinds {
+    /// Input of a known tool that kept text.
+    known: u32,
+    /// Input of another tool that kept text.
+    other: u32,
+    /// Text that was cut.
+    cut: u32,
+    /// No text.
+    none: u32,
+    /// Input that is no object.
+    not_object: u32,
+}
+
+impl InputKinds {
+    fn add(&mut self, tool: &str, input: &str, (text, truncated): &(String, bool)) {
+        if text.is_empty() {
+            self.none += 1;
+        } else if KNOWN_TOOLS.contains(&tool) {
+            self.known += 1;
+        } else {
+            self.other += 1;
+        }
+        self.cut += u32::from(*truncated);
+        self.not_object += u32::from(!input.trim_start().starts_with('{'));
+    }
+
+    /// Checks that every kind came up.
+    fn assert_all_seen(&self) {
+        let counts = [self.known, self.other, self.cut, self.none, self.not_object];
+        assert!(
+            counts.iter().all(|count| *count > 0),
+            "known, other, cut, none, not an object: {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn tool_input_reads_like_the_tree() {
+    let mut kinds = InputKinds::default();
+    for seed in 0..RANDOM_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let (tool, input) = random_tool_input(&mut rng);
+        let expected = tree_flatten(tool, &input);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        let flat = flatten_text(tool, &input);
+        assert!(expected.as_ref() == Some(&flat), "seed {seed}");
+        kinds.add(tool, &input, &flat);
+    }
+    kinds.assert_all_seen();
 }

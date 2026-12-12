@@ -394,4 +394,6 @@ fn escape(character: char, in_name: bool, piece: &mut String) {
 }
 
 #[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;

@@ -3,6 +3,9 @@
 //! names its seed and can be run again.
 
 use std::fmt::Write as _;
+use std::ops::{Range, RangeInclusive};
+
+use crate::index::schema::{EDIT_LIST_FIELD, KNOWN_TOOLS};
 
 /// Added to the state at each step.
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -113,6 +116,103 @@ const ODD_PERCENT: u64 = 5;
 const UNIT_PERCENT: u64 = 30;
 /// Most code units of a character.
 const MOST_UNITS: usize = 2;
+/// The tool that random tool input goes to when it goes to no known one.
+const OTHER_TOOL: &str = "mcp__x__y";
+/// Chance that random tool input is no object.
+const NOT_OBJECT_PERCENT: u64 = 5;
+/// Most objects and arrays around a value of random tool input, beyond the input.
+const MOST_INPUT_DEPTH: usize = 12;
+/// Most keys of an object and items of an array of random tool input.
+const MOST_ENTRIES: usize = 6;
+/// Chance that the input object is wide, and how many keys it then has.
+const WIDE_PERCENT: u64 = 5;
+const WIDE_ENTRIES: RangeInclusive<usize> = 300..=1000;
+/// Keys of random tool input: the fields that a known tool keeps, its list of edits,
+/// and others: empty, with a colon or a line feed, of two and four bytes.
+const INPUT_KEYS: [&str; 18] = [
+    "command",
+    "description",
+    "file_path",
+    "path",
+    "pattern",
+    "url",
+    "prompt",
+    "old_string",
+    "new_string",
+    "edits",
+    "timeout",
+    "a",
+    "b",
+    "",
+    "k:",
+    "k\n",
+    "\u{e9}",
+    "\u{1F600}",
+];
+/// Keys of an edit in a list of edits: mostly its two fields.
+const EDIT_ENTRY_KEYS: [&str; 6] = [
+    "old_string",
+    "new_string",
+    "old_string",
+    "new_string",
+    "replace_all",
+    "command",
+];
+/// Chance that the value of an `edits` key is a list of edits.
+const EDIT_LIST_PERCENT: u64 = 70;
+/// Chance that an item of a list of edits is an object of edit fields.
+const EDIT_PERCENT: u64 = 70;
+/// Chance that a list of edits is long, and how many items it then has.
+const LONG_LIST_PERCENT: u64 = 5;
+const LONG_LIST: RangeInclusive<usize> = 200..=600;
+/// Kinds of value: two of strings, numbers, literals, objects and arrays; leaves
+/// take the first four, and values past the budget numbers and literals only.
+const VALUE_KINDS: usize = 6;
+const LEAF_KINDS: usize = 4;
+const SCALAR_KINDS: Range<usize> = 2..4;
+/// Bytes of random tool input after which every value is a number or a literal.
+const INPUT_BUDGET: usize = 16 * 1024;
+/// Numbers that a 64-bit float holds.
+const NUMBERS: [&str; 6] = ["0", "-1", "1.5", "2e10", "-0.0", "1E+2"];
+const LITERALS: [&str; 3] = ["true", "false", "null"];
+/// Characters of strings of random tool input: letters, characters of two, three
+/// and four bytes, white space, a control character, a colon, a backslash, a quote,
+/// a line separator, the ellipsis of the cut marker and an angle bracket.
+const INPUT_CHARACTERS: [char; 15] = [
+    'a',
+    'z',
+    ' ',
+    '\u{e9}',
+    '\u{4e2d}',
+    '\u{1F600}',
+    '\n',
+    '\t',
+    '\u{1}',
+    ':',
+    '\\',
+    '"',
+    '\u{2028}',
+    '\u{2026}',
+    '<',
+];
+/// Chance that a string of random tool input is empty, and that one is long.
+const EMPTY_PERCENT: u64 = 10;
+const LONG_TEXT_PERCENT: u64 = 12;
+/// Characters of a short string.
+const SHORT_TEXT: RangeInclusive<usize> = 1..=20;
+/// Bytes around which a long string ends: the limit of an edit field, the limit of
+/// the whole text, and past it.
+const LONG_LENGTHS: [usize; 3] = [1024, 4096, 5000];
+/// How far a long string may end from its length.
+const LONG_TEXT_SPREAD: usize = 6;
+/// The character that most of a long string is made of, and how often.
+const FILLER: char = 'a';
+const FILLER_PERCENT: u64 = 85;
+/// Chance that a string is written with escapes in random forms.
+const ESCAPED_PERCENT: u64 = 30;
+/// White space put between tokens, and how often.
+const WHITE_SPACE: [&str; 4] = [" ", "\n", "\t", "\r"];
+const SPACE_PERCENT: u64 = 10;
 
 /// The SplitMix64 generator.
 pub(crate) struct SplitMix64 {
@@ -199,21 +299,27 @@ pub(crate) fn json_string(rng: &mut SplitMix64, text: &str) -> String {
         if rng.chance(ODD_PERCENT) {
             json.push_str(rng.pick(&ODD_ESCAPES));
         }
-        let must_escape = character < ' ' || matches!(character, '"' | '\\');
-        let short = SHORT_ESCAPES
-            .iter()
-            .find(|(escaped, _)| *escaped == character)
-            .filter(|_| rng.chance(PERCENT / 2));
-        if let Some((_, escape)) = short {
-            json.push_str(escape);
-        } else if must_escape || rng.chance(UNIT_PERCENT) {
-            push_units(rng, &mut json, character);
-        } else {
-            json.push(character);
-        }
+        push_character(rng, &mut json, character);
     }
     json.push('"');
     json
+}
+
+/// Writes `character` into a JSON string as it is, as its short escape or as its code
+/// units, at random among the forms that JSON allows for it.
+fn push_character(rng: &mut SplitMix64, json: &mut String, character: char) {
+    let must_escape = character < ' ' || matches!(character, '"' | '\\');
+    let short = SHORT_ESCAPES
+        .iter()
+        .find(|(escaped, _)| *escaped == character)
+        .filter(|_| rng.chance(PERCENT / 2));
+    if let Some((_, escape)) = short {
+        json.push_str(escape);
+    } else if must_escape || rng.chance(UNIT_PERCENT) {
+        push_units(rng, json, character);
+    } else {
+        json.push(character);
+    }
 }
 
 /// Writes `character` as the escapes of its UTF-16 code units.
@@ -249,5 +355,197 @@ pub(crate) fn random_item(rng: &mut SplitMix64, limit: usize) -> String {
         format!(r#"{{"type":"text","text":{text}}}"#)
     } else {
         format!(r#"{{"text":{text},"type":"text"}}"#)
+    }
+}
+
+/// A random input of a tool call: the name of a known tool or of [`OTHER_TOOL`], half
+/// of the time each, and the input as JSON text that the parser reads into a tree.
+/// Mostly an object of keys that a known tool keeps and others, given twice at times,
+/// with values of every JSON type nested up to [`MOST_INPUT_DEPTH`] deep; strings of
+/// up to 20 characters or around the limits of a stored field and of the whole text;
+/// lists of edits, at times long; at times a wide object; escapes and white space put
+/// in at random.
+pub(crate) fn random_tool_input(rng: &mut SplitMix64) -> (&'static str, String) {
+    let tool = if rng.chance(PERCENT / 2) {
+        *rng.pick(&KNOWN_TOOLS)
+    } else {
+        OTHER_TOOL
+    };
+    let most_depth = rng.below(MOST_INPUT_DEPTH + 1);
+    let mut writer = InputWriter {
+        rng,
+        json: String::new(),
+        most_depth,
+    };
+    if writer.rng.chance(NOT_OBJECT_PERCENT) {
+        writer.value(0);
+    } else {
+        writer.object(1, &INPUT_KEYS, true);
+    }
+    (tool, writer.json)
+}
+
+/// A number from `range`.
+fn between(rng: &mut SplitMix64, range: RangeInclusive<usize>) -> usize {
+    range.start() + rng.below(range.end() - range.start() + 1)
+}
+
+/// A text of [`INPUT_CHARACTERS`]: empty, short, or around one of [`LONG_LENGTHS`]
+/// bytes, mostly of one letter then.
+fn input_text(rng: &mut SplitMix64) -> String {
+    let mut text = String::new();
+    if rng.chance(EMPTY_PERCENT) {
+        return text;
+    }
+    if !rng.chance(LONG_TEXT_PERCENT) {
+        for _ in 0..between(rng, SHORT_TEXT) {
+            text.push(*rng.pick(&INPUT_CHARACTERS));
+        }
+        return text;
+    }
+    let length = rng.pick(&LONG_LENGTHS) - LONG_TEXT_SPREAD + rng.below(2 * LONG_TEXT_SPREAD + 1);
+    while text.len() < length {
+        if rng.chance(FILLER_PERCENT) {
+            text.push(FILLER);
+        } else {
+            text.push(*rng.pick(&INPUT_CHARACTERS));
+        }
+    }
+    text
+}
+
+/// Writes random tool input as JSON text.
+struct InputWriter<'a> {
+    rng: &'a mut SplitMix64,
+    json: String,
+    /// Most objects and arrays around a value of this input.
+    most_depth: usize,
+}
+
+impl InputWriter<'_> {
+    /// A value inside `depth` objects and arrays.
+    fn value(&mut self, depth: usize) {
+        self.space();
+        let kind = if self.json.len() > INPUT_BUDGET {
+            SCALAR_KINDS.start + self.rng.below(SCALAR_KINDS.len())
+        } else if depth < self.most_depth {
+            self.rng.below(VALUE_KINDS)
+        } else {
+            self.rng.below(LEAF_KINDS)
+        };
+        match kind {
+            0 | 1 => self.string(),
+            2 => self.word(&NUMBERS),
+            3 => self.word(&LITERALS),
+            4 => self.object(depth + 1, &INPUT_KEYS, false),
+            _ => self.array(depth + 1),
+        }
+        self.space();
+    }
+
+    /// An object whose values `depth` objects and arrays surround, of keys from
+    /// `keys`; a wide one if `wide` and by chance.
+    fn object(&mut self, depth: usize, keys: &[&str], wide: bool) {
+        let count = if wide && self.rng.chance(WIDE_PERCENT) {
+            between(self.rng, WIDE_ENTRIES)
+        } else {
+            self.rng.below(MOST_ENTRIES + 1)
+        };
+        self.json.push('{');
+        for index in 0..count {
+            if index > 0 {
+                self.json.push(',');
+            }
+            self.space();
+            let key = *self.rng.pick(keys);
+            self.quoted(key);
+            self.space();
+            self.json.push(':');
+            if key == EDIT_LIST_FIELD && self.rng.chance(EDIT_LIST_PERCENT) {
+                self.edits(depth);
+            } else {
+                self.value(depth);
+            }
+        }
+        self.space();
+        self.json.push('}');
+    }
+
+    /// An array whose items `depth` objects and arrays surround.
+    fn array(&mut self, depth: usize) {
+        self.json.push('[');
+        for index in 0..self.rng.below(MOST_ENTRIES + 1) {
+            if index > 0 {
+                self.json.push(',');
+            }
+            self.value(depth);
+        }
+        self.space();
+        self.json.push(']');
+    }
+
+    /// A list of edits, at times long, inside `depth` objects and arrays: mostly
+    /// objects of edit fields, else any value.
+    fn edits(&mut self, depth: usize) {
+        self.space();
+        let count = if self.rng.chance(LONG_LIST_PERCENT) {
+            between(self.rng, LONG_LIST)
+        } else {
+            self.rng.below(MOST_ENTRIES + 1)
+        };
+        self.json.push('[');
+        for index in 0..count {
+            if index > 0 {
+                self.json.push(',');
+            }
+            if self.rng.chance(EDIT_PERCENT) {
+                self.space();
+                self.object(depth + 2, &EDIT_ENTRY_KEYS, false);
+            } else {
+                self.value(depth + 1);
+            }
+        }
+        self.json.push(']');
+        self.space();
+    }
+
+    fn string(&mut self) {
+        let text = input_text(self.rng);
+        self.quoted(&text);
+    }
+
+    /// `text` as a JSON string, with escapes in random forms at times.
+    fn quoted(&mut self, text: &str) {
+        if self.rng.chance(ESCAPED_PERCENT) {
+            self.escaped(text);
+        } else {
+            self.plain(text);
+        }
+    }
+
+    /// `text` as a JSON string with only the escapes that JSON needs.
+    fn plain(&mut self, text: &str) {
+        let json = serde_json::to_string(text).expect("a string takes any text");
+        self.json.push_str(&json);
+    }
+
+    /// `text` as a JSON string of characters written in random forms.
+    fn escaped(&mut self, text: &str) {
+        self.json.push('"');
+        for character in text.chars() {
+            push_character(self.rng, &mut self.json, character);
+        }
+        self.json.push('"');
+    }
+
+    fn word(&mut self, words: &[&str]) {
+        let word = *self.rng.pick(words);
+        self.json.push_str(word);
+    }
+
+    fn space(&mut self) {
+        if self.rng.chance(SPACE_PERCENT) {
+            self.word(&WHITE_SPACE);
+        }
     }
 }
