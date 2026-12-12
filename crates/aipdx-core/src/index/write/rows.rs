@@ -2,10 +2,11 @@
 //! reader hands out. Nothing here reads a file or writes the database.
 //!
 //! Every line keeps its place in the file ([`LinePosition`]). A `user` or `assistant`
-//! line and a title record become a [`MessageRow`]; a line that cannot be parsed and
-//! a line too long to read become an [`IssueRow`], which holds no text. Other lines
-//! are only counted.
+//! line and a title record become a [`MessageRow`], with the rows of its content
+//! blocks; a line that cannot be parsed and a line too long to read become an
+//! [`IssueRow`], which holds no text. Other lines are only counted.
 
+use super::blocks::{BlockRow, content_rows, title_block};
 use super::time::unix_ms;
 use crate::index::hash::xxh3;
 use crate::index::scan::{Chunk, Piece};
@@ -63,6 +64,12 @@ pub(super) struct MessageRow {
     pub(super) ts: Option<i64>,
     /// The fields of the record type.
     pub(super) record: RecordFields,
+    /// The rows of the content blocks of the line, in order; a title record has one,
+    /// its title.
+    pub(super) blocks: Vec<BlockRow>,
+    /// Working directory of a `user` or `assistant` line, which the project of its
+    /// session is taken from; not a column of `messages`. `None` when it is empty.
+    pub(super) cwd: Option<Sensitive<String>>,
 }
 
 /// The fields of a message row that depend on the record type.
@@ -168,6 +175,7 @@ struct Envelope {
     parent_uuid: Option<String>,
     is_sidechain: Option<Checked<bool>>,
     timestamp: Option<String>,
+    cwd: Option<Sensitive<String>>,
     version: Option<String>,
 }
 
@@ -179,6 +187,7 @@ macro_rules! envelope {
             parent_uuid: $line.parent_uuid,
             is_sidechain: $line.is_sidechain,
             timestamp: $line.timestamp,
+            cwd: $line.cwd,
             version: $line.version,
         }
     };
@@ -238,10 +247,14 @@ impl RowMapper {
         };
         let record = RecordFields::User(UserFields {
             is_meta: is_set(line.is_meta),
-            is_compact_summary: line.is_compact_summary == Some(true),
+            is_compact_summary: is_set(line.is_compact_summary),
             origin_kind,
         });
-        self.message_row(position, envelope!(line), record)
+        let blocks = line
+            .message
+            .and_then(|message| message.content)
+            .map_or_else(Vec::new, |content| content_rows(&content, &mut self.parsed));
+        self.message_row(position, envelope!(line), record, blocks)
     }
 
     fn assistant_row(&mut self, position: LinePosition, line: AssistantLine) -> LineRow {
@@ -260,7 +273,10 @@ impl RowMapper {
             cr_tok: column_int(usage.cache_read_input_tokens),
             is_final,
         });
-        self.message_row(position, envelope!(line), record)
+        let blocks = message
+            .content
+            .map_or_else(Vec::new, |content| content_rows(&content, &mut self.parsed));
+        self.message_row(position, envelope!(line), record, blocks)
     }
 
     /// The row of a `user` or `assistant` line. A version that the line names is the
@@ -270,6 +286,7 @@ impl RowMapper {
         position: LinePosition,
         envelope: Envelope,
         record: RecordFields,
+        blocks: Vec<BlockRow>,
     ) -> LineRow {
         if let Some(version) = envelope.version {
             self.version = is_storable_version(&version).then_some(version);
@@ -286,6 +303,8 @@ impl RowMapper {
             is_sidechain: is_set(envelope.is_sidechain),
             ts,
             record,
+            blocks,
+            cwd: envelope.cwd.filter(|cwd| !cwd.expose().is_empty()),
         }))
     }
 
@@ -300,19 +319,22 @@ impl RowMapper {
 
 /// The row of a title record, which has no envelope fields.
 fn title_row(position: LinePosition, kind: TitleKind, line: &TitleLine) -> LineRow {
+    let text = line.text(kind);
     LineRow::Message(Box::new(MessageRow {
         position,
         uuid: None,
         parent_uuid: None,
         is_sidechain: false,
         ts: None,
-        record: RecordFields::Title(kind, line.text(kind).cloned()),
+        record: RecordFields::Title(kind, text.cloned()),
+        blocks: vec![title_block(text)],
+        cwd: None,
     }))
 }
 
-/// An id or a model name, or none when it is empty: empty text names no record,
-/// response, request or model, so it must not match other empty text.
-fn non_empty(text: Option<String>) -> Option<String> {
+/// An id or a name, or none when it is empty: empty text names no record, response,
+/// request, model, tool call or tool, so it must not match other empty text.
+pub(super) fn non_empty(text: Option<String>) -> Option<String> {
     text.filter(|text| !text.is_empty())
 }
 

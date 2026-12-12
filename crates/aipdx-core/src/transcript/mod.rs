@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 pub use block::{
     Block, Content, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock,
 };
+pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
