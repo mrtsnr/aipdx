@@ -111,7 +111,13 @@ pub enum Piece<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RewriteReason {
     /// The file under the path has another device or inode number than the one the
-    /// index keeps for the path: it is another file.
+    /// index keeps for the path: it is taken to be another file.
+    ///
+    /// The device number is part of the comparison, and some file systems do not keep
+    /// it from one mount to the next: btrfs, for one, numbers a file system when it is
+    /// mounted. Where it differs, for example after a restart, every transcript below
+    /// the root has another key, so it is counted as rewritten and not read, although
+    /// no file changed.
     ///
     /// The index keeps only the `device:inode` text of a [`FileKey`], without its
     /// birth time, so a file created again under the path with the old inode number

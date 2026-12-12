@@ -131,7 +131,9 @@ pub struct ScanPlan {
 /// listed in [`ScanPlan::revive_unread`]. A row whose file the discovery did not
 /// find is gone only where the rule of [`SourceDiscovery`] says so. Writes nothing.
 /// The discovery must hold each source once, as it does for roots with distinct
-/// source numbers; the caller sees to it.
+/// source numbers; the caller sees to it. Nothing else may write the index between
+/// the discovery and this call: a row stored in between for a transcript created after
+/// its directory was listed would be listed as gone, although its file is there.
 ///
 /// # Errors
 /// [`ScanError::Database`] when the index cannot be read, also when a row holds a
