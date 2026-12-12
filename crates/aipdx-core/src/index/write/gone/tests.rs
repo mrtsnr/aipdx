@@ -19,6 +19,8 @@ const PARTIAL: i64 = 3;
 const GONE: i64 = 4;
 const SUPERSEDED: i64 = 5;
 const UNLISTED: i64 = 6;
+/// An id that no file row has.
+const MISSING: i64 = 999;
 const STATUSES: [(i64, &str); 6] = [
     (OK, "ok"),
     (PENDING, "pending"),
@@ -249,6 +251,39 @@ fn session_flags_follow_the_file_of_each_session_only() {
     let marked = mark_files(&mut conn, &[], &[GONE]).expect("marked back");
     assert_eq!(marked, Marked { gone: 0, back: 1 });
     assert_eq!(flags(&conn), [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
+}
+
+#[test]
+fn rows_that_stay_do_not_end_the_marking_of_the_rows_after_them() {
+    let mut conn = marked_db();
+    let gone = [GONE, SUPERSEDED, MISSING, OK, PENDING];
+    let back = [PARTIAL, MISSING, SUPERSEDED, GONE];
+    let marked = mark_files(&mut conn, &gone, &back).expect("marked");
+    assert_eq!(marked, Marked { gone: 2, back: 1 });
+    assert_eq!(
+        statuses(&conn),
+        statuses_with(&[(OK, "gone"), (PENDING, "gone"), (GONE, "pending")])
+    );
+    assert_eq!(flags(&conn), [1, 1, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_row_in_both_lists_ends_pending_and_is_counted_in_both() {
+    let mut conn = marked_db();
+    let marked = mark_files(&mut conn, &[OK], &[OK]).expect("marked");
+    assert_eq!(marked, Marked { gone: 1, back: 1 });
+    assert_eq!(statuses(&conn), statuses_with(&[(OK, "pending")]));
+    assert_eq!(flags(&conn), [0, 0, 0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn ids_of_no_row_are_ignored() {
+    let mut conn = marked_db();
+    let before = everything(&conn);
+    let unknown = [MISSING, 0, -1, i64::MAX, i64::MIN];
+    let marked = mark_files(&mut conn, &unknown, &unknown).expect("nothing to mark");
+    assert_eq!(marked, Marked::default());
+    assert_eq!(everything(&conn), before);
 }
 
 #[cfg(unix)]
