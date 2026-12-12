@@ -569,7 +569,14 @@ mod on_disk {
                 append(&path, part, age);
             }
             written.push_str(part);
-            let report = run_pieces(&tree, &mut conn);
+            let mut told = Vec::new();
+            let never = AtomicBool::new(false);
+            let report = run(&tree, &mut conn, EACH_PIECE, &never, &mut |now| {
+                told.push(*now)
+            })
+            .expect("a pass");
+            // The plan counts the bytes from where the last pass stopped.
+            assert_eq!(told[0].bytes_total, bytes(part), "{age}");
             assert_eq!(report.bytes_read, bytes(part), "{age}");
             assert_eq!(report.files.rewritten, RewriteCounts::default(), "{age}");
             assert_eq!(report.files.read_to_end, 1, "{age}");
@@ -750,6 +757,10 @@ mod on_disk {
         append(&path, &rest, 2);
         run_whole(&tree, &mut conn);
         assert_eq!(table(&conn, TITLES_SQL), ["'mine' 'custom'"]);
+        // A later pass that reads generated titles only keeps the custom one.
+        append(&path, &text_of(&[ai_title("fourth")]), 3);
+        run_whole(&tree, &mut conn);
+        assert_eq!(table(&conn, TITLES_SQL), ["'mine' 'custom'"]);
         let mut in_one_go = empty_db();
         run_whole(&tree, &mut in_one_go);
         assert_eq!(table(&in_one_go, TITLES_SQL), ["'mine' 'custom'"]);
@@ -781,6 +792,12 @@ mod on_disk {
                 format!("'{}' '/a/b/c'", session_id(2))
             ]
         );
+        // A later pass that reads another directory keeps the project.
+        let later = text_of(&[user("/y", "2026-01-02T03:04:08Z")]);
+        append(&tree.default_file(slug, 1), &later, 3);
+        run_whole(&tree, &mut conn);
+        let first = format!("'{}' '/a/b-c'", session_id(1));
+        assert_eq!(table(&conn, projects)[0], first);
     }
 
     /// Each table of `conn` with each of its columns.
@@ -1199,6 +1216,54 @@ mod on_disk {
         let expected = [(BETA, 4), (BETA, 2), (ALPHA, 3), (ALPHA, 1)]
             .map(|(project, session)| format!("'{}'", rel_path(project, session)));
         assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn progress_counts_each_committed_piece() {
+        let tree = Tree::new();
+        let text = long_transcript();
+        tree.put(&tree.default_file(ALPHA, 1), &text, 1);
+        let total = bytes(&text);
+        let block = u64::try_from(READ_BLOCK).expect("a length");
+        let mut conn = empty_db();
+        let mut told = Vec::new();
+        let never = AtomicBool::new(false);
+        run(&tree, &mut conn, EACH_PIECE, &never, &mut |now| {
+            told.push(*now)
+        })
+        .expect("a pass");
+        let at = |files_done, bytes_done, bad_lines| PassProgress {
+            files_done,
+            files_total: 1,
+            bytes_done,
+            bytes_total: total,
+            bad_lines,
+        };
+        let expected = [
+            at(0, 0, 0),
+            at(0, block, 0),
+            at(0, total, 1),
+            at(0, total, 1),
+            at(1, total, 1),
+        ];
+        assert_eq!(told, expected);
+    }
+
+    #[test]
+    fn a_root_given_twice_is_left_out_of_the_pass() {
+        let tree = Tree::new();
+        three_conversations(&tree);
+        let mut roots = tree.home.accepted(None);
+        let gate = tree.home.gate(&roots, None);
+        roots.extend(tree.home.accepted(None));
+        let mut conn = empty_db();
+        let never = AtomicBool::new(false);
+        let report = Indexer::with(&mut conn, &gate, ONE_BATCH, fixed_clock)
+            .run(roots, &never, &mut |_| {})
+            .expect("a pass");
+        assert_eq!(report.roots_left_out, 2);
+        assert_eq!(report.files.read_to_end, 3);
+        assert_eq!((count(&conn, "sources"), count(&conn, "files")), (2, 3));
     }
 
     #[test]
