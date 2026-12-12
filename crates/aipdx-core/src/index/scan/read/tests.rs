@@ -457,6 +457,24 @@ fn reading_ends_only_after_the_lines_left_behind_a_skipped_line() {
 }
 
 #[test]
+fn reading_ends_with_a_skipped_line_when_only_an_unfinished_line_is_left() {
+    let bytes = [&[b'x'; 70][..], b"\nab"].concat();
+    let limits = Limits {
+        read_block: 64,
+        ..SMALL
+    };
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, limits).expect("opened");
+    assert_eq!(
+        tail.next_piece().map(|piece| piece.map(seen)),
+        Ok(Some(Seen::Oversized { offset: 0, line: 1 }))
+    );
+    assert!(tail.at_end());
+    assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), Ok(None));
+    assert!(tail.at_end());
+    assert_eq!(tail.resume_point(), expected_point(&bytes, 71, 1));
+}
+
+#[test]
 fn oversized_line_without_line_feed_consumes_nothing() {
     let bytes = [&b"a\n"[..], &[b'x'; 100]].concat();
     let (pieces, point) = read_all(&bytes, Start::Beginning, SMALL);

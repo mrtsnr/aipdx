@@ -426,8 +426,11 @@ impl<R: Read + Seek> Tail<R> {
         Ok(())
     }
 
+    /// Nothing left to read, and no line feed in the bytes read but not yet scanned:
+    /// past a skipped line, they may hold only an unfinished last line.
     fn at_end(&self) -> bool {
-        self.failure.is_none() && self.pos >= self.len && self.unscanned >= self.buf.len()
+        let unscanned = self.buf.get(self.unscanned..).unwrap_or_default();
+        self.failure.is_none() && self.pos >= self.len && !unscanned.contains(&LINE_FEED)
     }
 
     /// Reads on until a piece is found or the length at opening is reached.
