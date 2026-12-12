@@ -39,7 +39,7 @@ fn block_name(block: &Block) -> &'static str {
 fn shape(content: &Content) -> Shape {
     match content {
         Content::Text(_) => Shape::Text,
-        Content::Blocks(blocks) => Shape::Blocks(blocks.iter().map(block_name).collect()),
+        Content::Blocks { blocks, .. } => Shape::Blocks(blocks.iter().map(block_name).collect()),
     }
 }
 
@@ -87,7 +87,7 @@ fn the_lines_of_one_message_hold_thinking_text_and_a_tool_call() {
     let shapes: Vec<_> = contents.iter().map(shape).collect();
     let expected = ["thinking", "text", "tool_use"].map(|name| Shape::Blocks(vec![name]));
     assert_eq!(shapes, expected);
-    let Content::Blocks(blocks) = &contents[2] else {
+    let Content::Blocks { blocks, .. } = &contents[2] else {
         panic!("expected blocks");
     };
     let Block::ToolUse(call) = &blocks[0] else {
@@ -103,7 +103,7 @@ fn the_lines_of_one_message_hold_thinking_text_and_a_tool_call() {
             .get()
             .starts_with('{')
     );
-    let Content::Blocks(first) = &contents[0] else {
+    let Content::Blocks { blocks: first, .. } = &contents[0] else {
         panic!("expected blocks");
     };
     let Block::Thinking(thinking) = &first[0] else {
@@ -324,11 +324,11 @@ fn a_content_list_item_that_is_not_a_block_rules_a_typed_prompt_out() {
         let line = user_with_content(&content);
         assert!(line.prompt_text().is_none(), "{content}");
         assert!(!line.is_human_prompt(), "{content}");
-        let Content::Blocks(blocks) = user_content(&line) else {
+        let Content::Blocks { blocks, dropped } = user_content(&line) else {
             panic!("expected blocks: {content}");
         };
         let mut counters = ParseCounters::default();
-        counters.add_blocks(&blocks);
+        counters.add_blocks(&blocks, dropped);
         assert_eq!(counters.invalid_blocks, 1, "{content}");
     }
     let image = r#"{"type":"image","source":{"type":"base64"}}"#;
@@ -355,13 +355,13 @@ fn unknown_and_invalid_blocks_are_counted() {
     let Record::Assistant(line) = records[1] else {
         panic!("expected an assistant line, got {:?}", records[1]);
     };
-    let Content::Blocks(blocks) = assistant_content(line) else {
+    let Content::Blocks { blocks, dropped } = assistant_content(line) else {
         panic!("expected blocks");
     };
     let names: Vec<_> = blocks.iter().map(block_name).collect();
     assert_eq!(names, ["unknown", "text"]);
     let before = pass.counters.clone();
-    pass.counters.add_blocks(&blocks);
+    pass.counters.add_blocks(&blocks, dropped);
     assert_eq!(pass.counters.unknown_block_types, 1);
     assert_eq!(pass.counters.unknown_fields, before.unknown_fields);
 
@@ -369,12 +369,16 @@ fn unknown_and_invalid_blocks_are_counted() {
         r#"[1,{"text":"no type"},{"type":"text","text":"x","extra":1},{"type":"tool_use","id":5},{"type":"two words"}]"#,
     ))
     .expect("valid JSON");
-    let Some(Content::Blocks(odd)) = Content::parse(&raw) else {
+    let Some(Content::Blocks {
+        blocks: odd,
+        dropped,
+    }) = Content::parse(&raw)
+    else {
         panic!("expected blocks");
     };
     let names: Vec<_> = odd.iter().map(block_name).collect();
     assert_eq!(names, ["invalid", "invalid", "text", "tool_use", "unknown"]);
-    pass.counters.add_blocks(&odd);
+    pass.counters.add_blocks(&odd, dropped);
     assert_eq!(pass.counters.invalid_blocks, 2);
     assert_eq!(pass.counters.unknown_block_types, 2);
     assert_eq!(pass.counters.unknown_fields, before.unknown_fields + 1);
@@ -470,7 +474,7 @@ fn debug_output_of_content_holds_no_transcript_text() {
     ] {
         assert!(!output.contains(CANARY), "leaked: {output}");
     }
-    let Content::Blocks(blocks) = &content else {
+    let Content::Blocks { blocks, .. } = &content else {
         panic!("expected blocks");
     };
     assert_eq!(blocks.len(), 6);

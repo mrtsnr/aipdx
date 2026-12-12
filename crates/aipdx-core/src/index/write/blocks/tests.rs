@@ -230,6 +230,157 @@ fn every_list_item_becomes_a_row_in_order() {
     }
 }
 
+/// A list of `count` text blocks whose texts are their places in the list.
+fn numbered_text_list(count: usize) -> String {
+    let items: Vec<_> = (0..count)
+        .map(|index| format!(r#"{{"type":"text","text":"{index}"}}"#))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+#[test]
+fn a_list_gives_rows_for_its_first_4096_items_only() {
+    for (items, last_index, dropped) in [
+        (4095, 4094, 0),
+        (4096, 4095, 0),
+        (4097, 4095, 1),
+        (6000, 4095, 1904),
+    ] {
+        let (rows, counters) = rows_and_counters(&numbered_text_list(items));
+        let indexes: Vec<i64> = rows.iter().map(|row| row.block_index).collect();
+        let expected: Vec<i64> = (0..=last_index).collect();
+        assert_eq!(indexes, expected, "{items} items");
+        for (index, row) in (0_i64..).zip(&rows) {
+            assert_eq!(text(row), Some(index.to_string().as_str()));
+        }
+        let expected = ParseCounters {
+            dropped_blocks: dropped,
+            ..ParseCounters::default()
+        };
+        assert_eq!(counters, expected, "{items} items");
+    }
+}
+
+#[test]
+fn a_tool_result_list_gives_the_text_of_its_first_4096_items_only() {
+    for (items, kept, dropped) in [
+        (4095, 4095, 0),
+        (4096, 4096, 0),
+        (4097, 4096, 1),
+        (6000, 4096, 1904),
+    ] {
+        let list = format!(
+            r#"[{{"type":"tool_result","tool_use_id":"t","content":{}}}]"#,
+            numbered_text_list(items)
+        );
+        let (rows, counters) = rows_and_counters(&list);
+        let expected: Vec<String> = (0..kept).map(|index: usize| index.to_string()).collect();
+        let expected = expected.join("\n");
+        let len = i64::try_from(expected.len()).expect("a length");
+        assert_eq!(rows.len(), 1, "{items} items");
+        assert_text(&rows[0], &expected, len, dropped > 0);
+        let expected = ParseCounters {
+            dropped_result_items: dropped,
+            ..ParseCounters::default()
+        };
+        assert_eq!(counters, expected, "{items} items");
+    }
+}
+
+#[test]
+fn a_tool_result_with_skipped_items_is_marked_as_cut() {
+    let result = |items: &str| {
+        format!(r#"[{{"type":"tool_result","tool_use_id":"t","content":[{items}]}}]"#)
+    };
+    // 4096 items read, none of them text, and one skipped: no text, but cut.
+    let rows = rows_of(&result(&vec!["0"; 4097].join(",")));
+    assert_eq!(text(&rows[0]), None);
+    assert_eq!((rows[0].text_len, rows[0].truncated), (0, true));
+    let rows = rows_of(&result(&vec!["0"; 4096].join(",")));
+    assert_eq!((text(&rows[0]), rows[0].truncated), (None, false));
+
+    // 4096 items of 20 bytes and their separators: 86 015 bytes, cut at 64 KiB.
+    let item = format!(r#"{{"type":"text","text":"{}"}}"#, "y".repeat(20));
+    let long = "y".repeat(20);
+    for (items, truncated) in [(4096, true), (4097, true)] {
+        let rows = rows_of(&result(&vec![item.as_str(); items].join(",")));
+        let stored: String = vec![long.as_str(); 4096].join("\n");
+        assert_text(&rows[0], &stored[..LIMIT], 86_015, truncated);
+    }
+    // A short text with one skipped item is cut, one without is not.
+    for (items, truncated) in [(4096, false), (4097, true)] {
+        let rows = rows_of(&result(
+            &vec![r#"{"type":"text","text":"a"}"#; items].join(","),
+        ));
+        assert_eq!(rows[0].truncated, truncated, "{items} items");
+        assert_eq!(rows[0].text_len, 8191, "{items} items");
+    }
+}
+
+#[test]
+fn each_tool_result_of_a_message_is_marked_by_its_own_list() {
+    let result = |count: usize| {
+        format!(
+            r#"{{"type":"tool_result","tool_use_id":"t","content":[{}]}}"#,
+            vec!["0"; count].join(",")
+        )
+    };
+    let short = r#"{"type":"tool_result","tool_use_id":"t","content":"short"}"#.to_owned();
+    for (items, expected) in [
+        ([result(4097), result(4096)], [true, false]),
+        ([result(4096), result(4097)], [false, true]),
+        ([result(4097), short], [true, false]),
+    ] {
+        let rows = rows_of(&format!("[{}]", items.join(",")));
+        let marks: Vec<_> = rows.iter().map(|row| row.truncated).collect();
+        assert_eq!(marks, expected);
+    }
+}
+
+#[test]
+fn items_skipped_in_a_message_and_in_its_tool_results_are_counted_apart() {
+    let result = |count: usize| {
+        format!(
+            r#"{{"type":"tool_result","tool_use_id":"t","content":[{}]}}"#,
+            vec!["0"; count].join(",")
+        )
+    };
+    let mut items = vec![result(4100), result(4097), result(4096)];
+    items.extend(std::iter::repeat_n(String::from("0"), 4093));
+    // Skipped whole: the items of its own list are not counted.
+    items.push(result(5000));
+    let (rows, counters) = rows_and_counters(&format!("[{}]", items.join(",")));
+    assert_eq!(rows.len(), 4096);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.kind == BlockKind::ToolResult)
+            .count(),
+        3
+    );
+    // Each tool result is marked by its own list only: 4 and 1 items skipped, then none.
+    let marks: Vec<_> = rows.iter().map(|row| (row.kind, row.truncated)).collect();
+    assert_eq!(
+        marks[..3],
+        [
+            (BlockKind::ToolResult, true),
+            (BlockKind::ToolResult, true),
+            (BlockKind::ToolResult, false)
+        ]
+    );
+    assert!(
+        marks[3..]
+            .iter()
+            .all(|mark| *mark == (BlockKind::Other, false))
+    );
+    let expected = ParseCounters {
+        invalid_blocks: 4093,
+        dropped_blocks: 1,
+        dropped_result_items: 4 + 1,
+        ..ParseCounters::default()
+    };
+    assert_eq!(counters, expected);
+}
+
 #[test]
 fn text_blocks_are_stored_without_reminders_and_cut() {
     let long = "x".repeat(LIMIT + 10);

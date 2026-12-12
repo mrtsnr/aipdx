@@ -1,12 +1,15 @@
 //! The rows of the `content_blocks` table that the content of a message and a title
 //! record become. Nothing here reads a file or writes the database.
 //!
-//! String content is one text block. A content list gives one row per item, in list
-//! order, also for a block whose text the index does not keep, so that a view can hold
-//! its place. The text of a block is stored by the rules of [`stored_text`], except
-//! the input of a tool call, which is stored as `flatten_tool_input` returns it. An
+//! String content is one text block. A content list gives one row per item that the
+//! parser reads, at most [`MAX_CONTENT_BLOCKS`] of them, in list order, also for a
+//! block whose text the index does not keep, so that a view can hold its place. The
+//! text of a block is stored by the rules of [`stored_text`], except the input of a
+//! tool call, which is stored as `flatten_tool_input` returns it. An
 //! escape of an unpaired surrogate in the text of a string, a text block, a tool
 //! result or a title record is stored as U+FFFD.
+//!
+//! [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -16,7 +19,7 @@ use super::text::{StoredText, stored_text};
 use crate::index::schema::flatten_tool_input;
 use crate::sensitive::Sensitive;
 use crate::transcript::{
-    Block, Content, ParseCounters, ToolResultBlock, ToolUseBlock, lossy_string,
+    Block, Content, ParseCounters, ToolResultBlock, ToolUseBlock, lossy_string, read_list,
 };
 
 /// Separator between the text items of a tool result list.
@@ -79,7 +82,8 @@ pub(super) struct BlockRow {
     pub(super) text: Option<Sensitive<String>>,
     /// Bytes of the text as [`StoredText`] counts them; 0 without text.
     pub(super) text_len: i64,
-    /// Whether the stored text was cut.
+    /// Whether the stored text is not the whole text: it was cut, or items of a tool
+    /// result list were skipped, which can leave a tool result with no text at all.
     pub(super) truncated: bool,
     /// The xxh3 hash of the stored text, when there is one.
     pub(super) text_hash: Option<i64>,
@@ -104,8 +108,9 @@ impl BlockRow {
 }
 
 /// The rows of the content of a message: one text block for string content, one row
-/// per item of a list, and none for content of another JSON type. The blocks of a list
-/// are added to `counters`.
+/// per item read of a list, and none for content of another JSON type. The blocks of a
+/// list, and the items skipped after them in the list and in its tool results, are
+/// added to `counters`.
 pub(super) fn content_rows(
     content: &Sensitive<Box<RawValue>>,
     counters: &mut ParseCounters,
@@ -116,9 +121,12 @@ pub(super) fn content_rows(
             BlockKind::Text,
             stored_text(text.expose()),
         )],
-        Some(Content::Blocks(blocks)) => {
-            counters.add_blocks(&blocks);
-            (0..).zip(blocks).map(block_row).collect()
+        Some(Content::Blocks { blocks, dropped }) => {
+            counters.add_blocks(&blocks, dropped);
+            (0..)
+                .zip(blocks)
+                .map(|item| block_row(item, counters))
+                .collect()
         }
         None => Vec::new(),
     }
@@ -132,12 +140,13 @@ pub(super) fn title_block(text: Option<&Sensitive<String>>) -> BlockRow {
     BlockRow::new(0, BlockKind::Title, stored)
 }
 
-/// The row of one item of a content list.
-fn block_row((block_index, block): (i64, Block)) -> BlockRow {
+/// The row of one item of a content list; the items that its tool result skips are
+/// added to `counters`.
+fn block_row((block_index, block): (i64, Block), counters: &mut ParseCounters) -> BlockRow {
     match block {
         Block::Text(block) => BlockRow::new(block_index, BlockKind::Text, text_of(block.text)),
         Block::ToolUse(block) => tool_use_row(block_index, block),
-        Block::ToolResult(block) => tool_result_row(block_index, block),
+        Block::ToolResult(block) => tool_result_row(block_index, block, counters),
         Block::Thinking(_) => BlockRow::new(block_index, BlockKind::Thinking, StoredText::NONE),
         Block::Image(_) => BlockRow::new(block_index, BlockKind::Image, StoredText::NONE),
         Block::Unknown | Block::Invalid => {
@@ -160,12 +169,24 @@ fn tool_use_row(block_index: i64, block: ToolUseBlock) -> BlockRow {
     }
 }
 
-/// The row of a tool result.
-fn tool_result_row(block_index: i64, block: ToolResultBlock) -> BlockRow {
+/// The row of a tool result. Its text is marked as cut when it is longer than the
+/// stored limit, or when items of its list were skipped; `text_len` counts the joined
+/// text of the items read only.
+fn tool_result_row(
+    block_index: i64,
+    block: ToolResultBlock,
+    counters: &mut ParseCounters,
+) -> BlockRow {
     let text = block
         .content
-        .and_then(|content| result_text(&content))
-        .map_or(StoredText::NONE, |text| stored_text(&text));
+        .and_then(|content| result_text(&content, counters))
+        .map_or(StoredText::NONE, |(text, items_skipped)| {
+            let stored = stored_text(&text);
+            StoredText {
+                truncated: stored.truncated || items_skipped,
+                ..stored
+            }
+        });
     BlockRow {
         tool_use_id: non_empty(block.tool_use_id),
         is_error: Some(block.is_error == Some(true)),
@@ -175,25 +196,36 @@ fn tool_result_row(block_index: i64, block: ToolResultBlock) -> BlockRow {
 
 /// The text of a tool result before it is stored: string content as it is, or the
 /// text of the text items of a list joined by [`RESULT_ITEM_SEPARATOR`], one item
-/// read at a time; images and other items are left out. `None` for content of
-/// another JSON type.
-fn result_text(content: &Sensitive<Box<RawValue>>) -> Option<String> {
+/// read at a time; images and other items are left out. Like a message, a list is
+/// read up to its first [`MAX_CONTENT_BLOCKS`] items, and the items after them are
+/// added to `counters`. Comes with whether any item was skipped; `None` for content
+/// of another JSON type.
+///
+/// [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
+fn result_text(
+    content: &Sensitive<Box<RawValue>>,
+    counters: &mut ParseCounters,
+) -> Option<(String, bool)> {
     if let Some(text) = lossy_string(content.expose()) {
-        return Some(text);
+        return Some((text, false));
     }
-    let items: Vec<&RawValue> = serde_json::from_str(content.expose().get()).ok()?;
-    let mut texts = items
-        .into_iter()
-        .filter_map(|item| match Block::parse(item) {
-            Block::Text(block) => block.text.map(Sensitive::into_inner),
-            _ => None,
-        });
-    let mut joined = texts.next().unwrap_or_default();
-    for text in texts {
-        joined.push_str(RESULT_ITEM_SEPARATOR);
-        joined.push_str(&text);
-    }
-    Some(joined)
+    let mut joined: Option<String> = None;
+    let dropped = read_list(content.expose(), |item| {
+        let Block::Text(block) = Block::parse(item) else {
+            return;
+        };
+        let Some(text) = block.text else {
+            return;
+        };
+        if let Some(joined) = joined.as_mut() {
+            joined.push_str(RESULT_ITEM_SEPARATOR);
+            joined.push_str(text.expose());
+        } else {
+            joined = Some(text.into_inner());
+        }
+    })?;
+    counters.dropped_result_items += dropped;
+    Some((joined.unwrap_or_default(), dropped > 0))
 }
 
 /// The stored input of a tool call: the input read into a JSON tree and flattened.
