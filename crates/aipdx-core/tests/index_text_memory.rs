@@ -1,5 +1,9 @@
 //! The heap that indexing a transcript with a large tool result takes. This binary
 //! has one test, since its allocator counts the allocations of the whole process.
+//! It is built on Unix only: elsewhere the file gate cannot tell files apart, so a
+//! pass reads no transcript.
+
+#![cfg(unix)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
