@@ -2,18 +2,24 @@
 //! foreign keys and holds one source already, and, on Unix, roots accepted from a
 //! synthetic home directory.
 
+use std::sync::atomic::Ordering;
+
 use rusqlite::{Connection, params};
 
-use super::{ORIGIN_DEFAULT, ORIGIN_ENV, ORIGIN_XDG_LEGACY, origin_name, source_id, stamp_scan};
+use super::{
+    ORIGIN_DEFAULT, ORIGIN_ENV, ORIGIN_XDG_LEGACY, origin_name, register_sources, source_id,
+    stamp_scan,
+};
 use crate::index::scan::RootOrigin;
-use crate::index::write::tests::{indexed_db, table};
+use crate::index::write::tests::{indexed_db, refuse_commits_from, table};
 
 /// When the sources are first added, and a later time.
 const ADDED_AT: i64 = 1_767_369_600_000;
 const LATER: i64 = 1_767_369_700_000;
-/// Two root paths of sources that the tests add.
+/// Root paths of sources that the tests add.
 const ROOT_A: &str = "/home/user/.claude";
 const ROOT_B: &str = "/home/user/.config/claude";
+const ROOT_C: &str = "/srv/claude";
 /// Every column of the sources, in the order they were added.
 const SOURCE_ROWS_SQL: &str =
     "SELECT id, root_path, origin, enabled, added_at, last_scan_at FROM sources ORDER BY id";
@@ -76,6 +82,47 @@ fn last_scan_is_stamped_on_the_given_sources_only() {
     assert_eq!(source_row(&conn, stamped).2, ADDED_AT);
     assert_eq!(source_row(&conn, other).3, None);
     assert_eq!(table(&conn, SOURCE_ROWS_SQL)[0], FIRST_SOURCE);
+}
+
+#[test]
+fn one_stamp_covers_every_given_source_and_keeps_the_others() {
+    let mut conn = indexed_db(&[]);
+    let first = source_id(&conn, ROOT_A, ORIGIN_DEFAULT, ADDED_AT).expect("added");
+    let second = source_id(&conn, ROOT_B, ORIGIN_DEFAULT, ADDED_AT).expect("added");
+    let earlier = source_id(&conn, ROOT_C, ORIGIN_DEFAULT, ADDED_AT).expect("added");
+    stamp_scan(&mut conn, [earlier], ADDED_AT).expect("stamped");
+    stamp_scan(&mut conn, [first, second], LATER).expect("stamped");
+    assert_eq!(source_row(&conn, first).3, Some(LATER));
+    assert_eq!(source_row(&conn, second).3, Some(LATER));
+    assert_eq!(source_row(&conn, earlier).3, Some(ADDED_AT));
+    assert_eq!(table(&conn, SOURCE_ROWS_SQL)[0], FIRST_SOURCE);
+}
+
+#[test]
+fn a_disabled_source_is_found_and_stays_disabled() {
+    let conn = indexed_db(&[]);
+    let id = source_id(&conn, ROOT_A, ORIGIN_DEFAULT, ADDED_AT).expect("added");
+    conn.execute("UPDATE sources SET enabled = 0 WHERE id = ?1", params![id])
+        .expect("disabled");
+    let before = table(&conn, SOURCE_ROWS_SQL);
+    let again = source_id(&conn, ROOT_A, ORIGIN_DEFAULT, LATER).expect("found");
+    assert_eq!(again, id);
+    assert_eq!(table(&conn, SOURCE_ROWS_SQL), before);
+    assert!(before.contains(&format!("{id} '{ROOT_A}' 'default' 0 {ADDED_AT} NULL")));
+}
+
+#[test]
+fn no_roots_and_no_sources_change_no_row() {
+    let mut conn = indexed_db(&[]);
+    let before = table(&conn, SOURCE_ROWS_SQL);
+    let commits = refuse_commits_from(&mut conn, usize::MAX);
+    let registered = register_sources(&mut conn, Vec::new(), ADDED_AT).expect("registered");
+    assert!(registered.roots.is_empty());
+    assert_eq!(registered.left_out, 0);
+    stamp_scan(&mut conn, [], LATER).expect("stamped");
+    assert_eq!(table(&conn, SOURCE_ROWS_SQL), before);
+    // Each call commits its transaction, empty as it is.
+    assert_eq!(commits.load(Ordering::SeqCst), 2);
 }
 
 #[cfg(unix)]
