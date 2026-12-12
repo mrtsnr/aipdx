@@ -1198,6 +1198,33 @@ mod on_disk {
     }
 
     #[test]
+    fn a_position_past_the_integer_range_does_not_stop_the_pass() {
+        let tree = Tree::new();
+        let (newest, older) = (tree.default_file(ALPHA, 1), tree.default_file(ALPHA, 2));
+        tree.put(&newest, &conversation(ALPHA_CWD, 1, "One"), 20);
+        tree.put(&older, &conversation(ALPHA_CWD, 2, "Two"), 10);
+        let mut conn = empty_db();
+        run_whole(&tree, &mut conn);
+        // The next line of the newest transcript gets a number past the integer range.
+        let last_line = "UPDATE files SET indexed_lines = ?2 WHERE rel_path = ?1";
+        conn.execute(last_line, rusqlite::params![rel_path(ALPHA, 1), i64::MAX])
+            .expect("the last line number");
+        let before = table(&conn, STATUS_ROWS_SQL);
+        append(&newest, &text_of(&[ai_title("Later")]), 21);
+        append(&older, &text_of(&[ai_title("Later")]), 11);
+        conn.execute("UPDATE sources SET last_scan_at = NULL", [])
+            .expect("unstamped");
+        let report = run_whole(&tree, &mut conn);
+        let ends = (report.files.out_of_range, report.files.read_to_end);
+        assert_eq!((ends, report.cancelled), ((1, 1), false));
+        assert_eq!(table(&conn, STATUS_ROWS_SQL), before);
+        let titles = table(&conn, TITLES_SQL);
+        assert_eq!(titles, ["'One' 'ai'", "'Later' 'ai'"]);
+        let stamped = [NOW.to_string(), NOW.to_string()];
+        assert_eq!(table(&conn, LAST_SCANS_SQL), stamped);
+    }
+
+    #[test]
     fn jobs_run_newest_first() {
         let tree = Tree::new();
         // Neither the order of the paths nor that of the roots is the order of time.
