@@ -275,9 +275,24 @@ struct Context {
 impl Context {
     /// Takes in the bytes that the resume point just moved past.
     fn remember(&mut self, bytes: &[u8]) {
-        if let Some(room) = HEAD_WINDOW.checked_sub(self.head.len()) {
-            self.head.extend_from_slice(&bytes[..room.min(bytes.len())]);
-        }
+        self.extend_head(bytes);
+        self.slide_window(bytes);
+    }
+
+    /// Bytes the head lacks before it covers its whole window.
+    fn head_room(&self) -> usize {
+        HEAD_WINDOW.saturating_sub(self.head.len())
+    }
+
+    /// Adds the first of `bytes`, which follow the head in the file, while there is room.
+    fn extend_head(&mut self, bytes: &[u8]) {
+        let room = self.head_room().min(bytes.len());
+        self.head.extend_from_slice(&bytes[..room]);
+    }
+
+    /// Adds `bytes`, which end at the resume point, to the window and drops what falls
+    /// out of it.
+    fn slide_window(&mut self, bytes: &[u8]) {
         let kept = ANCHOR_WINDOW
             .saturating_sub(bytes.len())
             .min(self.window.len());
@@ -504,13 +519,25 @@ impl<R: Read + Seek> Tail<R> {
     }
 
     /// Moves the resume point past the skipped line, whose line feed ends just before
-    /// `end` in the buffer. The hashed bytes before its new place are read first, so a
-    /// failed read leaves the resume point where it was.
+    /// `end` in the buffer. The hashed bytes before the line stay the ones handed out;
+    /// of the line, which was never handed out, the bytes that fall in the head and in
+    /// the window are read from the source again. They are read first, so a failed read
+    /// leaves the resume point where it was.
     fn end_skip(&mut self, end: usize) -> Result<(), ReadError> {
         let offset = self
             .pos
             .saturating_sub(widen(self.buf.len().saturating_sub(end)));
-        self.context = self.read_context(offset)?;
+        let line = narrow(offset.saturating_sub(self.offset));
+        // While the head lacks bytes, it ends at the resume point, where the line starts.
+        let first = self.read_at(
+            widen(self.context.head.len()),
+            self.context.head_room().min(line),
+        )?;
+        let last_len = line.min(ANCHOR_WINDOW);
+        let last = self.read_at(offset.saturating_sub(widen(last_len)), last_len)?;
+        self.seek_back()?;
+        self.context.extend_head(&first);
+        self.context.slide_window(&last);
         self.offset = offset;
         self.lines = self.lines.saturating_add(1);
         self.start = end;
@@ -555,10 +582,16 @@ impl<R: Read + Seek> Tail<R> {
         } else {
             self.read_at(0, HEAD_WINDOW)?
         };
+        self.seek_back()?;
+        Ok(Context { window, head })
+    }
+
+    /// Goes back to where reading goes on, after the hashed bytes were read.
+    fn seek_back(&mut self) -> Result<(), ReadError> {
         self.reader
             .seek(SeekFrom::Start(self.pos))
-            .map_err(|error| ReadError::Io(error.kind()))?;
-        Ok(Context { window, head })
+            .map(|_| ())
+            .map_err(|error| ReadError::Io(error.kind()))
     }
 
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, ReadError> {
