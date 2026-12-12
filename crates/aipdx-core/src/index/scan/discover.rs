@@ -17,7 +17,7 @@ const TRANSCRIPT_SUFFIX: &str = ".jsonl";
 /// What follows the session identifier in the name of a set-aside copy.
 const BACKUP_MARK: &str = ".orphaned-";
 /// Separator of the parts of a path below a root, on every platform.
-const REL_PATH_SEPARATOR: &str = "/";
+pub(super) const REL_PATH_SEPARATOR: &str = "/";
 
 /// A root accepted for reading, with the number under which the index keeps it.
 #[derive(Debug)]
@@ -111,6 +111,26 @@ impl DiscoveryCounts {
         self.denied += u64::from(listing.denied);
         self.non_utf8 += u64::from(listing.non_utf8);
         self.vanished += u64::from(listing.vanished);
+    }
+
+    /// Adds the counts of another root.
+    pub(super) fn add_counts(&mut self, other: &Self) {
+        let Self {
+            side_dirs,
+            backup_copies,
+            other_files,
+            links,
+            denied,
+            non_utf8,
+            vanished,
+        } = *other;
+        self.side_dirs += side_dirs;
+        self.backup_copies += backup_copies;
+        self.other_files += other_files;
+        self.links += links;
+        self.denied += denied;
+        self.non_utf8 += non_utf8;
+        self.vanished += vanished;
     }
 }
 
