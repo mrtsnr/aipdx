@@ -4,12 +4,23 @@
 //! A block is read in two passes like a line: a probe reads its type, then the struct
 //! of that type reads it. Blocks of an unknown type are kept as [`Block::Unknown`]
 //! without their type name and counted, never an error.
+//!
+//! Only the first [`MAX_CONTENT_BLOCKS`] items of a list are read. The items after
+//! them are checked like the rest of the line, then skipped without being kept and
+//! only counted, so a line of very many small items cannot take many times its own
+//! size in memory.
+
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
-use super::envelope::{Checked, FieldTally, from_raw_json, lenient_struct};
+use super::envelope::{
+    Checked, FieldTally, JsonStr, from_raw_json, lenient_struct, lossy_string, lossy_text,
+};
 use super::probe::TypeProbe;
 use super::records::UserLine;
 use crate::sensitive::Sensitive;
@@ -18,33 +29,52 @@ use crate::sensitive::Sensitive;
 const HUMAN_ORIGIN: &str = "human";
 
 /// Starts of user text that Claude Code wrote, not the person: command and shell
-/// output and background task notices.
-const INJECTED_TEXT_PREFIXES: [&str; 6] = [
+/// output, background task notices and the marker of an interrupted request.
+const INJECTED_TEXT_PREFIXES: [&str; 7] = [
     "<local-command-stdout>",
     "<local-command-caveat>",
     "<bash-stdout>",
     "<bash-stderr>",
     "<command-message>",
     "<task-notification>",
+    "[Request interrupted by user",
 ];
+
+/// Most items of a content list that are read into blocks.
+pub const MAX_CONTENT_BLOCKS: usize = 4096;
+
+/// The type of a text block.
+const TEXT_TYPE: &str = "text";
+/// The key of the text of a text block.
+const TEXT_KEY: &str = "text";
+/// Opens a JSON string.
+const QUOTE: char = '"';
 
 /// The content of a message.
 pub enum Content {
     /// Plain text.
     Text(Sensitive<String>),
-    /// A list of content blocks.
-    Blocks(Vec<Block>),
+    /// A list of content blocks: its first [`MAX_CONTENT_BLOCKS`] items, read, and
+    /// the number of the items after them, which are not.
+    Blocks {
+        /// The blocks of the items read, in list order.
+        blocks: Vec<Block>,
+        /// The number of the items after them.
+        dropped: u64,
+    },
 }
 
 impl Content {
     /// Reads the content of a message; `None` when it is neither a string nor a
-    /// list.
+    /// list. An escape of an unpaired surrogate in string content becomes U+FFFD, as
+    /// in the text of a block.
     pub fn parse(raw: &RawValue) -> Option<Self> {
-        if let Some(text) = from_raw_json::<String>(raw) {
+        if let Some(text) = lossy_string(raw) {
             return Some(Self::Text(Sensitive::new(text)));
         }
-        let items: Vec<&RawValue> = serde_json::from_str(raw.get()).ok()?;
-        Some(Self::Blocks(items.into_iter().map(Block::parse).collect()))
+        let mut blocks = Vec::new();
+        let dropped = read_list(raw, |item| blocks.push(Block::parse(item)))?;
+        Some(Self::Blocks { blocks, dropped })
     }
 }
 
@@ -73,7 +103,7 @@ impl Block {
             return Self::Invalid;
         };
         let block = match probe.name() {
-            "text" => from_raw_json(raw).map(Self::Text),
+            TEXT_TYPE => from_raw_json(raw).map(Self::Text),
             "thinking" => from_raw_json(raw).map(Self::Thinking),
             "tool_use" => from_raw_json(raw).map(Self::ToolUse),
             "tool_result" => from_raw_json(raw).map(Self::ToolResult),
@@ -101,7 +131,11 @@ impl fmt::Debug for Content {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
-            Self::Blocks(blocks) => f.debug_tuple("Blocks").field(blocks).finish(),
+            Self::Blocks { blocks, dropped } => f
+                .debug_struct("Blocks")
+                .field("blocks", blocks)
+                .field("dropped", dropped)
+                .finish(),
         }
     }
 }
@@ -125,7 +159,51 @@ lenient_struct! {
     /// A `text` block.
     pub struct TextBlock ignoring ["type", "citations"] {
         /// The text.
-        text: Sensitive<String> = "text",
+        text: Sensitive<String> = "text" via lossy_text,
+    }
+}
+
+/// The raw JSON string of the text of a list item that [`Block::parse`] reads as a
+/// text block with text; `None` for every other item. The text is found in place,
+/// without the copy that a [`TextBlock`] holds: the keys are read as a text block
+/// reads them, so an item that fails there fails here too, and the last `text` key
+/// counts, `null` included.
+pub(crate) fn text_block_text(item: &RawValue) -> Option<&RawValue> {
+    let probe = TypeProbe::parse(item.get()).ok()?;
+    if probe.name() != TEXT_TYPE {
+        return None;
+    }
+    let TextOfBlock(text) = serde_json::from_str(item.get()).ok()?;
+    text.filter(|text| text.get().starts_with(QUOTE))
+}
+
+/// The raw value of the last `text` key of an object; see [`text_block_text`].
+struct TextOfBlock<'a>(Option<&'a RawValue>);
+
+impl<'de> Deserialize<'de> for TextOfBlock<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextVisitor;
+
+        impl<'de> Visitor<'de> for TextVisitor {
+            type Value = TextOfBlock<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut text = None;
+                while let Some(key) = map.next_key::<JsonStr<'de>>()? {
+                    let value: &'de RawValue = map.next_value()?;
+                    if key.as_str() == TEXT_KEY {
+                        text = Some(value);
+                    }
+                }
+                Ok(TextOfBlock(text))
+            }
+        }
+
+        deserializer.deserialize_map(TextVisitor)
     }
 }
 
@@ -134,7 +212,7 @@ lenient_struct! {
     /// by the API.
     pub struct ThinkingBlock ignoring ["type", "signature"] {
         /// The thinking text.
-        thinking: Sensitive<String> = "thinking",
+        thinking: Sensitive<String> = "thinking" via lossy_text,
     }
 }
 
@@ -174,12 +252,13 @@ lenient_struct! {
 impl UserLine {
     /// The text of the line as a prompt: string content, or the first text block
     /// with string text in a list without tool results. A list item that is not a
-    /// block could be a damaged tool result, so it rules the list out too.
+    /// block could be a damaged tool result, so it rules the list out too. Only the
+    /// items of a list that [`Content::parse`] reads count.
     pub fn prompt_text(&self) -> Option<Sensitive<String>> {
         let raw = self.message.as_ref()?.content.as_ref()?;
         match Content::parse(raw.expose())? {
             Content::Text(text) => Some(text),
-            Content::Blocks(blocks) => {
+            Content::Blocks { blocks, .. } => {
                 if blocks
                     .iter()
                     .any(|block| matches!(block, Block::ToolResult(_) | Block::Invalid))
@@ -195,12 +274,14 @@ impl UserLine {
     }
 
     /// Whether a person typed the line: prompt text that Claude Code did not
-    /// inject, no tool result, a human origin if any, and not in a side chain. A
-    /// flag or an origin of another type counts against it, and so do prompt text
-    /// of white space only and a content list item that is not a block.
+    /// inject, no tool result, a human origin if any, not a compaction summary and
+    /// not in a side chain. A flag or an origin of another type counts against it,
+    /// and so do prompt text of white space only and a content list item read that
+    /// is not a block.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())
+            && is_unset(self.is_compact_summary.as_ref())
             && self.tool_use_result.is_none()
             && self.origin.as_ref().is_none_or(|origin| {
                 origin
@@ -223,4 +304,40 @@ impl UserLine {
 /// Whether a flag is missing or false; a value of another type is neither.
 fn is_unset(flag: Option<&Checked<bool>>) -> bool {
     matches!(flag, None | Some(Checked::Valid(false)))
+}
+
+/// Reads a JSON list item by item: gives each of its first [`MAX_CONTENT_BLOCKS`]
+/// items to `read`, then skips the items after them, which the parser still checks,
+/// without keeping them. Returns the number of the skipped items; `None` when the
+/// value is not a list.
+pub(crate) fn read_list<'a>(raw: &'a RawValue, read: impl FnMut(&'a RawValue)) -> Option<u64> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    let dropped = deserializer.deserialize_seq(ListItems(read)).ok()?;
+    deserializer.end().ok()?;
+    Some(dropped)
+}
+
+/// The visitor of [`read_list`], with the function that reads an item.
+struct ListItems<F>(F);
+
+impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ListItems<F> {
+    type Value = u64;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<u64, A::Error> {
+        for _ in 0..MAX_CONTENT_BLOCKS {
+            let Some(item) = items.next_element()? else {
+                return Ok(0);
+            };
+            (self.0)(item);
+        }
+        let mut dropped: u64 = 0;
+        while items.next_element::<IgnoredAny>()?.is_some() {
+            dropped += 1;
+        }
+        Ok(dropped)
+    }
 }
