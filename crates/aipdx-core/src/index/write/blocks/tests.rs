@@ -230,6 +230,37 @@ fn every_list_item_becomes_a_row_in_order() {
     }
 }
 
+/// A list of `count` text blocks whose texts are their places in the list.
+fn numbered_text_list(count: usize) -> String {
+    let items: Vec<_> = (0..count)
+        .map(|index| format!(r#"{{"type":"text","text":"{index}"}}"#))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+#[test]
+fn a_list_gives_rows_for_its_first_4096_items_only() {
+    for (items, last_index, dropped) in [
+        (4095, 4094, 0),
+        (4096, 4095, 0),
+        (4097, 4095, 1),
+        (6000, 4095, 1904),
+    ] {
+        let (rows, counters) = rows_and_counters(&numbered_text_list(items));
+        let indexes: Vec<i64> = rows.iter().map(|row| row.block_index).collect();
+        let expected: Vec<i64> = (0..=last_index).collect();
+        assert_eq!(indexes, expected, "{items} items");
+        for (index, row) in (0_i64..).zip(&rows) {
+            assert_eq!(text(row), Some(index.to_string().as_str()));
+        }
+        let expected = ParseCounters {
+            dropped_blocks: dropped,
+            ..ParseCounters::default()
+        };
+        assert_eq!(counters, expected, "{items} items");
+    }
+}
+
 #[test]
 fn text_blocks_are_stored_without_reminders_and_cut() {
     let long = "x".repeat(LIMIT + 10);

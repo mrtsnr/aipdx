@@ -633,6 +633,52 @@ fn block_indexes_start_at_zero_in_each_message() {
 }
 
 #[test]
+fn list_items_after_the_first_4096_of_a_message_are_counted_not_written() {
+    let list = |count: usize| format!("[{}]", vec!["0"; count].join(","));
+    let text = [
+        format!(
+            r#"{{"type":"user","message":{{"content":{}}}}}"#,
+            list(4097)
+        ),
+        format!(
+            r#"{{"type":"assistant","message":{{"content":{}}}}}"#,
+            list(4100)
+        ),
+        format!(
+            r#"{{"type":"user","message":{{"content":{}}}}}"#,
+            list(4096)
+        ),
+        format!(
+            r#"{{"type":"assistant","message":{{"content":{}}}}}"#,
+            list(3)
+        ),
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let blocks = &message(row).blocks;
+            (blocks.len(), blocks.last().map(|block| block.block_index))
+        })
+        .collect();
+    let expected = [
+        (4096, Some(4095)),
+        (4096, Some(4095)),
+        (4096, Some(4095)),
+        (3, Some(2)),
+    ];
+    assert_eq!(found, expected);
+    let counted = ParseCounters {
+        read: 4,
+        invalid_blocks: 4096 * 3 + 3,
+        dropped_blocks: 1 + 4,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, counted);
+}
+
+#[test]
 fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
     let depth = 100_000;
     let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));
@@ -672,6 +718,7 @@ fn every_line_outcome_is_counted() {
         mismatched_fields: 1,
         unknown_block_types: 0,
         invalid_blocks: 0,
+        dropped_blocks: 0,
     };
     assert_eq!(mapper.parsed, expected);
     assert_eq!((mapper.oversized_lines, mapper.unparsed_times), (0, 0));

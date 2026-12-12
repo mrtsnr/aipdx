@@ -18,7 +18,8 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 
 pub use block::{
-    Block, Content, ImageBlock, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock,
+    Block, Content, ImageBlock, MAX_CONTENT_BLOCKS, TextBlock, ThinkingBlock, ToolResultBlock,
+    ToolUseBlock,
 };
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
@@ -132,6 +133,9 @@ pub struct ParseCounters {
     pub unknown_block_types: u64,
     /// Content list items that are not an object with a string type.
     pub invalid_blocks: u64,
+    /// Content list items after the first [`MAX_CONTENT_BLOCKS`] of a list, which are
+    /// skipped without being read.
+    pub dropped_blocks: u64,
 }
 
 impl ParseCounters {
@@ -149,8 +153,10 @@ impl ParseCounters {
         }
     }
 
-    /// Adds the content blocks of one message, once they are read.
-    pub fn add_blocks(&mut self, blocks: &[Block]) {
+    /// Adds the content blocks of one message, once they are read, and the number of
+    /// the list items skipped after them.
+    pub fn add_blocks(&mut self, blocks: &[Block], dropped: u64) {
+        self.dropped_blocks += dropped;
         for block in blocks {
             match block {
                 Block::Unknown => self.unknown_block_types += 1,

@@ -44,7 +44,7 @@ fn blocks(line: &str) -> Vec<Block> {
     }
     .expect("content");
     match Content::parse(raw.expose()) {
-        Some(Content::Blocks(blocks)) => blocks,
+        Some(Content::Blocks { blocks, .. }) => blocks,
         other => panic!("not a list: {other:?}"),
     }
 }
@@ -148,7 +148,7 @@ fn text_and_thinking_blocks_keep_their_text() {
     assert_eq!(text, Some(format!("x{R}y").as_str()));
 
     let mut counters = ParseCounters::default();
-    counters.add_blocks(&found);
+    counters.add_blocks(&found, 0);
     assert_eq!(counters, ParseCounters::default());
 }
 
@@ -160,7 +160,7 @@ fn tool_result_items_keep_their_text() {
         panic!("expected one tool result");
     };
     let raw = result.content.as_ref().expect("content");
-    let Some(Content::Blocks(items)) = Content::parse(raw.expose()) else {
+    let Some(Content::Blocks { blocks: items, .. }) = Content::parse(raw.expose()) else {
         panic!("expected a list");
     };
     let [Block::Text(item)] = items.as_slice() else {
@@ -249,7 +249,7 @@ fn first_block(record: &Record) -> Block {
     }
     .expect("content");
     match Content::parse(raw.expose()) {
-        Some(Content::Blocks(blocks)) => blocks.into_iter().next().expect("a block"),
+        Some(Content::Blocks { blocks, .. }) => blocks.into_iter().next().expect("a block"),
         other => panic!("not a list: {other:?}"),
     }
 }
@@ -267,8 +267,10 @@ fn counters_of(line: &str) -> ParseCounters {
         Record::Assistant(line) => line.message.as_ref().and_then(|m| m.content.as_ref()),
         _ => None,
     };
-    if let Some(Content::Blocks(blocks)) = raw.and_then(|raw| Content::parse(raw.expose())) {
-        counters.add_blocks(&blocks);
+    if let Some(Content::Blocks { blocks, dropped }) =
+        raw.and_then(|raw| Content::parse(raw.expose()))
+    {
+        counters.add_blocks(&blocks, dropped);
     }
     counters
 }

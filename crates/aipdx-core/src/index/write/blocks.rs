@@ -1,12 +1,15 @@
 //! The rows of the `content_blocks` table that the content of a message and a title
 //! record become. Nothing here reads a file or writes the database.
 //!
-//! String content is one text block. A content list gives one row per item, in list
-//! order, also for a block whose text the index does not keep, so that a view can hold
-//! its place. The text of a block is stored by the rules of [`stored_text`], except
-//! the input of a tool call, which is stored as `flatten_tool_input` returns it. An
+//! String content is one text block. A content list gives one row per item that the
+//! parser reads, at most [`MAX_CONTENT_BLOCKS`] of them, in list order, also for a
+//! block whose text the index does not keep, so that a view can hold its place. The
+//! text of a block is stored by the rules of [`stored_text`], except the input of a
+//! tool call, which is stored as `flatten_tool_input` returns it. An
 //! escape of an unpaired surrogate in the text of a string, a text block, a tool
 //! result or a title record is stored as U+FFFD.
+//!
+//! [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -104,8 +107,8 @@ impl BlockRow {
 }
 
 /// The rows of the content of a message: one text block for string content, one row
-/// per item of a list, and none for content of another JSON type. The blocks of a list
-/// are added to `counters`.
+/// per item read of a list, and none for content of another JSON type. The blocks of a
+/// list, and the items skipped after them, are added to `counters`.
 pub(super) fn content_rows(
     content: &Sensitive<Box<RawValue>>,
     counters: &mut ParseCounters,
@@ -116,8 +119,8 @@ pub(super) fn content_rows(
             BlockKind::Text,
             stored_text(text.expose()),
         )],
-        Some(Content::Blocks(blocks)) => {
-            counters.add_blocks(&blocks);
+        Some(Content::Blocks { blocks, dropped }) => {
+            counters.add_blocks(&blocks, dropped);
             (0..).zip(blocks).map(block_row).collect()
         }
         None => Vec::new(),

@@ -4,12 +4,19 @@
 //! A block is read in two passes like a line: a probe reads its type, then the struct
 //! of that type reads it. Blocks of an unknown type are kept as [`Block::Unknown`]
 //! without their type name and counted, never an error.
+//!
+//! Only the first [`MAX_CONTENT_BLOCKS`] items of a list are read. The items after
+//! them are checked like the rest of the line, then skipped without being kept and
+//! only counted, so a line of very many small items cannot take many times its own
+//! size in memory.
 
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 
+use serde::Deserializer as _;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::envelope::{
@@ -34,12 +41,21 @@ const INJECTED_TEXT_PREFIXES: [&str; 7] = [
     "[Request interrupted by user",
 ];
 
+/// Most items of a content list that are read into blocks.
+pub const MAX_CONTENT_BLOCKS: usize = 4096;
+
 /// The content of a message.
 pub enum Content {
     /// Plain text.
     Text(Sensitive<String>),
-    /// A list of content blocks.
-    Blocks(Vec<Block>),
+    /// A list of content blocks: its first [`MAX_CONTENT_BLOCKS`] items, read, and
+    /// the number of the items after them, which are not.
+    Blocks {
+        /// The blocks of the items read, in list order.
+        blocks: Vec<Block>,
+        /// The number of the items after them.
+        dropped: u64,
+    },
 }
 
 impl Content {
@@ -50,8 +66,9 @@ impl Content {
         if let Some(text) = lossy_string(raw) {
             return Some(Self::Text(Sensitive::new(text)));
         }
-        let items: Vec<&RawValue> = serde_json::from_str(raw.get()).ok()?;
-        Some(Self::Blocks(items.into_iter().map(Block::parse).collect()))
+        let mut blocks = Vec::new();
+        let dropped = read_list(raw, |item| blocks.push(Block::parse(item)))?;
+        Some(Self::Blocks { blocks, dropped })
     }
 }
 
@@ -108,7 +125,11 @@ impl fmt::Debug for Content {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
-            Self::Blocks(blocks) => f.debug_tuple("Blocks").field(blocks).finish(),
+            Self::Blocks { blocks, dropped } => f
+                .debug_struct("Blocks")
+                .field("blocks", blocks)
+                .field("dropped", dropped)
+                .finish(),
         }
     }
 }
@@ -181,12 +202,13 @@ lenient_struct! {
 impl UserLine {
     /// The text of the line as a prompt: string content, or the first text block
     /// with string text in a list without tool results. A list item that is not a
-    /// block could be a damaged tool result, so it rules the list out too.
+    /// block could be a damaged tool result, so it rules the list out too. Only the
+    /// items of a list that [`Content::parse`] reads count.
     pub fn prompt_text(&self) -> Option<Sensitive<String>> {
         let raw = self.message.as_ref()?.content.as_ref()?;
         match Content::parse(raw.expose())? {
             Content::Text(text) => Some(text),
-            Content::Blocks(blocks) => {
+            Content::Blocks { blocks, .. } => {
                 if blocks
                     .iter()
                     .any(|block| matches!(block, Block::ToolResult(_) | Block::Invalid))
@@ -232,4 +254,40 @@ impl UserLine {
 /// Whether a flag is missing or false; a value of another type is neither.
 fn is_unset(flag: Option<&Checked<bool>>) -> bool {
     matches!(flag, None | Some(Checked::Valid(false)))
+}
+
+/// Reads a JSON list item by item: gives each of its first [`MAX_CONTENT_BLOCKS`]
+/// items to `read`, then skips the items after them, which the parser still checks,
+/// without keeping them. Returns the number of the skipped items; `None` when the
+/// value is not a list.
+fn read_list<'a>(raw: &'a RawValue, read: impl FnMut(&'a RawValue)) -> Option<u64> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    let dropped = deserializer.deserialize_seq(ListItems(read)).ok()?;
+    deserializer.end().ok()?;
+    Some(dropped)
+}
+
+/// The visitor of [`read_list`], with the function that reads an item.
+struct ListItems<F>(F);
+
+impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ListItems<F> {
+    type Value = u64;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<u64, A::Error> {
+        for _ in 0..MAX_CONTENT_BLOCKS {
+            let Some(item) = items.next_element()? else {
+                return Ok(0);
+            };
+            (self.0)(item);
+        }
+        let mut dropped: u64 = 0;
+        while items.next_element::<IgnoredAny>()?.is_some() {
+            dropped += 1;
+        }
+        Ok(dropped)
+    }
 }
