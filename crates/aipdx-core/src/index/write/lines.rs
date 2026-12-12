@@ -4,17 +4,18 @@
 //! A line whose place in its file holds a message row already adds nothing, its
 //! blocks included, so lines written twice leave the tables as they were.
 //!
-//! After a database error the transaction may be gone. On some errors, such as a full
-//! disk, an I/O error or running out of memory, SQLite may have rolled the whole
-//! transaction back itself and left the connection in autocommit mode; on others, such
-//! as a failed constraint, the rows written before stay in it. Nothing more is written
-//! through it then, since each further statement could be committed on its own. The
-//! caller drops the transaction, which rolls back whatever is still open, rather than
-//! ending it with a rollback, which fails when no transaction is left; it drops the
-//! writer too and forgets the model ids of the pass ([`ModelIds::forget`]). An id kept
-//! past the rollback may name no row, and the next write fails, or a row that another
-//! model name got since, and the next line of the kept name is stored with that model
-//! without an error.
+//! After a database error the transaction may be gone. On an I/O error SQLite has
+//! rolled the whole transaction back itself and left the connection in autocommit mode;
+//! on a full disk or when memory runs out it has done that or taken back only the
+//! failed statement, so the transaction may be ended or still open, which the caller
+//! cannot know beforehand; on others, such as a failed constraint, the rows written
+//! before stay in it. Nothing more is written through it then, since each further
+//! statement could be committed on its own. The caller drops the transaction, which
+//! rolls back whatever is still open, rather than ending it with a rollback, which
+//! fails when no transaction is left; it drops the writer too and forgets the model ids
+//! of the pass ([`ModelIds::forget`]). An id kept past the rollback may name no row,
+//! and the next write fails, or a row that another model name got since, and the next
+//! line of the kept name is stored with that model without an error.
 
 use std::collections::HashMap;
 
@@ -163,7 +164,8 @@ impl<'f> LineWriter<'f> {
     /// # Errors
     /// [`Halt::OutOfRange`] before anything of the line is written, and the transaction
     /// stays open; or [`Halt::Database`], after which SQLite may have ended the
-    /// transaction and nothing more is written through it (see the module docs).
+    /// transaction or left it open, and nothing more is written through it either way
+    /// (see the module docs).
     pub(super) fn write(
         &mut self,
         tx: &Transaction<'_>,
