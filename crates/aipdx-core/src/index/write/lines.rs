@@ -102,15 +102,15 @@ impl ModelIds {
 
 /// What a writer has added, and the lines it was given that could not be parsed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct LineCounts {
+pub(crate) struct LineCounts {
     /// Message rows added.
-    pub(super) messages: u64,
+    pub(crate) messages: u64,
     /// Content block rows added.
-    pub(super) blocks: u64,
+    pub(crate) blocks: u64,
     /// Lines that could not be parsed or read, written or not.
-    pub(super) bad_lines: u64,
+    pub(crate) bad_lines: u64,
     /// Parse error rows added.
-    pub(super) issues_kept: u64,
+    pub(crate) issues_kept: u64,
 }
 
 /// Writes the rows of the lines of one transcript file. The session row is opened with

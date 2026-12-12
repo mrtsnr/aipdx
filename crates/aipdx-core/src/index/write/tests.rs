@@ -86,7 +86,7 @@ const CANARY: &str = "canary-7f3e-secret-value";
 
 /// A migrated database in memory that enforces foreign keys, with one source and a
 /// file row for each of `rel_paths`, numbered from 1.
-fn indexed_db(rel_paths: &[&str]) -> Connection {
+pub(super) fn indexed_db(rel_paths: &[&str]) -> Connection {
     let mut conn = Connection::open_in_memory().expect("in-memory database");
     migrate(&mut conn).expect("migration");
     conn.pragma_update(None, "foreign_keys", true)
@@ -173,7 +173,7 @@ fn render(value: &Value) -> String {
 }
 
 /// Every row that `sql` returns, its values rendered and joined by spaces.
-fn table(conn: &Connection, sql: &str) -> Vec<String> {
+pub(super) fn table(conn: &Connection, sql: &str) -> Vec<String> {
     let mut stmt = conn.prepare(sql).expect("query");
     let width = stmt.column_count();
     let rows = stmt
@@ -188,7 +188,7 @@ fn table(conn: &Connection, sql: &str) -> Vec<String> {
 }
 
 /// The rows of every table that the writer fills, ids replaced by what they lead to.
-fn dump(conn: &Connection) -> [Vec<String>; 8] {
+pub(super) fn dump(conn: &Connection) -> [Vec<String>; 8] {
     [
         table(conn, MESSAGE_ROWS_SQL),
         table(conn, BLOCK_ROWS_SQL),
@@ -201,7 +201,7 @@ fn dump(conn: &Connection) -> [Vec<String>; 8] {
     ]
 }
 
-fn count(conn: &Connection, table: &str) -> i64 {
+pub(super) fn count(conn: &Connection, table: &str) -> i64 {
     conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
         row.get(0)
     })
@@ -847,7 +847,7 @@ fn write_errors_keep_no_message() {
     }
 }
 
-const PARSE_ERROR_ROWS_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
+pub(super) const PARSE_ERROR_ROWS_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
      e.column, e.code, e.version FROM parse_errors e JOIN files f ON f.id = e.file_id \
      ORDER BY e.file_id, e.byte_offset";
 
