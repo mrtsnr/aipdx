@@ -1,5 +1,7 @@
 //! Shared helpers for unit tests (synthetic fixtures only).
 
+pub(crate) mod random;
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;

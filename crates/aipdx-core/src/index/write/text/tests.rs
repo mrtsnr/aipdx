@@ -1,8 +1,12 @@
 //! Tests of the stored text: reminders dropped, then the rest cut on a character
 //! boundary.
 
-use super::{STORED_TEXT_LIMIT, StoredText, stored_text};
+use super::reference::reference_stored_text;
+use super::{
+    REMINDER_END, REMINDER_START, STORED_TEXT_LIMIT, StoredText, StoredTextBuilder, stored_text,
+};
 use crate::index::hash::xxh3;
+use crate::testutil::random::{SplitMix64, random_pieces, random_text};
 
 /// The limit, written out here so that a change of it fails the tests.
 const LIMIT: usize = 65_536;
@@ -10,6 +14,8 @@ const START: &str = "<system-reminder>";
 const END: &str = "</system-reminder>";
 /// A character of four bytes in UTF-8.
 const WIDE: char = '\u{1F600}';
+/// Random texts held to the copying rules.
+const RANDOM_CASES: u64 = 2000;
 
 fn reminder(text: &str) -> String {
     format!("{START}{text}{END}")
@@ -221,4 +227,90 @@ fn stored_text_holds_no_memory_beyond_the_limit() {
     let mut given = String::with_capacity(LARGE);
     given.push_str("command: x");
     assert!(capacity(StoredText::whole(given, false)) <= LIMIT);
+}
+
+/// Whether two stored forms are the same in every column. The texts are not printed:
+/// a failure names its case only.
+fn same(left: &StoredText, right: &StoredText) -> bool {
+    let text = |stored: &StoredText| stored.text.as_ref().map(|text| text.expose().clone());
+    text(left) == text(right)
+        && left.len == right.len
+        && left.truncated == right.truncated
+        && left.hash == right.hash
+}
+
+/// The stored form of `pieces` given one after the other.
+fn built(pieces: &[&str]) -> StoredText {
+    let mut builder = StoredTextBuilder::new();
+    for piece in pieces {
+        builder.push_str(piece);
+    }
+    builder.finish()
+}
+
+/// Checks the stored form of `raw` given in two pieces, split at every character
+/// boundary, and given one character at a time, against the copying rules.
+fn assert_any_split_stores_alike(raw: &str) {
+    let expected = reference_stored_text(raw);
+    for (at, _) in raw.char_indices().chain([(raw.len(), ' ')]) {
+        let (head, tail) = raw.split_at(at);
+        assert!(same(&built(&[head, tail]), &expected), "split at {at}");
+    }
+    let characters: Vec<&str> = raw
+        .char_indices()
+        .map(|(at, character)| &raw[at..at + character.len_utf8()])
+        .collect();
+    assert!(
+        same(&built(&characters), &expected),
+        "one character a piece"
+    );
+}
+
+#[test]
+fn the_tags_open_with_their_only_angle_bracket() {
+    for tag in [REMINDER_START, REMINDER_END] {
+        assert_eq!(tag.find('<'), Some(0));
+        assert_eq!(tag.matches('<').count(), 1);
+        assert!(tag.is_ascii());
+    }
+}
+
+#[test]
+fn one_pass_text_matches_the_copying_rules() {
+    for seed in 0..RANDOM_CASES {
+        let mut rng = SplitMix64::new(seed);
+        let raw = random_text(&mut rng, LIMIT);
+        let pieces = random_pieces(&mut rng, &raw);
+        let expected = reference_stored_text(&raw);
+        assert!(same(&built(&pieces), &expected), "seed {seed}");
+        assert!(same(&stored_text(&raw), &expected), "seed {seed}");
+    }
+}
+
+#[test]
+fn a_reminder_tag_split_across_pieces_is_still_dropped() {
+    let texts = [
+        format!("a{START}b{END}c"),
+        format!("<{START}x{END}<"),
+        format!("<system-rem{START}x</system-remi{END}y"),
+        format!("\u{e9}{START}\u{4e2d}{END}{WIDE}<system-reminder"),
+        format!("x{START}y</system-reminder"),
+        format!("{END}{START}{START}{END}{END}"),
+    ];
+    for raw in &texts {
+        assert_any_split_stores_alike(raw);
+    }
+}
+
+#[test]
+fn a_four_byte_character_at_the_limit_is_left_out_whole() {
+    for room in 1..WIDE.len_utf8() {
+        let before = "a".repeat(LIMIT - room);
+        let raw = format!("{before}{WIDE}bc");
+        let mut wide = [0; 4];
+        let pieces = [before.as_str(), WIDE.encode_utf8(&mut wide), "b", "c"];
+        // A shorter character after the one that did not fit is not kept either.
+        assert_stored(&built(&pieces), &before, raw.len(), true);
+        assert_stored(&stored_text(&raw), &before, raw.len(), true);
+    }
 }
