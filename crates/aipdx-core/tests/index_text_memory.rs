@@ -120,12 +120,13 @@ fn storing_a_large_tool_result_copies_it_whole_no_more() {
     let (unstored, unstored_len) =
         peak_of_indexing(&tool_result_line(&format!(r#"{{"data":"{text}"}}"#)));
     assert_eq!(unstored_len, 0);
+    // Each text ends with an escape, after a run of text that is lent, not copied.
     let item = format!(
-        r#"{{"type":"text","text":"{}"}}"#,
+        r#"{{"type":"text","text":"{}\n"}}"#,
         &text[..TEXT_BYTES / ITEMS]
     );
     let contents = [
-        format!("\"{text}\""),
+        format!("\"{text}\\n\""),
         format!("[{}]", [item.as_str(); ITEMS].join(",")),
     ];
     for content in &contents {

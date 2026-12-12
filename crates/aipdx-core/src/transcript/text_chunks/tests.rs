@@ -112,16 +112,22 @@ fn escapes_of_unpaired_surrogates_read_like_lossy_string() {
 
 #[test]
 fn lossy_chunks_lend_the_unescaped_text() {
-    let raw = parsed("\"plain text, \u{e9} \u{4e2d} \u{1F600}\"");
+    let raw = parsed("\"plain \\n text, \u{e9} \\u00e9 \u{1F600} tail\"");
     let held = raw.get().as_bytes().as_ptr_range();
     let mut lent = Vec::new();
+    let mut given = 0;
     let flow = lossy_chunks(&raw, |text| {
-        lent.push(text.as_bytes().as_ptr_range());
+        let range = text.as_bytes().as_ptr_range();
+        if held.start <= range.start && range.end <= held.end {
+            lent.push(text.to_owned());
+        }
+        given += 1;
         ControlFlow::Continue(())
     });
     assert!(flow == Some(ControlFlow::Continue(())));
-    assert_eq!(lent.len(), 1);
-    assert!(held.start < lent[0].start && lent[0].end < held.end);
+    // The runs between the escapes are lent; the two escapes are not.
+    assert_eq!(lent, ["plain ", " text, \u{e9} ", " \u{1F600} tail"]);
+    assert_eq!(given, lent.len() + 2);
     // An empty string has no pieces.
     assert_eq!(
         pieces(&parsed(r#""""#)),
