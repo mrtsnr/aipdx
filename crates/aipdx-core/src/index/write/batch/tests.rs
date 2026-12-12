@@ -505,6 +505,24 @@ fn bad_lines_add_up_across_files_reads() {
 }
 
 #[test]
+fn bad_lines_count_every_bad_line_past_the_parse_error_limit_and_again_when_read_again() {
+    let mut lines = vec!["bad".to_owned(); 105];
+    lines.push(r#"{"type":"user"}"#.to_owned());
+    let text = text_of(&lines, "");
+    let mut conn = indexed_db(&[]);
+    let report = write(&mut conn, &mut FakeSource::new(&text));
+    assert_eq!((report.rows.bad_lines, report.rows.issues_kept), (105, 100));
+    let stored = "SELECT bad_lines FROM files";
+    assert_eq!(table(&conn, stored), ["105"]);
+    assert_eq!(count(&conn, "parse_errors"), 100);
+    // Read again from its start, the file counts its bad lines again; it keeps no
+    // more parse errors.
+    write(&mut conn, &mut FakeSource::new(&text));
+    assert_eq!(table(&conn, stored), ["210"]);
+    assert_eq!(count(&conn, "parse_errors"), 100);
+}
+
+#[test]
 fn files_row_holds_only_integers_and_text() {
     let text = text_of(&transcript(), "");
     let mut conn = indexed_db(&[]);
