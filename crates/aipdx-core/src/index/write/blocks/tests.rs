@@ -292,7 +292,7 @@ fn a_tool_result_with_skipped_items_is_marked_as_cut() {
     let result = |items: &str| {
         format!(r#"[{{"type":"tool_result","tool_use_id":"t","content":[{items}]}}]"#)
     };
-    // Nothing but skipped items: no text, but cut.
+    // 4096 items read, none of them text, and one skipped: no text, but cut.
     let rows = rows_of(&result(&vec!["0"; 4097].join(",")));
     assert_eq!(text(&rows[0]), None);
     assert_eq!((rows[0].text_len, rows[0].truncated), (0, true));
@@ -318,6 +318,26 @@ fn a_tool_result_with_skipped_items_is_marked_as_cut() {
 }
 
 #[test]
+fn each_tool_result_of_a_message_is_marked_by_its_own_list() {
+    let result = |count: usize| {
+        format!(
+            r#"{{"type":"tool_result","tool_use_id":"t","content":[{}]}}"#,
+            vec!["0"; count].join(",")
+        )
+    };
+    let short = r#"{"type":"tool_result","tool_use_id":"t","content":"short"}"#.to_owned();
+    for (items, expected) in [
+        ([result(4097), result(4096)], [true, false]),
+        ([result(4096), result(4097)], [false, true]),
+        ([result(4097), short], [true, false]),
+    ] {
+        let rows = rows_of(&format!("[{}]", items.join(",")));
+        let marks: Vec<_> = rows.iter().map(|row| row.truncated).collect();
+        assert_eq!(marks, expected);
+    }
+}
+
+#[test]
 fn items_skipped_in_a_message_and_in_its_tool_results_are_counted_apart() {
     let result = |count: usize| {
         format!(
@@ -336,6 +356,21 @@ fn items_skipped_in_a_message_and_in_its_tool_results_are_counted_apart() {
             .filter(|row| row.kind == BlockKind::ToolResult)
             .count(),
         3
+    );
+    // Each tool result is marked by its own list only: 4 and 1 items skipped, then none.
+    let marks: Vec<_> = rows.iter().map(|row| (row.kind, row.truncated)).collect();
+    assert_eq!(
+        marks[..3],
+        [
+            (BlockKind::ToolResult, true),
+            (BlockKind::ToolResult, true),
+            (BlockKind::ToolResult, false)
+        ]
+    );
+    assert!(
+        marks[3..]
+            .iter()
+            .all(|mark| *mark == (BlockKind::Other, false))
     );
     let expected = ParseCounters {
         invalid_blocks: 4093,
