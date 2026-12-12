@@ -70,3 +70,26 @@ fn the_last_text_of_a_text_block_counts() {
         assert_eq!(parsed_text(&item).as_deref(), expected, "{json}");
     }
 }
+
+#[test]
+fn only_the_text_key_holds_the_text_of_a_text_block() {
+    let cases = [
+        (r#"{"type":"text","text":"a","texts":"b"}"#, Some("a")),
+        (
+            r#"{"type":"text","texts":"b","text":"a","text2":"c"}"#,
+            Some("a"),
+        ),
+        (r#"{"type":"text","texts":"b"}"#, None),
+        (r#"{"type":"text","text2":"b"}"#, None),
+        (r#"{"type":"text","text_x":"b"}"#, None),
+        (r#"{"type":"text","text":true}"#, None),
+        (r#"{"type":"text","text":{"text":"b"}}"#, None),
+        (r#"{"type":"text","text":["b"]}"#, None),
+    ];
+    for (json, expected) in cases {
+        let item = RawValue::from_string(json.to_owned()).expect("JSON");
+        let found = text_block_text(&item).map(|text| lossy_string(text).expect("a string"));
+        assert_eq!(found.as_deref(), expected, "{json}");
+        assert_eq!(parsed_text(&item).as_deref(), expected, "{json}");
+    }
+}

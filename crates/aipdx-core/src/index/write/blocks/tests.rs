@@ -833,3 +833,37 @@ fn tool_result_lists_match_the_copying_rules() {
     let skipped_only = format!("[{}{}]", "7,".repeat(4096), item(0));
     assert_result_like_copied(&skipped_only, "a text item past the limit");
 }
+
+#[test]
+fn items_past_the_list_limit_are_counted_when_the_text_is_cut_too() {
+    // The first item alone is longer than the stored text limit.
+    let long = format!(r#"{{"type":"text","text":"{}"}}"#, "x".repeat(LIMIT + 10));
+    let short = r#"{"type":"text","text":"y"}"#;
+    for (items, dropped) in [(4097, 1), (5000, 904)] {
+        let mut list = vec![long.as_str()];
+        list.extend([short; 5000].iter().copied().take(items - 1));
+        let content = format!("[{}]", list.join(","));
+        let (rows, counters) = rows_and_counters(&tool_result_of(&content));
+        // The long item, then 4095 short items read, each after a separator.
+        let len = i64::try_from(LIMIT + 10 + 2 * 4095).expect("a length");
+        assert_text(&rows[0], &"x".repeat(LIMIT), len, true);
+        assert_eq!(counters.dropped_result_items, dropped, "{items} items");
+        assert_result_like_copied(&content, &format!("{items} items"));
+    }
+}
+
+#[test]
+fn only_the_text_key_of_a_text_item_holds_its_text() {
+    let content = json!([
+        {"type": "text", "text": "kept", "texts": "other key", "text2": "other key"},
+        {"type": "text", "texts": "other key"},
+        {"type": "text", "text_x": "other key"},
+        {"type": "text", "text": true},
+        {"type": "text", "text": {"text": "nested"}},
+        {"type": "text", "text": ["listed"]},
+        {"type": "text", "text": "last"},
+    ]);
+    let rows = rows_of(&tool_result_of(&content.to_string()));
+    // Items without text of their own are no text items: no separator stands for them.
+    assert_text(&rows[0], "kept\nlast", 9, false);
+}
