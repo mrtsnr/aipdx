@@ -11,6 +11,7 @@ use super::{
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
+use crate::index::write::blocks::{BlockKind, BlockRow};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use crate::transcript::{FIRST_LINE, ParseCounters, RecordKind, TitleKind};
 
@@ -457,11 +458,148 @@ fn title_records_become_message_rows_without_time() {
         };
         assert_eq!(*found, kind);
         assert_eq!(title.as_ref().map(|title| title.expose().as_str()), text);
+        assert_eq!(block_kinds(row), [BlockKind::Title]);
+        assert_eq!(block_text(&row.blocks[0]), text);
     }
     assert_eq!(mapper.parsed.read, 4);
     assert_eq!(mapper.unparsed_times, 0);
     let lines: Vec<_> = positions(&rows).iter().map(|at| at.line_no).collect();
     assert_eq!(lines, [1, 2, 3, 4]);
+}
+
+#[test]
+fn user_and_assistant_lines_carry_their_working_directory() {
+    let text = [
+        r#"{"type":"user","cwd":"/work/first"}"#,
+        r#"{"type":"assistant","cwd":"/work/second"}"#,
+        r#"{"type":"user"}"#,
+        r#"{"type":"assistant","cwd":""}"#,
+        r#"{"type":"user","cwd":" "}"#,
+        r#"{"type":"assistant","cwd":5}"#,
+        r#"{"type":"user","cwd":null}"#,
+        r#"{"type":"custom-title","customTitle":"t","cwd":"/work/title"}"#,
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| message(row).cwd.as_ref().map(|cwd| cwd.expose().as_str()))
+        .collect();
+    let expected = [
+        Some("/work/first"),
+        Some("/work/second"),
+        None,
+        None,
+        Some(" "),
+        None,
+        None,
+        None,
+    ];
+    assert_eq!(found, expected);
+}
+
+fn block_kinds(row: &MessageRow) -> Vec<BlockKind> {
+    row.blocks.iter().map(|block| block.kind).collect()
+}
+
+fn block_text(block: &BlockRow) -> Option<&str> {
+    block.text.as_ref().map(|text| text.expose().as_str())
+}
+
+#[test]
+fn message_lines_carry_their_content_blocks() {
+    let row = one_message(r#"{"type":"user","message":{"content":"a prompt"}}"#);
+    assert_eq!(block_kinds(&row), [BlockKind::Text]);
+    assert_eq!(block_text(&row.blocks[0]), Some("a prompt"));
+
+    // String content with an unpaired surrogate escape keeps its block, without text.
+    let row = one_message(r#"{"type":"user","message":{"content":"a\ud800b"}}"#);
+    assert_eq!(block_kinds(&row), [BlockKind::Text]);
+    assert_eq!(block_text(&row.blocks[0]), None);
+
+    let row = one_message(
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu-u"},{"type":"text","text":"user text"}]}}"#,
+    );
+    assert_eq!(block_kinds(&row), [BlockKind::ToolResult, BlockKind::Text]);
+    assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-u"));
+    assert_eq!(block_text(&row.blocks[1]), Some("user text"));
+
+    let row = one_message(
+        r#"{"type":"assistant","message":{"id":"m","content":[{"type":"thinking","thinking":""},{"type":"text","text":"answer"},{"type":"tool_use","id":"toolu-a","name":"Read","input":{"file_path":"/x"}}]}}"#,
+    );
+    let expected = [BlockKind::Thinking, BlockKind::Text, BlockKind::ToolUse];
+    assert_eq!(block_kinds(&row), expected);
+    assert_eq!(block_text(&row.blocks[1]), Some("answer"));
+    assert_eq!(block_text(&row.blocks[2]), Some("file_path: /x"));
+
+    for line in [
+        r#"{"type":"user"}"#,
+        r#"{"type":"user","message":{}}"#,
+        r#"{"type":"user","message":{"content":null}}"#,
+        r#"{"type":"assistant","message":{"id":"m"}}"#,
+        r#"{"type":"assistant"}"#,
+    ] {
+        assert!(one_message(line).blocks.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn the_blocks_of_user_and_assistant_lines_are_counted() {
+    let text = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a","u1":1},{"type":"unknown-user-kind"},1]}}"#,
+        r#"{"type":"user","message":{"content":"plain text"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":5,"a1":1,"a2":2},{"type":"unknown-assistant-kind"},{"type":"another"},[],{}]}}"#,
+        r#"{"type":"ai-title","aiTitle":"t"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    assert_eq!(rows.len(), 4);
+    let expected = ParseCounters {
+        read: 4,
+        unknown_fields: 3,
+        mismatched_fields: 1,
+        unknown_block_types: 3,
+        invalid_blocks: 3,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, expected);
+}
+
+#[test]
+fn block_indexes_start_at_zero_in_each_message() {
+    let text = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking"},{"type":"text","text":"c"},{"type":"text","text":"d"}]}}"#,
+        r#"{"type":"user","message":{"content":"e"}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"f"}]}}"#,
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let indexes: Vec<Vec<i64>> = rows
+        .iter()
+        .map(|row| {
+            message(row)
+                .blocks
+                .iter()
+                .map(|block| block.block_index)
+                .collect()
+        })
+        .collect();
+    assert_eq!(indexes, [vec![0, 1], vec![0, 1, 2], vec![0], vec![0]]);
+}
+
+#[test]
+fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
+    let depth = 100_000;
+    let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    let line = format!(
+        r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"toolu-d","name":"mcp__x","input":{input}}},{{"type":"text","text":"after"}}]}}}}"#
+    );
+    let row = one_message(&line);
+    assert_eq!(block_kinds(&row), [BlockKind::ToolUse, BlockKind::Text]);
+    assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-d"));
+    assert_eq!(block_text(&row.blocks[0]), None);
+    assert_eq!(block_text(&row.blocks[1]), Some("after"));
 }
 
 #[test]
