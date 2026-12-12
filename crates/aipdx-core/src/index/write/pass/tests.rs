@@ -1332,6 +1332,66 @@ mod on_disk {
     }
 
     #[test]
+    fn a_cancel_after_planning_still_marks_the_rows_and_reads_nothing() {
+        let tree = Tree::new();
+        let (mut conn, path, _, back_id) = gone_transcript(&tree);
+        let away = tree.default_file(ALPHA, 3);
+        tree.put(&away, &conversation(ALPHA_CWD, 3, "Three"), 10);
+        run_whole(&tree, &mut conn);
+        fs::remove_file(&away).expect("removed");
+        // The old file still exists outside the roots, so the new one is another.
+        tree.put(&path, &conversation(ALPHA_CWD, 2, "Other"), 40);
+        tree.put(
+            &tree.default_file(ALPHA, 1),
+            &conversation(ALPHA_CWD, 1, "One"),
+            50,
+        );
+        conn.execute("UPDATE sources SET last_scan_at = NULL", [])
+            .expect("unstamped");
+        let cancel = AtomicBool::new(false);
+        let mut told = 0;
+        let report = run(&tree, &mut conn, ONE_BATCH, &cancel, &mut |_| {
+            told += 1;
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .expect("a pass");
+        let files = FileCounts {
+            marked_gone: 1,
+            revived: 1,
+            rewritten: RewriteCounts {
+                key_changed: 1,
+                ..RewriteCounts::default()
+            },
+            ..FileCounts::default()
+        };
+        assert_eq!((report.files, report.cancelled, told), (files, true, 1));
+        let gone = rel_path(ALPHA, 3);
+        assert_eq!(status_of(&conn, &gone), "gone");
+        assert_eq!(row_and_flag(&conn, &gone).1, 1);
+        assert_eq!(row_and_flag(&conn, &rel_path(ALPHA, 2)), (back_id, 0));
+        assert_eq!(status_of(&conn, &rel_path(ALPHA, 2)), "pending");
+        assert_eq!(rows_of(&conn, &rel_path(ALPHA, 1)), 0);
+        assert_eq!(table(&conn, LAST_SCANS_SQL), ["NULL", "NULL"]);
+    }
+
+    #[test]
+    fn a_pass_over_known_transcripts_commits_only_what_it_writes() {
+        let tree = Tree::new();
+        let (first, second) = (tree.default_file(ALPHA, 1), tree.legacy_file(BETA, 2));
+        tree.put(&first, &conversation(ALPHA_CWD, 1, "One"), 20);
+        tree.put(&second, &conversation(BETA_CWD, 2, "Two"), 10);
+        let mut conn = empty_db();
+        run_whole(&tree, &mut conn);
+        append(&first, &text_of(&[ai_title("Later")]), 21);
+        append(&second, &text_of(&[ai_title("Later")]), 11);
+        let commits = count_commits(&mut conn, false);
+        let report = run_whole(&tree, &mut conn);
+        assert_eq!((report.files.read_to_end, report.commits), (2, 2));
+        // The sources, one transaction for each transcript, and the end of the scan.
+        assert_eq!(commits.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
     fn same_session_in_two_roots_shares_one_session_row() {
         let tree = Tree::new();
         let old = conversation(ALPHA_CWD, 1, "Old");
