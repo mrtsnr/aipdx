@@ -27,6 +27,10 @@ mod tests;
 
 /// Writes the index in passes over the transcript roots, on the caller's thread. It
 /// may move to another thread with the writer connection it holds.
+///
+/// The gate is built by the caller from the real paths of the roots it gives, and the
+/// indexer holds it for its whole life, while the roots are given again to each
+/// [`Self::run`]. Keeping the gate and the roots in step is for the caller to do.
 pub struct Indexer<'a> {
     /// The writer connection of the index.
     conn: &'a mut Connection,
