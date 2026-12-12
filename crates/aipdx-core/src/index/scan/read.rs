@@ -105,9 +105,26 @@ pub enum Piece<'a> {
     },
 }
 
-/// Why the bytes before a resume point are no longer the ones read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Why a transcript is not read on from where indexing stopped: it is another file,
+/// the reading state the index keeps for it is not valid or cannot be checked, or the
+/// bytes before its resume point are no longer the ones read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RewriteReason {
+    /// The file under the path has another device or inode number than the one the
+    /// index keeps for the path: it is taken to be another file.
+    ///
+    /// The device number is part of the comparison, and some file systems do not keep
+    /// it from one mount to the next: btrfs, for one, numbers a file system when it is
+    /// mounted. Where it differs, for example after a restart, every transcript below
+    /// the root has another key, so it is counted as rewritten and not read, although
+    /// no file changed.
+    ///
+    /// The index keeps only the `device:inode` text of a [`FileKey`], without its
+    /// birth time, so a file created again under the path with the old inode number
+    /// has the same text and is classified like the file indexed: it may be left
+    /// alone as unchanged, or read on from the resume point, where only the hashes of
+    /// the [`ResumePoint`] can tell it apart.
+    KeyChanged,
     /// The file is shorter than the resume point.
     Shrunk,
     /// The resume point past the start keeps no anchor hash to check.
@@ -116,15 +133,20 @@ pub enum RewriteReason {
     AnchorMismatch,
     /// The first bytes of the file changed.
     HeadMismatch,
+    /// The index keeps a negative read offset or line count for the file, which no
+    /// pass writes.
+    InvalidState,
 }
 
 impl fmt::Display for RewriteReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
+            Self::KeyChanged => "it is another file than the one indexed",
             Self::Shrunk => "it is shorter than the part already read",
             Self::MissingAnchor => "no hash of the part already read was kept",
             Self::AnchorMismatch => "the end of the part already read changed",
             Self::HeadMismatch => "the start of the file changed",
+            Self::InvalidState => "the stored reading state of the file is not valid",
         };
         f.write_str(text)
     }
