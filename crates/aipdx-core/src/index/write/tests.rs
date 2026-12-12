@@ -605,6 +605,46 @@ fn model_ids_kept_past_a_rollback_break_the_contract() {
     assert_eq!(table(&conn, MESSAGE_MODELS_SQL), wrong);
 }
 
+/// Bytes of the longest model name whose id a pass keeps.
+const LONGEST_KEPT_NAME: usize = 256;
+
+/// Whether the id of a model name of `len` bytes is kept: the row of the name is
+/// renamed behind the pass, which then adds a row only when it looks the name up.
+fn name_is_kept(len: usize) -> bool {
+    let mut conn = indexed_db(&[FILE]);
+    let tx = conn.transaction().expect("transaction");
+    let mut models = ModelIds::default();
+    let name = "m".repeat(len);
+    let first = models.id(&tx, &name).expect("added");
+    tx.execute("UPDATE models SET raw_name = 'renamed'", [])
+        .expect("renamed");
+    let second = models.id(&tx, &name).expect("an id");
+    assert_eq!(models.id(&tx, &name), Ok(second), "the same id once more");
+    second == first
+}
+
+#[test]
+fn model_names_past_the_longest_kept_are_looked_up_each_time() {
+    let lens = [
+        1,
+        LONGEST_KEPT_NAME,
+        LONGEST_KEPT_NAME + 1,
+        4 * LONGEST_KEPT_NAME,
+    ];
+    assert_eq!(lens.map(name_is_kept), [true, true, false, false]);
+}
+
+#[test]
+fn a_long_model_name_has_one_row() {
+    let name = "m".repeat(LONGEST_KEPT_NAME + 1);
+    let mut conn = indexed_db(&[FILE]);
+    let mut rows = model_line(&name, 0);
+    rows.extend(model_line(&name, 1000));
+    write_rows(&mut conn, (1, SESSION), rows, &mut ModelIds::default()).expect("written");
+    assert_eq!(table(&conn, MODEL_ROWS_SQL), [format!("1 '{name}'")]);
+    assert_eq!(table(&conn, "SELECT model_id FROM messages"), ["1", "1"]);
+}
+
 #[test]
 fn model_names_differ_in_letter_case() {
     let mut conn = indexed_db(&[FILE, "b.jsonl"]);

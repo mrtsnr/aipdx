@@ -45,9 +45,11 @@ const ISSUE_SQL: &str = "INSERT INTO parse_errors (file_id, byte_offset, categor
 const MAX_ISSUES_PER_FILE: i64 = 100;
 const FIND_MODEL_SQL: &str = "SELECT id FROM models WHERE raw_name = ?1";
 const ADD_MODEL_SQL: &str = "INSERT INTO models (raw_name) VALUES (?1) RETURNING id";
-/// Most model names kept; the next one empties the cache, so that names read from
-/// transcripts cannot grow it without end.
+/// Most model names kept; the next one empties the cache. With the length of a kept
+/// name limited too, names read from transcripts cannot grow it without end.
 const MAX_CACHED_MODELS: usize = 1024;
+/// Longest model name kept, in bytes; a longer one is looked up each time.
+const MAX_CACHED_MODEL_NAME_BYTES: usize = 256;
 
 /// Why writing a line stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +80,8 @@ pub(crate) struct ModelIds {
 }
 
 impl ModelIds {
-    /// The id of the model `name`, whose row is added when it is missing.
+    /// The id of the model `name`, whose row is added when it is missing. A name longer
+    /// than [`MAX_CACHED_MODEL_NAME_BYTES`] is not kept.
     pub(super) fn id(&mut self, conn: &Connection, name: &str) -> rusqlite::Result<i64> {
         if let Some(&id) = self.ids.get(name) {
             return Ok(id);
@@ -93,6 +96,9 @@ impl ModelIds {
                 .prepare_cached(ADD_MODEL_SQL)?
                 .query_row([name], |row| row.get(0))?,
         };
+        if name.len() > MAX_CACHED_MODEL_NAME_BYTES {
+            return Ok(id);
+        }
         if self.ids.len() >= MAX_CACHED_MODELS {
             self.ids.clear();
         }
