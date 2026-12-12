@@ -60,7 +60,7 @@ readonly ENVIRONMENT_ENTRY="an environment entry can set compiler flags or a com
 readonly COMPILER_WRAPPER="a compiler wrapper can add compiler flags"
 readonly INCLUDED_CONFIGURATION="an included configuration file is out of reach of this check"
 readonly SYMBOLIC_LINK="a symbolic link below the source directory hides files from this check"
-readonly TARGET_CODE="code for particular targets belongs in the gate, as clippy reads only what Linux builds"
+readonly TARGET_CODE="the name of a condition for particular targets, which clippy on Linux may not see: write the code without the name or move it into the gate"
 readonly ROOT_BAN="the crate root must ban unsafe code with this attribute"
 
 if (($# > 0)); then

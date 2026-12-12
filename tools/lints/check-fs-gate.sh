@@ -297,8 +297,11 @@
 #   `let unix = ...`, a function `fn windows()`, a module `mod unix;`, a field
 #   `windows` or the module path `std::os::unix`, though not one that only holds the
 #   name (`unix_time`); and a condition in `cfg!(...)`, though every target builds
-#   the code of both of its branches. Renaming the identifier, or moving the code
-#   into the gate, is the way out;
+#   the code of both of its branches. The error names the word, not what it stands
+#   for. Renaming an identifier of the crate, writing the code without the name (a
+#   name of the standard library or of a dependency, such as the slice method
+#   `windows`, cannot be renamed: `v.iter().zip(v.iter().skip(1))` needs no
+#   `windows`), or moving the code into the gate is the way out;
 # - a crate root that bans unsafe code in any other way than its two bans, even a
 #   stronger one such as `#![forbid(unsafe_code)]` for every target. Writing the two
 #   bans as they are, next to it, is the way out.
@@ -795,7 +798,7 @@ sub check_file {
         substr($targets, $_->[0], $_->[1]) = blank(substr($targets, $_->[0], $_->[1]))
             for @{ $source->{test_declarations} }, @{ $source->{root_bans} // [] };
         while ($targets =~ /$TARGET_CONDITION/g) {
-            $at->($-[0], "code for particular targets belongs in the gate, as clippy reads only what Linux builds");
+            $at->($-[0], "the name of a condition for particular targets, which clippy on Linux may not see: write the code without the name or move it into the gate");
         }
     }
     if (!lifts($kind, "file_system")) {
