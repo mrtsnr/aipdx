@@ -186,6 +186,9 @@ pub struct PassReport {
 impl PassReport {
     /// Keeps the counts of the plan of the pass, its only one, and adds the
     /// transcripts that the plan left alone as rewritten to [`FileCounts::rewritten`].
+    /// Called once per pass. A second call keeps its own plan counts in place of the
+    /// first ones, but adds its rewritten transcripts to those already counted, the
+    /// first plan's included.
     pub(super) fn add_plan(&mut self, counts: &ScanCounts) {
         for (&reason, &count) in &counts.rewritten {
             *self.files.rewritten.counter(reason) += count;
