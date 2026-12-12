@@ -130,9 +130,9 @@ pub struct ParseCounters {
     /// Known keys with a value of an unexpected type, over all read records and
     /// added blocks.
     pub mismatched_fields: u64,
-    /// Content blocks of a type that this version does not know.
+    /// Content list items read that are blocks of a type this version does not know.
     pub unknown_block_types: u64,
-    /// Content list items that are not an object with a string type.
+    /// Content list items read that are not an object with a string type.
     pub invalid_blocks: u64,
     /// Items after the first [`MAX_CONTENT_BLOCKS`] of the content list of a message,
     /// which are skipped without being read and give no block.

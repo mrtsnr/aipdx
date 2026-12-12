@@ -226,8 +226,8 @@ impl UserLine {
     /// Whether a person typed the line: prompt text that Claude Code did not
     /// inject, no tool result, a human origin if any, not a compaction summary and
     /// not in a side chain. A flag or an origin of another type counts against it,
-    /// and so do prompt text of white space only and a content list item that is
-    /// not a block.
+    /// and so do prompt text of white space only and a content list item read that
+    /// is not a block.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())
