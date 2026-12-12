@@ -5,11 +5,16 @@
 //! of that type reads it. Blocks of an unknown type are kept as [`Block::Unknown`]
 //! without their type name and counted, never an error.
 
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 
 use serde_json::value::RawValue;
 
-use super::envelope::{Checked, FieldTally, from_raw_json, lenient_struct};
+use super::envelope::{
+    Checked, FieldTally, from_raw_json, lenient_struct, lossy_string, lossy_text,
+};
 use super::probe::TypeProbe;
 use super::records::UserLine;
 use crate::sensitive::Sensitive;
@@ -18,14 +23,15 @@ use crate::sensitive::Sensitive;
 const HUMAN_ORIGIN: &str = "human";
 
 /// Starts of user text that Claude Code wrote, not the person: command and shell
-/// output and background task notices.
-const INJECTED_TEXT_PREFIXES: [&str; 6] = [
+/// output, background task notices and the marker of an interrupted request.
+const INJECTED_TEXT_PREFIXES: [&str; 7] = [
     "<local-command-stdout>",
     "<local-command-caveat>",
     "<bash-stdout>",
     "<bash-stderr>",
     "<command-message>",
     "<task-notification>",
+    "[Request interrupted by user",
 ];
 
 /// The content of a message.
@@ -38,9 +44,10 @@ pub enum Content {
 
 impl Content {
     /// Reads the content of a message; `None` when it is neither a string nor a
-    /// list.
+    /// list. An escape of an unpaired surrogate in string content becomes U+FFFD, as
+    /// in the text of a block.
     pub fn parse(raw: &RawValue) -> Option<Self> {
-        if let Some(text) = from_raw_json::<String>(raw) {
+        if let Some(text) = lossy_string(raw) {
             return Some(Self::Text(Sensitive::new(text)));
         }
         let items: Vec<&RawValue> = serde_json::from_str(raw.get()).ok()?;
@@ -125,7 +132,7 @@ lenient_struct! {
     /// A `text` block.
     pub struct TextBlock ignoring ["type", "citations"] {
         /// The text.
-        text: Sensitive<String> = "text",
+        text: Sensitive<String> = "text" via lossy_text,
     }
 }
 
@@ -134,7 +141,7 @@ lenient_struct! {
     /// by the API.
     pub struct ThinkingBlock ignoring ["type", "signature"] {
         /// The thinking text.
-        thinking: Sensitive<String> = "thinking",
+        thinking: Sensitive<String> = "thinking" via lossy_text,
     }
 }
 
@@ -195,12 +202,14 @@ impl UserLine {
     }
 
     /// Whether a person typed the line: prompt text that Claude Code did not
-    /// inject, no tool result, a human origin if any, and not in a side chain. A
-    /// flag or an origin of another type counts against it, and so do prompt text
-    /// of white space only and a content list item that is not a block.
+    /// inject, no tool result, a human origin if any, not a compaction summary and
+    /// not in a side chain. A flag or an origin of another type counts against it,
+    /// and so do prompt text of white space only and a content list item that is
+    /// not a block.
     pub fn is_human_prompt(&self) -> bool {
         let typed = is_unset(self.is_meta.as_ref())
             && is_unset(self.is_sidechain.as_ref())
+            && is_unset(self.is_compact_summary.as_ref())
             && self.tool_use_result.is_none()
             && self.origin.as_ref().is_none_or(|origin| {
                 origin

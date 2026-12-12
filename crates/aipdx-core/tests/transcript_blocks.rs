@@ -2,7 +2,10 @@
 
 mod common;
 
-use aipdx_core::transcript::{AssistantLine, Block, Content, ParseCounters, Record, UserLine};
+use aipdx_core::sensitive::Sensitive;
+use aipdx_core::transcript::{
+    AssistantLine, Block, Content, FieldTally, ParseCounters, Record, UserLine,
+};
 use serde_json::value::RawValue;
 
 use common::parse_buffer;
@@ -231,6 +234,59 @@ fn each_typed_prompt_condition_rules_a_line_out_on_its_own() {
 }
 
 #[test]
+fn a_compaction_summary_is_not_a_typed_prompt() {
+    let list = r#"[{"type":"text","text":"Hello"}]"#;
+    for content in [r#""Hello""#, list] {
+        let with_flag = |flag: &str| -> UserLine {
+            serde_json::from_str(&format!(
+                r#"{{"type":"user","message":{{"role":"user","content":{content}}}{flag}}}"#
+            ))
+            .expect("an object")
+        };
+        let summary = with_flag(r#","isCompactSummary":true"#);
+        assert!(summary.prompt_text().is_some(), "{content}");
+        assert!(!summary.is_human_prompt(), "{content}");
+        for flag in [
+            "",
+            r#","isCompactSummary":false"#,
+            r#","isCompactSummary":null"#,
+        ] {
+            assert!(with_flag(flag).is_human_prompt(), "{content}{flag}");
+        }
+        for value in [r#""true""#, "1", "{}", "[true]"] {
+            let flag = format!(r#","isCompactSummary":{value}"#);
+            let line = with_flag(&flag);
+            assert!(!line.is_human_prompt(), "{content}{flag}");
+            assert_eq!(line.field_tally().mismatched, 1, "{content}{flag}");
+        }
+    }
+}
+
+#[test]
+fn the_marker_of_an_interrupted_request_is_not_a_typed_prompt() {
+    let cases = [
+        ("[Request interrupted by user]", false),
+        ("[Request interrupted by user for tool use]", false),
+        (" \n[Request interrupted by user]", false),
+        ("Why did [Request interrupted by user] show up?", true),
+        ("[request interrupted by user]", true),
+        ("[Request interrupted by used car]", true),
+        ("[Request interrupted]", true),
+    ];
+    for (text, typed) in cases {
+        let text = serde_json::to_string(text).expect("a string");
+        for content in [
+            text.clone(),
+            format!(r#"[{{"type":"text","text":{text}}}]"#),
+        ] {
+            let line = user_with_content(&content);
+            assert!(line.prompt_text().is_some(), "{content}");
+            assert_eq!(line.is_human_prompt(), typed, "{content}");
+        }
+    }
+}
+
+#[test]
 fn prompt_text_of_white_space_only_is_not_a_typed_prompt() {
     for content in [
         r#""""#,
@@ -328,6 +384,70 @@ fn unknown_and_invalid_blocks_are_counted() {
     );
     let number = RawValue::from_string(String::from("12")).expect("valid JSON");
     assert!(Content::parse(&number).is_none());
+}
+
+/// One block of each type with every key that it reads or ignores.
+const FULL_BLOCKS: [&str; 5] = [
+    r#"{"type":"text","text":"T","citations":[{"type":"char_location"}]}"#,
+    r#"{"type":"thinking","thinking":"H","signature":"S"}"#,
+    r#"{"type":"tool_use","id":"call","name":"N","input":{"k":1},"caller":{"type":"direct"}}"#,
+    r#"{"type":"tool_result","tool_use_id":"answer","content":"C","is_error":true}"#,
+    r#"{"type":"image","source":{"type":"base64"}}"#,
+];
+
+fn parse_block(json: &str) -> Block {
+    let raw = RawValue::from_string(json.to_owned()).expect("valid JSON");
+    Block::parse(&raw)
+}
+
+fn raw_text(raw: Option<&Sensitive<Box<RawValue>>>) -> Option<&str> {
+    raw.map(|raw| raw.expose().get())
+}
+
+fn plain_text(text: Option<&Sensitive<String>>) -> Option<&str> {
+    text.map(|text| text.expose().as_str())
+}
+
+#[test]
+fn each_block_type_reads_every_field_and_ignores_its_known_keys_by_name() {
+    let blocks = FULL_BLOCKS.map(parse_block);
+    let names: Vec<_> = blocks.iter().map(block_name).collect();
+    assert_eq!(
+        names,
+        ["text", "thinking", "tool_use", "tool_result", "image"]
+    );
+    let unknown_only = FieldTally {
+        unknown: 1,
+        mismatched: 0,
+    };
+    for (json, block) in FULL_BLOCKS.iter().zip(&blocks) {
+        assert_eq!(block.field_tally(), FieldTally::default(), "{json}");
+        let extra = parse_block(&json.replacen('{', r#"{"unknown_key":1,"#, 1));
+        assert_eq!(block_name(&extra), block_name(block), "{json}");
+        assert_eq!(extra.field_tally(), unknown_only, "{json}");
+    }
+    let [
+        Block::Text(text),
+        Block::Thinking(thinking),
+        Block::ToolUse(call),
+        Block::ToolResult(result),
+        Block::Image(image),
+    ] = &blocks
+    else {
+        panic!("expected one block of each type");
+    };
+    assert_eq!(plain_text(text.text.as_ref()), Some("T"));
+    assert_eq!(plain_text(thinking.thinking.as_ref()), Some("H"));
+    assert_eq!(call.id.as_deref(), Some("call"));
+    assert_eq!(call.name.as_deref(), Some("N"));
+    assert_eq!(raw_text(call.input.as_ref()), Some(r#"{"k":1}"#));
+    assert_eq!(result.tool_use_id.as_deref(), Some("answer"));
+    assert_eq!(raw_text(result.content.as_ref()), Some(r#""C""#));
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        raw_text(image.source.as_ref()),
+        Some(r#"{"type":"base64"}"#)
+    );
 }
 
 #[test]

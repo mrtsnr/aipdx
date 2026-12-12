@@ -11,6 +11,7 @@ use super::{
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
+use crate::index::write::blocks::{BlockKind, BlockRow};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use crate::transcript::{FIRST_LINE, ParseCounters, RecordKind, TitleKind};
 
@@ -263,6 +264,7 @@ fn flags_are_set_by_true_only() {
         ("\"true\"", false),
         ("1", false),
         ("{}", false),
+        ("[true]", false),
     ];
     for (value, expected) in cases {
         let line = format!(r#"{{"type":"user","isSidechain":{value}}}"#);
@@ -457,11 +459,191 @@ fn title_records_become_message_rows_without_time() {
         };
         assert_eq!(*found, kind);
         assert_eq!(title.as_ref().map(|title| title.expose().as_str()), text);
+        assert_eq!(block_kinds(row), [BlockKind::Title]);
+        assert_eq!(block_text(&row.blocks[0]), text);
     }
     assert_eq!(mapper.parsed.read, 4);
     assert_eq!(mapper.unparsed_times, 0);
     let lines: Vec<_> = positions(&rows).iter().map(|at| at.line_no).collect();
     assert_eq!(lines, [1, 2, 3, 4]);
+}
+
+#[test]
+fn user_and_assistant_lines_carry_their_working_directory() {
+    let text = [
+        r#"{"type":"user","cwd":"/work/first"}"#,
+        r#"{"type":"assistant","cwd":"/work/second"}"#,
+        r#"{"type":"user"}"#,
+        r#"{"type":"assistant","cwd":""}"#,
+        r#"{"type":"user","cwd":" "}"#,
+        r#"{"type":"assistant","cwd":5}"#,
+        r#"{"type":"user","cwd":null}"#,
+        r#"{"type":"custom-title","customTitle":"t","cwd":"/work/title"}"#,
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| message(row).cwd.as_ref().map(|cwd| cwd.expose().as_str()))
+        .collect();
+    let expected = [
+        Some("/work/first"),
+        Some("/work/second"),
+        None,
+        None,
+        Some(" "),
+        None,
+        None,
+        None,
+    ];
+    assert_eq!(found, expected);
+}
+
+fn block_kinds(row: &MessageRow) -> Vec<BlockKind> {
+    row.blocks.iter().map(|block| block.kind).collect()
+}
+
+fn block_text(block: &BlockRow) -> Option<&str> {
+    block.text.as_ref().map(|text| text.expose().as_str())
+}
+
+#[test]
+fn message_lines_carry_their_content_blocks() {
+    let row = one_message(r#"{"type":"user","message":{"content":"a prompt"}}"#);
+    assert_eq!(block_kinds(&row), [BlockKind::Text]);
+    assert_eq!(block_text(&row.blocks[0]), Some("a prompt"));
+
+    // An unpaired surrogate escape becomes U+FFFD; the rest of the text is kept.
+    let row = one_message(r#"{"type":"user","message":{"content":"a\ud800b"}}"#);
+    assert_eq!(block_kinds(&row), [BlockKind::Text]);
+    assert_eq!(block_text(&row.blocks[0]), Some("a\u{FFFD}b"));
+
+    let row = one_message(
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu-u"},{"type":"text","text":"user text"}]}}"#,
+    );
+    assert_eq!(block_kinds(&row), [BlockKind::ToolResult, BlockKind::Text]);
+    assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-u"));
+    assert_eq!(block_text(&row.blocks[1]), Some("user text"));
+
+    let row = one_message(
+        r#"{"type":"assistant","message":{"id":"m","content":[{"type":"thinking","thinking":""},{"type":"text","text":"answer"},{"type":"tool_use","id":"toolu-a","name":"Read","input":{"file_path":"/x"}}]}}"#,
+    );
+    let expected = [BlockKind::Thinking, BlockKind::Text, BlockKind::ToolUse];
+    assert_eq!(block_kinds(&row), expected);
+    assert_eq!(block_text(&row.blocks[1]), Some("answer"));
+    assert_eq!(block_text(&row.blocks[2]), Some("file_path: /x"));
+
+    for line in [
+        r#"{"type":"user"}"#,
+        r#"{"type":"user","message":{}}"#,
+        r#"{"type":"user","message":{"content":null}}"#,
+        r#"{"type":"assistant","message":{"id":"m"}}"#,
+        r#"{"type":"assistant"}"#,
+    ] {
+        assert!(one_message(line).blocks.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn unpaired_surrogate_escapes_in_text_become_replacement_characters() {
+    let text = [
+        r#"{"type":"user","uuid":"u\ud800","message":{"content":"say \ud83d"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"\ud800"},{"type":"text","text":"\udc00ok"}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t-1","content":"out\ud83d"},{"type":"tool_result","tool_use_id":"t-2","content":[{"type":"text","text":"x"},{"type":"text","text":"y\ud83d"},{"type":"text","text":"z"}]}]}}"#,
+        r#"{"type":"ai-title","aiTitle":"T\udc00"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    let rows: Vec<&MessageRow> = rows.iter().map(message).collect();
+    let found: Vec<Vec<(BlockKind, Option<&str>, i64)>> = rows
+        .iter()
+        .map(|row| {
+            row.blocks
+                .iter()
+                .map(|block| (block.kind, block_text(block), block.text_len))
+                .collect()
+        })
+        .collect();
+    let expected = [
+        vec![(BlockKind::Text, Some("say \u{FFFD}"), 7)],
+        vec![
+            (BlockKind::Thinking, None, 0),
+            (BlockKind::Text, Some("\u{FFFD}ok"), 5),
+        ],
+        vec![
+            (BlockKind::ToolResult, Some("out\u{FFFD}"), 6),
+            (BlockKind::ToolResult, Some("x\ny\u{FFFD}\nz"), 8),
+        ],
+        vec![(BlockKind::Title, Some("T\u{FFFD}"), 4)],
+    ];
+    assert_eq!(found, expected);
+    // The id is not text: it still turns the escape down.
+    assert_eq!(rows[0].uuid, None);
+    let counted = ParseCounters {
+        read: 4,
+        mismatched_fields: 1,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, counted);
+}
+
+#[test]
+fn the_blocks_of_user_and_assistant_lines_are_counted() {
+    let text = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a","u1":1},{"type":"unknown-user-kind"},1]}}"#,
+        r#"{"type":"user","message":{"content":"plain text"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":5,"a1":1,"a2":2},{"type":"unknown-assistant-kind"},{"type":"another"},[],{}]}}"#,
+        r#"{"type":"ai-title","aiTitle":"t"}"#,
+    ]
+    .join("\n");
+    let (mapper, rows) = map_text(&format!("{text}\n"));
+    assert_eq!(rows.len(), 4);
+    let expected = ParseCounters {
+        read: 4,
+        unknown_fields: 3,
+        mismatched_fields: 1,
+        unknown_block_types: 3,
+        invalid_blocks: 3,
+        ..ParseCounters::default()
+    };
+    assert_eq!(mapper.parsed, expected);
+}
+
+#[test]
+fn block_indexes_start_at_zero_in_each_message() {
+    let text = [
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking"},{"type":"text","text":"c"},{"type":"text","text":"d"}]}}"#,
+        r#"{"type":"user","message":{"content":"e"}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"f"}]}}"#,
+    ]
+    .join("\n");
+    let (_, rows) = map_text(&format!("{text}\n"));
+    let indexes: Vec<Vec<i64>> = rows
+        .iter()
+        .map(|row| {
+            message(row)
+                .blocks
+                .iter()
+                .map(|block| block.block_index)
+                .collect()
+        })
+        .collect();
+    assert_eq!(indexes, [vec![0, 1], vec![0, 1, 2], vec![0], vec![0]]);
+}
+
+#[test]
+fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
+    let depth = 100_000;
+    let input = format!("{}\"x\"{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    let line = format!(
+        r#"{{"type":"assistant","message":{{"id":"m","content":[{{"type":"tool_use","id":"toolu-d","name":"mcp__x","input":{input}}},{{"type":"text","text":"after"}}]}}}}"#
+    );
+    let row = one_message(&line);
+    assert_eq!(block_kinds(&row), [BlockKind::ToolUse, BlockKind::Text]);
+    assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-d"));
+    assert_eq!(block_text(&row.blocks[0]), None);
+    assert_eq!(block_text(&row.blocks[1]), Some("after"));
 }
 
 #[test]
@@ -635,6 +817,27 @@ fn schema_takes(conn: &Connection, version: &str) -> bool {
         params![version],
     )
     .is_ok()
+}
+
+#[test]
+fn issue_category_names_are_the_ones_the_schema_takes() {
+    let categories = [
+        (IssueCategory::Io, "io", IssueCode::ReadFailed),
+        (IssueCategory::Syntax, "syntax", IssueCode::InvalidJson),
+        (IssueCategory::Data, "data", IssueCode::UnexpectedValue),
+        (IssueCategory::Eof, "eof", IssueCode::TruncatedLine),
+    ];
+    let conn = schema();
+    let insert = "INSERT INTO parse_errors (file_id, byte_offset, category, line, column, code) \
+                  VALUES (1, ?1, ?2, 1, 0, ?3)";
+    for (offset, (category, name, code)) in (0_i64..).zip(categories) {
+        assert_eq!(category.as_str(), name);
+        assert_eq!(serde_json::to_value(category).expect("a name"), name);
+        let row = params![offset, category.as_str(), code.as_str()];
+        assert_eq!(conn.execute(insert, row).expect("a stored category"), 1);
+    }
+    let unknown = conn.execute(insert, params![99, "end", IssueCode::ReadFailed.as_str()]);
+    assert!(unknown.is_err(), "the CHECK takes the listed names only");
 }
 
 #[test]
