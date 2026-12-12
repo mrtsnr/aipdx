@@ -2957,6 +2957,32 @@ put "$dir/sub/main.rs" <<'RS'
 pub fn f() {}
 RS
 expect module-file-named-main-below-the-source-directory "$PASS" "$dir"
+# Modules of a program in a directory of its own are no crate roots, not even one
+# named `main.rs` further down.
+dir=$(new_case modules-of-a-program-in-the-bin-directory)
+put "$dir/bin/tool/main.rs" <<'RS'
+mod helper;
+mod sub;
+fn main() { helper::h(); }
+RS
+put "$dir/bin/tool/helper.rs" <<'RS'
+pub fn h() {}
+RS
+put "$dir/bin/tool/sub/mod.rs" <<'RS'
+pub mod main;
+RS
+put "$dir/bin/tool/sub/main.rs" <<'RS'
+pub fn f() {}
+RS
+expect modules-of-a-program-in-the-bin-directory "$PASS" "$dir"
+because "main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-root-bans-inside-a-macro-call "$FAIL" main.rs <<RS
+macro_rules! bans { (\$(\$t:tt)*) => { \$(\$t)* }; }
+bans! {
+$ROOT_BANS
+}
+fn main() {}
+RS
 
 # Conditions of tools, which hold on every target, are not named by the rule on code
 # for particular targets.
