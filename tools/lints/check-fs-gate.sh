@@ -179,7 +179,9 @@
 #   identifier that a macro of another crate puts together from parts (`paste`) is
 #   not seen;
 # - code of other crates, such as a new workspace crate or a path dependency: only the
-#   source directory of the core crate is read;
+#   source directory of the core crate is read. Every rule here holds for the core
+#   crate only: the desktop shell and the command line crate are not read, their code
+#   for particular targets and their crate roots included;
 # - whether a crate root outside the source directory bans unsafe code, and what its
 #   code does: the integration tests (`tests/*.rs` next to the source directory) are
 #   crates of their own that this check does not read, and so would be the roots that
@@ -231,10 +233,12 @@
 #   it;
 # - code for particular targets under a condition that this check does not name: a
 #   target feature (`target_feature`), another condition of the compiler (`panic`,
-#   `debug_assertions`), a feature of the crate that the manifest of another crate
-#   turns on for some targets only (`[target.'cfg(windows)'.dependencies]`), a
-#   condition that a build flag sets (`--cfg`, see above), and a condition whose name
-#   a macro of another crate puts together from parts (`paste`).
+#   `debug_assertions`), a condition of a tool (`clippy`, which holds on every target
+#   while clippy runs, so that code under `cfg(not(clippy))` is code clippy never
+#   reads), a feature of the crate that the manifest of another crate turns on for
+#   some targets only (`[target.'cfg(windows)'.dependencies]`), a condition that a
+#   build flag sets (`--cfg`, see above), and a condition whose name a macro of
+#   another crate puts together from parts (`paste`).
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
@@ -288,12 +292,13 @@
 #   `($name:ident use) => { fn $name() {} }`), which imports nothing. Writing the
 #   import or the path outside the macro, or the pattern without the token `use`, is
 #   the way out;
-# - outside the gate, every identifier named like a condition for particular
-#   targets, such as a function `fn unix()`, a field `windows` or the module path
-#   `std::os::unix`, though not one that only holds the name (`unix_time`); and a
-#   condition in `cfg!(...)`, though every target builds the code of both of its
-#   branches. Renaming the identifier, or moving the code into the gate, is the way
-#   out;
+# - outside the gate and test code, every identifier named like a condition for
+#   particular targets, such as the slice method `v.windows(2)`, a variable
+#   `let unix = ...`, a function `fn windows()`, a module `mod unix;`, a field
+#   `windows` or the module path `std::os::unix`, though not one that only holds the
+#   name (`unix_time`); and a condition in `cfg!(...)`, though every target builds
+#   the code of both of its branches. Renaming the identifier, or moving the code
+#   into the gate, is the way out;
 # - a crate root that bans unsafe code in any other way than its two bans, even a
 #   stronger one such as `#![forbid(unsafe_code)]` for every target. Writing the two
 #   bans as they are, next to it, is the way out.
