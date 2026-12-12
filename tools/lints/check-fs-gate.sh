@@ -6,8 +6,9 @@
 # core crate this check forbids, under any name, everything that can open, list or
 # resolve a file or run a program, except where the allow list permits it (the
 # file-opening gate may use the file system module, the system call crates, foreign
-# code, the file functions of dependencies and the listing and resolving calls, and
-# set the file creation mask; every other rule holds there too):
+# code, the file functions of dependencies, the listing and resolving calls and code
+# for particular targets, and set the file creation mask; every other rule holds
+# there too):
 # - the word `fs` anywhere: it is the file system module of the standard library
 #   (`std::fs`, `std::os::unix::fs`), so neither a renamed `std`, a `use` group, a
 #   raw identifier nor a macro argument can reach the module without it;
@@ -106,7 +107,20 @@
 #   `build.rustc-workspace-wrapper`; and `include`, which reads another file;
 # - an `examples` or `benches` directory next to the source directory: Cargo builds
 #   the programs there, and this check does not read them;
-# - a symbolic link below the source directory, which would hide files from it.
+# - a symbolic link below the source directory, which would hide files from it;
+# - code for particular targets outside the gate: the name of a condition that holds
+#   for some targets only (`target_os`, `target_family`, `target_arch`, `target_env`,
+#   `target_vendor`, `target_abi`, `target_pointer_width`, `target_endian`,
+#   `target_has_atomic`, `unix` and `windows`) anywhere in code, so in `cfg(...)`,
+#   inside `any`, `all` and `not`, in the condition of `cfg_attr(...)`, in `cfg!(...)`
+#   and in a macro argument alike, also split over lines. clippy runs on Linux only,
+#   so the code under such a condition may be code that it never reads; the gate is
+#   the one place for it. Test code is exempt (see below), and so are, in `lib.rs` at
+#   the level of the file, the two attributes by which the crate root bans unsafe
+#   code, `#![cfg_attr(target_os = "linux", forbid(unsafe_code))]` and
+#   `#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]`, where further lints
+#   may follow `unsafe_code`. The integration tests next to the source directory are
+#   test code, and this check does not read them.
 #
 # Comments and the content of string literals are not matched, except the SQL rule.
 # The check finds them as the compiler does, token by token: names, lifetimes,
@@ -123,6 +137,9 @@
 #   code, and no module of that name is declared anywhere outside test code. A file
 #   that Cargo builds as a program of its own (`main.rs`, `bin/*.rs`,
 #   `bin/*/main.rs`) is never exempt, whatever declares it.
+# The attributes and the declaration of a test module (`#[cfg(all(test, unix))] mod
+# tests;`) count as test code for the rule on code for particular targets; for every
+# other rule they stay code of the file that holds them.
 # A test attribute is `#[cfg(test)]`, or `#[cfg(all(...))]` with `test` itself one
 # of the conditions of `all`. Next to it a declaration may carry only further `cfg`,
 # `allow`, `expect`, `warn`, `deny`, `forbid` and `doc` attributes, which cannot turn
@@ -199,7 +216,13 @@
 #   trait implementation for that type (`impl Make for rusqlite::Connection`),
 #   `Self::open(path)` opens a database file without the name `Connection` next to
 #   it. Every trait implementation for a type of a dependency must be read by hand for
-#   it.
+#   it;
+# - code for particular targets under a condition that this check does not name: a
+#   target feature (`target_feature`), another condition of the compiler (`panic`,
+#   `debug_assertions`), a feature of the crate that the manifest of another crate
+#   turns on for some targets only (`[target.'cfg(windows)'.dependencies]`), a
+#   condition that a build flag sets (`--cfg`, see above), and a condition whose name
+#   a macro of another crate puts together from parts (`paste`).
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
@@ -252,7 +275,13 @@
 #   in the pattern or in the body (`(use $name:ident) => ...`, and
 #   `($name:ident use) => { fn $name() {} }`), which imports nothing. Writing the
 #   import or the path outside the macro, or the pattern without the token `use`, is
-#   the way out.
+#   the way out;
+# - outside the gate, every identifier named like a condition for particular
+#   targets, such as a function `fn unix()`, a field `windows` or the module path
+#   `std::os::unix`, though not one that only holds the name (`unix_time`); and a
+#   condition in `cfg!(...)`, though every target builds the code of both of its
+#   branches. Renaming the identifier, or moving the code into the gate, is the way
+#   out.
 #
 # Usage: tools/lints/check-fs-gate.sh [SOURCE_DIR [ALLOW_FILE]]
 #   SOURCE_DIR defaults to the `src` directory of the core crate, ALLOW_FILE to
@@ -297,8 +326,8 @@ $dir =~ s{/+\z}{};
 my %KINDS = (
     # The file-opening gate itself. Its group holds the foreign code rules and the
     # rule on the unsafe code lint name too; lifting it allows the one call of the
-    # file creation mask as well.
-    gate     => [qw(file_system)],
+    # file creation mask as well. Code for particular targets belongs there too.
+    gate     => [qw(file_system target_code)],
     # Opening the database file.
     database => [qw(database)],
     # Naming the run-time limits of the database connections, to set and read them.
@@ -309,6 +338,23 @@ my %KINDS = (
 # import of its type, and `sqlite3_limit` is the C function that sets them. The limit
 # on attached databases keeps SQL from opening a file.
 my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
+# The names of the conditions that hold for some targets only, in `cfg`, `cfg_attr`
+# and `cfg!`. clippy runs on Linux only, so the code under such a condition may be
+# code it never reads. As words they are found in attributes, in `cfg!` and in macro
+# arguments alike.
+my $TARGET_CONDITION = qr/
+    \b(?:target_os|target_family|target_arch|target_env|target_vendor|target_abi
+    |target_pointer_width|target_endian|target_has_atomic|unix|windows)\b
+/x;
+# The crate root, and the two inner attributes by which it bans unsafe code: forbidden
+# on Linux, where clippy and the tests run, and denied on every other target. They are
+# matched written without white space and with their strings in place; further lints
+# may follow `unsafe_code` in the same ban.
+my $CRATE_ROOT = "lib.rs";
+my @ROOT_BANS = (
+    qr/\A\#!\[cfg_attr\(target_os="linux",forbid\(unsafe_code(?:,[\w:]+)*,?\),?\)\]\z/,
+    qr/\A\#!\[cfg_attr\(not\(target_os="linux"\),deny\(unsafe_code(?:,[\w:]+)*,?\),?\)\]\z/,
+);
 # Characters outside ASCII. Rust takes some of them for white space, such as the
 # left-to-right mark (U+200E), and others into names, such as the middle dot (U+00B7),
 # where the patterns below see neither: in code, every one fails.
@@ -421,6 +467,7 @@ for my $path (@files) {
     $sources{$relative} = parse_source($path);
 }
 my %test_only = test_only_files(\%sources);
+find_root_bans($sources{$CRATE_ROOT}) if $sources{$CRATE_ROOT};
 for my $relative (sort keys %sources) {
     next if $test_only{$relative};
     check_file("$dir/$relative", kind_of($relative) // "", $sources{$relative});
@@ -714,6 +761,16 @@ sub check_file {
             $at->($-[0], $rule->[1]);
         }
     }
+    if (!lifts($kind, "target_code")) {
+        # The attributes of a test module declaration are test code too, and so are
+        # the bans of unsafe code of the crate root.
+        my $targets = $code;
+        substr($targets, $_->[0], $_->[1]) = blank(substr($targets, $_->[0], $_->[1]))
+            for @{ $source->{test_declarations} }, @{ $source->{root_bans} // [] };
+        while ($targets =~ /$TARGET_CONDITION/g) {
+            $at->($-[0], "code for particular targets belongs in the gate, as clippy reads only what Linux builds");
+        }
+    }
     if (!lifts($kind, "file_system")) {
         my $lints = without_lint_bans($code);
         while ($lints =~ /\bunsafe_code\b/gi) {
@@ -783,6 +840,27 @@ sub file_sql_at {
         push @starts, $first if $text =~ /\G.*?$AS/s;
     }
     return min(@starts);
+}
+
+# Finds the bans of unsafe code of the crate root, the attributes of @ROOT_BANS at the
+# level of the file: outside every bracket, so outside every macro call, macro
+# definition and inline module. Keeps their spans in the source.
+sub find_root_bans {
+    my ($source) = @_;
+    my $code = $source->{code};
+    my ($depth, @spans) = (0);
+    while ($code =~ /\#\s*!\s*$BRACKETS|[(){}\[\]]/g) {
+        my ($token, $start) = ($&, $-[0]);
+        if (length($token) == 1) {
+            $depth += $token =~ /[({\[]/ ? 1 : -1;
+            next;
+        }
+        next if $depth != 0;
+        (my $flat = $token) =~ s/\s+//g;
+        $flat =~ s/"S(\d+)"/"$source->{strings}[$1]"/g;
+        push @spans, [$start, length $token] if grep { $flat =~ $_ } @ROOT_BANS;
+    }
+    $source->{root_bans} = \@spans;
 }
 
 # The code with the path of each call of the file creation mask blanked, outside macro
@@ -1039,7 +1117,10 @@ sub parse_source {
     # that holds a few characters outside ASCII.
     my $code = strip($bytes, \@strings);
     $_ = utf8_text($_) for $code, @strings;
-    my %source = (text => utf8_text($bytes), code => $code, strings => \@strings, declarations => [], loose => [], exempt => []);
+    my %source = (
+        text => utf8_text($bytes), code => $code, strings => \@strings, declarations => [], loose => [],
+        exempt => [], test_declarations => [],
+    );
     my (@open, $pending);
     while ($code =~ /(?<![\w\#\$])mod\b|[{}()\[\]]/g) {
         my ($token, $offset) = ($&, $-[0]);
@@ -1050,13 +1131,14 @@ sub parse_source {
                 push @{ $source{loose} }, $tail =~ /\Amod\s+(?:r\#)?(\w+)/ ? $1 : $ANY_MODULE;
                 next;
             }
-            my ($name, $inline) = ($1, $2 eq "{");
+            my ($name, $inline, $end) = ($1, $2 eq "{", $offset + $+[0]);
             my ($attributes, $start) = attributes_before($code, $offset);
             my $test = test_attributes($attributes) || grep { $_->{test} } @open;
             push @{ $source{declarations} }, {
                 name => $name, inline => $inline, test => $test ? 1 : 0,
                 within => [map { $_->{name} } @open],
             };
+            push @{ $source{test_declarations} }, [$start, $end - $start] if $test && !$inline;
             $pending = { kind => "module", name => $name, test => $test, start => $start } if $inline;
         } elsif ($token eq "{" && $pending) {
             push @open, $pending;

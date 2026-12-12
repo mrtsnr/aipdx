@@ -3,9 +3,10 @@
 # source directory (ending in `/` for a directory) and the kind of use it may make:
 # - gate: the file system rules (the file system module, system call crates, foreign
 #   code and unsafe code, file functions of dependencies, listing a directory,
-#   resolving a link); the file-opening gate itself, and a module whose entry says
-#   why it must touch the file system directly. Running a program, module path
-#   attributes, includes and the other rules still apply;
+#   resolving a link) and the rule on code for particular targets; the file-opening
+#   gate itself, and a module whose entry says why it must touch the file system
+#   directly. Running a program, module path attributes, includes and the other
+#   rules still apply;
 # - database: opening the database file with rusqlite, nothing else;
 # - limits: naming the run-time limits of the database connections, to set them and
 #   read them back, nothing else. The check cannot see whether such a file hands
