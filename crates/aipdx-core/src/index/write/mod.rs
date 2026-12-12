@@ -51,6 +51,14 @@ mod session;
     not(test),
     expect(
         dead_code,
+        reason = "the indexing pass that calls it is not in the crate yet"
+    )
+)]
+mod sources;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
         reason = "the indexing pass that reaches it through the writer is not in the crate yet"
     )
 )]

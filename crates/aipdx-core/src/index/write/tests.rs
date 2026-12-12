@@ -3,6 +3,8 @@
 //! the offsets, lengths and hashes of the lines and the hashes of the stored texts.
 
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -1753,4 +1755,16 @@ fn titles_of_other_sources_give_way_to_generated_and_custom_ones() {
         }
         assert_eq!(table(&conn, SESSION_TITLES_SQL), expected);
     }
+}
+
+/// Counts the commits of `conn` and takes back the one numbered `first_refused`,
+/// counting from 1, and each one after it.
+pub(super) fn refuse_commits_from(conn: &mut Connection, first_refused: usize) -> Arc<AtomicUsize> {
+    let commits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&commits);
+    conn.commit_hook(Some(move || {
+        seen.fetch_add(1, Ordering::SeqCst) + 1 >= first_refused
+    }))
+    .expect("hook");
+    commits
 }

@@ -11,7 +11,7 @@ mod discover;
 mod read;
 mod roots;
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 
