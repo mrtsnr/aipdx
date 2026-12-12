@@ -8,7 +8,9 @@ use super::flatten_tool_input;
 use super::reference::reference_flatten;
 use crate::index::schema::KNOWN_TOOLS;
 use crate::sensitive::Sensitive;
-use crate::testutil::random::{SplitMix64, random_tool_input};
+use crate::testutil::random::{
+    SplitMix64, UnreadableCounts, random_tool_input, random_unreadable_input,
+};
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
 const MARKER: &str = "\\\u{2026}";
@@ -916,4 +918,170 @@ fn tool_input_reads_like_the_tree() {
         kinds.add(tool, &input, &flat);
     }
     kinds.assert_all_seen();
+}
+
+#[test]
+fn fields_around_their_limits_read_like_the_tree() {
+    // The byte past a limit comes as a plain character, as an escape, and inside
+    // characters of two, three and four bytes, written as they are or escaped.
+    let tails = ["e", r"\n", r"\u00e7", "\u{e7}", r"\u4e2d", "\u{1F600}"];
+    let fields = [
+        ("Edit", "old_string", 1015..=1030),
+        ("Bash", "command", 4080..=4095),
+    ];
+    for (tool, name, lengths) in fields {
+        for length in lengths {
+            for tail in tails {
+                let value = format!("{}{tail}{tail}{tail}", "v".repeat(length));
+                let input = format!(r#"{{"{name}":"{value}","new_string":"n"}}"#);
+                let expected = tree_flatten(tool, &input).expect("a tree");
+                assert!(
+                    flatten_text(tool, &input) == expected,
+                    "{name} {length} {tail}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_known_keys_read_like_the_tree() {
+    // The last value of a key counts, also when it is no string, is empty or names
+    // its key with escapes; a later list of edits takes the place of an earlier one.
+    let cases = [
+        (r#"{"command":"first","command":"last"}"#, "command: last"),
+        (r#"{"command":"first","command":5}"#, ""),
+        (r#"{"command":"first","command":""}"#, ""),
+        (
+            r#"{"command":"first","comm\u0061nd":"escaped"}"#,
+            "command: escaped",
+        ),
+        (
+            r#"{"command":null,"path":"p","command":"c"}"#,
+            "command: c\npath: p",
+        ),
+        (
+            r#"{"edits":[{"old_string":"a"}],"edits":[{"new_string":"b"}]}"#,
+            "new_string: b",
+        ),
+        (
+            r#"{"edits":[{"old_string":"a"}],"edits":{"old_string":"b"}}"#,
+            "",
+        ),
+        (
+            r#"{"edits":[{"old_string":"a","old_string":"b","new_string":"c","new_string":1}]}"#,
+            "old_string: b",
+        ),
+        (
+            r#"{"edits":[[{"old_string":"in a list"}],"x",{"new_string":"n"},{"old_string":"o"}]}"#,
+            "new_string: n\nold_string: o",
+        ),
+        (
+            r#"{"new_string":"top","edits":[{"edits":[{"old_string":"deeper"}],"command":"c"}]}"#,
+            "new_string: top",
+        ),
+    ];
+    for (index, (input, text)) in cases.into_iter().enumerate() {
+        let expected = tree_flatten("MultiEdit", input).expect("a tree");
+        assert!(expected == (text.to_owned(), false), "case {index}");
+        assert!(flatten_text("MultiEdit", input) == expected, "case {index}");
+    }
+}
+
+/// `"x"` inside `depth` arrays.
+fn deep_list(depth: usize) -> String {
+    format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+#[test]
+fn known_input_with_unreadable_values_keeps_its_fields() {
+    let replaced = "\u{FFFD}";
+    let cases = [
+        (
+            r#"{"command":"ls","n":1e400}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"n":-1e400,"command":"ls"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (r#"{"command":1e400}"#.to_owned(), String::new()),
+        (
+            format!(r#"{{"command":"ls","deep":{}}}"#, deep_list(200)),
+            "command: ls".to_owned(),
+        ),
+        (
+            format!(r#"{{"deep":{},"command":"ls"}}"#, deep_list(100_000)),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"note":"a\ud800b","command":"ls"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"command":"ls\ud800"}"#.to_owned(),
+            format!("command: ls{replaced}"),
+        ),
+        (
+            r#"{"command":"\udc00l\uDBFFs\udfff"}"#.to_owned(),
+            format!("command: {replaced}l{replaced}s{replaced}"),
+        ),
+        (
+            r#"{"comm\ud800and":"x","command":"ls"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"command":"ls","comm\ud800and":"x"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (r#"{"\ud800":"x"}"#.to_owned(), String::new()),
+        (
+            format!(
+                r#"{{"\ud800":1e400,"edits":[{{"old_string":"a\udfffb","new_string":1e400}},{}]}}"#,
+                deep_list(300)
+            ),
+            format!("old_string: a{replaced}b"),
+        ),
+    ];
+    for (index, (input, text)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten("Edit", input).is_none(),
+            "case {index}: no tree"
+        );
+        assert!(
+            flatten_text("Edit", input) == (text.clone(), false),
+            "case {index}"
+        );
+        // The input of another tool is still read into a tree.
+        assert!(
+            flatten_text(OTHER_TOOL, input) == (String::new(), false),
+            "case {index}"
+        );
+    }
+}
+
+#[test]
+fn known_tool_input_with_unreadable_values_reads_like_readable_input() {
+    let mut counts = UnreadableCounts::default();
+    let mut unreadable = 0;
+    for seed in 0..RANDOM_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let tool = *rng.pick(&KNOWN_TOOLS);
+        let case = random_unreadable_input(&mut rng);
+        let expected = tree_flatten(tool, &case.readable);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(tool, &case.input)),
+            "seed {seed}"
+        );
+        unreadable += u32::from(tree_flatten(tool, &case.input).is_none());
+        counts.numbers += case.counts.numbers;
+        counts.deep += case.counts.deep;
+        counts.surrogates += case.counts.surrogates;
+    }
+    let seen = [unreadable, counts.numbers, counts.deep, counts.surrogates];
+    assert!(
+        seen.iter().all(|count| *count > 0),
+        "unreadable inputs, numbers, deep values, surrogates: {seen:?}"
+    );
 }

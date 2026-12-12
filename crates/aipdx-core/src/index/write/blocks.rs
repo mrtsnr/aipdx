@@ -7,7 +7,8 @@
 //! text of a block is stored by the rules of [`stored_text`], except the input of a
 //! tool call, which is stored as `flatten_tool_input` returns it. An
 //! escape of an unpaired surrogate in the text of a string, a text block, a tool
-//! result or a title record is stored as U+FFFD.
+//! result, a title record or a kept field of the input of a known tool is stored as
+//! U+FFFD.
 //!
 //! [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
 

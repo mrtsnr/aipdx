@@ -582,29 +582,29 @@ fn tool_input_nested_past_the_parser_limit_stores_no_text() {
 }
 
 #[test]
-fn tool_input_with_a_number_past_the_float_range_stores_no_text() {
-    // The parser turns down a number that no 64-bit float holds, so the whole input
-    // is left without text, its strings included.
+fn tool_input_with_a_number_past_the_float_range_keeps_its_text() {
+    // A number that no 64-bit float holds is left out like any other number; the
+    // input of a known tool is not read into a tree, which would turn it down.
     let rows = rows_of(
         r#"[{"type":"tool_use","id":"toolu-n","name":"Bash","input":{"command":"ls","n":1e400}},
             {"type":"tool_use","id":"toolu-m","name":"Bash","input":{"command":"ls","n":1e300}}]"#,
     );
     assert_eq!(tool_ids(&rows)[0], (Some("Bash"), Some("toolu-n")));
-    assert_no_text(&rows[0]);
+    assert_text(&rows[0], "command: ls", 11, false);
     assert_text(&rows[1], "command: ls", 11, false);
 }
 
 #[test]
-fn tool_input_with_an_unpaired_surrogate_escape_stores_no_text() {
-    // Tool input is read into a JSON tree, whose strings hold no unpaired surrogate,
-    // so the whole input is left without text; the block and its ids are kept.
+fn tool_input_with_an_unpaired_surrogate_escape_keeps_its_text() {
+    // An escape of an unpaired surrogate in the input of a known tool is stored as
+    // U+FFFD, as in other text; the block and its ids are kept.
     let rows = rows_of(
         r#"[{"type":"tool_use","id":"toolu-s","name":"Bash","input":{"command":"ls\ud800"}},
             {"type":"tool_use","id":"toolu-t","name":"Bash","input":{"command":"ls"}}]"#,
     );
     assert_eq!(kinds(&rows), [BlockKind::ToolUse, BlockKind::ToolUse]);
     assert_eq!(tool_ids(&rows)[0], (Some("Bash"), Some("toolu-s")));
-    assert_no_text(&rows[0]);
+    assert_text(&rows[0], "command: ls\u{FFFD}", 14, false);
     assert_text(&rows[1], "command: ls", 11, false);
 }
 
