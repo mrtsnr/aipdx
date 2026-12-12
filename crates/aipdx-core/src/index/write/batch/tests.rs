@@ -823,8 +823,21 @@ fn a_lost_commit_keeps_the_batches_before_it_and_their_read_position() {
         write(&mut conn, &mut FakeSource::new(&text));
         full_dump(&conn)
     };
+    // What the caller is told of the two commits before the end: lines 1 and 2, then
+    // lines 3 and 4, of which the third is bad.
+    let lines = transcript();
+    let second = lines[..4].iter().map(|line| widen(line.len()) + 1).sum();
+    let first = widen(lines[0].len() + lines[1].len() + 2);
+    let told_before = [(first, 2, 0), (second, 4, 1)].map(|(offset, lines, bad_lines)| Committed {
+        offset,
+        lines,
+        bytes_read: offset,
+        bad_lines,
+        at_end: false,
+    });
+    let file = FileWrite::main(SOURCE_ID, PATH).expect("a main transcript path");
     // Pieces of two lines: commits after the first and the second piece, then at the
-    // end. Each one in turn is refused.
+    // end. Each one in turn is refused; the caller is told only of those before it.
     for lost in 1..=3 {
         // The batches before it, as a read that failed after their pieces commits them.
         let mut conn = indexed_db(&[]);
@@ -838,9 +851,16 @@ fn a_lost_commit_keeps_the_batches_before_it_and_their_read_position() {
         let mut conn = indexed_db(&[]);
         let mut pass = pass_in(batches);
         let counted = refuse_commits_from(&mut conn, lost);
-        let lost_write = write_at(&mut conn, &mut FakeSource::new(&text), PATH, &mut pass);
+        let mut told = Vec::new();
+        let mut note = |committed: &Committed| {
+            told.push(*committed);
+            Flow::Continue
+        };
+        let mut source = FakeSource::new(&text);
+        let lost_write = index_file(&mut conn, &mut source, &file, &mut pass, &mut note);
         assert!(matches!(lost_write, Err(WriteError::Database(_))), "{lost}");
         assert_eq!(counted.load(Ordering::SeqCst), lost);
+        assert_eq!(told, told_before[..lost - 1], "{lost}");
         assert!(conn.is_autocommit());
         assert_eq!(full_dump(&conn), before, "{lost}");
         // Written on from the stored position, the file ends as a write in one go.
