@@ -34,6 +34,17 @@ const MEDIUM: Limits = Limits {
     large_buffer: 1024,
     shrunk_buffer: 512,
 };
+/// Limits whose line limit is past both hashed windows, as the default one is, and
+/// still small: every skipped line is longer than the windows.
+const PAST_THE_WINDOWS: Limits = Limits {
+    max_line: 4200,
+    read_block: 1000,
+    large_buffer: 16384,
+    shrunk_buffer: 4096,
+};
+/// Lengths of skipped lines over [`PAST_THE_WINDOWS`], one shorter and one longer
+/// than both windows together.
+const LONGER_THAN_THE_WINDOWS: [usize; 2] = [5000, 9000];
 /// Lines in [`long_file`]: past the head window and two anchor windows.
 const LONG_FILE_LINES: usize = 300;
 /// A line number in the middle of a file, for a resume point read elsewhere.
@@ -584,6 +595,43 @@ fn skipped_line_at_the_start_gives_the_head_its_bytes() {
     let point = read_changed_after_the_first_piece(&bytes, 0);
     let mismatch = Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
     assert_eq!(resume_changed(&bytes, point, 0), mismatch);
+}
+
+/// A line of `len` bytes, its line feed included, whose bytes tell where they are in
+/// it: its first and its last bytes differ.
+fn varied_line(len: usize) -> Vec<u8> {
+    let mut line: Vec<u8> = (0_u32..)
+        .flat_map(|n| format!("{n:07},").into_bytes())
+        .take(len - 1)
+        .collect();
+    line.push(b'\n');
+    line
+}
+
+#[test]
+fn skipped_line_longer_than_the_windows_hashes_its_first_and_last_bytes() {
+    for len in LONGER_THAN_THE_WINDOWS {
+        let line = varied_line(len);
+        // A head short of its window when the line starts, and one already complete.
+        for before in [b"ab\n".to_vec(), long_file()] {
+            let bytes = [&before[..], &line, b"z\n"].concat();
+            let mut tail =
+                tail_of(&bytes, bytes.len(), Start::Beginning, PAST_THE_WINDOWS).expect("opened");
+            let mut skipped = Vec::new();
+            while let Some(piece) = tail.next_piece().expect("read") {
+                if let Piece::Oversized { offset, line } = piece {
+                    skipped.push((offset, line));
+                }
+                let offset = narrow(tail.offset);
+                assert!(offset <= bytes.len(), "past the length: {offset}");
+                let expected = expected_point(&bytes, offset, line_count(&bytes[..offset]));
+                assert_eq!(tail.resume_point(), expected, "{len} {offset}");
+            }
+            let line_number = line_count(&before) + FIRST_LINE;
+            assert_eq!(skipped, [(widen(before.len()), line_number)], "{len}");
+            assert_eq!(narrow(tail.offset), bytes.len());
+        }
+    }
 }
 
 #[test]
