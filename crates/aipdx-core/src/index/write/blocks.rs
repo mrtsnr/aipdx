@@ -82,7 +82,8 @@ pub(super) struct BlockRow {
     pub(super) text: Option<Sensitive<String>>,
     /// Bytes of the text as [`StoredText`] counts them; 0 without text.
     pub(super) text_len: i64,
-    /// Whether the stored text was cut.
+    /// Whether the stored text is not the whole text: it was cut, or items of a tool
+    /// result list were skipped, which can leave a tool result with no text at all.
     pub(super) truncated: bool,
     /// The xxh3 hash of the stored text, when there is one.
     pub(super) text_hash: Option<i64>,
