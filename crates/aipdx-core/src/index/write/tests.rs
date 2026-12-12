@@ -86,9 +86,8 @@ const TWO_LINES: [&str; 2] = [
 ];
 const CANARY: &str = "canary-7f3e-secret-value";
 
-/// A migrated database in memory that enforces foreign keys, with one source and a
-/// file row for each of `rel_paths`, numbered from 1.
-pub(super) fn indexed_db(rel_paths: &[&str]) -> Connection {
+/// A migrated database in memory that enforces foreign keys, without any row.
+pub(super) fn empty_db() -> Connection {
     let mut conn = Connection::open_in_memory().expect("in-memory database");
     migrate(&mut conn).expect("migration");
     conn.pragma_update(None, "foreign_keys", true)
@@ -97,6 +96,13 @@ pub(super) fn indexed_db(rel_paths: &[&str]) -> Connection {
         .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
         .expect("setting");
     assert!(enforced);
+    conn
+}
+
+/// A migrated database in memory that enforces foreign keys, with one source and a
+/// file row for each of `rel_paths`, numbered from 1.
+pub(super) fn indexed_db(rel_paths: &[&str]) -> Connection {
+    let conn = empty_db();
     conn.execute(ADD_SOURCE_SQL, []).expect("source");
     for rel_path in rel_paths {
         conn.execute(ADD_FILE_SQL, [rel_path]).expect("file");
@@ -201,6 +207,34 @@ pub(super) fn dump(conn: &Connection) -> [Vec<String>; 8] {
         table(conn, SESSION_TIMES_SQL),
         table(conn, SESSION_TITLES_SQL),
     ]
+}
+
+/// The progress columns of every file row.
+pub(super) const FILE_ROWS_SQL: &str = "SELECT id, rel_path, kind, status, size, mtime_ns, \
+     file_key, head_hash, indexed_offset, indexed_lines, anchor_hash, bad_lines, \
+     last_indexed_at FROM files ORDER BY id";
+/// Every parse error column but the version.
+const PARSE_ERROR_PLACES_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
+     e.column, e.code FROM parse_errors e JOIN files f ON f.id = e.file_id \
+     ORDER BY e.file_id, e.byte_offset";
+/// The version of every parse error, by its offset.
+pub(super) const VERSIONS_SQL: &str =
+    "SELECT byte_offset, version FROM parse_errors ORDER BY byte_offset";
+
+/// Every table that a write fills.
+pub(super) fn full_dump(conn: &Connection) -> Vec<Vec<String>> {
+    let mut tables = dump(conn).to_vec();
+    tables.push(table(conn, FILE_ROWS_SQL));
+    tables.push(table(conn, PARSE_ERROR_ROWS_SQL));
+    tables
+}
+
+/// Every table that a write fills, but the versions of the parse errors.
+pub(super) fn dump_but_versions(conn: &Connection) -> Vec<Vec<String>> {
+    let mut tables = dump(conn).to_vec();
+    tables.push(table(conn, FILE_ROWS_SQL));
+    tables.push(table(conn, PARSE_ERROR_PLACES_SQL));
+    tables
 }
 
 pub(super) fn count(conn: &Connection, table: &str) -> i64 {
@@ -1755,6 +1789,11 @@ fn titles_of_other_sources_give_way_to_generated_and_custom_ones() {
         }
         assert_eq!(table(&conn, SESSION_TITLES_SQL), expected);
     }
+}
+
+/// Counts the commits of `conn` and takes each one back when `refuse` is set.
+pub(super) fn count_commits(conn: &mut Connection, refuse: bool) -> Arc<AtomicUsize> {
+    refuse_commits_from(conn, if refuse { 1 } else { usize::MAX })
 }
 
 /// Counts the commits of `conn` and takes back the one numbered `first_refused`,
