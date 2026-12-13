@@ -1322,8 +1322,11 @@ mod on_disk {
         let report = index_file(conn, &mut source, &file, &mut pass, &mut |_| Flow::Continue);
         assert_eq!(report.map(|report| report.commits), Ok(4));
         // No try took the lock. By its first piece, the first batch had written the
-        // file row; each later batch had changed nothing yet, so the lock it held was
-        // the one taken when it began.
+        // file row and each later batch had changed no row yet, so no write that
+        // changed a row took the lock a later batch held. Not seen: a deferred batch
+        // whose first statement writes without changing a row. The zeros also need
+        // the file row to be written in the first batch only: a later batch writing
+        // it again fails here even with the lock taken when it began.
         let tries = [(false, 1), (false, 0), (false, 0), (false, 0)];
         assert_eq!(source.tries, tries);
     }
