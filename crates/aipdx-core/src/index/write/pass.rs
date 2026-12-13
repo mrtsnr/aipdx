@@ -92,11 +92,13 @@ impl<'a> Indexer<'a> {
     ///
     /// Transcripts are read newest first: where the transcripts of one session in two
     /// roots both give it a generated title and neither a custom one, the session
-    /// keeps that of the older one, written last. A transcript moved to another project
-    /// directory is read into a new row, while its session keeps the old row as its
-    /// file and stays flagged gone once that row is marked gone. A transcript whose
-    /// last line is not finished is opened and committed again on every pass, since
-    /// what was read of it never reaches its length.
+    /// keeps that of the older one, written last.
+    ///
+    /// A transcript moved to another project directory is read into a new row, while
+    /// its session keeps the old row as its file and, once that row is marked gone,
+    /// stays flagged gone until the old path is found again. A transcript whose last
+    /// line is not finished is opened and committed again on every pass, since what
+    /// was read of it never reaches its length.
     ///
     /// # Errors
     /// [`WriteError::Unsupported`] where transcripts cannot be told apart;
