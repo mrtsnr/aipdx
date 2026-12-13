@@ -16,6 +16,14 @@ readonly USAGE_ERROR=2
 # Seconds a case may take: every rule must take time in proportion to its input, and
 # the large cases below take far longer than this with a rule that does not.
 readonly TIME_LIMIT=10
+# The two bans of unsafe code that the check asks of each crate root, `lib.rs` and the
+# programs (`main.rs`, `bin/*.rs`, `bin/*/main.rs`). `expect` adds them at the end of
+# each crate root of a case, creating a missing `lib.rs`, where they move no line of
+# the case; a case about the crate roots themselves calls `as_written`.
+readonly ROOT_FORBID='#![cfg_attr(target_os = "linux", forbid(unsafe_code))]'
+readonly ROOT_DENY='#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]'
+readonly ROOT_BANS="$ROOT_FORBID
+$ROOT_DENY"
 # The reasons the check gives, one per rule: a failing case must give the reason of
 # the rule it was written for, not just fail.
 readonly FILE_SYSTEM="the file system module, under any name"
@@ -52,6 +60,8 @@ readonly ENVIRONMENT_ENTRY="an environment entry can set compiler flags or a com
 readonly COMPILER_WRAPPER="a compiler wrapper can add compiler flags"
 readonly INCLUDED_CONFIGURATION="an included configuration file is out of reach of this check"
 readonly SYMBOLIC_LINK="a symbolic link below the source directory hides files from this check"
+readonly TARGET_CODE="the name of a condition for particular targets, which clippy on Linux may not see: write the code without the name or move it into the gate"
+readonly ROOT_BAN="the crate root must ban unsafe code with this attribute"
 
 if (($# > 0)); then
     echo "$USAGE" >&2
@@ -68,6 +78,9 @@ mkdir "$work/.git"
 failures=0
 # The reason that the next case must give, set by `because` and used up by `expect`.
 reason=""
+# Whether `expect` adds the bans of the crate root to the next case; `as_written`
+# clears it for one case.
+add_root_bans=1
 
 # Creates the source directory of a case and prints its path.
 new_case() {
@@ -94,12 +107,33 @@ because() {
     reason=$1
 }
 
+# Adds the bans of a crate root at the end of `lib.rs` of a source directory, creating
+# a missing one, and of each program root that it holds.
+add_root_bans_to() {
+    local root
+    for root in "$1/lib.rs" "$1/main.rs" "$1"/bin/*.rs "$1"/bin/*/main.rs; do
+        if [[ $root == "$1/lib.rs" || -f $root ]]; then
+            printf '\n%s\n' "$ROOT_BANS" >>"$root"
+        fi
+    done
+}
+
+# Has the next case checked with its crate roots as written, without the bans that
+# `expect` adds.
+as_written() {
+    add_root_bans=0
+}
+
 # Runs the check on a case and compares its exit status with the expected one, and
 # its message with the reason set by `because`, if any.
 expect() {
-    local name=$1 wanted=$2 status=0 wanted_reason=$reason
+    local name=$1 wanted=$2 status=0 wanted_reason=$reason add=$add_root_bans
     reason=""
+    add_root_bans=1
     shift 2
+    if ((add)) && [[ -d ${1-} ]]; then
+        add_root_bans_to "$1"
+    fi
     timeout "$TIME_LIMIT" "$CHECK" "$@" >/dev/null 2>"$work/$name.err" || status=$?
     if ((status != wanted)); then
         echo "FAIL $name: exit $status, expected $wanted" >&2
@@ -111,6 +145,19 @@ expect() {
         failures=$((failures + 1))
     else
         echo "ok   $name"
+    fi
+}
+
+# Checks that the last run of a case reported nothing on a file of its source
+# directory.
+not_reported() {
+    local name=$1 file=$2
+    if grep -qF -- "/src/$file:" "$work/$name.err"; then
+        echo "FAIL $name: $file is reported" >&2
+        sed 's/^/    /' "$work/$name.err" >&2
+        failures=$((failures + 1))
+    else
+        echo "ok   $name reports nothing on $file"
     fi
 }
 
@@ -2577,6 +2624,442 @@ RS
 dir=$(new_case many-path-groups-without-a-semicolon)
 perl -e 'print "pub fn f() { m!(", "::{} " x 60000, "); }\n"' >"$dir/lib.rs"
 expect many-path-groups-without-a-semicolon "$PASS" "$dir"
+
+# Code for particular targets: clippy reads only what Linux builds, so outside the gate
+# and test code every condition that holds for some targets only fails, wherever it
+# stands.
+because "lib.rs:1: $TARGET_CODE"
+lib_case target-os-condition "$FAIL" <<'RS'
+#[cfg(target_os = "macos")]
+pub fn f() {}
+RS
+because "lib.rs:3: $TARGET_CODE"
+lib_case target-condition-split-over-lines "$FAIL" <<'RS'
+pub fn f() {}
+#[cfg(
+    target_os = "macos"
+)]
+pub fn g() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case unix-condition "$FAIL" <<'RS'
+#[cfg(unix)]
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case windows-condition-of-cfg-attr "$FAIL" <<'RS'
+#[cfg_attr(windows, derive(Debug))]
+pub struct S;
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case target-family-condition "$FAIL" <<'RS'
+#[cfg(target_family = "wasm")]
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case target-condition-in-any "$FAIL" <<'RS'
+#[cfg(any(unix))]
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case target-condition-in-not "$FAIL" <<'RS'
+#[cfg(not(windows))]
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case target-condition-in-all-with-a-feature "$FAIL" <<'RS'
+#[cfg(all(feature = "ts", unix))]
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case target-condition-in-the-cfg-macro "$FAIL" <<'RS'
+pub fn f() -> bool { cfg!(unix) }
+RS
+because "lib.rs:2: $TARGET_CODE"
+lib_case target-condition-in-a-macro-call "$FAIL" <<'RS'
+macro_rules! item { ($($t:tt)*) => { $($t)* }; }
+item! { #[cfg(target_os = "linux")] pub fn f() {} }
+RS
+# The condition is only an argument of the macro call; `cfg` stands in the macro.
+because "lib.rs:2: $TARGET_CODE"
+lib_case target-condition-passed-as-a-macro-argument "$FAIL" <<'RS'
+macro_rules! on { ($c:meta) => { #[cfg($c)] pub fn f() {} }; }
+on!(unix);
+RS
+because "lib.rs:2: $TARGET_CODE"
+lib_case target-os-condition-passed-as-a-macro-argument "$FAIL" <<'RS'
+macro_rules! on { ($c:meta) => { #[cfg($c)] pub fn f() {} }; }
+on!(target_os = "macos");
+RS
+for condition in 'target_arch = "x86"' 'target_env = "msvc"' 'target_vendor = "apple"' \
+    'target_abi = "eabi"' 'target_pointer_width = "32"' 'target_endian = "big"' \
+    'target_has_atomic = "64"' 'target_has_atomic_primitive_alignment = "128"'; do
+    name=${condition%% *}
+    because "lib.rs:1: $TARGET_CODE"
+    lib_case "${name//_/-}-condition" "$FAIL" <<<"#[cfg($condition)]
+pub fn f() {}"
+done
+because "lib.rs:1: $TARGET_CODE"
+lib_case test-function-on-one-target "$FAIL" <<'RS'
+#[cfg(all(test, unix))]
+fn helper() {}
+RS
+dir=$(new_case module-declared-for-tests-or-one-target)
+put "$dir/lib.rs" <<'RS'
+pub mod scan;
+RS
+put "$dir/scan/mod.rs" <<'RS'
+pub fn f() {}
+#[cfg(any(test, unix))]
+pub(crate) mod tests;
+RS
+put "$dir/scan/tests.rs" <<'RS'
+pub fn g() {}
+RS
+because "scan/mod.rs:2: $TARGET_CODE"
+expect module-declared-for-tests-or-one-target "$FAIL" "$dir"
+because "m.rs:1: $TARGET_CODE"
+kind_case target-condition-in-a-database-entry "$FAIL" database <<'RS'
+#[cfg(windows)]
+pub fn f() {}
+RS
+because "m.rs:1: $TARGET_CODE"
+kind_case target-condition-in-a-limits-entry "$FAIL" limits <<'RS'
+#[cfg(windows)]
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case further-ban-of-unsafe-code-for-one-target "$FAIL" <<'RS'
+#![cfg_attr(windows, forbid(unsafe_code))]
+pub fn f() {}
+RS
+dir=$(new_case root-bans-in-a-module-file)
+printf 'pub mod m;\n' >"$dir/lib.rs"
+printf '%s\n' "$ROOT_BANS" >"$dir/m.rs"
+because "m.rs:1: $TARGET_CODE"
+expect root-bans-in-a-module-file "$FAIL" "$dir"
+kind_case target-conditions-in-the-gate "$PASS" gate <<'RS'
+#[cfg(target_os = "macos")]
+pub fn f() -> bool { cfg!(windows) }
+#[cfg_attr(unix, derive(Debug))]
+pub struct S;
+#[cfg(any(target_family = "unix", target_os = "wasi"))]
+pub fn g() {}
+RS
+lib_case target-conditions-in-an-inline-test-module "$PASS" <<'RS'
+pub fn f() {}
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn on_unix() { assert!(cfg!(target_os = "linux") || !cfg!(windows)); }
+}
+RS
+dir=$(new_case target-conditions-in-a-tests-file)
+put "$dir/lib.rs" <<'RS'
+#[cfg(test)]
+mod tests;
+RS
+put "$dir/tests.rs" <<'RS'
+#![cfg(unix)]
+#[cfg(target_os = "linux")]
+fn on_linux() {}
+RS
+expect target-conditions-in-a-tests-file "$PASS" "$dir"
+dir=$(new_case module-declared-for-tests-on-one-target)
+put "$dir/lib.rs" <<'RS'
+pub mod scan;
+RS
+put "$dir/scan/mod.rs" <<'RS'
+pub fn f() {}
+#[cfg(all(test, unix))]
+pub(crate) mod tests;
+RS
+put "$dir/scan/tests.rs" <<'RS'
+#[cfg(target_os = "linux")]
+fn on_linux() {}
+RS
+expect module-declared-for-tests-on-one-target "$PASS" "$dir"
+dir=$(new_case target-conditions-in-an-integration-test)
+put "$dir/lib.rs" <<'RS'
+pub fn f() {}
+RS
+put "$dir/../tests/memory.rs" <<'RS'
+#![cfg(unix)]
+#[cfg(target_os = "linux")]
+fn on_linux() {}
+RS
+expect target-conditions-in-an-integration-test "$PASS" "$dir"
+# A name that only holds a condition name, at its start or at its end, or that spells
+# it in another case, is no condition.
+lib_case target-conditions-in-comments-strings-and-names "$PASS" <<'RS'
+//! Runs on every target; no `#[cfg(unix)]` here.
+// cfg(unix), cfg!(windows) and #[cfg(target_os = "macos")] in a line comment.
+/* #[cfg_attr(windows, derive(Debug))] in a /* nested */ block comment */
+pub const A: &str = "cfg(unix) and target_os";
+pub const B: &str = r#"#[cfg(windows)] with "quotes""#;
+pub const C: &[u8] = b"target_family";
+pub fn names(unix_time: u64, windows_open: bool) -> (u64, bool) { (unix_time, windows_open) }
+pub struct Windows;
+pub struct Host { pub my_unix: u64, pub kind: Windows }
+RS
+
+# The crate root must ban unsafe code with both of its attributes, in code at the
+# level of the file; these cases are checked with their crate root as written.
+as_written
+lib_case root-bans-in-place "$PASS" <<'RS'
+//! The core crate.
+#![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+pub fn f() {}
+RS
+as_written
+lib_case root-bans-over-lines-with-comments-and-further-lints "$PASS" <<'RS'
+#![cfg_attr(
+    target_os = "linux", // where the tests run
+    forbid(unsafe_code, clippy::undocumented_unsafe_blocks),
+)]
+#![cfg_attr(not(target_os = /* elsewhere */ "linux"), deny(unsafe_code))]
+pub fn f() {}
+RS
+because "lib.rs:0: $ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-missing "$FAIL" <<'RS'
+pub fn f() {}
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-in-comments "$FAIL" <<'RS'
+// #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+/* #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))] */
+pub fn f() {}
+RS
+because "$ROOT_BAN: $ROOT_DENY"
+as_written
+lib_case root-bans-in-strings "$FAIL" <<'RS'
+pub const A: &str = "#![cfg_attr(target_os = \"linux\", forbid(unsafe_code))]";
+pub const B: &str = r#"#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]"#;
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-ban-turned-into-allow "$FAIL" <<'RS'
+#![cfg_attr(target_os = "linux", allow(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+RS
+because "lib.rs:0: $ROOT_BAN: $ROOT_DENY"
+as_written
+lib_case root-ban-for-other-targets-turned-into-allow "$FAIL" <<'RS'
+#![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), allow(unsafe_code))]
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-ban-under-another-condition "$FAIL" <<'RS'
+#![cfg_attr(target_os = "macos", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-ban-with-white-space-in-its-string "$FAIL" <<'RS'
+#![cfg_attr(target_os = "lin ux", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-with-their-levels-swapped "$FAIL" <<'RS'
+#![cfg_attr(target_os = "linux", deny(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), forbid(unsafe_code))]
+RS
+because "$ROOT_BAN: $ROOT_DENY"
+as_written
+lib_case root-ban-for-linux-only "$FAIL" <<<"$ROOT_FORBID"
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-ban-for-other-targets-only "$FAIL" <<<"$ROOT_DENY"
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-ban-for-every-target-in-another-way "$FAIL" <<'RS'
+#![forbid(unsafe_code)]
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-inside-a-macro-call "$FAIL" <<'RS'
+macro_rules! bans { ($($t:tt)*) => { $($t)* }; }
+bans! {
+    #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+    #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+}
+RS
+because "lib.rs:0: $ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-inside-a-macro-call-with-parentheses "$FAIL" <<'RS'
+macro_rules! bans { ($($t:tt)*) => { $($t)* }; }
+bans!(
+    #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+    #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+);
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-inside-a-macro-call-with-brackets "$FAIL" <<'RS'
+macro_rules! bans { ($($t:tt)*) => { $($t)* }; }
+bans![
+    #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+    #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+];
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-inside-an-inline-module "$FAIL" <<'RS'
+pub mod inner {
+    #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+    #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+}
+RS
+dir=$(new_case root-bans-in-a-module-file-only)
+printf 'pub mod m;\n' >"$dir/lib.rs"
+printf '%s\n' "$ROOT_BANS" >"$dir/m.rs"
+because "lib.rs:0: $ROOT_BAN"
+as_written
+expect root-bans-in-a-module-file-only "$FAIL" "$dir"
+dir=$(new_case crate-root-missing)
+printf 'pub fn f() {}\n' >"$dir/m.rs"
+because "lib.rs:0: $ROOT_BAN"
+as_written
+expect crate-root-missing "$FAIL" "$dir"
+
+# Each program that Cargo finds in the source directory is a crate root of its own,
+# which the bans of `lib.rs` do not reach; it must hold the two bans too.
+program_root_case() {
+    local name=$1 wanted=$2 root=$3 dir
+    dir=$(new_case "$name")
+    printf '%s\n' "$ROOT_BANS" >"$dir/lib.rs"
+    put "$dir/$root"
+    as_written
+    expect "$name" "$wanted" "$dir"
+}
+because "main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-root-without-bans "$FAIL" main.rs <<'RS'
+fn main() {}
+RS
+not_reported program-root-without-bans lib.rs
+program_root_case program-root-with-bans "$PASS" main.rs <<RS
+$ROOT_BANS
+fn main() {}
+RS
+because "bin/tool.rs:0: $ROOT_BAN: $ROOT_DENY"
+program_root_case program-in-the-bin-directory-without-bans "$FAIL" bin/tool.rs <<'RS'
+fn main() {}
+RS
+because "bin/tool/main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-in-a-directory-of-the-bin-directory-without-bans "$FAIL" bin/tool/main.rs <<'RS'
+fn main() {}
+RS
+because "main.rs:0: $ROOT_BAN: $ROOT_DENY"
+program_root_case program-root-with-the-linux-ban-only "$FAIL" main.rs <<<"$ROOT_FORBID
+fn main() {}"
+because "main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-root-with-the-ban-for-other-targets-only "$FAIL" main.rs <<<"$ROOT_DENY
+fn main() {}"
+because "bin/tool.rs:0: $ROOT_BAN"
+program_root_case program-root-that-calls-the-system-through-unsafe-code "$FAIL" bin/tool.rs <<'RS'
+fn main() {
+    let mut db = std::ptr::null_mut();
+    let _ = unsafe { rusqlite::ffi::sqlite3_open(c"/etc/x".as_ptr(), &mut db) };
+}
+RS
+because "main.rs:3: $TARGET_CODE"
+program_root_case target-condition-next-to-the-bans-of-a-program-root "$FAIL" main.rs <<RS
+$ROOT_BANS
+#[cfg(unix)]
+fn main() {}
+RS
+dir=$(new_case module-file-named-main-below-the-source-directory)
+put "$dir/lib.rs" <<'RS'
+pub mod sub;
+RS
+put "$dir/sub/mod.rs" <<'RS'
+pub mod main;
+RS
+put "$dir/sub/main.rs" <<'RS'
+pub fn f() {}
+RS
+expect module-file-named-main-below-the-source-directory "$PASS" "$dir"
+# Modules of a program in a directory of its own are no crate roots, not even one
+# named `main.rs` further down.
+dir=$(new_case modules-of-a-program-in-the-bin-directory)
+put "$dir/bin/tool/main.rs" <<'RS'
+mod helper;
+mod sub;
+fn main() { helper::h(); }
+RS
+put "$dir/bin/tool/helper.rs" <<'RS'
+pub fn h() {}
+RS
+put "$dir/bin/tool/sub/mod.rs" <<'RS'
+pub mod main;
+RS
+put "$dir/bin/tool/sub/main.rs" <<'RS'
+pub fn f() {}
+RS
+expect modules-of-a-program-in-the-bin-directory "$PASS" "$dir"
+because "main.rs:0: $ROOT_BAN: $ROOT_FORBID"
+program_root_case program-root-bans-inside-a-macro-call "$FAIL" main.rs <<RS
+macro_rules! bans { (\$(\$t:tt)*) => { \$(\$t)* }; }
+bans! {
+$ROOT_BANS
+}
+fn main() {}
+RS
+
+# Conditions of tools, which hold on every target, are not named by the rule on code
+# for particular targets.
+lib_case tool-conditions-are-not-target-conditions "$PASS" <<'RS'
+#[cfg(not(clippy))]
+pub fn f() {}
+#[cfg(clippy)]
+pub fn g() {}
+RS
+# Names of other things that read like a condition for particular targets fail outside
+# the gate and test code, and pass there.
+because "lib.rs:1: $TARGET_CODE"
+lib_case slice-method-named-like-a-target "$FAIL" <<'RS'
+pub fn pairs(v: &[u8]) -> usize { v.windows(2).count() }
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case variable-named-like-a-target "$FAIL" <<'RS'
+pub fn f() -> u8 { let unix = 1; unix }
+RS
+because "lib.rs:1: $TARGET_CODE"
+lib_case function-named-like-a-target "$FAIL" <<'RS'
+pub fn windows() {}
+RS
+dir=$(new_case module-named-like-a-target)
+put "$dir/lib.rs" <<'RS'
+pub mod unix;
+RS
+put "$dir/unix.rs" <<'RS'
+pub fn f() {}
+RS
+because "lib.rs:1: $TARGET_CODE"
+expect module-named-like-a-target "$FAIL" "$dir"
+because "lib.rs:1: $TARGET_CODE"
+lib_case path-of-a-module-for-one-target "$FAIL" <<'RS'
+use std::os::unix::ffi::OsStrExt;
+RS
+kind_case names-like-targets-in-the-gate "$PASS" gate <<'RS'
+use std::os::unix::ffi::OsStrExt;
+pub mod unix {}
+pub fn windows(v: &[u8]) -> usize { let unix = v.windows(2).count(); unix }
+RS
+lib_case names-like-targets-in-a-test-module "$PASS" <<'RS'
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStrExt;
+    mod unix {}
+    fn windows(v: &[u8]) -> usize { let unix = v.windows(2).count(); unix }
+}
+RS
 
 # Usage errors.
 dir=$(new_case usage)
