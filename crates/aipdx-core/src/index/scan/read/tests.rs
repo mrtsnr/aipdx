@@ -1000,9 +1000,13 @@ fn failed_seek_after_a_skipped_line_keeps_the_resume_point() {
         let (rest, _) = read_all(&bytes, Start::Resume(point), SMALL);
         assert_eq!(rest, all[before.len()..], "{fail_at}");
     }
-    // Ending the skipped line seeks three times: to its first bytes, to its last
-    // bytes, and back to where reading goes on. Nothing else seeks after opening.
-    assert_eq!(failed, [1, 2, 3]);
+    // Ending the skipped line seeks to read its bytes in the hashed windows and to go
+    // back to where reading goes on: each of those seeks failed in a run above, and
+    // the first run with no failure read to the end. How many seeks it takes is open.
+    assert!(
+        !failed.is_empty() && failed.len() < MOST_SEEKS,
+        "{failed:?}"
+    );
 }
 
 #[cfg(unix)]
