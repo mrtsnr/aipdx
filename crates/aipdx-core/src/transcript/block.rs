@@ -5,10 +5,11 @@
 //! of that type reads it. Blocks of an unknown type are kept as [`Block::Unknown`]
 //! without their type name and counted, never an error.
 //!
-//! Only the first [`MAX_CONTENT_BLOCKS`] items of a list are read. The items after
-//! them are checked like the rest of the line, then skipped without being kept and
-//! only counted, so a line of very many small items cannot take many times its own
-//! size in memory.
+//! Only the first [`MAX_CONTENT_BLOCKS`] items of a content list are read. The items
+//! after them are checked like the rest of the line, then skipped without being kept
+//! and only counted, so however many items a content list holds, no more than that
+//! many of them are kept in memory. Other parts of a line are not bounded by this
+//! limit.
 
 #[cfg(test)]
 mod tests;
