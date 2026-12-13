@@ -127,11 +127,13 @@ fn no_roots_and_no_sources_change_no_row() {
 
 #[test]
 fn a_source_found_again_keeps_the_end_of_its_last_scan() {
+    // Neither when the source is added nor when it is found again.
+    const SCANNED_AT: i64 = (ADDED_AT + LATER) / 2;
     let mut conn = indexed_db(&[]);
     let id = source_id(&conn, ROOT_A, ORIGIN_DEFAULT, ADDED_AT).expect("added");
-    stamp_scan(&mut conn, [id], ADDED_AT).expect("stamped");
+    stamp_scan(&mut conn, [id], SCANNED_AT).expect("stamped");
     assert_eq!(source_id(&conn, ROOT_A, ORIGIN_DEFAULT, LATER), Ok(id));
-    assert_eq!(source_row(&conn, id).3, Some(ADDED_AT));
+    assert_eq!(source_row(&conn, id).3, Some(SCANNED_AT));
 }
 
 #[cfg(unix)]
