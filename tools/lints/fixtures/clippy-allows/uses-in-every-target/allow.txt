@@ -1,0 +1,9 @@
+store/src/lib.rs clippy::disallowed_methods
+store/src/extra.rs clippy::disallowed_methods
+store/src/net.rs clippy::disallowed_types
+store/src/debug.rs clippy::disallowed_macros
+store/src/main.rs clippy::disallowed_methods
+store/tests/reads.rs clippy::disallowed_methods
+store/examples/demo.rs clippy::disallowed_methods
+store/build.rs clippy::disallowed_methods
+tool/src/lib.rs clippy::disallowed_methods

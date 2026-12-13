@@ -1,0 +1,4 @@
+app/src/calls.rs clippy::disallowed_methods
+app/src/far.rs clippy::disallowed_methods
+app/src/nested.rs clippy::disallowed_methods
+app/src/other.rs clippy::disallowed_methods
