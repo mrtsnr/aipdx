@@ -2,12 +2,20 @@
 //! of the caller, which also begins and ends it.
 //!
 //! A line whose place in its file holds a message row already adds nothing, its
-//! blocks included, so lines written twice leave the tables as they were. A write that
-//! fails leaves the rows written before it in the transaction: the caller rolls the
-//! transaction back, drops the writer and forgets the model ids of the pass
-//! ([`ModelIds::forget`]). An id kept past the rollback may name no row, and the next
-//! write fails, or a row that another model name got since, and the next line of the
-//! kept name is stored with that model without an error.
+//! blocks included, so lines written twice leave the tables as they were.
+//!
+//! After a database error the transaction may be gone. On an I/O error SQLite has
+//! rolled the whole transaction back itself and left the connection in autocommit mode;
+//! on a full disk or when memory runs out it has done that or taken back only the
+//! failed statement, so the transaction may be ended or still open, which the caller
+//! cannot know beforehand; on others, such as a failed constraint, the rows written
+//! before stay in it. Nothing more is written through it then, since each further
+//! statement could be committed on its own. The caller drops the transaction, which
+//! rolls back whatever is still open, rather than ending it with a rollback, which
+//! fails when no transaction is left; it drops the writer too and forgets the model ids
+//! of the pass ([`ModelIds::forget`]). An id kept past the rollback may name no row,
+//! and the next write fails, or a row that another model name got since, and the next
+//! line of the kept name is stored with that model without an error.
 
 use std::collections::HashMap;
 use std::ops::AddAssign;
@@ -39,9 +47,11 @@ const ISSUE_SQL: &str = "INSERT INTO parse_errors (file_id, byte_offset, categor
 const MAX_ISSUES_PER_FILE: i64 = 100;
 const FIND_MODEL_SQL: &str = "SELECT id FROM models WHERE raw_name = ?1";
 const ADD_MODEL_SQL: &str = "INSERT INTO models (raw_name) VALUES (?1) RETURNING id";
-/// Most model names kept; the next one empties the cache, so that names read from
-/// transcripts cannot grow it without end.
+/// Most model names kept; the next one empties the cache. With the length of a kept
+/// name limited too, names read from transcripts cannot grow it without end.
 const MAX_CACHED_MODELS: usize = 1024;
+/// Longest model name kept, in bytes; a longer one is looked up each time.
+const MAX_CACHED_MODEL_NAME_BYTES: usize = 256;
 
 /// Why writing a line stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +82,8 @@ pub(crate) struct ModelIds {
 }
 
 impl ModelIds {
-    /// The id of the model `name`, whose row is added when it is missing.
+    /// The id of the model `name`, whose row is added when it is missing. A name longer
+    /// than [`MAX_CACHED_MODEL_NAME_BYTES`] is not kept.
     pub(super) fn id(&mut self, conn: &Connection, name: &str) -> rusqlite::Result<i64> {
         if let Some(&id) = self.ids.get(name) {
             return Ok(id);
@@ -87,6 +98,9 @@ impl ModelIds {
                 .prepare_cached(ADD_MODEL_SQL)?
                 .query_row([name], |row| row.get(0))?,
         };
+        if name.len() > MAX_CACHED_MODEL_NAME_BYTES {
+            return Ok(id);
+        }
         if self.ids.len() >= MAX_CACHED_MODELS {
             self.ids.clear();
         }
@@ -166,8 +180,10 @@ impl<'f> LineWriter<'f> {
     /// Writes the rows of one line.
     ///
     /// # Errors
-    /// [`Halt::OutOfRange`] before anything of the line is written, or
-    /// [`Halt::Database`]; the transaction stays open either way.
+    /// [`Halt::OutOfRange`] before anything of the line is written, and the transaction
+    /// stays open; or [`Halt::Database`], after which SQLite may have ended the
+    /// transaction or left it open, and nothing more is written through it either way
+    /// (see the module docs).
     pub(super) fn write(
         &mut self,
         tx: &Transaction<'_>,
