@@ -56,8 +56,8 @@ const INJECTED: io::ErrorKind = io::ErrorKind::TimedOut;
 const SHORT_READ: usize = 3;
 /// A byte of the first line of [`long_file`], changed in place while a pass goes on.
 const CHANGED_BYTE: usize = 5;
-/// More seeks than a reader makes after opening over the bytes of the seek failure
-/// tests: a bound for their loop.
+/// More seeks than a reader makes over the bytes of the seek failure tests: a bound
+/// for their loops.
 const MOST_SEEKS: usize = 16;
 /// Lines after the skipped line in the second seek failure test: their bytes are
 /// several read blocks of [`SMALL`].
@@ -1058,6 +1058,50 @@ fn read_failing_at(
         assert_eq!(again, Err(error), "{fail_at}");
     }
     (tail, pieces, error)
+}
+
+#[test]
+fn failed_seek_when_opening_past_the_head_is_an_error() {
+    // Opening at a resume point past the head window reads the window before it and
+    // the head, then seeks back to the resume point, where reading goes on.
+    let before = long_file();
+    assert!(before.len() > HEAD, "{}", before.len());
+    let (_, point) = read_all(&before, Start::Beginning, MEDIUM);
+    let later = b"{\"later\":1}\n{\"later\":2}\n";
+    let bytes = [&before[..], later].concat();
+    let (rest, end) = read_all(&bytes, Start::Resume(point), MEDIUM);
+    assert_eq!(joined(&rest), later);
+    let mut failed = Vec::new();
+    for fail_at in 1..=MOST_SEEKS {
+        let source = FailingSeek {
+            bytes: Cursor::new(bytes.clone()),
+            seeks: 0,
+            fail_at,
+        };
+        let mut tail = match Tail::new(source, widen(bytes.len()), Start::Resume(point), MEDIUM) {
+            Ok(tail) => tail,
+            Err(error) => {
+                assert_eq!(error, ReadError::Io(INJECTED), "{fail_at}");
+                failed.push(fail_at);
+                continue;
+            }
+        };
+        let mut pieces = Vec::new();
+        while let Some(piece) = tail.next_piece().expect("read") {
+            pieces.push(seen(piece));
+            assert!(pieces.len() <= rest.len(), "{fail_at}");
+        }
+        assert_eq!(pieces, rest, "{fail_at}");
+        assert!(tail.at_end(), "{fail_at}");
+        assert_eq!(tail.resume_point(), end, "{fail_at}");
+        break;
+    }
+    // Each seek of the opening failed in a run above; the first run that opened read
+    // the rest as a reader that never fails does.
+    assert!(
+        !failed.is_empty() && failed.len() < MOST_SEEKS,
+        "{failed:?}"
+    );
 }
 
 #[cfg(unix)]
