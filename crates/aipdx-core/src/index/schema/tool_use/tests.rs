@@ -1010,6 +1010,14 @@ fn a_list_of_edits_past_the_whole_text_reads_like_the_tree() {
     }
 }
 
+#[test]
+fn a_key_names_a_field_only_in_the_case_of_its_name() {
+    let input = r#"{"Command":"ls","COMMAND":"x"}"#;
+    let expected = tree_flatten("Bash", input).expect("a tree");
+    assert!(expected == (String::new(), false));
+    assert!(flatten_text("Bash", input) == expected);
+}
+
 /// `"x"` inside `depth` arrays.
 fn deep_list(depth: usize) -> String {
     format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth))
