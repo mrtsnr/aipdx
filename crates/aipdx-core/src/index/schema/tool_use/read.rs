@@ -91,6 +91,8 @@ struct Lines<'a> {
 impl<'a> Lines<'a> {
     fn push(&mut self, field: Field<'a>) {
         self.floor += field.floor();
+        // Most keys give one field; a first push alone would make room for four.
+        self.fields.reserve_exact(self.fields.is_empty().into());
         self.fields.push(field);
     }
 
