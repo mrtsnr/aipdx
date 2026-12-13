@@ -1712,3 +1712,24 @@ fn brackets_inside_strings_passed_over_end_with_their_value() {
         assert!(reached::take()[*branch as usize] > 0, "case {index}");
     }
 }
+
+#[test]
+fn keys_come_in_the_order_of_their_utf8_bytes() {
+    // A character from U+E000 to U+FFFF, U+FFFD of an unpaired surrogate among them,
+    // comes before a character of four bytes, as in the bytes of UTF-8, though its
+    // single UTF-16 code unit is larger than the first of the four-byte character.
+    let (tilde, first, grin) = ('\u{FF5E}', '\u{10000}', '\u{1F600}');
+    let input = format!(r#"{{"{grin}":"a","{tilde}":"b","{first}":"d","z":"e","\u007f":"f"}}"#);
+    let expected = (
+        format!("z: e\n\\u{{7f}}: f\n{tilde}: b\n{first}: d\n{grin}: a"),
+        false,
+    );
+    assert_other_tool_text(&input, &expected, "a tree");
+    let input = format!(r#"{{"{grin}":"a","{tilde}":"b","\ud800":"c","{first}":"d"}}"#);
+    let expected = (
+        format!("{tilde}: b\n\u{FFFD}: c\n{first}: d\n{grin}: a"),
+        false,
+    );
+    assert!(tree_flatten(OTHER_TOOL, &input).is_none());
+    assert!(flatten_text(OTHER_TOOL, &input) == expected);
+}
