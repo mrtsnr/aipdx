@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::flatten_tool_input;
 use super::read::reached::{self, Branch};
 use super::reference::reference_flatten;
-use crate::index::schema::KNOWN_TOOLS;
+use crate::index::schema::{KNOWN_TOOLS, NESTING_LIMIT};
 use crate::sensitive::Sensitive;
 use crate::testutil::random::{
     SplitMix64, UnreadableCounts, random_input_of_many_keys, random_tool_input,
@@ -889,10 +889,22 @@ struct InputKinds {
     not_object: u32,
     /// Input of a known tool with edits past those whose fields take the whole text.
     past_full_edits: u32,
+    /// Input of another tool with strings that hold JSON punctuation, by the kinds of
+    /// [`Punctuation`].
+    punctuation: [u32; PUNCTUATION_KINDS],
 }
 
 impl InputKinds {
     fn add(&mut self, tool: &str, input: &str, (text, truncated): &(String, bool)) {
+        if !KNOWN_TOOLS.contains(&tool) {
+            let mut seen = Punctuation::default();
+            if let Ok(tree) = serde_json::from_str::<Value>(input) {
+                seen.add_value(&tree, 0);
+            }
+            for (count, kind) in self.punctuation.iter_mut().zip(seen.kinds()) {
+                *count += u32::from(kind);
+            }
+        }
         if text.is_empty() {
             self.none += 1;
         } else if KNOWN_TOOLS.contains(&tool) {
@@ -920,6 +932,88 @@ impl InputKinds {
             counts.iter().all(|count| *count > 0),
             "known, other, cut, none, not an object, edits past the text: {counts:?}"
         );
+        assert!(
+            self.punctuation.iter().all(|count| *count > 0),
+            "punctuation in nested values, in nested keys, deeper than the limit, next to \
+             a quote or a backslash; nested strings ending with a backslash: {:?}",
+            self.punctuation
+        );
+    }
+}
+
+/// Characters that open, close or part values in JSON text; inside a string they are
+/// text alone.
+const PUNCTUATION: [char; 6] = ['{', '}', '[', ']', ',', ':'];
+
+/// Objects and arrays around a top-level value of the input: the input object.
+const INPUT_CONTAINERS: usize = 1;
+
+/// How many kinds of strings [`Punctuation`] tells apart.
+const PUNCTUATION_KINDS: usize = 5;
+
+/// Which kinds of strings with [`PUNCTUATION`] an input holds.
+#[derive(Default)]
+struct Punctuation {
+    /// A value below the top level.
+    nested_value: bool,
+    /// A key of an object below the top level.
+    nested_key: bool,
+    /// A value or a key deeper than the nesting limit.
+    deep: bool,
+    /// A value or a key with a quote or a backslash next to the punctuation.
+    next_to_an_escape: bool,
+    /// A value or a key below the top level that ends with a backslash, so that its
+    /// JSON text ends with an escaped backslash; it need hold no punctuation.
+    ending_backslash: bool,
+}
+
+impl Punctuation {
+    const fn kinds(&self) -> [bool; PUNCTUATION_KINDS] {
+        [
+            self.nested_value,
+            self.nested_key,
+            self.deep,
+            self.next_to_an_escape,
+            self.ending_backslash,
+        ]
+    }
+
+    /// Notes the strings of `value`, which `containers` objects and arrays surround.
+    fn add_value(&mut self, value: &Value, containers: usize) {
+        match value {
+            Value::String(text) => self.add_text(text, containers, false),
+            Value::Array(items) => {
+                for item in items {
+                    self.add_value(item, containers + 1);
+                }
+            }
+            Value::Object(entries) => {
+                for (key, item) in entries {
+                    self.add_text(key, containers + 1, true);
+                    self.add_value(item, containers + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes the string `text`, a key or a value that `containers` objects and arrays
+    /// surround.
+    fn add_text(&mut self, text: &str, containers: usize, key: bool) {
+        let nested = containers > INPUT_CONTAINERS;
+        self.ending_backslash |= nested && text.ends_with('\\');
+        if !text.contains(PUNCTUATION) {
+            return;
+        }
+        self.nested_value |= nested && !key;
+        self.nested_key |= nested && key;
+        self.deep |= containers > NESTING_LIMIT;
+        let escaped = |c: &char| matches!(c, '"' | '\\');
+        let chars: Vec<char> = text.chars().collect();
+        self.next_to_an_escape |= chars.windows(2).any(|pair| {
+            (escaped(&pair[0]) && PUNCTUATION.contains(&pair[1]))
+                || (PUNCTUATION.contains(&pair[0]) && escaped(&pair[1]))
+        });
     }
 }
 
@@ -1466,5 +1560,155 @@ fn strings_of_any_tool_around_their_limits_read_like_the_tree() {
                 );
             }
         }
+    }
+}
+
+/// Strings that hold brackets, commas and colons, alone and next to escaped quotes and
+/// backslashes, and an object of such a key, as a JSON list.
+const PUNCTUATION_STRINGS: &str = r#"["}","]","{","[",",",":","b\"}","c\\","\\\"]",{"d\"}":"{"}]"#;
+
+/// The stored lines of [`PUNCTUATION_STRINGS`] under `name`.
+fn punctuation_lines(name: &str) -> Vec<String> {
+    let values = ["}", "]", "{", "[", ",", ":", "b\"}", r"c\\", r#"\\"]"#];
+    let mut lines: Vec<String> = values
+        .iter()
+        .map(|value| format!("{name}: {value}"))
+        .collect();
+    lines.push("d\"}: {".to_owned());
+    lines
+}
+
+/// The stored text of `lines`.
+fn text_of<S: AsRef<str>>(lines: &[S]) -> String {
+    lines
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
+/// Checks that the tree flattening and the flattening give `expected` for `input` of
+/// another tool.
+fn assert_other_tool_text(input: &str, expected: &(String, bool), case: &str) {
+    let tree = tree_flatten(OTHER_TOOL, input).expect("a tree");
+    assert!(tree == *expected, "{case}: the tree");
+    assert!(flatten_text(OTHER_TOOL, input) == *expected, "{case}");
+}
+
+#[test]
+fn brackets_commas_and_colons_inside_strings_are_text() {
+    // Inside a string, in a value or in a key, they neither open nor close a value,
+    // also right after an escaped quote, and a string that ends with an escaped
+    // backslash ends before the bracket that follows it.
+    let all = {
+        let mut lines = punctuation_lines("k");
+        lines.push("z: y".to_owned());
+        lines
+    };
+    let cases = [
+        (
+            r#"{"k":{"a":"}"},"z":"y"}"#.to_owned(),
+            text_of(&["a: }", "z: y"]),
+        ),
+        (
+            r#"{"k":[["a]b"],{"c":"{"}],"z":"y"}"#.to_owned(),
+            text_of(&["k: a]b", "c: {", "z: y"]),
+        ),
+        (
+            format!(r#"{{"k":{PUNCTUATION_STRINGS},"z":"y"}}"#),
+            text_of(&all),
+        ),
+        (
+            r#"{"k":{"}":"a","]":"b","{[,:":"c",",":"d"},"z":"y"}"#.to_owned(),
+            text_of(&[",: d", "]: b", r"{[,\u{3a}: c", "}: a", "z: y"]),
+        ),
+        (
+            r#"{"k":{"a\"}":"x","b\\":"y","c\\\"]":"w"},"z":"y"}"#.to_owned(),
+            text_of(&[r#"a"}: x"#, r"b\\: y", r#"c\\"]: w"#, "z: y"]),
+        ),
+        (
+            r#"{"k":["b\\"],"l":{"m":"c\\"},"z":"y"}"#.to_owned(),
+            text_of(&[r"k: b\\", r"m: c\\", "z: y"]),
+        ),
+        (
+            r#"{"k":{"a":"\\\\\"}"},"z":"y"}"#.to_owned(),
+            text_of(&[r#"a: \\\\"}"#, "z: y"]),
+        ),
+    ];
+    for (index, (input, text)) in cases.iter().enumerate() {
+        assert_other_tool_text(input, &(text.clone(), false), &format!("case {index}"));
+    }
+}
+
+#[test]
+fn brackets_inside_strings_deep_down_count_as_text_alone() {
+    // Below the nesting limit they do not end the value early, and they hold no text
+    // in a key.
+    let deep = |inner: &str| format!(r#"{{"k":[[[[[[[[{inner}]]]]]]]],"z":"y"}}"#);
+    let marked = (format!("k: {MARKER}\nz: y"), true);
+    let none = ("z: y".to_owned(), false);
+    let cases = [
+        (deep(PUNCTUATION_STRINGS), marked.clone()),
+        (deep(r#"{"a":"}"}"#), marked.clone()),
+        (deep(r#""]","[""#), marked.clone()),
+        (deep(r#"[{"a":"]]]"}],{"b":"{{{"}"#), marked.clone()),
+        (deep(r#"{"c\\\"]":"","d":"\\"}"#), marked),
+        (
+            deep(r#"{"}":"","]\"":"","b\\":"","{[,:":""}"#),
+            none.clone(),
+        ),
+        (deep(r#"{"a\"}":""}"#), none.clone()),
+        (deep(r#"{"b\\":""}"#), none),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        assert_other_tool_text(input, expected, &format!("case {index}"));
+    }
+}
+
+#[test]
+fn brackets_inside_strings_passed_over_end_with_their_value() {
+    // A value passed over ends where its brackets do, not those of its strings, so the
+    // smaller key after it still shows: after the value of a key from the dropped one
+    // on, after the value of a dropped key that repeats, and after the rest of a list
+    // that fills the text. An object read again reads such values like any other.
+    let long = "x".repeat(4095);
+    let cut = |name: &str| (format!("0: v\n{name}: {}{MARKER}", "x".repeat(4084)), true);
+    let again = {
+        let mut lines = vec!["0: v".to_owned()];
+        lines.extend(punctuation_lines("a"));
+        lines.push("b: y".to_owned());
+        lines.extend(punctuation_lines("c"));
+        (text_of(&lines), false)
+    };
+    let cases = [
+        (
+            format!(r#"{{"a":"{long}","b":"y","c":{PUNCTUATION_STRINGS},"0":"v"}}"#),
+            cut("a"),
+            Branch::Hidden,
+        ),
+        (
+            format!(
+                r#"{{"b":{PUNCTUATION_STRINGS},"a":"{long}","b":{PUNCTUATION_STRINGS},"0":"v"}}"#
+            ),
+            cut("a"),
+            Branch::Hidden,
+        ),
+        (
+            format!(r#"{{"k":["{long}","}}]",["{{"],{{"m":"]"}},{PUNCTUATION_STRINGS}],"0":"v"}}"#),
+            cut("k"),
+            Branch::RestOfList,
+        ),
+        (
+            format!(
+                r#"{{"a":"{long}","b":"y","c":{PUNCTUATION_STRINGS},"a":{PUNCTUATION_STRINGS},"0":"v"}}"#
+            ),
+            again,
+            Branch::ReadAgain,
+        ),
+    ];
+    for (index, (input, expected, branch)) in cases.iter().enumerate() {
+        reached::take();
+        assert_other_tool_text(input, expected, &format!("case {index}"));
+        assert!(reached::take()[*branch as usize] > 0, "case {index}");
     }
 }

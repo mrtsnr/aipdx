@@ -138,8 +138,10 @@ const NUMBERED_KEYS: usize = 1500;
 /// number then follows to make the key differ from the others.
 const DEEP_REPEAT: char = '#';
 /// Keys of random tool input: the fields that a known tool keeps, its list of edits,
-/// and others: empty, with a colon or a line feed, of two and four bytes.
-const INPUT_KEYS: [&str; 18] = [
+/// and others: empty, with a colon or a line feed, of two and four bytes, with brackets
+/// and a comma, with a quote and a backslash before a bracket, and ending with a
+/// backslash.
+const INPUT_KEYS: [&str; 22] = [
     "command",
     "description",
     "file_path",
@@ -158,6 +160,10 @@ const INPUT_KEYS: [&str; 18] = [
     "k\n",
     "\u{e9}",
     "\u{1F600}",
+    "{[",
+    "]},",
+    "\\\"}",
+    "k\\",
 ];
 /// Keys of an edit in a list of edits: mostly its two fields.
 const EDIT_ENTRY_KEYS: [&str; 6] = [
@@ -192,8 +198,9 @@ const NUMBERS: [&str; 6] = ["0", "-1", "1.5", "2e10", "-0.0", "1E+2"];
 const LITERALS: [&str; 3] = ["true", "false", "null"];
 /// Characters of strings of random tool input: letters, characters of two, three
 /// and four bytes, white space, a control character, a colon, a backslash, a quote,
-/// a line separator, the ellipsis of the cut marker and an angle bracket.
-const INPUT_CHARACTERS: [char; 15] = [
+/// a line separator, the ellipsis of the cut marker, an angle bracket, and the
+/// brackets and the comma of JSON, which a string holds as text.
+const INPUT_CHARACTERS: [char; 20] = [
     'a',
     'z',
     ' ',
@@ -209,6 +216,11 @@ const INPUT_CHARACTERS: [char; 15] = [
     '\u{2028}',
     '\u{2026}',
     '<',
+    '{',
+    '}',
+    '[',
+    ']',
+    ',',
 ];
 /// Chance that a string of random tool input is empty, and that one is long.
 const EMPTY_PERCENT: u64 = 10;
