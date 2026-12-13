@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::ops::{Range, RangeInclusive};
 
-use crate::index::schema::{EDIT_LIST_FIELD, KNOWN_TOOLS};
+use crate::index::schema::{EDIT_FIELD_LIMIT, EDIT_FIELDS, EDIT_LIST_FIELD, KNOWN_TOOLS};
 
 /// Added to the state at each step.
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -165,6 +165,11 @@ const EDIT_PERCENT: u64 = 70;
 /// Chance that a list of edits is long, and how many items it then has.
 const LONG_LIST_PERCENT: u64 = 5;
 const LONG_LIST: RangeInclusive<usize> = 200..=600;
+/// Chance that a list of edits starts full, and how many edits it then starts with:
+/// edits of one field that ends around the limit of an edit field, more of them than
+/// the whole text holds.
+const FULL_LIST_PERCENT: u64 = 20;
+const FULL_LIST: RangeInclusive<usize> = 5..=6;
 /// Kinds of value: two of strings, numbers, literals, objects and arrays; leaves
 /// take the first four, and values past the budget numbers and literals only.
 const VALUE_KINDS: usize = 6;
@@ -376,8 +381,8 @@ pub(crate) fn random_item(rng: &mut SplitMix64, limit: usize) -> String {
 /// Mostly an object of keys that a known tool keeps and others, given twice at times,
 /// with values of every JSON type nested up to [`MOST_INPUT_DEPTH`] deep; strings of
 /// up to 20 characters or around the limits of a stored field and of the whole text;
-/// lists of edits, at times long; at times a wide object; escapes and white space put
-/// in at random.
+/// lists of edits, at times long or full; at times a wide object; escapes and white
+/// space put in at random.
 pub(crate) fn random_tool_input(rng: &mut SplitMix64) -> (&'static str, String) {
     let tool = if rng.chance(PERCENT / 2) {
         *rng.pick(&KNOWN_TOOLS)
@@ -558,20 +563,28 @@ impl<'a> InputWriter<'a> {
     }
 
     /// A list of edits, at times long, inside `depth` objects and arrays: mostly
-    /// objects of edit fields, else any value.
+    /// objects of edit fields, else any value; before the budget, at times after the
+    /// edits of a full list.
     fn edits(&mut self, depth: usize) {
         self.space();
+        let full = if self.json.len() <= INPUT_BUDGET && self.rng.chance(FULL_LIST_PERCENT) {
+            between(self.rng, FULL_LIST)
+        } else {
+            0
+        };
         let count = if self.rng.chance(LONG_LIST_PERCENT) {
             between(self.rng, LONG_LIST)
         } else {
             self.rng.below(MOST_ENTRIES + 1)
         };
         self.json.push('[');
-        for index in 0..count {
+        for index in 0..full + count {
             if index > 0 {
                 self.json.push(',');
             }
-            if self.rng.chance(EDIT_PERCENT) {
+            if index < full {
+                self.full_edit();
+            } else if self.rng.chance(EDIT_PERCENT) {
                 self.space();
                 self.object(depth + 2, &EDIT_ENTRY_KEYS, false);
             } else {
@@ -580,6 +593,18 @@ impl<'a> InputWriter<'a> {
         }
         self.json.push(']');
         self.space();
+    }
+
+    /// An edit of a full list: one of its fields, of a string that ends around the
+    /// limit of an edit field.
+    fn full_edit(&mut self) {
+        let length = EDIT_FIELD_LIMIT - LONG_TEXT_SPREAD + self.rng.below(2 * LONG_TEXT_SPREAD + 1);
+        let name = *self.rng.pick(&EDIT_FIELDS);
+        self.json.push('{');
+        self.quoted(name);
+        self.json.push(':');
+        self.quoted(&FILLER.to_string().repeat(length));
+        self.json.push('}');
     }
 
     fn string(&mut self) {

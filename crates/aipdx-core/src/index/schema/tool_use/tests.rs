@@ -880,6 +880,8 @@ struct InputKinds {
     none: u32,
     /// Input that is no object.
     not_object: u32,
+    /// Input of a known tool with edits past those whose fields take the whole text.
+    past_full_edits: u32,
 }
 
 impl InputKinds {
@@ -893,16 +895,51 @@ impl InputKinds {
         }
         self.cut += u32::from(*truncated);
         self.not_object += u32::from(!input.trim_start().starts_with('{'));
+        self.past_full_edits +=
+            u32::from(KNOWN_TOOLS.contains(&tool) && has_edits_past_the_text(input));
     }
 
     /// Checks that every kind came up.
     fn assert_all_seen(&self) {
-        let counts = [self.known, self.other, self.cut, self.none, self.not_object];
+        let counts = [
+            self.known,
+            self.other,
+            self.cut,
+            self.none,
+            self.not_object,
+            self.past_full_edits,
+        ];
         assert!(
             counts.iter().all(|count| *count > 0),
-            "known, other, cut, none, not an object: {counts:?}"
+            "known, other, cut, none, not an object, edits past the text: {counts:?}"
         );
     }
+}
+
+/// Whether the list of edits of the JSON object `input` goes on past the edit whose
+/// fields take more than the whole text, each counted with no fewer bytes than its
+/// line holds.
+fn has_edits_past_the_text(input: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) else {
+        return false;
+    };
+    let Some(Value::Array(items)) = fields.get("edits") else {
+        return false;
+    };
+    let mut taken = 0;
+    for item in items {
+        if taken > 4096 {
+            return true;
+        }
+        for name in ["old_string", "new_string"] {
+            if let Some(Value::String(value)) = item.get(name)
+                && !value.is_empty()
+            {
+                taken += name.len() + ": ".len() + value.floor_char_boundary(1024);
+            }
+        }
+    }
+    false
 }
 
 #[test]
