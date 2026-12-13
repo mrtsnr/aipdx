@@ -6,8 +6,12 @@
 //! person or a model wrote is held in [`Sensitive`]; content blocks and tool results
 //! stay raw JSON until they are shown.
 
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 
+use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::envelope::{
@@ -107,19 +111,27 @@ lenient_struct! {
     }
 }
 
-/// The `iterations` list of a usage. Its items stay raw JSON inside the crate; outside
-/// it only their number shows, and `Debug` prints that number only.
-pub struct Iterations(Vec<Box<RawValue>>);
+/// The `iterations` list of a usage. The list stays raw JSON inside the crate: one
+/// copy of its text, whose items are counted when it is read but not kept one by
+/// one. Outside the crate only their number shows, and `Debug` prints that number
+/// only.
+pub struct Iterations {
+    /// The text of the list as it stands in the line; nothing in the crate reads it
+    /// yet.
+    _raw: Box<RawValue>,
+    /// The number of items.
+    len: usize,
+}
 
 impl Iterations {
     /// The number of items.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.len
     }
 
     /// Whether the list has no item.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len == 0
     }
 }
 
@@ -133,7 +145,39 @@ impl fmt::Debug for Iterations {
 
 impl Lenient for Iterations {
     fn from_raw(raw: &RawValue) -> Option<Self> {
-        from_raw_json(raw).map(Self)
+        let ItemCount(len) = from_raw_json(raw)?;
+        Some(Self {
+            _raw: raw.to_owned(),
+            len,
+        })
+    }
+}
+
+/// The number of items of a JSON list, counted without keeping any of them.
+struct ItemCount(usize);
+
+impl<'de> Deserialize<'de> for ItemCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(ItemCountVisitor)
+    }
+}
+
+/// Skips the items of a JSON list and counts them.
+struct ItemCountVisitor;
+
+impl<'de> Visitor<'de> for ItemCountVisitor {
+    type Value = ItemCount;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON list")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+        let mut len = 0;
+        while items.next_element::<IgnoredAny>()?.is_some() {
+            len += 1;
+        }
+        Ok(ItemCount(len))
     }
 }
 
