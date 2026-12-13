@@ -111,11 +111,13 @@
 # - code for particular targets outside the gate: the name of a condition that holds
 #   for some targets only (`target_os`, `target_family`, `target_arch`, `target_env`,
 #   `target_vendor`, `target_abi`, `target_pointer_width`, `target_endian`,
-#   `target_has_atomic`, `unix` and `windows`) anywhere in code, so in `cfg(...)`,
-#   inside `any`, `all` and `not`, in the condition of `cfg_attr(...)`, in `cfg!(...)`
-#   and in a macro argument alike, also split over lines. clippy runs on Linux only,
-#   so the code under such a condition may be code that it never reads; the gate is
-#   the one place for it. Test code is exempt (see below), and so are the two bans of
+#   `target_has_atomic`, `target_has_atomic_primitive_alignment`, `unix` and
+#   `windows`, every condition about the target that the stable compiler accepts but
+#   `target_feature`) anywhere in code, so in `cfg(...)`, inside `any`, `all` and
+#   `not`, in the condition of `cfg_attr(...)`, in `cfg!(...)` and in a macro
+#   argument alike, also split over lines. clippy runs on Linux only, so the code
+#   under such a condition may be code that it never reads; the gate is the one place
+#   for it. Test code is exempt (see below), and so are the two bans of
 #   unsafe code that the next rule asks of each crate root, only in that root and
 #   only where it finds them. The integration tests next to the source directory are
 #   test code, and this check does not read them;
@@ -232,8 +234,10 @@
 #   it. Every trait implementation for a type of a dependency must be read by hand for
 #   it;
 # - code for particular targets under a condition that this check does not name: a
-#   target feature (`target_feature`), another condition of the compiler (`panic`,
-#   `debug_assertions`), a condition of a tool (`clippy`, which holds on every target
+#   target feature (`target_feature`), a condition about the target that a newer
+#   compiler makes stable, a condition that the build profile sets (`debug_assertions`,
+#   and `panic`, which some targets other than the desktop ones set to `abort` by
+#   default), a condition of a tool (`clippy`, which holds on every target
 #   while clippy runs, so that code under `cfg(not(clippy))` is code clippy never
 #   reads), a feature of the crate that the manifest of another crate turns on for
 #   some targets only (`[target.'cfg(windows)'.dependencies]`), a condition that a
@@ -362,12 +366,16 @@ my %KINDS = (
 # on attached databases keeps SQL from opening a file.
 my $CONNECTION_LIMIT = qr/\b(?:SQLITE_LIMIT_\w*|sqlite3_limit)\b/;
 # The names of the conditions that hold for some targets only, in `cfg`, `cfg_attr`
-# and `cfg!`. clippy runs on Linux only, so the code under such a condition may be
-# code it never reads. As words they are found in attributes, in `cfg!` and in macro
-# arguments alike.
+# and `cfg!`: every condition about the target that the stable compiler accepts, as
+# `rustc --print cfg --target <target>` lists them for each target of
+# `rustc --print target-list`, but `target_feature`. A condition about the target that
+# a new release of the compiler makes stable must be added here. clippy runs on Linux
+# only, so the code under such a condition may be code it never reads. As words they
+# are found in attributes, in `cfg!` and in macro arguments alike.
 my $TARGET_CONDITION = qr/
     \b(?:target_os|target_family|target_arch|target_env|target_vendor|target_abi
-    |target_pointer_width|target_endian|target_has_atomic|unix|windows)\b
+    |target_pointer_width|target_endian|target_has_atomic(?:_primitive_alignment)?
+    |unix|windows)\b
 /x;
 # The root of the library crate, and the two inner attributes by which it and every
 # program root (`$PROGRAM_ROOT`) ban unsafe code: forbidden on Linux, where clippy and
