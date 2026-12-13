@@ -31,7 +31,12 @@
 # Before these runs, which set CLIPPY_CONF_DIR to the root, it fails and stops on:
 # - a `clippy.toml` or `.clippy.toml` other than clippy.toml at the root, in the
 #   directory of a crate of the workspace or in one above it up to the root: clippy
-#   reads the first one it finds from the crate up, and so would the steps of CI.
+#   reads the first one it finds from the crate up, and so would the steps of CI;
+# - a line of `.cargo/config.toml` or `.cargo/config` at the root with, outside a
+#   comment, `clippy`, `rustc`, `rustflags` or `include` in any case, a backslash or
+#   a multi-line string: such a file can set CLIPPY_CONF_DIR or CLIPPY_ARGS, add
+#   `--cap-lints allow`, name a compiler or a wrapper, make `cargo clippy` an alias or
+#   pull in another file, and an escape can spell those words.
 # It refuses to run with environment variables that carry compiler flags, name the
 # compiler or put a program around it.
 #
@@ -39,12 +44,8 @@
 # - a lint at `forbid`, as the network bans stand today: `forbid` wins over
 #   `--force-warn`, so an allow of it (error E0453) and a use without one fail the
 #   run and the check; the list has work to do once the level is `deny`;
-# - cargo configuration files (`.cargo/config.toml`): `--cap-lints allow` in their
-#   `rustflags` silences the runs with lifted bans altogether, so a use in a file
-#   that the list does not name stays unseen (and each entry of the list fails as
-#   unmatched); `-A` and `--cap-lints warn` there do not. A compiler, a wrapper, an
-#   alias of `cargo clippy`, CLIPPY_ARGS and CLIPPY_CONF_DIR with `force` set there go
-#   unchecked too;
+# - cargo configuration outside the repository, in the directories above it and in
+#   the cargo home, which can silence the runs as the files above can;
 # - which attribute lifts a ban: an allow, one inside `cfg_attr` or written by a
 #   macro, `expect`, a lint group, `allow(warnings)` and a manifest level are alike;
 #   an allow that covers no use stays unseen until a use is written below it;
@@ -125,6 +126,9 @@ my %BANS = map { $_ => 1 } qw(clippy::disallowed_methods clippy::disallowed_type
 my %CONFIGURATION = map { $_ => 1 } qw(clippy.toml .clippy.toml);
 # What clippy says about a path of its configuration that leads nowhere.
 my $NOWHERE = qr/does not refer to a reachable|expected a (?:function|type|macro), found/;
+# What fails in a cargo configuration file outside a comment: a word that can change
+# what clippy reports, an escape, a multi-line string.
+my $CARGO_WORD = qr/clippy|rustc|rustflags|include|\\|"""|'''/i;
 
 my $JSON = JSON::PP->new;
 my %printed;
@@ -136,6 +140,7 @@ my %uses;
 my $broken = 0;
 
 if ($phase eq "configuration") {
+    check_cargo_configuration();
     check_clippy_files(@rest ? members(@rest) : ());
     exit $status;
 }
@@ -178,6 +183,22 @@ sub usage_error {
 sub relative {
     my ($name) = @_;
     return $name =~ s{\A\Q$root\E/}{}r;
+}
+
+# Fails each line of the cargo configuration of the repository that names, outside a
+# comment, what can change the report of clippy.
+sub check_cargo_configuration {
+    for my $name (".cargo/config.toml", ".cargo/config") {
+        next if !-e "$root/$name";
+        open(my $in, "<", "$root/$name") or usage_error("cannot read $root/$name: $!");
+        while (my $line = <$in>) {
+            # A `#` outside a quoted string starts a comment; an escape fails the line.
+            (my $text = $line) =~ s/\A((?:[^"'#]|"[^"]*"|'[^']*')*)#.*/$1/s;
+            next if $text !~ $CARGO_WORD;
+            $text =~ s/\A\s+|\s+\z//g;
+            report("$name:$.", "cargo configuration that may change what clippy reports", $text);
+        }
+    }
 }
 
 # The directories of the crates of the workspace, from `cargo metadata`.
