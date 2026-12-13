@@ -2693,7 +2693,7 @@ on!(target_os = "macos");
 RS
 for condition in 'target_arch = "x86"' 'target_env = "msvc"' 'target_vendor = "apple"' \
     'target_abi = "eabi"' 'target_pointer_width = "32"' 'target_endian = "big"' \
-    'target_has_atomic = "64"'; do
+    'target_has_atomic = "64"' 'target_has_atomic_primitive_alignment = "128"'; do
     name=${condition%% *}
     because "lib.rs:1: $TARGET_CODE"
     lib_case "${name//_/-}-condition" "$FAIL" <<<"#[cfg($condition)]
@@ -2790,6 +2790,8 @@ put "$dir/../tests/memory.rs" <<'RS'
 fn on_linux() {}
 RS
 expect target-conditions-in-an-integration-test "$PASS" "$dir"
+# A name that only holds a condition name, at its start or at its end, or that spells
+# it in another case, is no condition.
 lib_case target-conditions-in-comments-strings-and-names "$PASS" <<'RS'
 //! Runs on every target; no `#[cfg(unix)]` here.
 // cfg(unix), cfg!(windows) and #[cfg(target_os = "macos")] in a line comment.
@@ -2798,6 +2800,8 @@ pub const A: &str = "cfg(unix) and target_os";
 pub const B: &str = r#"#[cfg(windows)] with "quotes""#;
 pub const C: &[u8] = b"target_family";
 pub fn names(unix_time: u64, windows_open: bool) -> (u64, bool) { (unix_time, windows_open) }
+pub struct Windows;
+pub struct Host { pub my_unix: u64, pub kind: Windows }
 RS
 
 # The crate root must ban unsafe code with both of its attributes, in code at the
@@ -2842,6 +2846,12 @@ lib_case root-ban-turned-into-allow "$FAIL" <<'RS'
 #![cfg_attr(target_os = "linux", allow(unsafe_code))]
 #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
 RS
+because "lib.rs:0: $ROOT_BAN: $ROOT_DENY"
+as_written
+lib_case root-ban-for-other-targets-turned-into-allow "$FAIL" <<'RS'
+#![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "linux"), allow(unsafe_code))]
+RS
 because "$ROOT_BAN: $ROOT_FORBID"
 as_written
 lib_case root-ban-under-another-condition "$FAIL" <<'RS'
@@ -2879,6 +2889,15 @@ bans! {
     #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
     #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
 }
+RS
+because "lib.rs:0: $ROOT_BAN: $ROOT_FORBID"
+as_written
+lib_case root-bans-inside-a-macro-call-with-parentheses "$FAIL" <<'RS'
+macro_rules! bans { ($($t:tt)*) => { $($t)* }; }
+bans!(
+    #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+    #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+);
 RS
 because "$ROOT_BAN: $ROOT_FORBID"
 as_written
