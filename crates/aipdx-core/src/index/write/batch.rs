@@ -119,6 +119,14 @@ impl PassWrite {
 /// it holds this many lines or bytes, or has been open this long, whichever comes
 /// first. The lines of a piece are never split between two transactions, so a batch
 /// goes past a limit by at most one piece.
+///
+/// Two things can hold a transaction open longer than the limits suggest. The reader
+/// reads a line to its end before it hands out anything of it: a line longer than
+/// [`MAX_LINE_BYTES`](crate::index::scan::MAX_LINE_BYTES), which it skips, and an
+/// unfinished last line, of which it hands out nothing, are read inside the
+/// transaction all the same. And when a session gets its project late, one statement
+/// gives the project to every block of the session written without one, those of
+/// earlier batches and of other files included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BatchLimits {
     /// Lines read, skipped lines included.
