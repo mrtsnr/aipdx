@@ -1028,7 +1028,7 @@ fn read_with_each_seek_failing(before: &[u8], after: &[u8]) -> Vec<Seen> {
 }
 
 /// Reads `bytes` over a source whose `fail_at`-th seek after opening fails, up to the
-/// end or the first error, which a later call must return again. Stops past `most`
+/// end or the first error, which a later call must return again. Panics past `most`
 /// pieces, the count a reader that never fails hands out.
 fn read_failing_at(
     bytes: &[u8],
