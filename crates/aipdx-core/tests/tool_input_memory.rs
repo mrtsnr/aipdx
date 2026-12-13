@@ -70,13 +70,32 @@ fn falling_keys() -> String {
     format!("{{{}}}", keys.join(","))
 }
 
+/// An object of short strings under keys that sort last, then of long strings under
+/// keys that sort first, the largest first, together at least [`INPUT_BYTES`] long: each
+/// long string takes the whole text, so every key after it drops a larger one.
+fn long_strings_after_short_ones() -> String {
+    let short = 600;
+    let long = "x".repeat(5000);
+    let count = INPUT_BYTES / long.len() + 1;
+    let keys: Vec<String> = (0..short)
+        .map(|number| format!(r#""z{number:04}":"v""#))
+        .chain(
+            (0..count)
+                .rev()
+                .map(|number| format!(r#""a{number:04}":"{long}""#)),
+        )
+        .collect();
+    format!("{{{}}}", keys.join(","))
+}
+
 /// The cases: the tool, a name, the input and how its stored text starts. For a known
 /// tool, a command of one long string, a list of very many small edits, and a short
 /// command next to a field that the tool does not keep, a list of very many small
 /// objects. For another tool, a short string next to a list of very many small objects,
-/// lists or numbers, very many keys, one long string, and a list nested as deep as the
-/// input is long.
-fn cases() -> [(&'static str, &'static str, String, &'static str); 10] {
+/// lists or numbers, a list of very many short strings, very many keys, long strings
+/// under keys that drop the larger ones, one long string, and a list nested as deep as
+/// the input is long.
+fn cases() -> [(&'static str, &'static str, String, &'static str); 12] {
     let command = format!(r#"{{"command":"{}"}}"#, "c".repeat(INPUT_BYTES));
     let edits = repeated(
         r#"{"file_path":"f","edits":["#,
@@ -109,7 +128,19 @@ fn cases() -> [(&'static str, &'static str, String, &'static str); 10] {
         ),
         (OTHER_TOOL, "many lists of a number", list("[0]"), "a: ls"),
         (OTHER_TOOL, "many numbers", list("0"), "a: ls"),
+        (
+            OTHER_TOOL,
+            "many short strings",
+            list(r#""x""#),
+            "a: ls\nk: x\n",
+        ),
         (OTHER_TOOL, "many keys", falling_keys(), "k0000001: v\n"),
+        (
+            OTHER_TOOL,
+            "long strings after short ones",
+            long_strings_after_short_ones(),
+            "a0000: x",
+        ),
         (
             OTHER_TOOL,
             "a long string",
