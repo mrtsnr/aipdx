@@ -242,7 +242,11 @@ pub(crate) enum Flow {
 /// The caller writes the files of a session one after the other, and opens `source`
 /// at the read position stored for the file, or at the start of a file read again
 /// from its start, never on a rewritten file: a line in the place of a stored line
-/// adds nothing. A position past the integer range ends the write with
+/// adds nothing. Of the bytes before the resume point, the reader checks only the first
+/// 4096 of the file and the 4096 just before the point: a change between them that
+/// keeps the length of what was read, such as a line rewritten in place to one of the
+/// same length, is noticed by neither the reader nor the writer, and the stored rows of
+/// the line stay as they were. A position past the integer range ends the write with
 /// [`FileEnd::OutOfRange`] and nothing of its transaction kept. Whatever ends a
 /// transaction without its commit forgets the model ids of `pass`.
 ///
