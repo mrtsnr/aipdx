@@ -1179,23 +1179,28 @@ fn later_clock() -> i64 {
 }
 
 #[test]
-fn a_progress_update_writes_only_its_row_and_every_value_anew() {
+fn a_progress_update_writes_only_its_row_with_the_new_file_state_and_time() {
     let text = text_of(&transcript(), "");
     let mut conn = indexed_db(&[]);
-    write(&mut conn, &mut FakeSource::new(&text).failing_after(1));
+    write(&mut conn, &mut FakeSource::new(&text));
     let mut other = FakeSource::new(&text);
     write_at(&mut conn, &mut other, OTHER_PATH, &mut pass()).expect("other file");
     let other_row = table(&conn, FILE_ROWS_SQL)[1].clone();
-    // A later pass finds the first file under another key and fails to read it on
-    // before its first piece.
-    let mut again = FakeSource::resumed(&text, &conn, 1).failing_after(0);
+    // A later pass finds the first file grown and under another key, and fails to
+    // read it on before its first piece: the point read to stays, while the status,
+    // key, size, modification time and time of the row are written anew.
+    let grown = format!("{text}{}\n", transcript()[0]);
+    let mut again = FakeSource::resumed(&grown, &conn, 1).failing_after(0);
     again.state.key = FileKey::made_up(DEVICE, INODE + 1, None);
     let mut later = PassWrite::new(ONE_BATCH, later_clock);
     write_at(&mut conn, &mut again, PATH, &mut later).expect("written");
-    let offset = transcript()[0].len() + transcript()[1].len() + 2;
-    let hash = xxh3(&text.as_bytes()[..offset]);
-    let first_row =
-        format!("1 '{PATH}' 'main' 'partial' NULL NULL '7:43' {hash} {offset} 2 {hash} 0 {LATER}");
+    let read = text.as_bytes();
+    let offset = read.len();
+    let head = xxh3(&read[..HASH_WINDOW]);
+    let anchor = xxh3(&read[offset - HASH_WINDOW..]);
+    let first_row = format!(
+        "1 '{PATH}' 'main' 'partial' NULL NULL '7:43' {head} {offset} 5 {anchor} 1 {LATER}"
+    );
     assert_eq!(table(&conn, FILE_ROWS_SQL), [first_row, other_row]);
 }
 
