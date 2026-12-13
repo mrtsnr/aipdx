@@ -1432,8 +1432,9 @@ fn a_later_pass_keeps_the_project() {
 
 /// Two writers of one session at once, against the contract of one writer at a time:
 /// the writer that holds the session without a project reads the session's project
-/// back when a line of its own names a directory. Blocks it wrote without a project
-/// before that are filled in only because they predate the other writer's project.
+/// back when a line of its own names a directory. The first directory line gives the
+/// project to every block of the session written without one, those of the other
+/// writer included.
 #[test]
 fn a_writer_without_the_project_reads_it_back_with_its_next_directory() {
     let mut conn = indexed_db(&[FILE, "copy.jsonl"]);

@@ -145,8 +145,9 @@ impl AddAssign for LineCounts {
 ///
 /// A session has one writer at a time: the caller writes its files one after the
 /// other. A writer that holds its session without a project keeps writing blocks
-/// without one after another writer gives the session a project, until a line of its
-/// own names a working directory; those blocks are not filled in later.
+/// without one after another writer gives the session a project. They are filled in
+/// when a new line of such a writer names a working directory: every block of the
+/// session without a project then gets the project the session has.
 pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,
