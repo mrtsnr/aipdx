@@ -889,8 +889,8 @@ struct InputKinds {
     not_object: u32,
     /// Input of a known tool with edits past those whose fields take the whole text.
     past_full_edits: u32,
-    /// Input of another tool with strings that hold JSON punctuation, by the kinds of
-    /// [`Punctuation`].
+    /// Input of another tool with strings that hold brackets or commas, by the kinds
+    /// of [`Punctuation`].
     punctuation: [u32; PUNCTUATION_KINDS],
 }
 
@@ -934,16 +934,16 @@ impl InputKinds {
         );
         assert!(
             self.punctuation.iter().all(|count| *count > 0),
-            "punctuation in nested values, in nested keys, deeper than the limit, next to \
-             a quote or a backslash; nested strings ending with a backslash: {:?}",
+            "brackets or commas in nested values, in nested keys, deeper than the limit, \
+             next to a quote or a backslash; nested strings ending with a backslash: {:?}",
             self.punctuation
         );
     }
 }
 
-/// Characters that open, close or part values in JSON text; inside a string they are
-/// text alone.
-const PUNCTUATION: [char; 6] = ['{', '}', '[', ']', ',', ':'];
+/// Characters that open, close and part values in JSON text, which the reader counts
+/// or stops at outside strings; inside a string they are text alone.
+const PUNCTUATION: [char; 5] = ['{', '}', '[', ']', ','];
 
 /// Objects and arrays around a top-level value of the input: the input object.
 const INPUT_CONTAINERS: usize = 1;
