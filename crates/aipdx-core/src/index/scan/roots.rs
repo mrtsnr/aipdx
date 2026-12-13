@@ -50,17 +50,17 @@ impl fmt::Debug for RootCandidate {
 /// environment; nothing here does. No path is checked yet: resolving the roots does.
 ///
 /// Build the deny list context from the same home and configuration directories, with
-/// every candidate among its configuration roots whose path the context takes:
-/// absolute, without `..`, UTF-8, at most 4096 bytes long with no name over 255 bytes,
-/// and not the file system root. [`crate::safefs::DenyList::new`] refuses a context
+/// every candidate among its configuration roots whose path the context takes (see
+/// [`crate::safefs::DenyContext`]). [`crate::safefs::DenyList::new`] refuses a context
 /// with any other path, and [`resolve_roots`] reports such a candidate
 /// [`RootState::Invalid`], so leave it out. Only with the others in does
 /// [`resolve_roots`] refuse a root where the gate does (see there).
 ///
 /// The other paths of the context, such as the home directory, must meet the same
-/// conditions, and at least one candidate must be left: a home directory that is the
-/// file system root, or a context with no configuration root left, is refused
-/// whatever the candidates, and then no root can be read.
+/// conditions, at least one data directory must be given, and at least one candidate
+/// must be left: a home directory that is the file system root, or a context with no
+/// configuration root left or no data directory, is refused whatever the candidates,
+/// and then no root can be read.
 pub fn default_candidates(home: &Path, config_dir: Option<&OsStr>) -> Vec<RootCandidate> {
     let mut candidates = vec![RootCandidate {
         path: home.join(DEFAULT_ROOT),

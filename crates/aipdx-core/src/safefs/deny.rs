@@ -191,7 +191,10 @@ pub(super) struct Limits {
 
 /// Locations the deny list is built from. The caller resolves them from the
 /// environment, so the list itself stays free of global state. Every path must be
-/// absolute and free of `..`; an empty `anthropic_config_dir` counts as unset.
+/// absolute, free of `..`, UTF-8, at most 4096 bytes long with no name over 255 bytes,
+/// and not the file system root; at least one configuration root and one data
+/// directory must be given. [`DenyList::new`] refuses any other context. An empty
+/// `anthropic_config_dir` counts as unset.
 #[derive(Clone)]
 pub struct DenyContext {
     /// The user's home directory.
@@ -244,10 +247,9 @@ impl DenyList {
     /// open.
     ///
     /// # Errors
-    /// [`SafeFsError::InvalidContext`] when a path of the context is relative,
-    /// contains `..`, is not UTF-8 or is the file system root, or when no
-    /// configuration root or no data directory is given: a list built from such a
-    /// context would miss locations or deny everything.
+    /// [`SafeFsError::InvalidContext`] when the context does not meet the conditions
+    /// of [`DenyContext`]: a list built from such a context would miss locations or
+    /// deny everything.
     pub fn new(context: &DenyContext) -> Result<Self, SafeFsError> {
         Self::with_limits(context, LIMITS)
     }
