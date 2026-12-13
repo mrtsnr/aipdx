@@ -988,6 +988,28 @@ fn repeated_known_keys_read_like_the_tree() {
     }
 }
 
+#[test]
+fn a_list_of_edits_past_the_whole_text_reads_like_the_tree() {
+    // Four edits of 1012 bytes take more than the whole text, so the fourth is cut;
+    // a fifth edit and any edit after it cannot show.
+    let long = format!(r#"{{"old_string":"{}"}}"#, "x".repeat(1012));
+    let full = [long.as_str(); 5].join(",");
+    let line = format!("old_string: {}", "x".repeat(1012));
+    let text = format!(
+        "{line}\n{line}\n{line}\nold_string: {}{MARKER}",
+        "x".repeat(1005)
+    );
+    let inputs = [
+        format!(r#"{{"edits":[{full}]}}"#),
+        format!(r#"{{"edits":[{full},{{"old_string":"late"}}]}}"#),
+    ];
+    for (index, input) in inputs.iter().enumerate() {
+        let expected = tree_flatten("MultiEdit", input).expect("a tree");
+        assert!(expected == (text.clone(), true), "case {index}");
+        assert!(flatten_text("MultiEdit", input) == expected, "case {index}");
+    }
+}
+
 /// `"x"` inside `depth` arrays.
 fn deep_list(depth: usize) -> String {
     format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth))
