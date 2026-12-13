@@ -286,6 +286,21 @@ fn ids_of_no_row_are_ignored() {
     assert_eq!(everything(&conn), before);
 }
 
+#[test]
+fn every_session_of_a_marked_file_is_flagged_and_unflagged() {
+    let mut conn = marked_db();
+    // Two more sessions of the file of the first row, each of a subagent.
+    conn.execute_batch(&format!(
+        "INSERT INTO sessions (session_uuid, agent_id, file_id) VALUES \
+         ('session-{OK}', 'agent-a', {OK}), ('session-{OK}', 'agent-b', {OK});"
+    ))
+    .expect("more sessions of one file");
+    mark_files(&mut conn, &[OK], &[]).expect("marked gone");
+    assert_eq!(flags(&conn), [1, 0, 0, 1, 0, 0, 0, 1, 1]);
+    mark_files(&mut conn, &[], &[OK]).expect("marked back");
+    assert_eq!(flags(&conn), [0, 0, 0, 1, 0, 0, 0, 0, 0]);
+}
+
 #[cfg(unix)]
 mod planned {
     use std::collections::BTreeMap;
