@@ -202,7 +202,9 @@ impl<'f> LineWriter<'f> {
     /// lost if the writer is dropped first.
     ///
     /// # Errors
-    /// The database refused a statement; the transaction stays open.
+    /// The database refused a statement, after which SQLite may have ended the
+    /// transaction or left it open, and nothing more is written through it either way
+    /// (see the module docs).
     pub(super) fn end_batch(&mut self, tx: &Transaction<'_>) -> Result<(), WriteError> {
         if let Some(session) = self.session {
             self.delta.flush(tx, session.id)?;
