@@ -147,9 +147,6 @@ fn assert_same_reading(value: &str, space: &str, case: &str) {
         old.map(|len| len == 0),
         "emptiness, {case}"
     );
-    if let Some(new) = &new {
-        assert_eq!(new._raw.get(), value, "raw text, {case}");
-    }
     assert_eq!(
         new_reading(value, space),
         old_reading(value, space),
@@ -384,11 +381,11 @@ fn a_value_that_is_no_list_is_left_out_and_counted_unless_it_is_null() {
 }
 
 #[test]
-fn the_raw_list_is_the_text_of_the_line_white_space_and_escapes_included() {
+fn a_list_keeps_nothing_but_the_number_of_its_items() {
     let value = "[ \"\\u00e9\" ,\n\t{\"a\" : [ 1 , 2 ] }\r\n, \"\\ud800\" ]";
     let list = iterations_of(value, " \n ");
-    assert_eq!(list._raw.get(), value);
     assert_eq!(list.len(), 3);
+    assert_eq!(size_of::<Iterations>(), size_of::<usize>());
 }
 
 #[test]

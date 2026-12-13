@@ -111,14 +111,10 @@ lenient_struct! {
     }
 }
 
-/// The `iterations` list of a usage. The list stays raw JSON inside the crate: one
-/// copy of its text, whose items are counted when it is read but not kept one by
-/// one. Outside the crate only their number shows, and `Debug` prints that number
-/// only.
+/// The `iterations` list of a usage. Its items are counted while the list is read;
+/// neither they nor the text of the list are kept, only their number, which is also
+/// all that `Debug` prints.
 pub struct Iterations {
-    /// The text of the list as it stands in the line; nothing in the crate reads it
-    /// yet.
-    _raw: Box<RawValue>,
     /// The number of items.
     len: usize,
 }
@@ -146,10 +142,7 @@ impl fmt::Debug for Iterations {
 impl Lenient for Iterations {
     fn from_raw(raw: &RawValue) -> Option<Self> {
         let ItemCount(len) = from_raw_json(raw)?;
-        Some(Self {
-            _raw: raw.to_owned(),
-            len,
-        })
+        Some(Self { len })
     }
 }
 

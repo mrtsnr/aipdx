@@ -9,11 +9,11 @@ use aipdx_core::transcript::{Record, parse_line};
 
 /// Bytes of each line: 4 MiB.
 const LINE_BYTES: usize = 4 << 20;
-/// Most heap that reading a line may take, in quarters of the line's length. The
-/// list is kept as one copy of its text, which is nearly the whole line, and reading
-/// it takes well under a kilobyte more; the quarter above that has room for no
-/// second copy, nor for a byte for each item of a list of the smallest items.
-const PEAK_QUARTERS: usize = 5;
+/// Most heap that reading a line may take: 64 KiB. Only the number of items of the
+/// list is kept, and reading the line takes well under a kilobyte, whatever its
+/// length. The bound is a sixty-fourth of the line, so it has no room for a copy of
+/// the list, nor for a byte for each item of any of the lists.
+const PEAK_BOUND: usize = 64 << 10;
 /// The start and the end of an assistant line whose usage has an iteration list.
 const LINE_START: &str = r#"{"type":"assistant","message":{"usage":{"iterations":["#;
 const LINE_END: &str = "]}}}";
@@ -85,19 +85,18 @@ fn peak_of_reading(line: &str) -> (usize, Option<usize>) {
 }
 
 #[test]
-fn a_line_of_many_small_iterations_takes_one_copy_of_its_list() {
+fn a_line_of_many_small_iterations_keeps_none_of_its_list() {
     let mut too_large = Vec::new();
     for item in ITEMS {
         let (line, count) = line_of(item);
         let (peak, read) = peak_of_reading(&line);
         assert_eq!(read, Some(count), "items of {item}");
-        let bound = line.len() / 4 * PEAK_QUARTERS;
         let report = format!(
             "{item}: {peak} bytes at the peak, {} in the line",
             line.len()
         );
         println!("{report}");
-        if peak >= bound {
+        if peak >= PEAK_BOUND {
             too_large.push(report);
         }
     }
