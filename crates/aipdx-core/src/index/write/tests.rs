@@ -2025,3 +2025,22 @@ pub(super) fn refuse_commits_from(conn: &mut Connection, first_refused: usize) -
     .expect("hook");
     commits
 }
+
+#[test]
+fn side_chain_lines_count_in_the_project_and_time_span_of_a_session() {
+    // The side chain line comes first and has the earliest time.
+    let side = json!({
+        "type": "user",
+        "isSidechain": true,
+        "cwd": "/side",
+        "timestamp": "1970-01-01T00:00:01Z",
+        "message": {"content": "t"},
+    })
+    .to_string();
+    let main = message_line("user", Some("/main"), Some("1970-01-01T00:00:05Z"));
+    let mut conn = indexed_db(&[FILE]);
+    write_batches(&mut conn, (1, SESSION), &[&[&side, &main]]);
+    let project = ["'s-main' '/side' '/side'"];
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), project);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 1000 5000"]);
+}
