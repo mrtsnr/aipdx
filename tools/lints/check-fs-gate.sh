@@ -245,8 +245,13 @@
 #   another crate puts together from parts (`paste`);
 # - code for particular targets that a macro of a gate file makes in another file,
 #   such as a macro that adds `#[cfg(windows)]` to each item it is given, called
-#   outside the gate: every change to a gate file, where such a macro has to be
-#   added, needs a review for it.
+#   outside the gate, and a module that a gate file declares under such a condition
+#   while the file of the module is outside the gate: an entry for a file covers
+#   that file alone, not the directory of its modules (an entry for a directory
+#   covers every file below it), so `#[cfg(windows)] mod win;` in the gate file
+#   `index/fsmode.rs` makes `index/fsmode/win.rs` code for Windows only, with no
+#   condition in it. Every change to a gate file, where such a macro or declaration
+#   has to be added, needs a review for it.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
