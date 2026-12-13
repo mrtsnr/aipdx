@@ -25,15 +25,18 @@
 //! inside it included; when each of nested objects is read again, what lies inside
 //! them all is read twice for each of them, at most 2^8 = 256 times in all down to
 //! the limit. Read again, an object takes heap for each of its keys that holds text,
-//! which can come to more than a JSON tree of the object takes. A key that holds an
-//! escape is decoded whole; any other key is lent from the input.
+//! which can come to more than a JSON tree of the object takes. A key that holds no
+//! escape is lent from the input. A key of the input of any other tool that holds one
+//! is decoded only up to one byte past the whole stored text: a longer key has a line
+//! that cannot show, whatever its name. Two keys that agree that far are compared, and
+//! told apart when they repeat, by reading the rest of both from the input side by
+//! side. A key of the input of a known tool that holds an escape is decoded whole.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
 
-use serde::Deserialize;
 use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
@@ -42,6 +45,7 @@ use super::{
     TOOL_INPUT_LIMIT, TRUNCATION_MARKER, value_limit,
 };
 use crate::transcript::{LossyStr, lossy_chunks};
+use key::Key;
 
 /// Opens and ends a JSON string, and starts an escape in one.
 const QUOTE: u8 = b'"';
@@ -204,7 +208,7 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
     walk.take(OBJECT_START).then_some(())?;
     let mut more = !walk.take(OBJECT_END);
     while more {
-        let key = key_text(walk.value()?)?;
+        let key = Key::read(walk.value()?)?;
         walk.take(KEY_END).then_some(())?;
         let value = walk.value()?;
         if keys.hides(&key) {
@@ -215,7 +219,7 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
         } else {
             let mut lines = Lines::default();
             Under {
-                name: &key,
+                name: &key.text,
                 depth,
                 lines: &mut lines,
             }
@@ -228,14 +232,6 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
         more = walk.next_of(OBJECT_END)?;
     }
     Some(Some(keys.into_lines()))
-}
-
-/// The text of the JSON string `json`, an object key, read like [`LossyStr`].
-fn key_text(json: &str) -> Option<Cow<'_, str>> {
-    let mut parser = serde_json::Deserializer::from_str(json);
-    LossyStr::deserialize(&mut parser)
-        .ok()
-        .map(LossyStr::into_cow)
 }
 
 /// Where the lines of a value go: under `name`, the key of the nearest object around
@@ -498,23 +494,21 @@ impl<'de> Visitor<'de> for EditList {
 /// lines of its last value; keys that give no line are left out.
 #[derive(Default)]
 struct KeyLines<'a> {
-    lines: BTreeMap<Cow<'a, str>, Lines<'a>>,
+    lines: BTreeMap<Key<'a>, Lines<'a>>,
     /// The fewest bytes that all these lines take.
     floor: usize,
     /// The smallest key dropped, if any: the lines of the keys below it take more
     /// than the stored text holds, so no key from it on can show.
-    dropped: Option<Cow<'a, str>>,
+    dropped: Option<Key<'a>>,
 }
 
 impl<'a> KeyLines<'a> {
-    fn hides(&self, key: &str) -> bool {
-        self.dropped
-            .as_deref()
-            .is_some_and(|dropped| key >= dropped)
+    fn hides(&self, key: &Key<'_>) -> bool {
+        self.dropped.as_ref().is_some_and(|dropped| key >= dropped)
     }
 
     /// Gives `key` the lines of its last value.
-    fn set(&mut self, key: Cow<'a, str>, lines: Lines<'a>) {
+    fn set(&mut self, key: Key<'a>, lines: Lines<'a>) {
         let floor = lines.floor;
         let old = if lines.fields.is_empty() {
             self.lines.remove(&key)
@@ -556,5 +550,6 @@ impl<'a> KeyLines<'a> {
     }
 }
 
+mod key;
 #[cfg(test)]
 pub(super) mod reached;

@@ -350,7 +350,7 @@ pub(crate) fn json_string(rng: &mut SplitMix64, text: &str) -> String {
 
 /// Writes `character` into a JSON string as it is, as its short escape or as its code
 /// units, at random among the forms that JSON allows for it.
-fn push_character(rng: &mut SplitMix64, json: &mut String, character: char) {
+pub(crate) fn push_character(rng: &mut SplitMix64, json: &mut String, character: char) {
     let must_escape = character < ' ' || matches!(character, '"' | '\\');
     let short = SHORT_ESCAPES
         .iter()

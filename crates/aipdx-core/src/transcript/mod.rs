@@ -35,7 +35,7 @@ pub use records::{
     AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };
-pub(crate) use text_chunks::lossy_chunks;
+pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
 
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;

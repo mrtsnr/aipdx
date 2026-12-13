@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 
 use serde_json::value::RawValue;
 
-use super::lossy_chunks;
+use super::{LossyChars, lossy_chars, lossy_chunks};
 use crate::testutil::random::{SplitMix64, json_string, random_text};
 use crate::transcript::lossy_string;
 use crate::transcript::{Block, Record, parse_line, read_list};
@@ -48,12 +48,42 @@ fn broken_after(raw: &RawValue, last: usize) -> (String, Option<ControlFlow<()>>
     (text, flow)
 }
 
-/// Checks the pieces of `json` against the lossy reading of the whole string, and
-/// the text up to each break against the start of it. The text is not printed: a
-/// failure names its case only.
+/// The text of `chars`, taken a character at a time and, where there is no escape, in
+/// runs of up to `most` bytes.
+fn taken(mut chars: LossyChars<'_>, most: usize) -> String {
+    let mut text = String::new();
+    loop {
+        let lent = chars.take_text(most);
+        if !lent.is_empty() {
+            text.push_str(lent);
+        } else if let Some(character) = chars.next() {
+            text.push(character);
+        } else {
+            return text;
+        }
+    }
+}
+
+/// Checks the characters of `json` against the lossy reading of the whole string,
+/// one at a time and in runs of up to `most` bytes.
+fn assert_chars_read_like_lossy_string(raw: &RawValue, expected: &str, most: usize, case: &str) {
+    let chars = lossy_chars(raw).expect("a string");
+    assert!(
+        chars.as_str() == &raw.get()[1..raw.get().len() - 1],
+        "{case}"
+    );
+    assert!(chars.clone().collect::<String>() == expected, "{case}");
+    assert!(taken(chars, most) == expected, "{case}, runs of {most}");
+}
+
+/// Checks the pieces and the characters of `json` against the lossy reading of the
+/// whole string, and the text up to each break against the start of it. The text is
+/// not printed: a failure names its case only.
 fn assert_reads_like_lossy_string(json: &str, case: &str, rng: &mut SplitMix64) {
     let raw = parsed(json);
     let expected = lossy_string(&raw).expect("a string");
+    let most = rng.below(json.len() + 1);
+    assert_chars_read_like_lossy_string(&raw, &expected, most, case);
     let (pieces, flow) = pieces(&raw);
     assert!(flow == Some(ControlFlow::Continue(())), "{case}");
     assert!(pieces.concat() == expected, "{case}");
@@ -137,6 +167,23 @@ fn lossy_chunks_lend_the_unescaped_text() {
 }
 
 #[test]
+fn text_is_taken_up_to_the_first_character_boundary_past_its_limit() {
+    let raw = parsed("\"a\u{e9}\u{1F600}b\\nc\"");
+    let mut chars = lossy_chars(&raw).expect("a string");
+    assert_eq!(chars.take_text(0), "");
+    assert_eq!(chars.take_text(1), "a");
+    assert_eq!(chars.take_text(1), "\u{e9}");
+    assert_eq!(chars.take_text(2), "\u{1F600}");
+    assert_eq!(chars.take_text(usize::MAX), "b");
+    assert_eq!(chars.take_text(usize::MAX), "");
+    assert_eq!(chars.as_str(), "\\nc");
+    assert_eq!(chars.next(), Some('\n'));
+    assert_eq!(chars.take_text(usize::MAX), "c");
+    assert_eq!(chars.take_text(1), "");
+    assert_eq!(chars.next(), None);
+}
+
+#[test]
 fn only_a_json_string_has_chunks() {
     for json in [
         "0",
@@ -149,7 +196,9 @@ fn only_a_json_string_has_chunks() {
         "true",
     ] {
         assert_eq!(pieces(&parsed(json)), (Vec::new(), None), "{json}");
+        assert!(lossy_chars(&parsed(json)).is_none(), "{json}");
     }
+    assert_eq!(LossyChars::default().next(), None);
     // A raw value holds no white space around the value.
     let spaced = parsed(" \t\"x\"\n ");
     assert_eq!(spaced.get(), "\"x\"");
@@ -174,6 +223,7 @@ fn each_lone_surrogate_in_a_run_is_one_replacement_character() {
         let raw = parsed(json);
         assert_eq!(pieces(&raw).0.concat(), *expected, "{json}");
         assert_eq!(lossy_string(&raw).as_ref(), Some(expected), "{json}");
+        assert_chars_read_like_lossy_string(&raw, expected, 1, json);
     }
 }
 

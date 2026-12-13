@@ -1,4 +1,5 @@
-//! The text of a JSON string in pieces, read without a copy of the whole text.
+//! The text of a JSON string in pieces or a character at a time, read without a copy
+//! of the whole text.
 //!
 //! The runs between escapes are lent from the raw value as they are; each escape
 //! gives one character. The rule for surrogates is that of [`lossy_string`]: an
@@ -150,6 +151,100 @@ impl<F: FnMut(&str) -> ControlFlow<()>> Decoder<F> {
 
     fn hand_on(&mut self, text: &str) -> ControlFlow<Stop> {
         (self.take)(text).map_break(|()| Stop::Taken)
+    }
+}
+
+/// The characters of the text of the JSON string `raw`, read like [`lossy_chunks`] one
+/// at a time, so that two strings can be read side by side; `None` when `raw` is no
+/// string. An escape that is not one ends the characters; a raw value that the line
+/// parser took never holds one.
+pub(crate) fn lossy_chars(raw: &RawValue) -> Option<LossyChars<'_>> {
+    let body = raw.get().strip_prefix(QUOTE)?.strip_suffix(QUOTE)?;
+    Some(LossyChars { rest: body })
+}
+
+/// The characters of the text of a JSON string, read from its raw body without a copy;
+/// made by `default`, those of an empty string.
+#[derive(Clone, Default)]
+pub(crate) struct LossyChars<'a> {
+    /// The raw body of the string after the characters read, without the closing quote.
+    rest: &'a str,
+}
+
+impl<'a> LossyChars<'a> {
+    /// The raw body of the string after the characters read: all of it before the
+    /// first one.
+    pub(crate) const fn as_str(&self) -> &'a str {
+        self.rest
+    }
+
+    /// Takes the text before the next escape, lent from the raw body, up to the first
+    /// character boundary at or past `most` bytes; empty at an escape, at the end, and
+    /// for `most` 0.
+    pub(crate) fn take_text(&mut self, most: usize) -> &'a str {
+        let run = self.rest.find(ESCAPE).unwrap_or(self.rest.len());
+        let (text, rest) = self
+            .rest
+            .split_at(run.min(self.rest.ceil_char_boundary(most)));
+        self.rest = rest;
+        text
+    }
+
+    /// Reads the escape at the start of `rest`, after its backslash: its character and
+    /// what follows it.
+    fn escape(rest: &str) -> Option<(char, &str)> {
+        let (name, after) = rest.split_at_checked(1)?;
+        if name == UNIT_ESCAPE {
+            let (unit, after) = Self::unit(after)?;
+            if !LEADING.contains(&unit) {
+                // A trailing surrogate alone is no character.
+                let character = char::from_u32(u32::from(unit));
+                return Some((character.unwrap_or(char::REPLACEMENT_CHARACTER), after));
+            }
+            // A leading surrogate takes the escape of a trailing one after it as its
+            // pair; without one it is unpaired, and what follows is read on its own.
+            return Some(
+                after
+                    .strip_prefix(ESCAPE)
+                    .and_then(|rest| rest.strip_prefix(UNIT_ESCAPE))
+                    .and_then(Self::unit)
+                    .filter(|(trail, _)| TRAILING.contains(trail))
+                    .map_or((char::REPLACEMENT_CHARACTER, after), |(trail, rest)| {
+                        (paired(unit, trail), rest)
+                    }),
+            );
+        }
+        let (_, text) = CHARACTER_ESCAPES
+            .iter()
+            .find(|(escape, _)| *escape == name)?;
+        text.chars().next().map(|character| (character, after))
+    }
+
+    /// Reads the hex digits of a code unit at the start of `rest`: the unit and what
+    /// follows it.
+    fn unit(rest: &str) -> Option<(u16, &str)> {
+        let (digits, after) = rest.split_at_checked(UNIT_DIGITS)?;
+        hex_unit(digits).map(|unit| (unit, after))
+    }
+}
+
+impl Iterator for LossyChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let mut chars = self.rest.chars();
+        let first = chars.next()?;
+        let read = if first == ESCAPE {
+            Self::escape(chars.as_str())
+        } else {
+            Some((first, chars.as_str()))
+        };
+        let Some((character, rest)) = read else {
+            self.rest = Default::default();
+            return None;
+        };
+        self.rest = rest;
+        Some(character)
     }
 }
 

@@ -94,8 +94,9 @@ fn long_strings_after_short_ones() -> String {
 /// objects. For another tool, a short string next to a list of very many small objects
 /// with or without text, lists or numbers, a list of very many short strings, very many
 /// keys, long strings under keys that drop the larger ones, one long string, and a list
-/// nested as deep as the input is long.
-fn cases() -> [(&'static str, &'static str, String, &'static str); 13] {
+/// nested as deep as the input is long, and a short string next to one long key with
+/// an escape, and next to a long key written two ways, an escape in each.
+fn cases() -> [(&'static str, &'static str, String, &'static str); 15] {
     let command = format!(r#"{{"command":"{}"}}"#, "c".repeat(INPUT_BYTES));
     let edits = repeated(
         r#"{"file_path":"f","edits":["#,
@@ -104,6 +105,8 @@ fn cases() -> [(&'static str, &'static str, String, &'static str); 13] {
     );
     let ignored = repeated(r#"{"command":"ls","x":["#, r#"{"":0}"#, "]}");
     let list = |item| repeated(r#"{"a":"ls","k":["#, item, "]}");
+    let long_key = "k".repeat(INPUT_BYTES);
+    let half_key = "k".repeat(INPUT_BYTES / 2);
     let depth = INPUT_BYTES / 2;
     let deep = format!(
         r#"{{"a":"ls","k":{}"x"{}}}"#,
@@ -154,6 +157,18 @@ fn cases() -> [(&'static str, &'static str, String, &'static str); 13] {
             "q: c",
         ),
         (OTHER_TOOL, "a deep list", deep, "a: ls\nk: \\\u{2026}"),
+        (
+            OTHER_TOOL,
+            "a long escaped key",
+            format!(r#"{{"a":"ls","{long_key}\n":"x"}}"#),
+            "a: ls",
+        ),
+        (
+            OTHER_TOOL,
+            "a long key written two ways",
+            format!(r#"{{"a":"ls","{half_key}\n":"x","{half_key}\u000a":"y"}}"#),
+            "a: ls",
+        ),
     ]
 }
 
