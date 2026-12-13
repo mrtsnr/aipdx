@@ -91,11 +91,11 @@ fn long_strings_after_short_ones() -> String {
 /// The cases: the tool, a name, the input and how its stored text starts. For a known
 /// tool, a command of one long string, a list of very many small edits, and a short
 /// command next to a field that the tool does not keep, a list of very many small
-/// objects. For another tool, a short string next to a list of very many small objects,
-/// lists or numbers, a list of very many short strings, very many keys, long strings
-/// under keys that drop the larger ones, one long string, and a list nested as deep as
-/// the input is long.
-fn cases() -> [(&'static str, &'static str, String, &'static str); 12] {
+/// objects. For another tool, a short string next to a list of very many small objects
+/// with or without text, lists or numbers, a list of very many short strings, very many
+/// keys, long strings under keys that drop the larger ones, one long string, and a list
+/// nested as deep as the input is long.
+fn cases() -> [(&'static str, &'static str, String, &'static str); 13] {
     let command = format!(r#"{{"command":"{}"}}"#, "c".repeat(INPUT_BYTES));
     let edits = repeated(
         r#"{"file_path":"f","edits":["#,
@@ -125,6 +125,12 @@ fn cases() -> [(&'static str, &'static str, String, &'static str); 12] {
             "many small objects",
             list(r#"{"a":0}"#),
             "a: ls",
+        ),
+        (
+            OTHER_TOOL,
+            "many small objects with text",
+            list(r#"{"a":"x"}"#),
+            "a: ls\na: x\n",
         ),
         (OTHER_TOOL, "many lists of a number", list("[0]"), "a: ls"),
         (OTHER_TOOL, "many numbers", list("0"), "a: ls"),
