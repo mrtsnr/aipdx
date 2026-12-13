@@ -8,8 +8,9 @@ use crate::safefs::SourceKind;
 use crate::sensitive::Sensitive;
 use crate::transcript::TitleKind;
 
-/// Opens the row of a main session, or finds it and gives it the file when the file
-/// that opened it is gone.
+/// Opens the row of a main session, or finds it and gives it the file when it has
+/// none, as once the row of the file that opened it is deleted; a row marked gone
+/// stays its file.
 const SESSION_ROW_SQL: &str = "INSERT INTO sessions (session_uuid, agent_id, file_id) \
      VALUES (?1, '', ?2) ON CONFLICT (session_uuid, agent_id) \
      DO UPDATE SET file_id = coalesce(sessions.file_id, excluded.file_id) \
