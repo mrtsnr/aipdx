@@ -1,10 +1,16 @@
 //! Stored text of tool input: field choice, escaping, limits and reading it back.
 //! Expected texts are written out here instead of built from the module constants.
 
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use super::{flatten_tool_input, sorted_entries};
+use super::flatten_tool_input;
+use super::reference::reference_flatten;
+use crate::index::schema::KNOWN_TOOLS;
 use crate::sensitive::Sensitive;
+use crate::testutil::random::{
+    SplitMix64, UnreadableCounts, random_tool_input, random_unreadable_input,
+};
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
 const MARKER: &str = "\\\u{2026}";
@@ -12,9 +18,32 @@ const MARKER: &str = "\\\u{2026}";
 /// A tool that Claude Code does not have: its input keeps every string field.
 const OTHER_TOOL: &str = "mcp__notes__search";
 
+/// Random tool inputs held to the tree flattening; the test counts that they still
+/// give every kind of input and text it checks.
+const RANDOM_INPUTS: u64 = 1000;
+
+/// Flattens `input`, written out as JSON text, for `tool`.
 fn flatten_for(tool: &str, input: Value) -> (String, bool) {
-    let flat = flatten_tool_input(tool, &Sensitive::new(input));
+    flatten_text(tool, &input.to_string())
+}
+
+/// Flattens the JSON text `input` for `tool`.
+fn flatten_text(tool: &str, input: &str) -> (String, bool) {
+    let flat = flatten_tool_input(tool, &raw(input));
     (flat.text.into_inner(), flat.truncated)
+}
+
+/// The raw JSON value of `input`, as a transcript holds it.
+fn raw(input: &str) -> Sensitive<Box<RawValue>> {
+    Sensitive::new(RawValue::from_string(input.to_owned()).expect("JSON"))
+}
+
+/// What the flattening that read the input into a JSON tree made of the JSON text
+/// `input` for `tool`; `None` when the parser reads no tree from it.
+fn tree_flatten(tool: &str, input: &str) -> Option<(String, bool)> {
+    let tree = serde_json::from_str::<Value>(input).ok()?;
+    let flat = reference_flatten(tool, &Sensitive::new(tree));
+    Some((flat.text.into_inner(), flat.truncated))
 }
 
 /// Flattens the input of a known tool.
@@ -155,13 +184,9 @@ fn falls_back_to_every_string_in_key_order() {
 }
 
 #[test]
-fn the_fallback_order_does_not_depend_on_the_map_order() {
-    let (zeta, alpha, count) = (json!("z"), json!("a"), json!(1));
-    let unsorted = [("zeta", &zeta), ("count", &count), ("alpha", &alpha)];
-    assert_eq!(
-        sorted_entries(unsorted.into_iter()),
-        [("alpha", &alpha), ("count", &count), ("zeta", &zeta)]
-    );
+fn the_fallback_order_does_not_depend_on_the_input_order() {
+    let (text, truncated) = flatten_text(OTHER_TOOL, r#"{"zeta":"z","count":1,"alpha":"a"}"#);
+    assert_eq!((text.as_str(), truncated), ("alpha: a\nzeta: z", false));
 }
 
 #[test]
@@ -751,7 +776,9 @@ fn no_name_reads_as_the_marker() {
 
 #[test]
 fn deeply_nested_input_is_left_out() {
-    let deep = nested_leaf(1000);
+    // Far deeper than the nesting limit, yet within the JSON parser's recursion
+    // limit of 128.
+    let deep = nested_leaf(100);
     let (text, truncated) = flatten(json!({"command": "ls", "deep": deep.clone()}));
     assert_eq!((text.as_str(), truncated), ("command: ls", false));
     let (text, truncated) = flatten_for(OTHER_TOOL, json!({"query": "q", "deep": deep}));
@@ -785,6 +812,343 @@ fn non_object_input_gives_empty_text() {
 
 #[test]
 fn debug_output_hides_the_text() {
-    let flat = flatten_tool_input("Bash", &Sensitive::new(json!({"command": "canary-91e4"})));
+    let flat = flatten_tool_input("Bash", &raw(r#"{"command": "canary-91e4"}"#));
     assert!(!format!("{flat:?}").contains("canary-91e4"));
+}
+
+#[test]
+fn the_reference_is_the_tree_flattening_as_it_was() {
+    let edits = json!({
+        "file_path": "f.rs",
+        "edits": [
+            {"old_string": "a", "new_string": "b", "replace_all": true},
+            "not an edit",
+            {"old_string": "c", "new_string": ""},
+            {"new_string": "e\nf"},
+        ],
+    });
+    let cases = [
+        (
+            "Bash",
+            json!({"new_string": "b", "timeout": 5, "command": "git status", "extra": "x"}),
+            "command: git status\nnew_string: b".to_owned(),
+            false,
+        ),
+        (
+            "MultiEdit",
+            edits,
+            "file_path: f.rs\nold_string: a\nnew_string: b\nold_string: c\nnew_string: e\\nf"
+                .to_owned(),
+            false,
+        ),
+        (
+            "Edit",
+            json!({"old_string": "x".repeat(1500)}),
+            format!("old_string: {}{MARKER}", "x".repeat(1024)),
+            true,
+        ),
+        (
+            OTHER_TOOL,
+            json!({"q": {"text": "x"}, "a": ["y", "", 1, {"b": "z"}], "n": null}),
+            "a: y\nb: z\ntext: x".to_owned(),
+            false,
+        ),
+        (OTHER_TOOL, nested_leaf(9), format!("inner: {MARKER}"), true),
+        (
+            "Read",
+            json!({"command": "x".repeat(5000)}),
+            format!("command: {}{MARKER}", "x".repeat(4096 - 13)),
+            true,
+        ),
+    ];
+    for (index, (tool, input, text, truncated)) in cases.into_iter().enumerate() {
+        let tree = tree_flatten(tool, &input.to_string());
+        assert!(tree == Some((text, truncated)), "case {index}");
+    }
+}
+
+/// Counts of the kinds of input and stored text that random cases gave.
+#[derive(Default)]
+struct InputKinds {
+    /// Input of a known tool that kept text.
+    known: u32,
+    /// Input of another tool that kept text.
+    other: u32,
+    /// Text that was cut.
+    cut: u32,
+    /// No text.
+    none: u32,
+    /// Input that is no object.
+    not_object: u32,
+    /// Input of a known tool with edits past those whose fields take the whole text.
+    past_full_edits: u32,
+}
+
+impl InputKinds {
+    fn add(&mut self, tool: &str, input: &str, (text, truncated): &(String, bool)) {
+        if text.is_empty() {
+            self.none += 1;
+        } else if KNOWN_TOOLS.contains(&tool) {
+            self.known += 1;
+        } else {
+            self.other += 1;
+        }
+        self.cut += u32::from(*truncated);
+        self.not_object += u32::from(!input.trim_start().starts_with('{'));
+        self.past_full_edits +=
+            u32::from(KNOWN_TOOLS.contains(&tool) && has_edits_past_the_text(input));
+    }
+
+    /// Checks that every kind came up.
+    fn assert_all_seen(&self) {
+        let counts = [
+            self.known,
+            self.other,
+            self.cut,
+            self.none,
+            self.not_object,
+            self.past_full_edits,
+        ];
+        assert!(
+            counts.iter().all(|count| *count > 0),
+            "known, other, cut, none, not an object, edits past the text: {counts:?}"
+        );
+    }
+}
+
+/// Whether the list of edits of the JSON object `input` goes on past the edit whose
+/// fields take more than the whole text, each counted with no fewer bytes than its
+/// line holds.
+fn has_edits_past_the_text(input: &str) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) else {
+        return false;
+    };
+    let Some(Value::Array(items)) = fields.get("edits") else {
+        return false;
+    };
+    let mut taken = 0;
+    for item in items {
+        if taken > 4096 {
+            return true;
+        }
+        for name in ["old_string", "new_string"] {
+            if let Some(Value::String(value)) = item.get(name)
+                && !value.is_empty()
+            {
+                taken += name.len() + ": ".len() + value.floor_char_boundary(1024);
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn tool_input_reads_like_the_tree() {
+    let mut kinds = InputKinds::default();
+    for seed in 0..RANDOM_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let (tool, input) = random_tool_input(&mut rng);
+        let expected = tree_flatten(tool, &input);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        let flat = flatten_text(tool, &input);
+        assert!(expected.as_ref() == Some(&flat), "seed {seed}");
+        kinds.add(tool, &input, &flat);
+    }
+    kinds.assert_all_seen();
+}
+
+#[test]
+fn fields_around_their_limits_read_like_the_tree() {
+    // The byte past a limit comes as a plain character, as an escape, and inside
+    // characters of two, three and four bytes, written as they are or escaped.
+    let tails = ["e", r"\n", r"\u00e7", "\u{e7}", r"\u4e2d", "\u{1F600}"];
+    let fields = [
+        ("Edit", "old_string", 1015..=1030),
+        ("Bash", "command", 4080..=4095),
+    ];
+    for (tool, name, lengths) in fields {
+        for length in lengths {
+            for tail in tails {
+                let value = format!("{}{tail}{tail}{tail}", "v".repeat(length));
+                let input = format!(r#"{{"{name}":"{value}","new_string":"n"}}"#);
+                let expected = tree_flatten(tool, &input).expect("a tree");
+                assert!(
+                    flatten_text(tool, &input) == expected,
+                    "{name} {length} {tail}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_known_keys_read_like_the_tree() {
+    // The last value of a key counts, also when it is no string, is empty or names
+    // its key with escapes; a later list of edits takes the place of an earlier one.
+    let cases = [
+        (r#"{"command":"first","command":"last"}"#, "command: last"),
+        (r#"{"command":"first","command":5}"#, ""),
+        (r#"{"command":"first","command":""}"#, ""),
+        (
+            r#"{"command":"first","comm\u0061nd":"escaped"}"#,
+            "command: escaped",
+        ),
+        (
+            r#"{"command":null,"path":"p","command":"c"}"#,
+            "command: c\npath: p",
+        ),
+        (
+            r#"{"edits":[{"old_string":"a"}],"edits":[{"new_string":"b"}]}"#,
+            "new_string: b",
+        ),
+        (
+            r#"{"edits":[{"old_string":"a"}],"edits":{"old_string":"b"}}"#,
+            "",
+        ),
+        (
+            r#"{"edits":[{"old_string":"a","old_string":"b","new_string":"c","new_string":1}]}"#,
+            "old_string: b",
+        ),
+        (
+            r#"{"edits":[[{"old_string":"in a list"}],"x",{"new_string":"n"},{"old_string":"o"}]}"#,
+            "new_string: n\nold_string: o",
+        ),
+        (
+            r#"{"new_string":"top","edits":[{"edits":[{"old_string":"deeper"}],"command":"c"}]}"#,
+            "new_string: top",
+        ),
+    ];
+    for (index, (input, text)) in cases.into_iter().enumerate() {
+        let expected = tree_flatten("MultiEdit", input).expect("a tree");
+        assert!(expected == (text.to_owned(), false), "case {index}");
+        assert!(flatten_text("MultiEdit", input) == expected, "case {index}");
+    }
+}
+
+#[test]
+fn a_list_of_edits_past_the_whole_text_reads_like_the_tree() {
+    // Four edits of 1012 bytes take more than the whole text, so the fourth is cut;
+    // a fifth edit and any edit after it cannot show.
+    let long = format!(r#"{{"old_string":"{}"}}"#, "x".repeat(1012));
+    let full = [long.as_str(); 5].join(",");
+    let line = format!("old_string: {}", "x".repeat(1012));
+    let text = format!(
+        "{line}\n{line}\n{line}\nold_string: {}{MARKER}",
+        "x".repeat(1005)
+    );
+    let inputs = [
+        format!(r#"{{"edits":[{full}]}}"#),
+        format!(r#"{{"edits":[{full},{{"old_string":"late"}}]}}"#),
+    ];
+    for (index, input) in inputs.iter().enumerate() {
+        let expected = tree_flatten("MultiEdit", input).expect("a tree");
+        assert!(expected == (text.clone(), true), "case {index}");
+        assert!(flatten_text("MultiEdit", input) == expected, "case {index}");
+    }
+}
+
+#[test]
+fn a_key_names_a_field_only_in_the_case_of_its_name() {
+    let input = r#"{"Command":"ls","COMMAND":"x"}"#;
+    let expected = tree_flatten("Bash", input).expect("a tree");
+    assert!(expected == (String::new(), false));
+    assert!(flatten_text("Bash", input) == expected);
+}
+
+/// `"x"` inside `depth` arrays.
+fn deep_list(depth: usize) -> String {
+    format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+#[test]
+fn known_input_with_unreadable_values_keeps_its_fields() {
+    let replaced = "\u{FFFD}";
+    let cases = [
+        (
+            r#"{"command":"ls","n":1e400}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"n":-1e400,"command":"ls"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (r#"{"command":1e400}"#.to_owned(), String::new()),
+        (
+            format!(r#"{{"command":"ls","deep":{}}}"#, deep_list(200)),
+            "command: ls".to_owned(),
+        ),
+        (
+            format!(r#"{{"deep":{},"command":"ls"}}"#, deep_list(100_000)),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"note":"a\ud800b","command":"ls"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"command":"ls\ud800"}"#.to_owned(),
+            format!("command: ls{replaced}"),
+        ),
+        (
+            r#"{"command":"\udc00l\uDBFFs\udfff"}"#.to_owned(),
+            format!("command: {replaced}l{replaced}s{replaced}"),
+        ),
+        (
+            r#"{"comm\ud800and":"x","command":"ls"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (
+            r#"{"command":"ls","comm\ud800and":"x"}"#.to_owned(),
+            "command: ls".to_owned(),
+        ),
+        (r#"{"\ud800":"x"}"#.to_owned(), String::new()),
+        (
+            format!(
+                r#"{{"\ud800":1e400,"edits":[{{"old_string":"a\udfffb","new_string":1e400}},{}]}}"#,
+                deep_list(300)
+            ),
+            format!("old_string: a{replaced}b"),
+        ),
+    ];
+    for (index, (input, text)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten("Edit", input).is_none(),
+            "case {index}: no tree"
+        );
+        assert!(
+            flatten_text("Edit", input) == (text.clone(), false),
+            "case {index}"
+        );
+        // The input of another tool is still read into a tree.
+        assert!(
+            flatten_text(OTHER_TOOL, input) == (String::new(), false),
+            "case {index}"
+        );
+    }
+}
+
+#[test]
+fn known_tool_input_with_unreadable_values_reads_like_readable_input() {
+    let mut counts = UnreadableCounts::default();
+    let mut unreadable = 0;
+    for seed in 0..RANDOM_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let tool = *rng.pick(&KNOWN_TOOLS);
+        let case = random_unreadable_input(&mut rng);
+        let expected = tree_flatten(tool, &case.readable);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(tool, &case.input)),
+            "seed {seed}"
+        );
+        unreadable += u32::from(tree_flatten(tool, &case.input).is_none());
+        counts.numbers += case.counts.numbers;
+        counts.deep += case.counts.deep;
+        counts.surrogates += case.counts.surrogates;
+    }
+    let seen = [unreadable, counts.numbers, counts.deep, counts.surrogates];
+    assert!(
+        seen.iter().all(|count| *count > 0),
+        "unreadable inputs, numbers, deep values, surrogates: {seen:?}"
+    );
 }

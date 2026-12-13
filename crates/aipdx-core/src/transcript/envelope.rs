@@ -257,6 +257,47 @@ impl<'de> Deserialize<'de> for JsonStr<'de> {
     }
 }
 
+/// A JSON string, also an object key, read like [`lossy_string`]: one U+FFFD for each
+/// escape of an unpaired surrogate. Borrowed from the input when it has no escapes.
+pub(crate) struct LossyStr<'de>(Cow<'de, str>);
+
+impl LossyStr<'_> {
+    /// The text of the string.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for LossyStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = LossyStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_borrowed_bytes<E: Error>(self, bytes: &'de [u8]) -> Result<Self::Value, E> {
+                Ok(LossyStr(std::str::from_utf8(bytes).map_or_else(
+                    |_| Cow::Owned(replace_surrogates(bytes)),
+                    Cow::Borrowed,
+                )))
+            }
+
+            fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                LossyStringVisitor
+                    .visit_bytes(bytes)
+                    .map(|text| LossyStr(Cow::Owned(text)))
+            }
+        }
+
+        // As bytes, the parser keeps an unpaired surrogate in its WTF-8 form.
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
+
 /// Reads the bytes of a JSON string for [`lossy_string`]; its errors, like those of
 /// [`reject_all_but_objects`], name the kind of value only.
 struct LossyStringVisitor;

@@ -52,6 +52,9 @@
 //! when the line feed and the marker line no longer fit after it, and a key does not
 //! tell how deep its string lay.
 
+mod read;
+
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::sensitive::Sensitive;
@@ -137,24 +140,27 @@ pub struct FlattenedToolInput {
 }
 
 /// Flattens the input of a `tool_use` block of the tool named `tool_name` into its
-/// stored text; see the module documentation for the format. Input that is not a
-/// JSON object gives empty text.
-pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> FlattenedToolInput {
-    let Some(fields) = input.expose().as_object() else {
-        return FlattenedToolInput {
-            text: Sensitive::new(String::new()),
-            truncated: false,
-        };
-    };
+/// stored text; see the module documentation for the format. `input` is the input as
+/// the transcript holds it, raw JSON. Input that is not a JSON object gives empty
+/// text.
+///
+/// The input of a tool of [`KNOWN_TOOLS`] is read without a JSON tree, and only its
+/// kept fields are read on: a number past the float range, nesting deeper than the
+/// JSON parser's recursion limit and an escape of an unpaired surrogate cost no
+/// field, and such an escape in a kept field gives U+FFFD. The input of any other
+/// tool is read into a tree, so input that the parser does not read into one, for
+/// one of these reasons, gives empty text.
+pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> FlattenedToolInput {
+    let input = input.expose().get();
     let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
     if KNOWN_TOOLS.contains(&tool_name) {
-        for (name, value) in known_fields(fields) {
-            if !push_value(&mut text, name, value) {
+        for field in read::known_fields(input).unwrap_or_default() {
+            if !push_value(&mut text, field.name, &field.value) {
                 break;
             }
         }
-    } else {
-        push_object_strings(&mut text, fields, INPUT_DEPTH);
+    } else if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) {
+        push_object_strings(&mut text, &fields, INPUT_DEPTH);
     }
     let (text, truncated) = text.finish();
     FlattenedToolInput {
@@ -163,33 +169,15 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Value>) -> Flattene
     }
 }
 
-/// The fields of a known tool as `(name, value)` pairs, in output order.
-fn known_fields(fields: &Map<String, Value>) -> Vec<(&str, &str)> {
-    let mut kept: Vec<(&str, &str)> = TOOL_INPUT_FIELDS
-        .iter()
-        .filter_map(|&name| non_empty_string(fields.get(name)).map(|value| (name, value)))
-        .collect();
-    let edits = fields
-        .get(EDIT_LIST_FIELD)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object);
-    for edit in edits {
-        kept.extend(
-            EDIT_FIELDS
-                .iter()
-                .filter_map(|&name| non_empty_string(edit.get(name)).map(|value| (name, value))),
-        );
-    }
-    kept
-}
-
 /// Appends one field; a field of [`EDIT_FIELDS`] is cut to [`EDIT_FIELD_LIMIT`].
 /// Returns `false` once the text is full.
 fn push_value(text: &mut BoundedText, name: &str, value: &str) -> bool {
-    let limit = EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT);
-    text.push_field(name, value, limit)
+    text.push_field(name, value, value_limit(name))
+}
+
+/// The most bytes kept of a value of the field `name`, if it has a limit of its own.
+fn value_limit(name: &str) -> Option<usize> {
+    EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT)
 }
 
 /// Appends the strings below the values of `fields`, which `depth` objects and
@@ -240,12 +228,6 @@ fn contains_text(value: &Value) -> bool {
         }
     }
     false
-}
-
-fn non_empty_string(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
 }
 
 /// Text of `name: value` lines that grows in indivisible pieces (a character or an
@@ -389,5 +371,7 @@ fn escape(character: char, in_name: bool, piece: &mut String) {
     }
 }
 
+#[cfg(test)]
+mod reference;
 #[cfg(test)]
 mod tests;

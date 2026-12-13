@@ -25,6 +25,7 @@ pub use block::{
     ToolUseBlock,
 };
 pub(crate) use block::{read_list, text_block_text};
+pub(crate) use envelope::LossyStr;
 #[cfg(test)]
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};

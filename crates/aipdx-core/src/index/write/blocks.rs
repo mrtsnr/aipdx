@@ -7,13 +7,13 @@
 //! text of a block is stored by the rules of [`stored_text`], except the input of a
 //! tool call, which is stored as `flatten_tool_input` returns it. An
 //! escape of an unpaired surrogate in the text of a string, a text block, a tool
-//! result or a title record is stored as U+FFFD.
+//! result, a title record or a kept field of the input of a known tool is stored as
+//! U+FFFD.
 //!
 //! [`MAX_CONTENT_BLOCKS`]: crate::transcript::MAX_CONTENT_BLOCKS
 
 use std::mem;
 
-use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::rows::non_empty;
@@ -233,14 +233,9 @@ fn push_text_items(text: &mut StoredTextBuilder, content: &RawValue) -> Option<u
     })
 }
 
-/// The stored input of a tool call: the input read into a JSON tree and flattened.
-/// Input that the parser does not read into a tree, such as input nested deeper than
-/// its recursion limit, stores no text.
+/// The stored input of a tool call: its raw JSON flattened.
 fn tool_input_text(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> StoredText {
-    let Ok(tree) = serde_json::from_str::<Value>(input.expose().get()) else {
-        return StoredText::NONE;
-    };
-    let flat = flatten_tool_input(tool_name, &Sensitive::new(tree));
+    let flat = flatten_tool_input(tool_name, input);
     StoredText::whole(flat.text.into_inner(), flat.truncated)
 }
 
