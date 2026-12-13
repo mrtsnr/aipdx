@@ -192,8 +192,8 @@ pub(crate) fn resolve_root(path: &Path) -> Result<ResolvedRoot, SafeFsError> {
 /// resolves the way to the transcript directory again and reads no file or directory.
 ///
 /// The answer is the gate's on one condition: `deny` comes from a context that names
-/// every candidate root among its configuration roots but one whose path the context
-/// cannot take (see [`DenyContext`](super::DenyContext)), a candidate that
+/// every candidate root among its configuration roots except those whose path the
+/// context cannot take (see [`DenyContext`](super::DenyContext)), candidates that
 /// [`resolve_roots`](crate::index::scan::resolve_roots) never accepts. [`SafeFs::new`]
 /// adds the roots it is built from to the configuration roots of its deny list, which
 /// denies their secret directories (such as `state`); this function adds nothing. When
