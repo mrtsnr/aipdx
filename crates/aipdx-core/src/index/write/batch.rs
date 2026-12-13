@@ -37,9 +37,9 @@ const PROGRESS_SQL: &str = "UPDATE files SET indexed_offset = ?2, indexed_lines 
      anchor_hash = ?4, head_hash = ?5, file_key = ?6, size = ?7, mtime_ns = ?8, status = ?9, \
      bad_lines = bad_lines + ?10, last_indexed_at = ?11 WHERE id = ?1";
 /// `status` of a file read to its end.
-const STATUS_OK: &str = "ok";
+pub(super) const STATUS_OK: &str = "ok";
 /// `status` of a file read in part.
-const STATUS_PARTIAL: &str = "partial";
+pub(super) const STATUS_PARTIAL: &str = "partial";
 /// Lines after which a transaction commits, unless the pass sets other limits.
 const DEFAULT_BATCH_LINES: u64 = 5_000;
 /// Bytes after which a transaction commits: 8 MiB.

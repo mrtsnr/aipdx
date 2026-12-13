@@ -143,3 +143,56 @@ pub(super) fn seen(reports: &[RootReport]) -> Vec<Seen> {
         })
         .collect()
 }
+
+/// A synthetic home for the tests of the indexing pass, whose default root and root of
+/// older versions hold one transcript each.
+pub(crate) struct PassHome(Home);
+
+impl PassHome {
+    pub(crate) fn new() -> Self {
+        let home = Home::new();
+        make_root(&home.default_root());
+        make_root(&home.legacy_root());
+        Self(home)
+    }
+
+    pub(crate) fn default_root(&self) -> PathBuf {
+        self.0.default_root()
+    }
+
+    pub(crate) fn legacy_root(&self) -> PathBuf {
+        self.0.legacy_root()
+    }
+
+    /// The roots accepted with `config_dir` as the configuration directory, in order.
+    pub(crate) fn accepted(&self, config_dir: Option<&Path>) -> Vec<super::AcceptedRoot> {
+        self.0
+            .resolve(config_dir)
+            .into_iter()
+            .filter_map(|report| match report.state {
+                RootState::Accepted(root) => Some(root),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Writes `content` to the file at `path`, with the directories it needs.
+    pub(crate) fn write(&self, path: &Path, content: &[u8]) {
+        debug_assert!(path.starts_with(&self.0.home));
+        write(path, content);
+    }
+
+    /// The gate of a pass over `roots`, with `config_dir` as the configuration
+    /// directory.
+    pub(crate) fn gate(
+        &self,
+        roots: &[super::AcceptedRoot],
+        config_dir: Option<&Path>,
+    ) -> crate::safefs::SafeFs {
+        let real_paths: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| root.real_path().to_path_buf())
+            .collect();
+        crate::safefs::SafeFs::new(&real_paths, self.0.deny(config_dir)).expect("valid roots")
+    }
+}
