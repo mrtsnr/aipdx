@@ -19,6 +19,9 @@ use super::envelope::{
 };
 use crate::sensitive::Sensitive;
 
+/// The first byte of a JSON list.
+const LIST_START: u8 = b'[';
+
 envelope_record! {
     /// An `assistant` line. A model response is split over several lines that share
     /// the message id, one content block per line.
@@ -141,6 +144,11 @@ impl fmt::Debug for Iterations {
 
 impl Lenient for Iterations {
     fn from_raw(raw: &RawValue) -> Option<Self> {
+        // A raw value starts with its first token. A value of another type is left
+        // out before it is parsed: the parser's error would decode a string to quote it.
+        if raw.get().as_bytes().first() != Some(&LIST_START) {
+            return None;
+        }
         let ItemCount(len) = from_raw_json(raw)?;
         Some(Self { len })
     }

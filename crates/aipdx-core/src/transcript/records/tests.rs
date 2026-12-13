@@ -381,6 +381,22 @@ fn a_value_that_is_no_list_is_left_out_and_counted_unless_it_is_null() {
 }
 
 #[test]
+fn white_space_around_a_value_never_reaches_the_reading() {
+    let mismatched = FieldTally {
+        unknown: 0,
+        mismatched: 1,
+    };
+    for space in WHITE_SPACE {
+        assert_eq!(raw(&format!("{space}[1, 2]{space}")).get(), "[1, 2]");
+        let tally = FieldTally::default();
+        assert_eq!(new_reading("[1, 2]", space), (Some(2), tally, true));
+        assert_eq!(new_reading("[]", space), (Some(0), tally, false));
+        assert_eq!(new_reading("null", space), (None, tally, false));
+        assert_eq!(new_reading(r#""[1]""#, space), (None, mismatched, false));
+    }
+}
+
+#[test]
 fn a_list_keeps_nothing_but_the_number_of_its_items() {
     let value = "[ \"\\u00e9\" ,\n\t{\"a\" : [ 1 , 2 ] }\r\n, \"\\ud800\" ]";
     let list = iterations_of(value, " \n ");

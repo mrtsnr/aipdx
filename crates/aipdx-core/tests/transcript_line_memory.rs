@@ -1,6 +1,6 @@
 //! The heap that reading one transcript line takes when the iterations of its usage
 //! take nearly the whole line: a list of very many small items or of a few long
-//! ones. This binary has one test, since its allocator counts the allocations of the
+//! ones, or a long value that is no list. This binary has one test, since its allocator counts the allocations of the
 //! whole process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -24,6 +24,10 @@ const VALUE_BYTES: usize = LINE_BYTES - LINE_START.len() - LINE_END.len();
 const SMALL_ITEMS: [&str; 5] = ["0", "{}", "[]", r#""""#, r#"{"a":0}"#];
 /// The numbers of long strings that a list holds.
 const LONG_ITEM_COUNTS: [usize; 2] = [1, 4];
+/// The escape that a long escaped string repeats.
+const ESCAPE: &str = r"\n";
+/// The key of an object that holds a long string.
+const OBJECT_KEY: &str = r#""a":"#;
 
 /// The system allocator, counting the bytes in use and their peak.
 struct Counting;
@@ -98,9 +102,29 @@ fn long_string(bytes: usize) -> String {
     format!("\"{}\"", "x".repeat(bytes - 2))
 }
 
+/// Long values that are no list.
+fn other_values() -> [Case; 3] {
+    let escaped = ESCAPE.repeat((VALUE_BYTES - 2) / ESCAPE.len());
+    let object_text = long_string(VALUE_BYTES - OBJECT_KEY.len() - 2);
+    [
+        ("long string", long_string(VALUE_BYTES)),
+        ("long escaped string", format!("\"{escaped}\"")),
+        (
+            "object of a long string",
+            format!("{{{OBJECT_KEY}{object_text}}}"),
+        ),
+    ]
+    .map(|(name, value)| Case {
+        name: format!("{name}, no list"),
+        value,
+        len: None,
+    })
+}
+
 fn cases() -> Vec<Case> {
     let small = SMALL_ITEMS.into_iter().map(small_items);
-    small.chain(LONG_ITEM_COUNTS.map(long_items)).collect()
+    let long = LONG_ITEM_COUNTS.map(long_items);
+    small.chain(long).chain(other_values()).collect()
 }
 
 /// Reads `line` and returns the peak of the heap during the read over what was in
