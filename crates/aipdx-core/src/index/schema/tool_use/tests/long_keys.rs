@@ -3,8 +3,12 @@
 //! from the tree flattening, or are written out where no tree reads the input.
 
 use super::{MARKER, OTHER_TOOL, assert_other_tool_text, flatten_text, tree_flatten};
+use crate::index::schema::KNOWN_TOOLS;
 use crate::index::schema::tool_use::read::reached::{self, Branch};
+use crate::testutil::random::{SplitMix64, random_input_of_long_keys};
 
+/// Random inputs of long keys held to the tree flattening.
+const LONG_KEY_INPUTS: u64 = 100;
 /// One byte more than the whole stored text holds: a key decoded that far and cut
 /// there has a line that never shows.
 const PAST_THE_TEXT: usize = 4097;
@@ -160,4 +164,37 @@ fn a_repeat_of_a_dropped_long_key_is_passed_over() {
     assert!(taken[Branch::Dropped as usize] > 0);
     assert!(taken[Branch::Hidden as usize] >= 2);
     assert!(taken[Branch::RestEqual as usize] > 0);
+}
+
+#[test]
+fn input_of_long_keys_reads_like_the_tree() {
+    // How many cases took each branch of the reader, gave input of a known tool, and
+    // gave input that no tree reads.
+    let mut seen = [0_u32; reached::BRANCHES];
+    let (mut known, mut unreadable) = (0_u32, 0_u32);
+    reached::take();
+    for seed in 0..LONG_KEY_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let (tool, case) = random_input_of_long_keys(&mut rng);
+        let expected = tree_flatten(tool, &case.readable);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(tool, &case.input)),
+            "seed {seed}"
+        );
+        for (count, taken) in seen.iter_mut().zip(reached::take()) {
+            *count += u32::from(taken > 0);
+        }
+        known += u32::from(KNOWN_TOOLS.contains(&tool));
+        unreadable += u32::from(tree_flatten(tool, &case.input).is_none());
+    }
+    assert!(
+        seen.iter().all(|count| *count > 0),
+        "full, dropped, hidden, read again, rest of a list, left out, no text, \
+         cut, cut in a character, rest equal, rest differs, rest ends: {seen:?}"
+    );
+    assert!(
+        known > 0 && unreadable > 0,
+        "known tools, unreadable inputs: {known}, {unreadable}"
+    );
 }
