@@ -51,8 +51,9 @@
 #   macro, `expect`, a lint group, `allow(warnings)` and a manifest level are alike;
 #   an allow that covers no use stays unseen until a use is written below it;
 # - how many uses a listed file holds: a new use there needs no new entry;
-# - code that no run builds: code for other targets than the one clippy runs on, and
-#   other feature combinations than those of CI;
+# - code that no run builds: for other targets, other feature combinations, release
+#   builds only (`cfg(not(debug_assertions))`), under `cfg(not(clippy))`, doctests,
+#   and crates that a path dependency brings in without being workspace crates;
 # - a path of clippy.toml with `allow-invalid = true`, or of a crate that no build
 #   depends on: clippy keeps quiet about both, also when they are misspelled;
 # - an entry taken out of clippy.toml: what it banned is then allowed everywhere.
