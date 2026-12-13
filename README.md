@@ -46,7 +46,8 @@ The repository checks that continuous integration runs are in `tools/`. They are
 
 - the scripts in `tools/ci/` need `jq`, all but the job selection (`select-jobs*.sh`);
 - the advisory check and its test (`tools/ci/check-advisory-exceptions*.sh`) need Python 3.11 or later;
-- the file gate check and its test (`tools/lints/check-fs-gate*.sh`) need `perl`.
+- the file gate check and its test (`tools/lints/check-fs-gate*.sh`) need `perl`;
+- the clippy allow check and its test (`tools/lints/check-clippy-allows*.sh`) need `perl` with its `JSON::PP` module.
 
 Installing dependencies downloads packages from the npm registry and crates.io. On its first run, `pnpm dev` (the Tauri CLI) downloads a helper library from GitHub into the user cache directory.
 
