@@ -210,17 +210,27 @@ impl LockProbe {
     fn interrupts(&self) -> bool {
         false
     }
+
+    /// Whether another handle holds the writer lock; `None` when the directory is gone
+    /// or the lock cannot be tried. A directory that is gone is not created again.
+    fn lock_is_held(&self) -> Option<bool> {
+        if !self.dir.is_dir() {
+            return None;
+        }
+        let dir = DataDir::prepare(&self.dir).ok()?.0;
+        let attempt = WriterLock::try_acquire(&dir).ok()?.0;
+        Some(matches!(attempt, LockAttempt::HeldElsewhere))
+    }
 }
 
 impl Drop for LockProbe {
     fn drop(&mut self) {
-        let dir = DataDir::prepare(&self.dir).expect("prepare").0;
-        let attempt = WriterLock::try_acquire(&dir).expect("try the lock").0;
-        let held = matches!(attempt, LockAttempt::HeldElsewhere);
-        // A probe dropped after its test stopped reading has no one to tell, and the
-        // connection drops it in a function that cannot unwind: a panic here would
-        // abort every test still running.
-        self.held.send((self.name, held)).ok();
+        // A probe dropped after its test is over may find its directory gone and has
+        // no one to tell, and the connection drops it in a function that cannot
+        // unwind: a panic here would abort every test still running.
+        if let Some(held) = self.lock_is_held() {
+            self.held.send((self.name, held)).ok();
+        }
     }
 }
 
@@ -1396,6 +1406,87 @@ fn the_connection_closes_before_the_lock_is_released() {
     drop(writer);
 
     assert_eq!(result.recv_timeout(DROP_TIMEOUT), Ok(("writer", true)));
+}
+
+/// A connection in memory that drops a probe of the writer lock of `dir` while it
+/// closes, in a function that cannot unwind.
+fn closing_with_a_probe(dir: &Path, held: Sender<(&'static str, bool)>) -> Connection {
+    let mut conn = Connection::open_in_memory().expect("open a connection");
+    let probe = LockProbe {
+        dir: dir.to_path_buf(),
+        name: "probe",
+        held,
+    };
+    conn.progress_handler(PROBE_OPS, Some(move || probe.interrupts()))
+        .expect("set a progress handler");
+    conn
+}
+
+/// A probe dropped after its directory is gone tells no one, creates nothing and does
+/// not panic.
+#[test]
+fn a_lock_probe_dropped_after_its_directory_is_gone_does_nothing() {
+    let root = TempDir::new().expect("temporary directory");
+    let dir = root.path().to_path_buf();
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(&dir, held);
+    root.close().expect("remove the temporary directory");
+
+    drop(conn);
+
+    assert!(!dir.exists(), "the probe created the directory again");
+    assert_eq!(reports.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A probe that cannot try the lock, as when its directory goes away between its
+/// steps, tells no one and does not panic.
+#[test]
+fn a_lock_probe_that_cannot_try_the_lock_does_nothing() {
+    let root = TempDir::new().expect("temporary directory");
+    fs::create_dir(root.path().join(LOCK_FILE)).expect("a directory where the lock file goes");
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(root.path(), held);
+
+    drop(conn);
+
+    assert_eq!(reports.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A probe that cannot prepare its directory tells no one and does not panic. The
+/// directory of a process in the process file system exists, but no one may change
+/// its mode to the owner-only one that preparing asks for.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lock_probe_that_cannot_prepare_its_directory_does_nothing() {
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(Path::new("/proc/self"), held);
+
+    drop(conn);
+
+    assert_eq!(reports.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A probe whose test no longer listens does not panic when it reports.
+#[test]
+fn a_lock_probe_with_no_one_listening_does_not_panic() {
+    let root = TempDir::new().expect("temporary directory");
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(root.path(), held);
+    drop(reports);
+
+    drop(conn);
+}
+
+/// A probe dropped while no other handle holds the lock reports it free.
+#[test]
+fn a_lock_probe_reports_a_free_lock() {
+    let root = TempDir::new().expect("temporary directory");
+    let (held, reports) = mpsc::channel();
+    let conn = closing_with_a_probe(root.path(), held);
+
+    drop(conn);
+
+    assert_eq!(reports.try_recv(), Ok(("probe", false)));
 }
 
 /// Statements of another program that write the first page of a database without
