@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests tools/lints/check-clippy-allows.sh on recorded clippy output and on live
 # clippy runs: every use of a banned item in a file that the list does not name,
-# every wrong list, every failed run and every path of clippy.toml that leads nowhere
-# must fail the check, and uses in listed files must pass it.
+# every wrong list, every failed run, every path of clippy.toml that leads nowhere and
+# every configuration that would make clippy read other bans or report less must fail
+# the check, and uses in listed files must pass it.
 #
 # The recorded output, in tools/lints/fixtures/clippy-allows/<case>/, comes from
 # clippy 1.100.1 on small workspaces made for these cases outside the repository,
@@ -16,6 +17,8 @@
 #   lifted bans of the check; `lifted-extra.jsonl` adds `--features store/extra`.
 #   In `macro-calls` the crate `shared-macros` lies outside the workspace, in
 #   `include-from-outside` the file `outside/opener.rs` lies outside its root `root/`.
+#   In `generated-code` the build script writes the code that `src/lib.rs` includes;
+#   in `error-with-several-places` a moved value is used, an error with three places.
 # - `normal.jsonl` is the output of `cargo clippy --workspace --all-targets --locked
 #   --message-format json -- -D warnings`. `misspelled-paths` bans
 #   `std::fs::File::opn`, `std::net::TcpStrem` and `std::dbgg`; `path-of-wrong-kind`
@@ -47,13 +50,18 @@ readonly FAIL=1
 readonly PASS=0
 readonly USAGE_ERROR=2
 # The number of cases below: a case that goes missing fails the test.
-readonly CASES=59
+readonly CASES=90
 # The reasons the check gives: a failing case must give the reason of the rule it was
 # written for, not just fail.
 readonly UNLISTED="a use of a banned item in a file that the allow list does not list for its lint"
 readonly STALE="an allow list entry that no use matches"
 readonly MISSING_FILE="an allow list entry for a file that does not exist"
 readonly ELSEWHERE="a use of a banned item outside the workspace or where the check cannot read"
+readonly FULL_PATH="a use of a banned item in a file that the compiler names by its full path"
+readonly CLIPPY_FILE="a clippy configuration file that clippy reads in place of clippy.toml at the root"
+readonly CARGO_CONFIGURATION="cargo configuration that may change what clippy reports"
+readonly NO_METADATA="cargo does not tell the crates of the workspace, so the check cannot run clippy"
+readonly NOT_A_PATH="is not a path from the root without"
 readonly LIFTED_ERROR="an error of the clippy run with lifted bans"
 readonly LIFTED_FAILS="the clippy run with lifted bans fails, so it may miss uses"
 readonly NOT_JSON="a line of the clippy run that is not a JSON object"
@@ -249,6 +257,11 @@ because "lifted-without-places.jsonl: $ELSEWHERE"
 lines 2
 expect use-without-a-place "$FAIL" "$CHECK" --root "$macros" \
     --lifted-json "$(without_places "$macros/lifted.jsonl" lifted-without-places.jsonl)" "$empty"
+# Code that a build script writes has a full path below the target directory: no
+# entry can name it, so the check fails it.
+because "/work/target/debug/build/sample/b60da63c2174aa21/out/generated.rs:4:5: $FULL_PATH"
+lines 1
+fixture use-in-generated-code "$FAIL" generated-code "$empty"
 
 # Runs with lifted bans that fail or break off show no uses, so an entry of the list
 # without one is no failure of its own then.
@@ -266,6 +279,11 @@ because "src/lib.rs:6:22: $LIFTED_ERROR: mismatched types"
 because "$LIFTED_FAILS"
 lines 2
 fixture code-that-does-not-build "$FAIL" code-that-does-not-build "$empty"
+# The place of an error is its primary place, not the first one it names.
+because "src/lib.rs:6:19: $LIFTED_ERROR: borrow of moved value"
+because "$LIFTED_FAILS"
+lines 2
+fixture error-with-several-places "$FAIL" error-with-several-places "$empty"
 grep -vF '"reason":"build-finished"' "$uses/lifted.jsonl" >"$work/lifted-cut.jsonl"
 because "lifted-cut.jsonl: $NO_LAST_LINE"
 lines 1
@@ -292,6 +310,10 @@ fixture misspelled-paths "$FAIL" misspelled-paths "$empty"
 because "$NOWHERE: expected a function, found a struct"
 lines 1
 fixture path-of-wrong-kind "$FAIL" path-of-wrong-kind "$empty"
+because "normal-kind-without-places.jsonl: $NOWHERE: expected a function, found a struct"
+lines 1
+expect path-of-wrong-kind-without-a-place "$FAIL" "$CHECK" --root "$work/no-sources" --normal-json \
+    "$(without_places "$FIXTURES/path-of-wrong-kind/normal.jsonl" normal-kind-without-places.jsonl)" "$empty"
 # A warning about clippy.toml that says nothing of a path: its place counts.
 because "clippy.toml:1:1: $NOWHERE"
 because "clippy.toml:2:1: $NOWHERE"
@@ -316,6 +338,78 @@ expect path-message-without-a-place "$FAIL" "$CHECK" --root "$work/no-sources" -
 expect lifted-and-normal-runs-together "$PASS" "$CHECK" --root "$macros" --lifted-json "$macros/lifted.jsonl" \
     --normal-json "$FIXTURES/normal-run-clean/normal.jsonl" "$macros/allow.txt"
 
+# Configuration that would make clippy read other bans or report less fails before
+# the runs: a clippy configuration file beside clippy.toml (in DIR alone here), and
+# cargo configuration of DIR that names clippy, rustc, rustflags or include, outside a
+# comment and in any case, or holds an escape or a multi-line string.
+clean=$FIXTURES/normal-run-clean/normal.jsonl
+mkdir -p "$work/configured/sub"
+printf 'disallowed-methods = []\n' | tee "$work/configured/clippy.toml" "$work/configured/sub/.clippy.toml" >/dev/null
+expect root-with-clippy-toml "$PASS" "$CHECK" --root "$work/configured" --normal-json "$clean" "$empty"
+cp -- "$work/configured/clippy.toml" "$work/configured/.clippy.toml"
+because ".clippy.toml: $CLIPPY_FILE"
+lines 1
+expect root-with-dot-clippy-toml "$FAIL" "$CHECK" --root "$work/configured" --normal-json "$clean" "$empty"
+# Runs the check on a directory whose cargo configuration file, `.cargo/` and the
+# given name, holds standard input; the line of the given number must fail, and so
+# many lines as the fourth argument says, one by default.
+cargo_case() {
+    local name=$1 file=$2 line=$3
+    mkdir -p "$work/$name/.cargo"
+    cat >"$work/$name/.cargo/$file"
+    because ".cargo/$file:$line: $CARGO_CONFIGURATION"
+    lines "${4:-1}"
+    expect "$name" "$FAIL" "$CHECK" --root "$work/$name" --normal-json "$clean" "$empty"
+}
+mkdir -p "$work/cargo-comments/.cargo"
+cat >"$work/cargo-comments/.cargo/config.toml" <<'TOML'
+[env]
+# Neither clippy nor rustc reads this; rustflags and include stay as they are.
+TS_RS_EXPORT_DIR = { value = "src/lib/gen", relative = true } # "not for CLIPPY or RUSTFLAGS"
+TOML
+expect cargo-configuration-with-comments "$PASS" "$CHECK" --root "$work/cargo-comments" --normal-json "$clean" "$empty"
+cargo_case cargo-env-clippy-conf-dir config.toml 2 <<'TOML'
+[env]
+CLIPPY_CONF_DIR = { value = "empty", relative = true }
+TOML
+cargo_case cargo-env-quoted-clippy-args-forced config.toml 3 <<'TOML'
+[env]
+TS_RS_EXPORT_DIR = "gen"
+"CLIPPY_ARGS" = { value = "--cap-lints=allow__CLIPPY_HACKERY__", force = true }
+TOML
+cargo_case cargo-dotted-env-key config.toml 1 <<<'env.CLIPPY_CONF_DIR = "empty"'
+cargo_case cargo-env-rustflags config.toml 2 <<'TOML'
+[env]
+RUSTFLAGS = "--cap-lints allow"
+TOML
+cargo_case cargo-build-rustflags config.toml 2 <<'TOML'
+[build]
+rustflags = ["--cap-lints", "allow"]
+TOML
+cargo_case cargo-dotted-target-rustflags config.toml 1 \
+    <<<'target.x86_64-unknown-linux-gnu.rustflags = ["--cap-lints", "allow"]'
+cargo_case cargo-rustc-wrapper config.toml 2 <<'TOML'
+[build]
+rustc-wrapper = "/usr/bin/env"
+TOML
+cargo_case cargo-alias-in-config-without-extension config 2 <<'TOML'
+[alias]
+clippy = "check"
+TOML
+cargo_case cargo-include config.toml 1 <<<'include = ["more.toml"]'
+cargo_case cargo-escaped-key config.toml 2 <<'TOML'
+[env]
+"\u0043LIPPY_CONF_DIR" = "empty"
+TOML
+cargo_case cargo-hash-in-a-string config.toml 1 <<<'env = { "#" = "1", CLIPPY_CONF_DIR = "empty" }'
+cargo_case cargo-hash-in-a-literal-string config.toml 1 <<<"env = { '#' = '1', CLIPPY_CONF_DIR = 'empty' }"
+because ".cargo/config.toml:3: $CARGO_CONFIGURATION"
+cargo_case cargo-multi-line-strings config.toml 2 2 <<'TOML'
+[env]
+NOTE = """a"""
+OTHER = '''b'''
+TOML
+
 # Usage errors.
 run_macros=(--root "$macros" --lifted-json "$macros/lifted.jsonl")
 because "expected \`<file> <lint>\`"
@@ -326,6 +420,16 @@ expect list-entry-without-lint "$USAGE_ERROR" "$CHECK" "${run_macros[@]}" "$(lis
 because "unknown lint \`clippy::style\`"
 expect list-entry-with-unknown-lint "$USAGE_ERROR" "$CHECK" "${run_macros[@]}" \
     "$(list_file unknown-lint <<<'app/src/calls.rs clippy::style')"
+# A file of the list is a plain path from the root.
+for case in from-dot:./app/src/calls.rs through-dot-dot:app/../app/src/calls.rs \
+    with-a-leading-slash:/app/src/calls.rs; do
+    because "\`${case#*:}\` $NOT_A_PATH"
+    expect "list-entry-${case%%:*}" "$USAGE_ERROR" "$CHECK" "${run_macros[@]}" \
+        "$(list_file "${case%%:*}" <<<"${case#*:} clippy::disallowed_methods")"
+done
+because "a byte order mark"
+expect list-with-a-byte-order-mark "$USAGE_ERROR" "$CHECK" "${run_macros[@]}" \
+    "$(printf '\357\273\277app/src/calls.rs clippy::disallowed_methods\n' | list_file bom)"
 because "\`app/src/calls.rs clippy::disallowed_methods\` has an entry already"
 expect list-entry-repeated "$USAGE_ERROR" "$CHECK" "${run_macros[@]}" "$(list_file repeated <<'TXT'
 app/src/calls.rs clippy::disallowed_methods
@@ -374,14 +478,14 @@ expect default-allow-list-missing "$USAGE_ERROR" "$bare/tools/lints/check-clippy
 # sit in every kind of target, under a feature and under its absence, so that each
 # run of the check and each of its flags has a use to find; each must be listed.
 live=$work/live
-mkdir -p "$live/src" "$live/core/src" "$live/core/tests" "$live/core/examples" "$live/user/src" "$live/tools/lints"
+mkdir -p "$live/src" "$live/core/src" "$live/core/tests" "$live/core/examples" "$live/crates/user/src" "$live/tools/lints"
 cp -- "$CHECK" "$live/tools/lints/"
 readonly LIVE_LEVELS='[workspace.lints.clippy]
 disallowed_methods = "deny"
 disallowed_types = "deny"'
 write_root_manifest() {
     printf '%s\n' '[package]' 'name = "live"' 'version = "0.1.0"' 'edition = "2024"' 'publish = false' '' \
-        '[workspace]' 'resolver = "3"' 'members = ["core", "user"]' '' "$1" '' '[lints]' 'workspace = true' \
+        '[workspace]' 'resolver = "3"' 'members = ["core", "crates/user"]' '' "$1" '' '[lints]' 'workspace = true' \
         >"$live/Cargo.toml"
 }
 write_root_manifest "$LIVE_LEVELS"
@@ -390,7 +494,7 @@ printf '%s\n' '[package]' 'name = "aipdx-core"' 'version = "0.1.0"' 'edition = "
     '[features]' 'ts = []' '' '[lints]' 'workspace = true' >"$live/core/Cargo.toml"
 write_user_manifest() {
     printf '%s\n' '[package]' 'name = "user"' "version = \"$1\"" 'edition = "2024"' 'publish = false' '' \
-        '[dependencies]' 'aipdx-core = { path = "../core" }' '' '[lints]' 'workspace = true' >"$live/user/Cargo.toml"
+        '[dependencies]' 'aipdx-core = { path = "../../core" }' '' '[lints]' 'workspace = true' >"$live/crates/user/Cargo.toml"
 }
 write_user_manifest 0.1.0
 readonly LIVE_BANS='disallowed-methods = [
@@ -470,7 +574,7 @@ for file in core/src/main.rs core/examples/demo.rs core/build.rs; do
 done
 printf '#[test]\n%s\n' "$(sed 's/fn main/fn reads/' <<<"$LIVE_MAIN")" >"$live/core/tests/reads.rs"
 printf '//! Reads a file.\n\n/// Reads the input.\n%s\n' "$(sed 's/fn main/pub fn read_input/' <<<"$LIVE_MAIN")" \
-    >"$live/user/src/lib.rs"
+    >"$live/crates/user/src/lib.rs"
 live_list=$(list_file live <<'TXT'
 core/src/lib.rs clippy::disallowed_methods
 core/src/bindings.rs clippy::disallowed_methods
@@ -482,7 +586,7 @@ core/src/main.rs clippy::disallowed_methods
 core/tests/reads.rs clippy::disallowed_methods
 core/examples/demo.rs clippy::disallowed_methods
 core/build.rs clippy::disallowed_methods
-user/src/lib.rs clippy::disallowed_methods
+crates/user/src/lib.rs clippy::disallowed_methods
 TXT
 )
 # A clippy configuration directory that bans nothing: the check must not read it.
@@ -491,8 +595,19 @@ printf 'disallowed-methods = []\n' >"$work/other-configuration/clippy.toml"
 live_check=(env CARGO_TARGET_DIR="$live/target" CARGO_NET_OFFLINE=true
     CLIPPY_CONF_DIR="$work/other-configuration" "$live/tools/lints/check-clippy-allows.sh")
 cargo generate-lockfile --quiet --offline --manifest-path "$live/Cargo.toml"
+# Clippy looks for its configuration from the directory of a crate up, so these files
+# below a crate, in the target directory and among the fixtures of the tools count not.
+mkdir -p "$live/core/src" "$live/target/sample" "$live/tools/lints/fixtures/sample"
+printf 'disallowed-methods = []\n' | tee "$live/core/src/clippy.toml" "$live/target/sample/.clippy.toml" \
+    "$live/tools/lints/fixtures/sample/clippy.toml" >/dev/null
 expect live-listed-uses "$PASS" env TMPDIR="$work/check-temporary" "${live_check[@]}" "$live_list"
 expect live-temporary-directory-removed "$PASS" empty_directory "$work/check-temporary"
+# The runs set CLIPPY_CONF_DIR to the root, which wins over a cargo configuration
+# without `force` above the repository, where the check does not look.
+mkdir -p "$work/.cargo"
+printf '[env]\nCLIPPY_CONF_DIR = { value = "other-configuration", relative = true }\n' >"$work/.cargo/config.toml"
+expect live-cargo-configuration-above-the-repository "$PASS" "${live_check[@]}" "$live_list"
+rm -r -- "$work/.cargo"
 because "core/src/main.rs:3:13: $UNLISTED"
 because "core/tests/reads.rs:4:13: $UNLISTED"
 because "core/examples/demo.rs:3:13: $UNLISTED"
@@ -502,7 +617,7 @@ because "core/src/plain.rs:7:5: $UNLISTED"
 because "core/src/bindings.rs:7:5: $UNLISTED"
 because "core/src/debug.rs:6:5: $UNLISTED: clippy::disallowed_macros"
 because "core/src/net.rs:5:34: $UNLISTED: clippy::disallowed_types"
-because "user/src/lib.rs:6:13: $UNLISTED"
+because "crates/user/src/lib.rs:6:13: $UNLISTED"
 lines 10
 expect live-unlisted-uses "$FAIL" "${live_check[@]}" "$(list_file live-library <<<'core/src/lib.rs clippy::disallowed_methods')"
 # A warning in code of one feature set fails the run with the flags of CI for it only.
@@ -532,6 +647,32 @@ because "lifted.jsonl: $NO_LAST_LINE"
 because "normal.jsonl: $NO_LAST_LINE"
 lines 4
 expect live-lock-file-out-of-date "$FAIL" "${live_check[@]}" "$live_list"
+# A clippy configuration file in the root, in a crate or above one fails before the
+# runs: for that crate clippy reads it in place of clippy.toml at the root.
+for case in dot-clippy-toml-at-the-root:.clippy.toml clippy-toml-in-a-crate:core/clippy.toml \
+    dot-clippy-toml-in-a-crate:crates/user/.clippy.toml clippy-toml-above-a-crate:crates/clippy.toml; do
+    printf 'disallowed-methods = []\n' >"$live/${case#*:}"
+    because "error: ${case#*:}: $CLIPPY_FILE"
+    lines 1
+    expect "live-${case%%:*}" "$FAIL" "${live_check[@]}" "$live_list"
+    rm -- "$live/${case#*:}"
+done
+mkdir -p "$live/.cargo"
+printf '[env]\nCLIPPY_CONF_DIR = { value = "elsewhere", relative = true }\n' >"$live/.cargo/config.toml"
+because "error: .cargo/config.toml:2: $CARGO_CONFIGURATION"
+lines 1
+expect live-cargo-configuration "$FAIL" "${live_check[@]}" "$live_list"
+rm -r -- "$live/.cargo"
+# Without cargo the check says so and fails; without a temporary directory it stops.
+mkdir -p "$work/without-cargo"
+for tool in bash env dirname basename mktemp rm perl; do
+    ln -s -- "$(command -v "$tool")" "$work/without-cargo/"
+done
+because "metadata.json: $NO_METADATA"
+lines 1
+expect live-without-cargo "$FAIL" env PATH="$work/without-cargo" "${live_check[@]}" "$live_list"
+because "cannot make a temporary directory"
+expect live-without-a-temporary-directory "$USAGE_ERROR" env TMPDIR="$work/missing" "${live_check[@]}" "$live_list"
 
 if ((ran != CASES)); then
     echo "error: $ran cases ran, expected $CASES" >&2
