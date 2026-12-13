@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tests tools/lints/check-clippy-allows.sh on recorded clippy output: every use of
-# a banned item in a file that the list does not name, every wrong list and every
-# failed run must fail the check, and uses in listed files must pass it.
+# Tests tools/lints/check-clippy-allows.sh on recorded clippy output and on live
+# clippy runs: every use of a banned item in a file that the list does not name,
+# every wrong list, every failed run and every path of clippy.toml that leads nowhere
+# must fail the check, and uses in listed files must pass it.
 #
 # The recorded output, in tools/lints/fixtures/clippy-allows/<case>/, comes from
 # clippy 1.100.1 on small workspaces made for these cases outside the repository,
@@ -15,12 +16,26 @@
 #   lifted bans of the check; `lifted-extra.jsonl` adds `--features store/extra`.
 #   In `macro-calls` the crate `shared-macros` lies outside the workspace, in
 #   `include-from-outside` the file `outside/opener.rs` lies outside its root `root/`.
+# - `normal.jsonl` is the output of `cargo clippy --workspace --all-targets --locked
+#   --message-format json -- -D warnings`. `misspelled-paths` bans
+#   `std::fs::File::opn`, `std::net::TcpStrem` and `std::dbgg`; `path-of-wrong-kind`
+#   bans only `std::fs::File`, a type, among the functions;
+#   `path-silenced-by-allow-invalid` bans `std::fs::File::opn` with
+#   `allow-invalid = true`; `misspelled-key` bans its path under the misspelled key
+#   `disallowed-method`; `deprecated-fields` holds the fields `blacklisted-names`
+#   and `cyclomatic-complexity-threshold`, which clippy no longer reads;
+#   `normal-run-fails` holds an unused variable.
 # - The root of each workspace became `/work` in the output, its target directory
 #   `/work/target`, the directory of `shared-macros` `/elsewhere/shared-macros`.
 # Cases that no run gives are made below from that output: a run without its last
 # line, a line that is not JSON, and messages without a place.
-# After a toolchain update that changes the output of clippy, the workspaces and
-# runs are made again in the same way.
+# After a toolchain update that changes the output of clippy, which the live cases
+# below show, the workspaces and runs are made again in the same way.
+#
+# The live cases build a workspace of their own in a temporary directory, with a
+# copy of the check that takes it for its repository, and run the check there as CI
+# does: it runs clippy itself, offline. Its core crate has the name and the feature
+# of the core crate of this repository, as the check turns that feature on.
 #
 # Usage: tools/lints/check-clippy-allows-test.sh
 # Exit status: 0 when every case behaves as expected, 1 when one does not, 2 on a
@@ -32,7 +47,7 @@ readonly FAIL=1
 readonly PASS=0
 readonly USAGE_ERROR=2
 # The number of cases below: a case that goes missing fails the test.
-readonly CASES=41
+readonly CASES=59
 # The reasons the check gives: a failing case must give the reason of the rule it was
 # written for, not just fail.
 readonly UNLISTED="a use of a banned item in a file that the allow list does not list for its lint"
@@ -43,11 +58,17 @@ readonly LIFTED_ERROR="an error of the clippy run with lifted bans"
 readonly LIFTED_FAILS="the clippy run with lifted bans fails, so it may miss uses"
 readonly NOT_JSON="a line of the clippy run that is not a JSON object"
 readonly NO_LAST_LINE="the clippy run ended without its last line"
+readonly NOWHERE="a clippy.toml entry that leads nowhere or draws a warning"
+readonly RUN_FAILS="the clippy run fails; the Clippy step of CI shows why"
 readonly ENVIRONMENT="is set, and it could change how the compiler reports the bans"
 
 if (($# > 0)); then
     echo "$USAGE" >&2
     exit 2
+fi
+if ! cargo clippy --version >/dev/null 2>&1; then
+    echo "error: cargo clippy does not run, and the live cases need it" >&2
+    exit 1
 fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -112,9 +133,12 @@ expect() {
 # Runs the check on the recorded output of a case, every run of it, with its sources
 # as the root and the given allow list.
 fixture() {
-    local name=$1 wanted=$2 dir=$FIXTURES/$3 list=$4 json args=()
-    for json in "$dir"/lifted*.jsonl; do
-        [[ -f $json ]] && args+=(--lifted-json "$json")
+    local name=$1 wanted=$2 dir=$FIXTURES/$3 list=$4 json kind args=()
+    for json in "$dir"/lifted*.jsonl "$dir"/normal*.jsonl; do
+        if [[ -f $json ]]; then
+            kind=${json##*/}
+            args+=("--${kind%%[-.]*}-json" "$json")
+        fi
     done
     if ((${#args[@]} == 0)); then
         : >"$work/$name.err"
@@ -258,6 +282,42 @@ lines 1
 expect line-that-is-not-json "$FAIL" "$CHECK" --root "$uses" --lifted-json "$work/lifted-text.jsonl" \
     --lifted-json "$uses/lifted-extra.jsonl" "$uses_list"
 
+# Runs with the flags of CI: a path of clippy.toml that leads nowhere fails.
+fixture normal-run-clean "$PASS" normal-run-clean "$empty"
+fixture path-silenced-by-allow-invalid "$PASS" path-silenced-by-allow-invalid "$empty"
+because "$NOWHERE"
+because "std::fs::File::opn"
+because "std::net::TcpStrem"
+because "std::dbgg"
+lines 3
+fixture misspelled-paths "$FAIL" misspelled-paths "$empty"
+because "$NOWHERE: expected a function, found a struct"
+lines 1
+fixture path-of-wrong-kind "$FAIL" path-of-wrong-kind "$empty"
+# A warning about clippy.toml that says nothing of a path: its place counts.
+because "clippy.toml:1:1: $NOWHERE"
+because "clippy.toml:2:1: $NOWHERE"
+lines 2
+fixture deprecated-fields "$FAIL" deprecated-fields "$empty"
+because "$NOWHERE: unknown field name"
+because "$RUN_FAILS"
+lines 2
+fixture misspelled-key "$FAIL" misspelled-key "$empty"
+because "$RUN_FAILS"
+lines 1
+fixture normal-run-fails "$FAIL" normal-run-fails "$empty"
+grep -vF '"reason":"build-finished"' "$FIXTURES/normal-run-clean/normal.jsonl" >"$work/normal-cut.jsonl"
+because "normal-cut.jsonl: $NO_LAST_LINE"
+lines 1
+expect normal-run-without-last-line "$FAIL" "$CHECK" --root "$work/no-sources" --normal-json "$work/normal-cut.jsonl" \
+    "$empty"
+because "normal-without-places.jsonl: $NOWHERE: \`std::dbgg\`"
+lines 3
+expect path-message-without-a-place "$FAIL" "$CHECK" --root "$work/no-sources" --normal-json \
+    "$(without_places "$FIXTURES/misspelled-paths/normal.jsonl" normal-without-places.jsonl)" "$empty"
+expect lifted-and-normal-runs-together "$PASS" "$CHECK" --root "$macros" --lifted-json "$macros/lifted.jsonl" \
+    --normal-json "$FIXTURES/normal-run-clean/normal.jsonl" "$macros/allow.txt"
+
 # Usage errors.
 run_macros=(--root "$macros" --lifted-json "$macros/lifted.jsonl")
 because "expected \`<file> <lint>\`"
@@ -287,6 +347,8 @@ expect two-allow-lists "$USAGE_ERROR" "$CHECK" "${run_macros[@]}" "$empty" "$emp
 because "usage:"
 expect json-without-root "$USAGE_ERROR" "$CHECK" --lifted-json "$macros/lifted.jsonl"
 because "usage:"
+expect normal-json-without-root "$USAGE_ERROR" "$CHECK" --normal-json "$FIXTURES/normal-run-clean/normal.jsonl"
+because "usage:"
 expect root-without-json "$USAGE_ERROR" "$CHECK" --root "$macros"
 because "is not a directory"
 expect root-not-a-directory "$USAGE_ERROR" "$CHECK" --root "$work/missing" --lifted-json "$macros/lifted.jsonl"
@@ -309,6 +371,169 @@ expect missing-allow-list-of-the-repository-run "$USAGE_ERROR" "$bare/tools/lint
 # Without a list the check reads the one next to it, which the copy lacks.
 because "/tools/lints/clippy-allow.txt is not a file"
 expect default-allow-list-missing "$USAGE_ERROR" "$bare/tools/lints/check-clippy-allows.sh"
+
+# Live clippy runs on a workspace of their own, whose root is a crate too. Its uses
+# sit in every kind of target, under a feature and under its absence, so that each
+# run of the check and each of its flags has a use to find; each must be listed.
+live=$work/live
+mkdir -p "$live/src" "$live/core/src" "$live/core/tests" "$live/core/examples" "$live/user/src" "$live/tools/lints"
+cp -- "$CHECK" "$live/tools/lints/"
+readonly LIVE_LEVELS='[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"'
+write_root_manifest() {
+    printf '%s\n' '[package]' 'name = "live"' 'version = "0.1.0"' 'edition = "2024"' 'publish = false' '' \
+        '[workspace]' 'resolver = "3"' 'members = ["core", "user"]' '' "$1" '' '[lints]' 'workspace = true' \
+        >"$live/Cargo.toml"
+}
+write_root_manifest "$LIVE_LEVELS"
+printf '//! The root crate of the workspace.\n' >"$live/src/lib.rs"
+printf '%s\n' '[package]' 'name = "aipdx-core"' 'version = "0.1.0"' 'edition = "2024"' 'publish = false' '' \
+    '[features]' 'ts = []' '' '[lints]' 'workspace = true' >"$live/core/Cargo.toml"
+write_user_manifest() {
+    printf '%s\n' '[package]' 'name = "user"' "version = \"$1\"" 'edition = "2024"' 'publish = false' '' \
+        '[dependencies]' 'aipdx-core = { path = "../core" }' '' '[lints]' 'workspace = true' >"$live/user/Cargo.toml"
+}
+write_user_manifest 0.1.0
+readonly LIVE_BANS='disallowed-methods = [
+    { path = "std::fs::File::open", reason = "files open through one gate" },
+    { path = "std::fs::read", reason = "files open through one gate" },
+]
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "the program makes no network connections" },
+]
+disallowed-macros = [
+    { path = "std::dbg", reason = "debug output can carry private text" },
+]'
+printf '%s\n' "$LIVE_BANS" >"$live/clippy.toml"
+readonly LIVE_LIBRARY='//! A core crate with uses of banned items in every kind of target.
+
+#[cfg(feature = "ts")]
+pub mod bindings;
+pub mod debug;
+pub mod net;
+#[cfg(not(feature = "ts"))]
+pub mod plain;
+#[cfg(test)]
+mod tests;
+
+/// Opens a file through the one gate of the crate.
+#[allow(clippy::disallowed_methods, reason = "the file gate of this crate")]
+pub fn open(path: &str) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}'
+printf '%s\n' "$LIVE_LIBRARY" >"$live/core/src/lib.rs"
+# Writes a module that reads a file: its path, its doc comment, the attribute of its
+# function and a line of the body.
+write_reader() {
+    printf '%s\n' "//! $2" '' '/// Reads a file.' "$3" 'pub fn read_input() -> std::io::Result<Vec<u8>> {' "$4" \
+        '    std::fs::read("input")' '}' >"$live/$1"
+}
+# Writes the module of each feature set, with the given line in the body of each.
+write_readers() {
+    write_reader core/src/bindings.rs "Code for the bindings feature only." \
+        '#[allow(clippy::disallowed_methods, reason = "the bindings read their input")]' "$1"
+    write_reader core/src/plain.rs "Code for builds without the bindings feature." \
+        '#[cfg_attr(not(feature = "ts"), allow(clippy::disallowed_methods))]' "$2"
+}
+readonly WARNING='    let unused = 1;'
+write_readers "" ""
+cat >"$live/core/src/debug.rs" <<'RS'
+//! Debug output.
+
+/// Doubles a number and prints it for debugging.
+#[allow(warnings)]
+pub fn doubled(value: u32) -> u32 {
+    dbg!(value * 2)
+}
+RS
+cat >"$live/core/src/net.rs" <<'RS'
+//! Network types, named in a signature only.
+#![allow(clippy::disallowed_types)]
+
+/// Tells whether a connection is there.
+pub fn connected(stream: Option<&std::net::TcpStream>) -> bool {
+    stream.is_some()
+}
+RS
+cat >"$live/core/src/tests.rs" <<'RS'
+#[test]
+#[allow(clippy::disallowed_methods, reason = "the test reads its own manifest")]
+fn reads_the_manifest() {
+    assert!(std::fs::read("Cargo.toml").is_ok());
+}
+RS
+readonly LIVE_MAIN='#[allow(clippy::disallowed_methods, reason = "the program reads its input")]
+fn main() {
+    let _ = std::fs::read("input");
+}'
+for file in core/src/main.rs core/examples/demo.rs core/build.rs; do
+    printf '%s\n' "$LIVE_MAIN" >"$live/$file"
+done
+printf '#[test]\n%s\n' "$(sed 's/fn main/fn reads/' <<<"$LIVE_MAIN")" >"$live/core/tests/reads.rs"
+printf '//! Reads a file.\n\n/// Reads the input.\n%s\n' "$(sed 's/fn main/pub fn read_input/' <<<"$LIVE_MAIN")" \
+    >"$live/user/src/lib.rs"
+live_list=$(list_file live <<'TXT'
+core/src/lib.rs clippy::disallowed_methods
+core/src/bindings.rs clippy::disallowed_methods
+core/src/plain.rs clippy::disallowed_methods
+core/src/debug.rs clippy::disallowed_macros
+core/src/net.rs clippy::disallowed_types
+core/src/tests.rs clippy::disallowed_methods
+core/src/main.rs clippy::disallowed_methods
+core/tests/reads.rs clippy::disallowed_methods
+core/examples/demo.rs clippy::disallowed_methods
+core/build.rs clippy::disallowed_methods
+user/src/lib.rs clippy::disallowed_methods
+TXT
+)
+# A clippy configuration directory that bans nothing: the check must not read it.
+mkdir -p "$work/other-configuration" "$work/check-temporary"
+printf 'disallowed-methods = []\n' >"$work/other-configuration/clippy.toml"
+live_check=(env CARGO_TARGET_DIR="$live/target" CARGO_NET_OFFLINE=true
+    CLIPPY_CONF_DIR="$work/other-configuration" "$live/tools/lints/check-clippy-allows.sh")
+cargo generate-lockfile --quiet --offline --manifest-path "$live/Cargo.toml"
+expect live-listed-uses "$PASS" env TMPDIR="$work/check-temporary" "${live_check[@]}" "$live_list"
+expect live-temporary-directory-removed "$PASS" empty_directory "$work/check-temporary"
+because "core/src/main.rs:3:13: $UNLISTED"
+because "core/tests/reads.rs:4:13: $UNLISTED"
+because "core/examples/demo.rs:3:13: $UNLISTED"
+because "core/build.rs:3:13: $UNLISTED"
+because "core/src/tests.rs:4:13: $UNLISTED"
+because "core/src/plain.rs:7:5: $UNLISTED"
+because "core/src/bindings.rs:7:5: $UNLISTED"
+because "core/src/debug.rs:6:5: $UNLISTED: clippy::disallowed_macros"
+because "core/src/net.rs:5:34: $UNLISTED: clippy::disallowed_types"
+because "user/src/lib.rs:6:13: $UNLISTED"
+lines 10
+expect live-unlisted-uses "$FAIL" "${live_check[@]}" "$(list_file live-library <<<'core/src/lib.rs clippy::disallowed_methods')"
+# A warning in code of one feature set fails the run with the flags of CI for it only.
+write_readers "$WARNING" ""
+sed '3a\    { path = "std::fs::File::opn", reason = "a misspelled function" },' <<<"$LIVE_BANS" >"$live/clippy.toml"
+because "error: clippy.toml:4:14: $NOWHERE: \`std::fs::File::opn\`"
+because "error: normal-bindings.jsonl: $RUN_FAILS"
+lines 2
+expect live-run-with-the-flags-of-ci-and-bindings-fails "$FAIL" "${live_check[@]}" "$live_list"
+write_readers "" "$WARNING"
+printf '%s\n' "$LIVE_BANS" >"$live/clippy.toml"
+because "error: normal.jsonl: $RUN_FAILS"
+lines 1
+expect live-run-with-the-flags-of-ci-fails "$FAIL" "${live_check[@]}" "$live_list"
+write_readers "" ""
+# A level of `allow` in the manifest lifts a ban without an attribute.
+write_root_manifest "${LIVE_LEVELS/methods = \"deny\"/methods = \"allow\"}"
+printf '%s\npub mod free;\n' "$LIVE_LIBRARY" >"$live/core/src/lib.rs"
+printf '//! Reads without an attribute.\n\n/// Reads a file.\npub fn read_input() -> std::io::Result<Vec<u8>> {\n    std::fs::read("input")\n}\n' \
+    >"$live/core/src/free.rs"
+because "core/src/free.rs:5:5: $UNLISTED"
+lines 1
+expect live-level-allow-in-the-manifest "$FAIL" "${live_check[@]}" "$live_list"
+# `--locked` fails on a lock file that does not match the manifests.
+write_user_manifest 0.2.0
+because "lifted.jsonl: $NO_LAST_LINE"
+because "normal.jsonl: $NO_LAST_LINE"
+lines 4
+expect live-lock-file-out-of-date "$FAIL" "${live_check[@]}" "$live_list"
 
 if ((ran != CASES)); then
     echo "error: $ran cases ran, expected $CASES" >&2
