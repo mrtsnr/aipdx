@@ -1168,3 +1168,33 @@ fn session_ids_come_from_main_transcript_paths() {
 fn now_is_later_than_when_this_test_was_written() {
     assert!(unix_now_ms() > WRITTEN_BEFORE);
 }
+
+/// A main transcript other than [`PATH`].
+const OTHER_PATH: &str = "projects/q/0b0c2c8e-1d2a-4f00-9a3b-5c6d7e8f9a0c.jsonl";
+/// A time a minute after [`NOW`], for a later pass.
+const LATER: i64 = NOW + 60_000;
+
+fn later_clock() -> i64 {
+    LATER
+}
+
+#[test]
+fn a_progress_update_writes_only_its_row_and_every_value_anew() {
+    let text = text_of(&transcript(), "");
+    let mut conn = indexed_db(&[]);
+    write(&mut conn, &mut FakeSource::new(&text).failing_after(1));
+    let mut other = FakeSource::new(&text);
+    write_at(&mut conn, &mut other, OTHER_PATH, &mut pass()).expect("other file");
+    let other_row = table(&conn, FILE_ROWS_SQL)[1].clone();
+    // A later pass finds the first file under another key and fails to read it on
+    // before its first piece.
+    let mut again = FakeSource::resumed(&text, &conn, 1).failing_after(0);
+    again.state.key = FileKey::made_up(DEVICE, INODE + 1, None);
+    let mut later = PassWrite::new(ONE_BATCH, later_clock);
+    write_at(&mut conn, &mut again, PATH, &mut later).expect("written");
+    let offset = transcript()[0].len() + transcript()[1].len() + 2;
+    let hash = xxh3(&text.as_bytes()[..offset]);
+    let first_row =
+        format!("1 '{PATH}' 'main' 'partial' NULL NULL '7:43' {hash} {offset} 2 {hash} 0 {LATER}");
+    assert_eq!(table(&conn, FILE_ROWS_SQL), [first_row, other_row]);
+}
