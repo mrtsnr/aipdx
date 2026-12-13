@@ -212,7 +212,9 @@ impl LockProbe {
     }
 
     /// Whether another handle holds the writer lock; `None` when the directory is gone
-    /// or the lock cannot be tried. A directory that is gone is not created again.
+    /// or the lock cannot be tried. A directory removed after the check but before the
+    /// lock file is open can be created again, or, when its removal is under way, be
+    /// left behind with an empty lock file in it.
     fn lock_is_held(&self) -> Option<bool> {
         if !self.dir.is_dir() {
             return None;
