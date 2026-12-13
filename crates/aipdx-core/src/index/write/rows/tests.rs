@@ -724,7 +724,9 @@ fn a_line_with_deeply_nested_tool_input_keeps_its_blocks() {
     let row = one_message(&line);
     assert_eq!(block_kinds(&row), [BlockKind::ToolUse, BlockKind::Text]);
     assert_eq!(row.blocks[0].tool_use_id.as_deref(), Some("toolu-d"));
-    assert_eq!(block_text(&row.blocks[0]), None);
+    // What lies past the nesting limit is marked, as at any depth past it.
+    assert_eq!(block_text(&row.blocks[0]), Some("a: \\\u{2026}"));
+    assert!(row.blocks[0].truncated);
     assert_eq!(block_text(&row.blocks[1]), Some("after"));
 }
 

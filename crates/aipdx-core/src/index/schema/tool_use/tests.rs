@@ -5,11 +5,13 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::flatten_tool_input;
+use super::read::reached::{self, Branch};
 use super::reference::reference_flatten;
 use crate::index::schema::KNOWN_TOOLS;
 use crate::sensitive::Sensitive;
 use crate::testutil::random::{
-    SplitMix64, UnreadableCounts, random_tool_input, random_unreadable_input,
+    SplitMix64, UnreadableCounts, random_input_of_many_keys, random_tool_input,
+    random_unreadable_input,
 };
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
@@ -21,6 +23,11 @@ const OTHER_TOOL: &str = "mcp__notes__search";
 /// Random tool inputs held to the tree flattening; the test counts that they still
 /// give every kind of input and text it checks.
 const RANDOM_INPUTS: u64 = 1000;
+
+/// Random inputs of many keys, and random inputs of another tool with values that no
+/// tree holds, held to the tree flattening.
+const MANY_KEY_INPUTS: u64 = 150;
+const OTHER_UNREADABLE_INPUTS: u64 = 250;
 
 /// Flattens `input`, written out as JSON text, for `tool`.
 fn flatten_for(tool: &str, input: Value) -> (String, bool) {
@@ -1061,69 +1068,86 @@ fn deep_list(depth: usize) -> String {
 }
 
 #[test]
-fn known_input_with_unreadable_values_keeps_its_fields() {
+fn tool_input_with_unreadable_values_keeps_its_fields() {
+    // Each case: the input, the text of a known tool, and the text of another tool
+    // and whether it is cut.
     let replaced = "\u{FFFD}";
+    let deep = format!("deep: {MARKER}");
     let cases = [
         (
             r#"{"command":"ls","n":1e400}"#.to_owned(),
             "command: ls".to_owned(),
+            ("command: ls".to_owned(), false),
         ),
         (
             r#"{"n":-1e400,"command":"ls"}"#.to_owned(),
             "command: ls".to_owned(),
+            ("command: ls".to_owned(), false),
         ),
-        (r#"{"command":1e400}"#.to_owned(), String::new()),
+        (
+            r#"{"command":1e400}"#.to_owned(),
+            String::new(),
+            (String::new(), false),
+        ),
         (
             format!(r#"{{"command":"ls","deep":{}}}"#, deep_list(200)),
             "command: ls".to_owned(),
+            (format!("command: ls\n{deep}"), true),
         ),
         (
             format!(r#"{{"deep":{},"command":"ls"}}"#, deep_list(100_000)),
             "command: ls".to_owned(),
+            (format!("command: ls\n{deep}"), true),
         ),
         (
             r#"{"note":"a\ud800b","command":"ls"}"#.to_owned(),
             "command: ls".to_owned(),
+            (format!("command: ls\nnote: a{replaced}b"), false),
         ),
         (
             r#"{"command":"ls\ud800"}"#.to_owned(),
             format!("command: ls{replaced}"),
+            (format!("command: ls{replaced}"), false),
         ),
         (
             r#"{"command":"\udc00l\uDBFFs\udfff"}"#.to_owned(),
             format!("command: {replaced}l{replaced}s{replaced}"),
+            (format!("command: {replaced}l{replaced}s{replaced}"), false),
         ),
         (
             r#"{"comm\ud800and":"x","command":"ls"}"#.to_owned(),
             "command: ls".to_owned(),
+            (format!("command: ls\ncomm{replaced}and: x"), false),
         ),
         (
             r#"{"command":"ls","comm\ud800and":"x"}"#.to_owned(),
             "command: ls".to_owned(),
+            (format!("command: ls\ncomm{replaced}and: x"), false),
         ),
-        (r#"{"\ud800":"x"}"#.to_owned(), String::new()),
+        (
+            r#"{"\ud800":"x"}"#.to_owned(),
+            String::new(),
+            (format!("{replaced}: x"), false),
+        ),
         (
             format!(
                 r#"{{"\ud800":1e400,"edits":[{{"old_string":"a\udfffb","new_string":1e400}},{}]}}"#,
                 deep_list(300)
             ),
             format!("old_string: a{replaced}b"),
+            (format!("old_string: a{replaced}b\nedits: {MARKER}"), true),
         ),
     ];
-    for (index, (input, text)) in cases.iter().enumerate() {
+    for (index, (input, known, other)) in cases.iter().enumerate() {
         assert!(
             tree_flatten("Edit", input).is_none(),
             "case {index}: no tree"
         );
         assert!(
-            flatten_text("Edit", input) == (text.clone(), false),
+            flatten_text("Edit", input) == (known.clone(), false),
             "case {index}"
         );
-        // The input of another tool is still read into a tree.
-        assert!(
-            flatten_text(OTHER_TOOL, input) == (String::new(), false),
-            "case {index}"
-        );
+        assert!(flatten_text(OTHER_TOOL, input) == *other, "case {index}");
     }
 }
 
@@ -1151,4 +1175,296 @@ fn known_tool_input_with_unreadable_values_reads_like_readable_input() {
         seen.iter().all(|count| *count > 0),
         "unreadable inputs, numbers, deep values, surrogates: {seen:?}"
     );
+}
+
+#[test]
+fn other_tool_input_with_unreadable_values_reads_like_readable_input() {
+    let mut counts = UnreadableCounts::default();
+    let mut unreadable = 0;
+    for seed in 0..OTHER_UNREADABLE_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let case = random_unreadable_input(&mut rng);
+        let expected = tree_flatten(OTHER_TOOL, &case.readable);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(OTHER_TOOL, &case.input)),
+            "seed {seed}"
+        );
+        unreadable += u32::from(tree_flatten(OTHER_TOOL, &case.input).is_none());
+        counts.numbers += case.counts.numbers;
+        counts.deep += case.counts.deep;
+        counts.surrogates += case.counts.surrogates;
+    }
+    let seen = [unreadable, counts.numbers, counts.deep, counts.surrogates];
+    assert!(
+        seen.iter().all(|count| *count > 0),
+        "unreadable inputs, numbers, deep values, surrogates: {seen:?}"
+    );
+}
+
+#[test]
+fn input_of_many_keys_reads_like_the_tree() {
+    // How many cases took each branch of the reader.
+    let mut cases = [0_u32; reached::BRANCHES];
+    reached::take();
+    for seed in 0..MANY_KEY_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let input = random_input_of_many_keys(&mut rng);
+        let expected = tree_flatten(OTHER_TOOL, &input);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(OTHER_TOOL, &input)),
+            "seed {seed}"
+        );
+        for (count, taken) in cases.iter_mut().zip(reached::take()) {
+            *count += u32::from(taken > 0);
+        }
+    }
+    assert!(
+        cases.iter().all(|count| *count > 0),
+        "full, dropped, hidden, read again, rest of a list, left out, no text: {cases:?}"
+    );
+}
+
+/// An object of the keys `k0000` and on, `count` of them, each with the value `v`, in
+/// rising or falling order, followed by `tail`.
+fn numbered_keys(count: u32, rising: bool, tail: &str) -> String {
+    let mut numbers: Vec<u32> = (0..count).collect();
+    if !rising {
+        numbers.reverse();
+    }
+    let keys: Vec<String> = numbers
+        .iter()
+        .map(|n| format!(r#""k{n:04}":"v""#))
+        .collect();
+    format!("{{{}{tail}}}", keys.join(","))
+}
+
+/// The stored text of the lines `k{first}: v` and on: 454 lines of 8 bytes and their
+/// line feeds take 4085 bytes, and the next line does not fit with the marker, which
+/// then stands on a line of its own.
+fn numbered_lines(first: u32) -> String {
+    let lines: Vec<String> = (first..first + 454)
+        .map(|n| format!("k{n:04}: v"))
+        .collect();
+    format!("{}\n{MARKER}", lines.join("\n"))
+}
+
+#[test]
+fn a_key_that_repeats_after_larger_keys_were_dropped_reads_like_the_tree() {
+    // Keys that come smallest last make the reader drop the largest; keys that come
+    // smallest first make it pass the later ones over. A repeat of a kept key may take
+    // lines back, so the object is read again; a repeat of a dropped key cannot.
+    let cases = [
+        ("", numbered_lines(0), false),
+        (r#","k0000":"""#, numbered_lines(1), true),
+        (r#","k0000":0"#, numbered_lines(1), true),
+        (r#","k0000":"v""#, numbered_lines(0), true),
+        (r#","k2047":"w","k1999":"""#, numbered_lines(0), false),
+    ];
+    for rising in [false, true] {
+        for (index, (tail, text, again)) in cases.iter().enumerate() {
+            let input = numbered_keys(2048, rising, tail);
+            let expected = (text.clone(), true);
+            assert!(
+                tree_flatten(OTHER_TOOL, &input) == Some(expected.clone()),
+                "case {index}"
+            );
+            reached::take();
+            assert!(flatten_text(OTHER_TOOL, &input) == expected, "case {index}");
+            let taken = reached::take();
+            let passed = if rising {
+                Branch::Hidden
+            } else {
+                Branch::Dropped
+            };
+            assert!(
+                taken[Branch::Full as usize] > 0 && taken[passed as usize] > 0,
+                "case {index}"
+            );
+            assert_eq!(
+                taken[Branch::ReadAgain as usize] > 0,
+                *again,
+                "case {index}"
+            );
+        }
+    }
+    // Keys that no tree reads may follow the repeat; they are passed over alike.
+    for rising in [false, true] {
+        let input = numbered_keys(2048, rising, r#","k0000":"","\ud800":"x","k0001":1e400"#);
+        assert!(tree_flatten(OTHER_TOOL, &input).is_none());
+        assert!(flatten_text(OTHER_TOOL, &input) == (numbered_lines(2), true));
+    }
+}
+
+#[test]
+fn a_larger_key_stays_while_the_smaller_ones_do_not_take_more_than_the_text() {
+    // `a: ` and 4093 bytes fill the whole text, and `b` after it still cuts it; with
+    // a byte less or more the text is cut too. Without `b` the text is whole.
+    let cut = (format!("a: {}{MARKER}", "x".repeat(4089)), true);
+    for length in 4092..=4094 {
+        let input = format!(r#"{{"b":"y","a":"{}"}}"#, "x".repeat(length));
+        assert!(
+            tree_flatten(OTHER_TOOL, &input) == Some(cut.clone()),
+            "{length}"
+        );
+        assert!(flatten_text(OTHER_TOOL, &input) == cut, "{length}");
+    }
+    let whole = (format!("a: {}", "x".repeat(4093)), false);
+    let input = format!(r#"{{"a":"{}"}}"#, "x".repeat(4093));
+    assert!(tree_flatten(OTHER_TOOL, &input) == Some(whole.clone()));
+    assert!(flatten_text(OTHER_TOOL, &input) == whole);
+}
+
+#[test]
+fn the_items_of_a_list_are_read_while_they_do_not_take_more_than_the_text() {
+    // The same for the items of a list: the item after one that fills the whole text
+    // still cuts it.
+    let cut = (format!("k: {}{MARKER}", "x".repeat(4089)), true);
+    for length in 4092..=4094 {
+        for tail in [r#","y""#, r#",["y"]"#, r#",{"k":"y"}"#] {
+            let input = format!(r#"{{"k":["{}"{tail}]}}"#, "x".repeat(length));
+            assert!(
+                tree_flatten(OTHER_TOOL, &input) == Some(cut.clone()),
+                "{length}"
+            );
+            assert!(flatten_text(OTHER_TOOL, &input) == cut, "{length}");
+        }
+    }
+    let whole = (format!("k: {}", "x".repeat(4093)), false);
+    let input = format!(r#"{{"k":["{}",0,[],{{}}]}}"#, "x".repeat(4093));
+    assert!(tree_flatten(OTHER_TOOL, &input) == Some(whole.clone()));
+    assert!(flatten_text(OTHER_TOOL, &input) == whole);
+}
+
+#[test]
+fn objects_and_lists_around_the_nesting_limit_read_like_the_tree() {
+    // A string inside 7 lists, the input and the list of `k` lies within the limit;
+    // a list or an object at the limit is marked when it holds text, and left out
+    // when not.
+    let lists = |depth: usize, leaf: &str| {
+        format!(
+            r#"{{"k":{}{leaf}{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    let objects = |depth: usize, leaf: &str| {
+        format!(
+            r#"{{"k":{}{leaf}{}}}"#,
+            r#"{"o":"#.repeat(depth),
+            "}".repeat(depth)
+        )
+    };
+    let marked = (format!("k: {MARKER}"), true);
+    let none = (String::new(), false);
+    let cases = [
+        (lists(7, r#""x""#), ("k: x".to_owned(), false)),
+        (lists(8, r#""x""#), marked.clone()),
+        (lists(9, r#""x""#), marked.clone()),
+        (lists(8, r#""""#), none.clone()),
+        (lists(8, "0"), none.clone()),
+        (lists(8, "[]"), none.clone()),
+        (objects(7, r#""x""#), ("o: x".to_owned(), false)),
+        (objects(8, r#""x""#), (format!("o: {MARKER}"), true)),
+        (objects(9, r#""x""#), (format!("o: {MARKER}"), true)),
+        (objects(8, "null"), none.clone()),
+        (objects(8, "{}"), none.clone()),
+        (lists(6, r#"{"o":"x"}"#), ("o: x".to_owned(), false)),
+        (lists(6, r#"{"o":["x"]}"#), (format!("o: {MARKER}"), true)),
+        (lists(6, r#"{"o":[0]}"#), none.clone()),
+        (lists(7, r#"{"o":"x"}"#), marked),
+        (lists(7, r#"{"o":0}"#), none),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten(OTHER_TOOL, input).as_ref() == Some(expected),
+            "case {index}"
+        );
+        assert!(flatten_text(OTHER_TOOL, input) == *expected, "case {index}");
+    }
+}
+
+#[test]
+fn only_a_non_empty_string_value_deep_down_counts_as_text() {
+    // Below the limit, keys hold no text, an empty string holds none, and a string
+    // holds text whatever it holds: quotes, a colon, escapes, white space around it.
+    let deep = |inner: &str| format!(r#"{{"k":[[[[[[[[{inner}]]]]]]]]}}"#);
+    let marked = (format!("k: {MARKER}"), true);
+    let none = (String::new(), false);
+    let cases = [
+        (deep(r#"{"text in a key":0}"#), none.clone()),
+        (deep(r#"{"a\"b":"", "c" : null}"#), none.clone()),
+        (deep(r#"{"a":"","b":[""],"c":{"d":""}}"#), none.clone()),
+        (deep(r#"{ "a" : "x" }"#), marked.clone()),
+        (deep(r#"{"a":"\"","b":0}"#), marked.clone()),
+        (deep(r#"{"a":":"}"#), marked.clone()),
+        (deep(r#"{"a":"\\"}"#), marked.clone()),
+        (deep(r#"{"a\":":"b"}"#), marked.clone()),
+        (deep(r#""\u0000""#), marked.clone()),
+        (deep(r#"0, "x" ,1"#), marked),
+        (deep(r#"0, "" ,{"x":{}}"#), none),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten(OTHER_TOOL, input).as_ref() == Some(expected),
+            "case {index}"
+        );
+        assert!(flatten_text(OTHER_TOOL, input) == *expected, "case {index}");
+    }
+}
+
+#[test]
+fn a_repeated_key_deep_down_counts_its_earlier_text() {
+    // Below the limit every value of a repeated key counts, where a tree keeps only
+    // the last one; within the limit the last one counts alone.
+    let deep = r#"{"k":[[[[[[[[{"a":"x","a":0}]]]]]]]]}"#;
+    assert!(tree_flatten(OTHER_TOOL, deep) == Some((String::new(), false)));
+    assert!(flatten_text(OTHER_TOOL, deep) == (format!("k: {MARKER}"), true));
+    let shallow = r#"{"k":[[[[[[{"a":"x","a":0}]]]]]]}"#;
+    assert!(tree_flatten(OTHER_TOOL, shallow) == Some((String::new(), false)));
+    assert!(flatten_text(OTHER_TOOL, shallow) == (String::new(), false));
+}
+
+#[test]
+fn the_raw_value_token_opens_no_object_of_raw_input() {
+    // serde_json takes an object whose first key is the token of its raw values for a
+    // raw value; the raw input of a tool call never holds one, as the parser turns it
+    // down wherever it lies. Elsewhere in an object it is a key like any other.
+    let token = "$serde_json::private::RawValue";
+    for input in [
+        format!(r#"{{"{token}":"1"}}"#),
+        format!(r#"{{"a":[{{"{token}":"1","b":"x"}}]}}"#),
+    ] {
+        assert!(RawValue::from_string(input).is_err());
+    }
+    let input = format!(r#"{{"b":"y","{token}":"x"}}"#);
+    let expected = (
+        "$serde_json\\u{3a}\\u{3a}private\\u{3a}\\u{3a}RawValue: x\nb: y".to_owned(),
+        false,
+    );
+    assert!(tree_flatten(OTHER_TOOL, &input) == Some(expected.clone()));
+    assert!(flatten_text(OTHER_TOOL, &input) == expected);
+}
+
+#[test]
+fn strings_of_any_tool_around_their_limits_read_like_the_tree() {
+    // The byte past a limit comes as a plain character, as an escape, and inside
+    // characters of two, three and four bytes, written as they are or escaped, for a
+    // nested edit field and for any other string.
+    let tails = ["e", r"\n", r"\u00e7", "\u{e7}", r"\u4e2d", "\u{1F600}"];
+    let fields = [("old_string", 1015..=1030), ("q", 4085..=4100)];
+    for (name, lengths) in fields {
+        for length in lengths {
+            for tail in tails {
+                let value = format!("{}{tail}{tail}{tail}", "v".repeat(length));
+                let input = format!(r#"{{"a":[{{"{name}":"{value}"}}],"b":"n"}}"#);
+                let expected = tree_flatten(OTHER_TOOL, &input).expect("a tree");
+                assert!(
+                    flatten_text(OTHER_TOOL, &input) == expected,
+                    "{name} {length} {tail}"
+                );
+            }
+        }
+    }
 }
