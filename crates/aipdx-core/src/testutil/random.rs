@@ -5,7 +5,9 @@
 use std::fmt::Write as _;
 use std::ops::{Range, RangeInclusive};
 
-use crate::index::schema::{EDIT_FIELD_LIMIT, EDIT_FIELDS, EDIT_LIST_FIELD, KNOWN_TOOLS};
+use crate::index::schema::{
+    EDIT_FIELD_LIMIT, EDIT_FIELDS, EDIT_LIST_FIELD, KNOWN_TOOLS, NESTING_LIMIT,
+};
 
 /// Added to the state at each step.
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -127,9 +129,19 @@ const MOST_ENTRIES: usize = 6;
 /// Chance that the input object is wide, and how many keys it then has.
 const WIDE_PERCENT: u64 = 5;
 const WIDE_ENTRIES: RangeInclusive<usize> = 300..=1000;
+/// For input of many keys: the chance that the input object is wide, the chance that
+/// a key of it is numbered, and how many numbers there are, so that some repeat.
+const MANY_KEYS_WIDE_PERCENT: u64 = 40;
+const NUMBERED_PERCENT: u64 = 60;
+const NUMBERED_KEYS: usize = 1500;
+/// Marks a key that repeats in an object deeper than the nesting limit, which a
+/// number then follows to make the key differ from the others.
+const DEEP_REPEAT: char = '#';
 /// Keys of random tool input: the fields that a known tool keeps, its list of edits,
-/// and others: empty, with a colon or a line feed, of two and four bytes.
-const INPUT_KEYS: [&str; 18] = [
+/// and others: empty, with a colon or a line feed, of two and four bytes, with brackets
+/// and a comma, with a quote and a backslash before a bracket, and ending with a
+/// backslash.
+const INPUT_KEYS: [&str; 22] = [
     "command",
     "description",
     "file_path",
@@ -148,6 +160,10 @@ const INPUT_KEYS: [&str; 18] = [
     "k\n",
     "\u{e9}",
     "\u{1F600}",
+    "{[",
+    "]},",
+    "\\\"}",
+    "k\\",
 ];
 /// Keys of an edit in a list of edits: mostly its two fields.
 const EDIT_ENTRY_KEYS: [&str; 6] = [
@@ -182,8 +198,9 @@ const NUMBERS: [&str; 6] = ["0", "-1", "1.5", "2e10", "-0.0", "1E+2"];
 const LITERALS: [&str; 3] = ["true", "false", "null"];
 /// Characters of strings of random tool input: letters, characters of two, three
 /// and four bytes, white space, a control character, a colon, a backslash, a quote,
-/// a line separator, the ellipsis of the cut marker and an angle bracket.
-const INPUT_CHARACTERS: [char; 15] = [
+/// a line separator, the ellipsis of the cut marker, an angle bracket, and the
+/// brackets and the comma of JSON, which a string holds as text.
+const INPUT_CHARACTERS: [char; 20] = [
     'a',
     'z',
     ' ',
@@ -199,6 +216,11 @@ const INPUT_CHARACTERS: [char; 15] = [
     '\u{2028}',
     '\u{2026}',
     '<',
+    '{',
+    '}',
+    '[',
+    ']',
+    ',',
 ];
 /// Chance that a string of random tool input is empty, and that one is long.
 const EMPTY_PERCENT: u64 = 10;
@@ -222,8 +244,11 @@ const UNREADABLE_PERCENT: u64 = 4;
 const OUT_OF_RANGE: [&str; 3] = ["1e400", "-1e400", "1E999"];
 /// Nesting past the parser's recursion limit of 128.
 const PAST_THE_PARSER: RangeInclusive<usize> = 129..=300;
-/// A value that a JSON tree holds in place of either.
-const READABLE_VALUE: &str = "0";
+/// A number that a JSON tree holds in place of such a number.
+const READABLE_NUMBER: &str = "0";
+/// Nesting deeper than the nesting limit, but within the parser's, that a JSON tree
+/// holds in place of nesting past the parser's limit.
+const READABLE_DEPTH: usize = 20;
 /// Escapes of unpaired surrogates, leading and trailing, in either case.
 const UNPAIRED: [&str; 4] = ["\\ud800", "\\udc00", "\\uDBFF", "\\uDFFF"];
 /// The escape that a JSON tree holds in place of one: U+FFFD.
@@ -389,17 +414,25 @@ pub(crate) fn random_tool_input(rng: &mut SplitMix64) -> (&'static str, String) 
     } else {
         OTHER_TOOL
     };
-    (tool, InputWriter::write(rng, 0).json)
+    (tool, InputWriter::write(rng, PLAIN).json)
+}
+
+/// Random input of a tool call like that of [`random_tool_input`], whose input object
+/// is wide more often, with keys numbered at random, so that many of them differ and
+/// some repeat.
+pub(crate) fn random_input_of_many_keys(rng: &mut SplitMix64) -> String {
+    InputWriter::write(rng, MANY_KEYS).json
 }
 
 /// Random tool input like that of [`random_tool_input`], with values put in at
 /// random that a JSON tree cannot hold: numbers past the float range, values nested
 /// past the parser's recursion limit and escapes of unpaired surrogates, in values
 /// and in keys. It comes with the same input where each such value is one that a tree
-/// holds and that a known tool reads alike: the number 0 for a number or a nested
-/// value, the escape of U+FFFD for an escape of a surrogate.
+/// holds and that the flattening reads alike: the number 0 for a number, the same
+/// nesting [`READABLE_DEPTH`] deep for a nested value, the escape of U+FFFD for an
+/// escape of a surrogate.
 pub(crate) fn random_unreadable_input(rng: &mut SplitMix64) -> UnreadableInput {
-    let writer = InputWriter::write(rng, UNREADABLE_PERCENT);
+    let writer = InputWriter::write(rng, UNREADABLE);
     let mut readable = String::with_capacity(writer.json.len());
     let mut end = 0;
     for (range, replacement) in &writer.replaced {
@@ -433,6 +466,15 @@ pub(crate) struct UnreadableCounts {
     pub(crate) surrogates: u32,
 }
 
+/// The string `x` inside `depth` arrays, or inside `depth` objects under the key `k`.
+fn nested(in_lists: bool, depth: usize) -> String {
+    if in_lists {
+        format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth))
+    } else {
+        format!("{}\"x\"{}", "{\"k\":".repeat(depth), "}".repeat(depth))
+    }
+}
+
 /// A number from `range`.
 fn between(rng: &mut SplitMix64, range: RangeInclusive<usize>) -> usize {
     range.start() + rng.below(range.end() - range.start() + 1)
@@ -462,29 +504,56 @@ fn input_text(rng: &mut SplitMix64) -> String {
     text
 }
 
+/// What random tool input holds beyond its common shape.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Chance that a value or a character of an escaped string is one that a JSON
+    /// tree cannot hold.
+    unreadable_percent: u64,
+    /// Chance that the input object is wide.
+    wide_percent: u64,
+    /// Chance that a key of a wide input object is numbered.
+    numbered_percent: u64,
+}
+
+/// Input that a tree holds; input with values that it does not; input of many keys.
+const PLAIN: Shape = Shape {
+    unreadable_percent: 0,
+    wide_percent: WIDE_PERCENT,
+    numbered_percent: 0,
+};
+const UNREADABLE: Shape = Shape {
+    unreadable_percent: UNREADABLE_PERCENT,
+    ..PLAIN
+};
+const MANY_KEYS: Shape = Shape {
+    wide_percent: MANY_KEYS_WIDE_PERCENT,
+    numbered_percent: NUMBERED_PERCENT,
+    ..PLAIN
+};
+
 /// Writes random tool input as JSON text.
 struct InputWriter<'a> {
     rng: &'a mut SplitMix64,
     json: String,
     /// Most objects and arrays around a value of this input.
     most_depth: usize,
-    /// Chance that a value or a character of an escaped string is one that a JSON
-    /// tree cannot hold.
-    unreadable_percent: u64,
-    /// Where such values stand in the input, and what a tree can hold in their place.
-    replaced: Vec<(Range<usize>, &'static str)>,
+    shape: Shape,
+    /// Where values that a JSON tree cannot hold stand in the input, and what a tree
+    /// can hold in their place.
+    replaced: Vec<(Range<usize>, String)>,
     counts: UnreadableCounts,
 }
 
 impl<'a> InputWriter<'a> {
     /// Writes an input: an object or, by chance, another value.
-    fn write(rng: &'a mut SplitMix64, unreadable_percent: u64) -> Self {
+    fn write(rng: &'a mut SplitMix64, shape: Shape) -> Self {
         let most_depth = rng.below(MOST_INPUT_DEPTH + 1);
         let mut writer = Self {
             rng,
             json: String::new(),
             most_depth,
-            unreadable_percent,
+            shape,
             replaced: Vec::new(),
             counts: UnreadableCounts::default(),
         };
@@ -522,21 +591,33 @@ impl<'a> InputWriter<'a> {
     }
 
     /// An object whose values `depth` objects and arrays surround, of keys from
-    /// `keys`; a wide one if `wide` and by chance.
+    /// `keys`; a wide one if `wide` and by chance. In an object deeper than the
+    /// nesting limit no key repeats: the flattening tells whether such an object holds
+    /// text from all its values, where a JSON tree holds only the last value of a key.
     fn object(&mut self, depth: usize, keys: &[&str], wide: bool) {
-        let count = if wide && self.rng.chance(WIDE_PERCENT) {
+        let wide = wide && self.rng.chance(self.shape.wide_percent);
+        let count = if wide {
             between(self.rng, WIDE_ENTRIES)
         } else {
             self.rng.below(MOST_ENTRIES + 1)
         };
+        let deep = depth > NESTING_LIMIT;
+        let mut deep_keys = Vec::new();
         self.json.push('{');
         for index in 0..count {
             if index > 0 {
                 self.json.push(',');
             }
             self.space();
-            let key = *self.rng.pick(keys);
-            self.quoted(key);
+            let key = self.key(keys, wide);
+            self.quoted(&key);
+            if deep && deep_keys.contains(&key) {
+                self.json.pop();
+                write!(self.json, "{DEEP_REPEAT}{index}\"").expect("a string takes any text");
+            }
+            if deep {
+                deep_keys.push(key.clone());
+            }
             self.space();
             self.json.push(':');
             if key == EDIT_LIST_FIELD && self.rng.chance(EDIT_LIST_PERCENT) {
@@ -547,6 +628,14 @@ impl<'a> InputWriter<'a> {
         }
         self.space();
         self.json.push('}');
+    }
+
+    /// A key from `keys`, or a numbered one by chance in a `wide` object.
+    fn key(&mut self, keys: &[&str], wide: bool) -> String {
+        if wide && self.shape.numbered_percent > 0 && self.rng.chance(self.shape.numbered_percent) {
+            return format!("k{:04}", self.rng.below(NUMBERED_KEYS));
+        }
+        (*self.rng.pick(keys)).to_owned()
     }
 
     /// An array whose items `depth` objects and arrays surround.
@@ -633,7 +722,7 @@ impl<'a> InputWriter<'a> {
         for character in text.chars() {
             if self.unreadable() {
                 let escape = *self.rng.pick(&UNPAIRED);
-                self.replaced(escape, READABLE_UNPAIRED);
+                self.replaced(escape, READABLE_UNPAIRED.to_owned());
                 self.counts.surrogates += 1;
             }
             push_character(self.rng, &mut self.json, character);
@@ -648,11 +737,11 @@ impl<'a> InputWriter<'a> {
 
     /// Whether the next value or character is one that a JSON tree cannot hold.
     fn unreadable(&mut self) -> bool {
-        self.unreadable_percent > 0 && self.rng.chance(self.unreadable_percent)
+        self.shape.unreadable_percent > 0 && self.rng.chance(self.shape.unreadable_percent)
     }
 
     /// Writes `json`, which a JSON tree cannot hold, and notes `readable` for it.
-    fn replaced(&mut self, json: &str, readable: &'static str) {
+    fn replaced(&mut self, json: &str, readable: String) {
         let start = self.json.len();
         self.json.push_str(json);
         self.replaced.push((start..self.json.len(), readable));
@@ -662,17 +751,13 @@ impl<'a> InputWriter<'a> {
     fn unreadable_value(&mut self) {
         if self.rng.chance(PERCENT / 2) {
             let number = *self.rng.pick(&OUT_OF_RANGE);
-            self.replaced(number, READABLE_VALUE);
+            self.replaced(number, READABLE_NUMBER.to_owned());
             self.counts.numbers += 1;
             return;
         }
         let depth = between(self.rng, PAST_THE_PARSER);
-        let deep = if self.rng.chance(PERCENT / 2) {
-            format!("{}\"x\"{}", "[".repeat(depth), "]".repeat(depth))
-        } else {
-            format!("{}\"x\"{}", "{\"k\":".repeat(depth), "}".repeat(depth))
-        };
-        self.replaced(&deep, READABLE_VALUE);
+        let in_lists = self.rng.chance(PERCENT / 2);
+        self.replaced(&nested(in_lists, depth), nested(in_lists, READABLE_DEPTH));
         self.counts.deep += 1;
     }
 

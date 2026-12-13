@@ -261,10 +261,15 @@ impl<'de> Deserialize<'de> for JsonStr<'de> {
 /// escape of an unpaired surrogate. Borrowed from the input when it has no escapes.
 pub(crate) struct LossyStr<'de>(Cow<'de, str>);
 
-impl LossyStr<'_> {
+impl<'de> LossyStr<'de> {
     /// The text of the string.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The text of the string, borrowed from the input when it was.
+    pub(crate) fn into_cow(self) -> Cow<'de, str> {
+        self.0
     }
 }
 

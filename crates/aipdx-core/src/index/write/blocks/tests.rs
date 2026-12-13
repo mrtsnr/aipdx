@@ -569,16 +569,16 @@ fn nested_input(depth: usize) -> String {
 }
 
 #[test]
-fn tool_input_nested_past_the_parser_limit_stores_no_text() {
-    let rows = rows_of(&nested_input(100_000));
-    assert_eq!(kinds(&rows), [BlockKind::ToolUse, BlockKind::Text]);
-    assert_eq!(tool_ids(&rows)[0], (Some("mcp__x"), Some("toolu-deep")));
-    assert_no_text(&rows[0]);
-    assert_text(&rows[1], "after", 5, false);
-
-    // Within the parser's limit of 128, the flattening marks what lies too deep.
-    let rows = rows_of(&nested_input(100));
-    assert_text(&rows[0], &format!("list: {MARKER}"), 10, true);
+fn tool_input_nested_past_the_parser_limit_is_marked_like_any_deep_value() {
+    // Past the parser's limit of 128 as within it, the flattening marks what lies too
+    // deep; the next block keeps its place.
+    for depth in [100_000, 100] {
+        let rows = rows_of(&nested_input(depth));
+        assert_eq!(kinds(&rows), [BlockKind::ToolUse, BlockKind::Text]);
+        assert_eq!(tool_ids(&rows)[0], (Some("mcp__x"), Some("toolu-deep")));
+        assert_text(&rows[0], &format!("list: {MARKER}"), 10, true);
+        assert_text(&rows[1], "after", 5, false);
+    }
 }
 
 #[test]

@@ -5,11 +5,13 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::flatten_tool_input;
+use super::read::reached::{self, Branch};
 use super::reference::reference_flatten;
-use crate::index::schema::KNOWN_TOOLS;
+use crate::index::schema::{KNOWN_TOOLS, NESTING_LIMIT};
 use crate::sensitive::Sensitive;
 use crate::testutil::random::{
-    SplitMix64, UnreadableCounts, random_tool_input, random_unreadable_input,
+    SplitMix64, UnreadableCounts, random_input_of_many_keys, random_tool_input,
+    random_unreadable_input,
 };
 
 /// The marker that ends a cut value or text: a backslash and U+2026.
@@ -21,6 +23,11 @@ const OTHER_TOOL: &str = "mcp__notes__search";
 /// Random tool inputs held to the tree flattening; the test counts that they still
 /// give every kind of input and text it checks.
 const RANDOM_INPUTS: u64 = 1000;
+
+/// Random inputs of many keys, and random inputs of another tool with values that no
+/// tree holds, held to the tree flattening.
+const MANY_KEY_INPUTS: u64 = 150;
+const OTHER_UNREADABLE_INPUTS: u64 = 250;
 
 /// Flattens `input`, written out as JSON text, for `tool`.
 fn flatten_for(tool: &str, input: Value) -> (String, bool) {
@@ -882,10 +889,22 @@ struct InputKinds {
     not_object: u32,
     /// Input of a known tool with edits past those whose fields take the whole text.
     past_full_edits: u32,
+    /// Input of another tool with strings that hold brackets or commas, by the kinds
+    /// of [`Punctuation`].
+    punctuation: [u32; PUNCTUATION_KINDS],
 }
 
 impl InputKinds {
     fn add(&mut self, tool: &str, input: &str, (text, truncated): &(String, bool)) {
+        if !KNOWN_TOOLS.contains(&tool) {
+            let mut seen = Punctuation::default();
+            if let Ok(tree) = serde_json::from_str::<Value>(input) {
+                seen.add_value(&tree, 0);
+            }
+            for (count, kind) in self.punctuation.iter_mut().zip(seen.kinds()) {
+                *count += u32::from(kind);
+            }
+        }
         if text.is_empty() {
             self.none += 1;
         } else if KNOWN_TOOLS.contains(&tool) {
@@ -913,6 +932,88 @@ impl InputKinds {
             counts.iter().all(|count| *count > 0),
             "known, other, cut, none, not an object, edits past the text: {counts:?}"
         );
+        assert!(
+            self.punctuation.iter().all(|count| *count > 0),
+            "brackets or commas in nested values, in nested keys, deeper than the limit, \
+             next to a quote or a backslash; nested strings ending with a backslash: {:?}",
+            self.punctuation
+        );
+    }
+}
+
+/// Characters that open, close and part values in JSON text, which the reader counts
+/// or stops at outside strings; inside a string they are text alone.
+const PUNCTUATION: [char; 5] = ['{', '}', '[', ']', ','];
+
+/// Objects and arrays around a top-level value of the input: the input object.
+const INPUT_CONTAINERS: usize = 1;
+
+/// How many kinds of strings [`Punctuation`] tells apart.
+const PUNCTUATION_KINDS: usize = 5;
+
+/// Which kinds of strings with [`PUNCTUATION`] an input holds.
+#[derive(Default)]
+struct Punctuation {
+    /// A value below the top level.
+    nested_value: bool,
+    /// A key of an object below the top level.
+    nested_key: bool,
+    /// A value or a key deeper than the nesting limit.
+    deep: bool,
+    /// A value or a key with a quote or a backslash next to the punctuation.
+    next_to_an_escape: bool,
+    /// A value or a key below the top level that ends with a backslash, so that its
+    /// JSON text ends with an escaped backslash; it need hold no punctuation.
+    ending_backslash: bool,
+}
+
+impl Punctuation {
+    const fn kinds(&self) -> [bool; PUNCTUATION_KINDS] {
+        [
+            self.nested_value,
+            self.nested_key,
+            self.deep,
+            self.next_to_an_escape,
+            self.ending_backslash,
+        ]
+    }
+
+    /// Notes the strings of `value`, which `containers` objects and arrays surround.
+    fn add_value(&mut self, value: &Value, containers: usize) {
+        match value {
+            Value::String(text) => self.add_text(text, containers, false),
+            Value::Array(items) => {
+                for item in items {
+                    self.add_value(item, containers + 1);
+                }
+            }
+            Value::Object(entries) => {
+                for (key, item) in entries {
+                    self.add_text(key, containers + 1, true);
+                    self.add_value(item, containers + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes the string `text`, a key or a value that `containers` objects and arrays
+    /// surround.
+    fn add_text(&mut self, text: &str, containers: usize, key: bool) {
+        let nested = containers > INPUT_CONTAINERS;
+        self.ending_backslash |= nested && text.ends_with('\\');
+        if !text.contains(PUNCTUATION) {
+            return;
+        }
+        self.nested_value |= nested && !key;
+        self.nested_key |= nested && key;
+        self.deep |= containers > NESTING_LIMIT;
+        let escaped = |c: &char| matches!(c, '"' | '\\');
+        let chars: Vec<char> = text.chars().collect();
+        self.next_to_an_escape |= chars.windows(2).any(|pair| {
+            (escaped(&pair[0]) && PUNCTUATION.contains(&pair[1]))
+                || (PUNCTUATION.contains(&pair[0]) && escaped(&pair[1]))
+        });
     }
 }
 
@@ -1061,69 +1162,86 @@ fn deep_list(depth: usize) -> String {
 }
 
 #[test]
-fn known_input_with_unreadable_values_keeps_its_fields() {
+fn tool_input_with_unreadable_values_keeps_its_fields() {
+    // Each case: the input, the text of a known tool, and the text of another tool
+    // and whether it is cut.
     let replaced = "\u{FFFD}";
+    let deep = format!("deep: {MARKER}");
     let cases = [
         (
             r#"{"command":"ls","n":1e400}"#.to_owned(),
             "command: ls".to_owned(),
+            ("command: ls".to_owned(), false),
         ),
         (
             r#"{"n":-1e400,"command":"ls"}"#.to_owned(),
             "command: ls".to_owned(),
+            ("command: ls".to_owned(), false),
         ),
-        (r#"{"command":1e400}"#.to_owned(), String::new()),
+        (
+            r#"{"command":1e400}"#.to_owned(),
+            String::new(),
+            (String::new(), false),
+        ),
         (
             format!(r#"{{"command":"ls","deep":{}}}"#, deep_list(200)),
             "command: ls".to_owned(),
+            (format!("command: ls\n{deep}"), true),
         ),
         (
             format!(r#"{{"deep":{},"command":"ls"}}"#, deep_list(100_000)),
             "command: ls".to_owned(),
+            (format!("command: ls\n{deep}"), true),
         ),
         (
             r#"{"note":"a\ud800b","command":"ls"}"#.to_owned(),
             "command: ls".to_owned(),
+            (format!("command: ls\nnote: a{replaced}b"), false),
         ),
         (
             r#"{"command":"ls\ud800"}"#.to_owned(),
             format!("command: ls{replaced}"),
+            (format!("command: ls{replaced}"), false),
         ),
         (
             r#"{"command":"\udc00l\uDBFFs\udfff"}"#.to_owned(),
             format!("command: {replaced}l{replaced}s{replaced}"),
+            (format!("command: {replaced}l{replaced}s{replaced}"), false),
         ),
         (
             r#"{"comm\ud800and":"x","command":"ls"}"#.to_owned(),
             "command: ls".to_owned(),
+            (format!("command: ls\ncomm{replaced}and: x"), false),
         ),
         (
             r#"{"command":"ls","comm\ud800and":"x"}"#.to_owned(),
             "command: ls".to_owned(),
+            (format!("command: ls\ncomm{replaced}and: x"), false),
         ),
-        (r#"{"\ud800":"x"}"#.to_owned(), String::new()),
+        (
+            r#"{"\ud800":"x"}"#.to_owned(),
+            String::new(),
+            (format!("{replaced}: x"), false),
+        ),
         (
             format!(
                 r#"{{"\ud800":1e400,"edits":[{{"old_string":"a\udfffb","new_string":1e400}},{}]}}"#,
                 deep_list(300)
             ),
             format!("old_string: a{replaced}b"),
+            (format!("old_string: a{replaced}b\nedits: {MARKER}"), true),
         ),
     ];
-    for (index, (input, text)) in cases.iter().enumerate() {
+    for (index, (input, known, other)) in cases.iter().enumerate() {
         assert!(
             tree_flatten("Edit", input).is_none(),
             "case {index}: no tree"
         );
         assert!(
-            flatten_text("Edit", input) == (text.clone(), false),
+            flatten_text("Edit", input) == (known.clone(), false),
             "case {index}"
         );
-        // The input of another tool is still read into a tree.
-        assert!(
-            flatten_text(OTHER_TOOL, input) == (String::new(), false),
-            "case {index}"
-        );
+        assert!(flatten_text(OTHER_TOOL, input) == *other, "case {index}");
     }
 }
 
@@ -1151,4 +1269,467 @@ fn known_tool_input_with_unreadable_values_reads_like_readable_input() {
         seen.iter().all(|count| *count > 0),
         "unreadable inputs, numbers, deep values, surrogates: {seen:?}"
     );
+}
+
+#[test]
+fn other_tool_input_with_unreadable_values_reads_like_readable_input() {
+    let mut counts = UnreadableCounts::default();
+    let mut unreadable = 0;
+    for seed in 0..OTHER_UNREADABLE_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let case = random_unreadable_input(&mut rng);
+        let expected = tree_flatten(OTHER_TOOL, &case.readable);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(OTHER_TOOL, &case.input)),
+            "seed {seed}"
+        );
+        unreadable += u32::from(tree_flatten(OTHER_TOOL, &case.input).is_none());
+        counts.numbers += case.counts.numbers;
+        counts.deep += case.counts.deep;
+        counts.surrogates += case.counts.surrogates;
+    }
+    let seen = [unreadable, counts.numbers, counts.deep, counts.surrogates];
+    assert!(
+        seen.iter().all(|count| *count > 0),
+        "unreadable inputs, numbers, deep values, surrogates: {seen:?}"
+    );
+}
+
+#[test]
+fn input_of_many_keys_reads_like_the_tree() {
+    // How many cases took each branch of the reader.
+    let mut cases = [0_u32; reached::BRANCHES];
+    reached::take();
+    for seed in 0..MANY_KEY_INPUTS {
+        let mut rng = SplitMix64::new(seed);
+        let input = random_input_of_many_keys(&mut rng);
+        let expected = tree_flatten(OTHER_TOOL, &input);
+        assert!(expected.is_some(), "seed {seed}: the parser reads a tree");
+        assert!(
+            expected == Some(flatten_text(OTHER_TOOL, &input)),
+            "seed {seed}"
+        );
+        for (count, taken) in cases.iter_mut().zip(reached::take()) {
+            *count += u32::from(taken > 0);
+        }
+    }
+    assert!(
+        cases.iter().all(|count| *count > 0),
+        "full, dropped, hidden, read again, rest of a list, left out, no text: {cases:?}"
+    );
+}
+
+/// An object of the keys `k0000` and on, `count` of them, each with the value `v`, in
+/// rising or falling order, followed by `tail`.
+fn numbered_keys(count: u32, rising: bool, tail: &str) -> String {
+    let mut numbers: Vec<u32> = (0..count).collect();
+    if !rising {
+        numbers.reverse();
+    }
+    let keys: Vec<String> = numbers
+        .iter()
+        .map(|n| format!(r#""k{n:04}":"v""#))
+        .collect();
+    format!("{{{}{tail}}}", keys.join(","))
+}
+
+/// The stored text of the lines `k{first}: v` and on: 454 lines of 8 bytes and their
+/// line feeds take 4085 bytes, and the next line does not fit with the marker, which
+/// then stands on a line of its own.
+fn numbered_lines(first: u32) -> String {
+    let lines: Vec<String> = (first..first + 454)
+        .map(|n| format!("k{n:04}: v"))
+        .collect();
+    format!("{}\n{MARKER}", lines.join("\n"))
+}
+
+#[test]
+fn a_key_that_repeats_after_larger_keys_were_dropped_reads_like_the_tree() {
+    // Keys that come smallest last make the reader drop the largest; keys that come
+    // smallest first make it pass the later ones over. A repeat of a kept key may take
+    // lines back, so the object is read again; a repeat of a dropped key cannot.
+    let cases = [
+        ("", numbered_lines(0), false),
+        (r#","k0000":"""#, numbered_lines(1), true),
+        (r#","k0000":0"#, numbered_lines(1), true),
+        (r#","k0000":"v""#, numbered_lines(0), true),
+        (r#","k2047":"w","k1999":"""#, numbered_lines(0), false),
+    ];
+    for rising in [false, true] {
+        for (index, (tail, text, again)) in cases.iter().enumerate() {
+            let input = numbered_keys(2048, rising, tail);
+            let expected = (text.clone(), true);
+            assert!(
+                tree_flatten(OTHER_TOOL, &input) == Some(expected.clone()),
+                "case {index}"
+            );
+            reached::take();
+            assert!(flatten_text(OTHER_TOOL, &input) == expected, "case {index}");
+            let taken = reached::take();
+            let passed = if rising {
+                Branch::Hidden
+            } else {
+                Branch::Dropped
+            };
+            assert!(
+                taken[Branch::Full as usize] > 0 && taken[passed as usize] > 0,
+                "case {index}"
+            );
+            assert_eq!(
+                taken[Branch::ReadAgain as usize] > 0,
+                *again,
+                "case {index}"
+            );
+        }
+    }
+    // Keys that no tree reads may follow the repeat; they are passed over alike.
+    for rising in [false, true] {
+        let input = numbered_keys(2048, rising, r#","k0000":"","\ud800":"x","k0001":1e400"#);
+        assert!(tree_flatten(OTHER_TOOL, &input).is_none());
+        assert!(flatten_text(OTHER_TOOL, &input) == (numbered_lines(2), true));
+    }
+}
+
+#[test]
+fn a_larger_key_stays_while_the_smaller_ones_do_not_take_more_than_the_text() {
+    // `a: ` and 4093 bytes fill the whole text, and `b` after it still cuts it; with
+    // a byte less or more the text is cut too. Without `b` the text is whole.
+    let cut = (format!("a: {}{MARKER}", "x".repeat(4089)), true);
+    for length in 4092..=4094 {
+        let input = format!(r#"{{"b":"y","a":"{}"}}"#, "x".repeat(length));
+        assert!(
+            tree_flatten(OTHER_TOOL, &input) == Some(cut.clone()),
+            "{length}"
+        );
+        assert!(flatten_text(OTHER_TOOL, &input) == cut, "{length}");
+    }
+    let whole = (format!("a: {}", "x".repeat(4093)), false);
+    let input = format!(r#"{{"a":"{}"}}"#, "x".repeat(4093));
+    assert!(tree_flatten(OTHER_TOOL, &input) == Some(whole.clone()));
+    assert!(flatten_text(OTHER_TOOL, &input) == whole);
+}
+
+#[test]
+fn the_items_of_a_list_are_read_while_they_do_not_take_more_than_the_text() {
+    // The same for the items of a list: the item after one that fills the whole text
+    // still cuts it.
+    let cut = (format!("k: {}{MARKER}", "x".repeat(4089)), true);
+    for length in 4092..=4094 {
+        for tail in [r#","y""#, r#",["y"]"#, r#",{"k":"y"}"#] {
+            let input = format!(r#"{{"k":["{}"{tail}]}}"#, "x".repeat(length));
+            assert!(
+                tree_flatten(OTHER_TOOL, &input) == Some(cut.clone()),
+                "{length}"
+            );
+            assert!(flatten_text(OTHER_TOOL, &input) == cut, "{length}");
+        }
+    }
+    let whole = (format!("k: {}", "x".repeat(4093)), false);
+    let input = format!(r#"{{"k":["{}",0,[],{{}}]}}"#, "x".repeat(4093));
+    assert!(tree_flatten(OTHER_TOOL, &input) == Some(whole.clone()));
+    assert!(flatten_text(OTHER_TOOL, &input) == whole);
+}
+
+#[test]
+fn objects_and_lists_around_the_nesting_limit_read_like_the_tree() {
+    // A string inside 7 lists, the input and the list of `k` lies within the limit;
+    // a list or an object at the limit is marked when it holds text, and left out
+    // when not.
+    let lists = |depth: usize, leaf: &str| {
+        format!(
+            r#"{{"k":{}{leaf}{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    let objects = |depth: usize, leaf: &str| {
+        format!(
+            r#"{{"k":{}{leaf}{}}}"#,
+            r#"{"o":"#.repeat(depth),
+            "}".repeat(depth)
+        )
+    };
+    let marked = (format!("k: {MARKER}"), true);
+    let none = (String::new(), false);
+    let cases = [
+        (lists(7, r#""x""#), ("k: x".to_owned(), false)),
+        (lists(8, r#""x""#), marked.clone()),
+        (lists(9, r#""x""#), marked.clone()),
+        (lists(8, r#""""#), none.clone()),
+        (lists(8, "0"), none.clone()),
+        (lists(8, "[]"), none.clone()),
+        (objects(7, r#""x""#), ("o: x".to_owned(), false)),
+        (objects(8, r#""x""#), (format!("o: {MARKER}"), true)),
+        (objects(9, r#""x""#), (format!("o: {MARKER}"), true)),
+        (objects(8, "null"), none.clone()),
+        (objects(8, "{}"), none.clone()),
+        (lists(6, r#"{"o":"x"}"#), ("o: x".to_owned(), false)),
+        (lists(6, r#"{"o":["x"]}"#), (format!("o: {MARKER}"), true)),
+        (lists(6, r#"{"o":[0]}"#), none.clone()),
+        (lists(7, r#"{"o":"x"}"#), marked),
+        (lists(7, r#"{"o":0}"#), none),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten(OTHER_TOOL, input).as_ref() == Some(expected),
+            "case {index}"
+        );
+        assert!(flatten_text(OTHER_TOOL, input) == *expected, "case {index}");
+    }
+}
+
+#[test]
+fn only_a_non_empty_string_value_deep_down_counts_as_text() {
+    // Below the limit, keys hold no text, an empty string holds none, and a string
+    // holds text whatever it holds: quotes, a colon, escapes, white space around it.
+    let deep = |inner: &str| format!(r#"{{"k":[[[[[[[[{inner}]]]]]]]]}}"#);
+    let marked = (format!("k: {MARKER}"), true);
+    let none = (String::new(), false);
+    let cases = [
+        (deep(r#"{"text in a key":0}"#), none.clone()),
+        (deep(r#"{"a\"b":"", "c" : null}"#), none.clone()),
+        (deep(r#"{"a":"","b":[""],"c":{"d":""}}"#), none.clone()),
+        (deep(r#"{ "a" : "x" }"#), marked.clone()),
+        (deep(r#"{"a":"\"","b":0}"#), marked.clone()),
+        (deep(r#"{"a":":"}"#), marked.clone()),
+        (deep(r#"{"a":"\\"}"#), marked.clone()),
+        (deep(r#"{"a\":":"b"}"#), marked.clone()),
+        (deep(r#""\u0000""#), marked.clone()),
+        (deep(r#"0, "x" ,1"#), marked),
+        (deep(r#"0, "" ,{"x":{}}"#), none),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten(OTHER_TOOL, input).as_ref() == Some(expected),
+            "case {index}"
+        );
+        assert!(flatten_text(OTHER_TOOL, input) == *expected, "case {index}");
+    }
+}
+
+#[test]
+fn a_repeated_key_deep_down_counts_its_earlier_text() {
+    // Below the limit every value of a repeated key counts, where a tree keeps only
+    // the last one; within the limit the last one counts alone.
+    let deep = r#"{"k":[[[[[[[[{"a":"x","a":0}]]]]]]]]}"#;
+    assert!(tree_flatten(OTHER_TOOL, deep) == Some((String::new(), false)));
+    assert!(flatten_text(OTHER_TOOL, deep) == (format!("k: {MARKER}"), true));
+    let shallow = r#"{"k":[[[[[[{"a":"x","a":0}]]]]]]}"#;
+    assert!(tree_flatten(OTHER_TOOL, shallow) == Some((String::new(), false)));
+    assert!(flatten_text(OTHER_TOOL, shallow) == (String::new(), false));
+}
+
+#[test]
+fn the_raw_value_token_opens_no_object_of_raw_input() {
+    // serde_json takes an object whose first key is the token of its raw values for a
+    // raw value; the raw input of a tool call never holds one, as the parser turns it
+    // down wherever it lies. Elsewhere in an object it is a key like any other.
+    let token = "$serde_json::private::RawValue";
+    for input in [
+        format!(r#"{{"{token}":"1"}}"#),
+        format!(r#"{{"a":[{{"{token}":"1","b":"x"}}]}}"#),
+    ] {
+        assert!(RawValue::from_string(input).is_err());
+    }
+    let input = format!(r#"{{"b":"y","{token}":"x"}}"#);
+    let expected = (
+        "$serde_json\\u{3a}\\u{3a}private\\u{3a}\\u{3a}RawValue: x\nb: y".to_owned(),
+        false,
+    );
+    assert!(tree_flatten(OTHER_TOOL, &input) == Some(expected.clone()));
+    assert!(flatten_text(OTHER_TOOL, &input) == expected);
+}
+
+#[test]
+fn strings_of_any_tool_around_their_limits_read_like_the_tree() {
+    // The byte past a limit comes as a plain character, as an escape, and inside
+    // characters of two, three and four bytes, written as they are or escaped, for a
+    // nested edit field and for any other string.
+    let tails = ["e", r"\n", r"\u00e7", "\u{e7}", r"\u4e2d", "\u{1F600}"];
+    let fields = [("old_string", 1015..=1030), ("q", 4085..=4100)];
+    for (name, lengths) in fields {
+        for length in lengths {
+            for tail in tails {
+                let value = format!("{}{tail}{tail}{tail}", "v".repeat(length));
+                let input = format!(r#"{{"a":[{{"{name}":"{value}"}}],"b":"n"}}"#);
+                let expected = tree_flatten(OTHER_TOOL, &input).expect("a tree");
+                assert!(
+                    flatten_text(OTHER_TOOL, &input) == expected,
+                    "{name} {length} {tail}"
+                );
+            }
+        }
+    }
+}
+
+/// Strings that hold brackets, commas and colons, alone and next to escaped quotes and
+/// backslashes, and an object of such a key, as a JSON list.
+const PUNCTUATION_STRINGS: &str = r#"["}","]","{","[",",",":","b\"}","c\\","\\\"]",{"d\"}":"{"}]"#;
+
+/// The stored lines of [`PUNCTUATION_STRINGS`] under `name`.
+fn punctuation_lines(name: &str) -> Vec<String> {
+    let values = ["}", "]", "{", "[", ",", ":", "b\"}", r"c\\", r#"\\"]"#];
+    let mut lines: Vec<String> = values
+        .iter()
+        .map(|value| format!("{name}: {value}"))
+        .collect();
+    lines.push("d\"}: {".to_owned());
+    lines
+}
+
+/// The stored text of `lines`.
+fn text_of<S: AsRef<str>>(lines: &[S]) -> String {
+    lines
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
+/// Checks that the tree flattening and the flattening give `expected` for `input` of
+/// another tool.
+fn assert_other_tool_text(input: &str, expected: &(String, bool), case: &str) {
+    let tree = tree_flatten(OTHER_TOOL, input).expect("a tree");
+    assert!(tree == *expected, "{case}: the tree");
+    assert!(flatten_text(OTHER_TOOL, input) == *expected, "{case}");
+}
+
+#[test]
+fn brackets_commas_and_colons_inside_strings_are_text() {
+    // Inside a string, in a value or in a key, they neither open nor close a value,
+    // also right after an escaped quote, and a string that ends with an escaped
+    // backslash ends before the bracket that follows it.
+    let all = {
+        let mut lines = punctuation_lines("k");
+        lines.push("z: y".to_owned());
+        lines
+    };
+    let cases = [
+        (
+            r#"{"k":{"a":"}"},"z":"y"}"#.to_owned(),
+            text_of(&["a: }", "z: y"]),
+        ),
+        (
+            r#"{"k":[["a]b"],{"c":"{"}],"z":"y"}"#.to_owned(),
+            text_of(&["k: a]b", "c: {", "z: y"]),
+        ),
+        (
+            format!(r#"{{"k":{PUNCTUATION_STRINGS},"z":"y"}}"#),
+            text_of(&all),
+        ),
+        (
+            r#"{"k":{"}":"a","]":"b","{[,:":"c",",":"d"},"z":"y"}"#.to_owned(),
+            text_of(&[",: d", "]: b", r"{[,\u{3a}: c", "}: a", "z: y"]),
+        ),
+        (
+            r#"{"k":{"a\"}":"x","b\\":"y","c\\\"]":"w"},"z":"y"}"#.to_owned(),
+            text_of(&[r#"a"}: x"#, r"b\\: y", r#"c\\"]: w"#, "z: y"]),
+        ),
+        (
+            r#"{"k":["b\\"],"l":{"m":"c\\"},"z":"y"}"#.to_owned(),
+            text_of(&[r"k: b\\", r"m: c\\", "z: y"]),
+        ),
+        (
+            r#"{"k":{"a":"\\\\\"}"},"z":"y"}"#.to_owned(),
+            text_of(&[r#"a: \\\\"}"#, "z: y"]),
+        ),
+    ];
+    for (index, (input, text)) in cases.iter().enumerate() {
+        assert_other_tool_text(input, &(text.clone(), false), &format!("case {index}"));
+    }
+}
+
+#[test]
+fn brackets_inside_strings_deep_down_count_as_text_alone() {
+    // Below the nesting limit they do not end the value early, and they hold no text
+    // in a key.
+    let deep = |inner: &str| format!(r#"{{"k":[[[[[[[[{inner}]]]]]]]],"z":"y"}}"#);
+    let marked = (format!("k: {MARKER}\nz: y"), true);
+    let none = ("z: y".to_owned(), false);
+    let cases = [
+        (deep(PUNCTUATION_STRINGS), marked.clone()),
+        (deep(r#"{"a":"}"}"#), marked.clone()),
+        (deep(r#""]","[""#), marked.clone()),
+        (deep(r#"[{"a":"]]]"}],{"b":"{{{"}"#), marked.clone()),
+        (deep(r#"{"c\\\"]":"","d":"\\"}"#), marked),
+        (
+            deep(r#"{"}":"","]\"":"","b\\":"","{[,:":""}"#),
+            none.clone(),
+        ),
+        (deep(r#"{"a\"}":""}"#), none.clone()),
+        (deep(r#"{"b\\":""}"#), none),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        assert_other_tool_text(input, expected, &format!("case {index}"));
+    }
+}
+
+#[test]
+fn brackets_inside_strings_passed_over_end_with_their_value() {
+    // A value passed over ends where its brackets do, not those of its strings, so the
+    // smaller key after it still shows: after the value of a key from the dropped one
+    // on, after the value of a dropped key that repeats, and after the rest of a list
+    // that fills the text. An object read again reads such values like any other.
+    let long = "x".repeat(4095);
+    let cut = |name: &str| (format!("0: v\n{name}: {}{MARKER}", "x".repeat(4084)), true);
+    let again = {
+        let mut lines = vec!["0: v".to_owned()];
+        lines.extend(punctuation_lines("a"));
+        lines.push("b: y".to_owned());
+        lines.extend(punctuation_lines("c"));
+        (text_of(&lines), false)
+    };
+    let cases = [
+        (
+            format!(r#"{{"a":"{long}","b":"y","c":{PUNCTUATION_STRINGS},"0":"v"}}"#),
+            cut("a"),
+            Branch::Hidden,
+        ),
+        (
+            format!(
+                r#"{{"b":{PUNCTUATION_STRINGS},"a":"{long}","b":{PUNCTUATION_STRINGS},"0":"v"}}"#
+            ),
+            cut("a"),
+            Branch::Hidden,
+        ),
+        (
+            format!(r#"{{"k":["{long}","}}]",["{{"],{{"m":"]"}},{PUNCTUATION_STRINGS}],"0":"v"}}"#),
+            cut("k"),
+            Branch::RestOfList,
+        ),
+        (
+            format!(
+                r#"{{"a":"{long}","b":"y","c":{PUNCTUATION_STRINGS},"a":{PUNCTUATION_STRINGS},"0":"v"}}"#
+            ),
+            again,
+            Branch::ReadAgain,
+        ),
+    ];
+    for (index, (input, expected, branch)) in cases.iter().enumerate() {
+        reached::take();
+        assert_other_tool_text(input, expected, &format!("case {index}"));
+        assert!(reached::take()[*branch as usize] > 0, "case {index}");
+    }
+}
+
+#[test]
+fn keys_come_in_the_order_of_their_utf8_bytes() {
+    // A character from U+E000 to U+FFFF, U+FFFD of an unpaired surrogate among them,
+    // comes before a character of four bytes, as in the bytes of UTF-8, though its
+    // single UTF-16 code unit is larger than the first of the four-byte character.
+    let (tilde, first, grin) = ('\u{FF5E}', '\u{10000}', '\u{1F600}');
+    let input = format!(r#"{{"{grin}":"a","{tilde}":"b","{first}":"d","z":"e","\u007f":"f"}}"#);
+    let expected = (
+        format!("z: e\n\\u{{7f}}: f\n{tilde}: b\n{first}: d\n{grin}: a"),
+        false,
+    );
+    assert_other_tool_text(&input, &expected, "a tree");
+    let input = format!(r#"{{"{grin}":"a","{tilde}":"b","\ud800":"c","{first}":"d"}}"#);
+    let expected = (
+        format!("{tilde}: b\n\u{FFFD}: c\n{first}: d\n{grin}: a"),
+        false,
+    );
+    assert!(tree_flatten(OTHER_TOOL, &input).is_none());
+    assert!(flatten_text(OTHER_TOOL, &input) == expected);
 }

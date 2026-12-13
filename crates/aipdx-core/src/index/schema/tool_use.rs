@@ -48,6 +48,15 @@
 //!   deeper than the limit that holds a string is written as its key with the marker
 //!   as its value, and nothing below it is kept.
 //!
+//! When a key repeats in an object, its last value counts. A value that a JSON tree
+//! cannot hold costs no other field: a number past the float range is left out like any
+//! other number, nesting past the JSON parser's recursion limit of 128 lies deeper than
+//! [`NESTING_LIMIT`] and is marked as such, and an escape of an unpaired surrogate
+//! gives U+FFFD, in a key too; such a key names no field of a known tool. Inside an
+//! object or array deeper than the limit every value of a repeated key counts: such an
+//! object or array is marked when any of them holds a string, even when its last value
+//! holds none.
+//!
 //! What stays ambiguous: a marker at the end of a value can follow the whole value
 //! when the line feed and the marker line no longer fit after it, and a key does not
 //! tell how deep its string lay.
@@ -55,7 +64,6 @@
 mod read;
 
 use serde_json::value::RawValue;
-use serde_json::{Map, Value};
 
 use crate::sensitive::Sensitive;
 
@@ -144,23 +152,22 @@ pub struct FlattenedToolInput {
 /// the transcript holds it, raw JSON. Input that is not a JSON object gives empty
 /// text.
 ///
-/// The input of a tool of [`KNOWN_TOOLS`] is read without a JSON tree, and only its
-/// kept fields are read on: a number past the float range, nesting deeper than the
+/// The input is read without a JSON tree, and only the values that can show in the
+/// stored text are read on: a number past the float range, nesting deeper than the
 /// JSON parser's recursion limit and an escape of an unpaired surrogate cost no
-/// field, and such an escape in a kept field gives U+FFFD. The input of any other
-/// tool is read into a tree, so input that the parser does not read into one, for
-/// one of these reasons, gives empty text.
+/// field, and such an escape in a kept string gives U+FFFD.
 pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> FlattenedToolInput {
     let input = input.expose().get();
+    let fields = if KNOWN_TOOLS.contains(&tool_name) {
+        read::known_fields(input)
+    } else {
+        read::input_fields(input)
+    };
     let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
-    if KNOWN_TOOLS.contains(&tool_name) {
-        for field in read::known_fields(input).unwrap_or_default() {
-            if !push_value(&mut text, field.name, &field.value) {
-                break;
-            }
+    for field in fields.unwrap_or_default() {
+        if !push_field(&mut text, &field) {
+            break;
         }
-    } else if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(input) {
-        push_object_strings(&mut text, &fields, INPUT_DEPTH);
     }
     let (text, truncated) = text.finish();
     FlattenedToolInput {
@@ -169,65 +176,18 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> 
     }
 }
 
-/// Appends one field; a field of [`EDIT_FIELDS`] is cut to [`EDIT_FIELD_LIMIT`].
-/// Returns `false` once the text is full.
-fn push_value(text: &mut BoundedText, name: &str, value: &str) -> bool {
-    text.push_field(name, value, value_limit(name))
+/// Appends the line of one field; a field of [`EDIT_FIELDS`] is cut to
+/// [`EDIT_FIELD_LIMIT`]. Returns `false` once the text is full.
+fn push_field(text: &mut BoundedText, field: &read::Field<'_>) -> bool {
+    match &field.value {
+        Some(value) => text.push_field(&field.name, value, value_limit(&field.name)),
+        None => text.push_omitted(&field.name),
+    }
 }
 
 /// The most bytes kept of a value of the field `name`, if it has a limit of its own.
 fn value_limit(name: &str) -> Option<usize> {
     EDIT_FIELDS.contains(&name).then_some(EDIT_FIELD_LIMIT)
-}
-
-/// Appends the strings below the values of `fields`, which `depth` objects and
-/// arrays surround. Returns `false` once the text is full.
-fn push_object_strings(text: &mut BoundedText, fields: &Map<String, Value>, depth: usize) -> bool {
-    sorted_entries(fields.iter().map(|(name, value)| (name.as_str(), value)))
-        .into_iter()
-        .all(|(name, value)| push_strings(text, name, value, depth))
-}
-
-/// Appends the strings in `value` under `name`, the key of the nearest object around
-/// them; `depth` objects and arrays surround `value`.
-fn push_strings(text: &mut BoundedText, name: &str, value: &Value, depth: usize) -> bool {
-    match value {
-        Value::String(string) if !string.is_empty() => push_value(text, name, string),
-        Value::Object(_) | Value::Array(_) if depth >= NESTING_LIMIT => {
-            !contains_text(value) || text.push_omitted(name)
-        }
-        Value::Object(map) => push_object_strings(text, map, depth + 1),
-        Value::Array(items) => items
-            .iter()
-            .all(|item| push_strings(text, name, item, depth + 1)),
-        _ => true,
-    }
-}
-
-/// Puts the entries in key order. serde_json's map is sorted by key, or keeps the
-/// insertion order once any crate of the build turns on its `preserve_order` feature
-/// (none does today); sorting here gives the same text either way.
-fn sorted_entries<'a>(
-    entries: impl Iterator<Item = (&'a str, &'a Value)>,
-) -> Vec<(&'a str, &'a Value)> {
-    let mut entries: Vec<(&str, &Value)> = entries.collect();
-    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    entries
-}
-
-/// Whether a non-empty string lies anywhere in `value`. Walks the tree with a list
-/// instead of recursion, so no depth can exhaust the stack.
-fn contains_text(value: &Value) -> bool {
-    let mut pending = vec![value];
-    while let Some(next) = pending.pop() {
-        match next {
-            Value::String(string) if !string.is_empty() => return true,
-            Value::Array(items) => pending.extend(items),
-            Value::Object(map) => pending.extend(map.values()),
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Text of `name: value` lines that grows in indivisible pieces (a character or an
