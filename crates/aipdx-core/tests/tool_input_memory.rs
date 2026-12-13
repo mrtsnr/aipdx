@@ -1,6 +1,6 @@
-//! The heap that flattening the input of a known tool takes. This binary has one test,
-//! since its allocator counts the allocations of the whole process. It counts the
-//! bytes that the code asks for, so the bound holds alike on every platform.
+//! The heap that flattening the input of a tool takes. This binary has one test, since
+//! its allocator counts the allocations of the whole process. It counts the bytes that
+//! the code asks for, so the bound holds alike on every platform.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +14,8 @@ const INPUT_BYTES: usize = 4 << 20;
 /// Most heap that flattening one input may take at its peak: a fraction of the input,
 /// as the stored text keeps at most 4 KiB of it.
 const PEAK_BOUND: usize = 1 << 20;
+/// A tool that Claude Code does not have: every string of its input is kept.
+const OTHER_TOOL: &str = "mcp__x";
 
 /// The system allocator, counting the bytes in use and their peak.
 struct Counting;
@@ -57,10 +59,24 @@ fn repeated(head: &str, item: &str, tail: &str) -> String {
     json
 }
 
-/// The inputs: a command of one long string, a list of very many small edits, and a
-/// short command next to a field that the tool does not keep, a list of very many
-/// small objects.
-fn inputs() -> [(&'static str, &'static str, String); 3] {
+/// An object of at least [`INPUT_BYTES`] of keys that differ, each with a short string,
+/// the largest key first.
+fn falling_keys() -> String {
+    let count = INPUT_BYTES / r#""k0000000":"v","#.len() + 1;
+    let keys: Vec<String> = (1..=count)
+        .rev()
+        .map(|number| format!(r#""k{number:07}":"v""#))
+        .collect();
+    format!("{{{}}}", keys.join(","))
+}
+
+/// The cases: the tool, a name, the input and how its stored text starts. For a known
+/// tool, a command of one long string, a list of very many small edits, and a short
+/// command next to a field that the tool does not keep, a list of very many small
+/// objects. For another tool, a short string next to a list of very many small objects,
+/// lists or numbers, very many keys, one long string, and a list nested as deep as the
+/// input is long.
+fn cases() -> [(&'static str, &'static str, String, &'static str); 10] {
     let command = format!(r#"{{"command":"{}"}}"#, "c".repeat(INPUT_BYTES));
     let edits = repeated(
         r#"{"file_path":"f","edits":["#,
@@ -68,24 +84,54 @@ fn inputs() -> [(&'static str, &'static str, String); 3] {
         "]}",
     );
     let ignored = repeated(r#"{"command":"ls","x":["#, r#"{"":0}"#, "]}");
+    let list = |item| repeated(r#"{"a":"ls","k":["#, item, "]}");
+    let depth = INPUT_BYTES / 2;
+    let deep = format!(
+        r#"{{"a":"ls","k":{}"x"{}}}"#,
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
     [
-        ("Bash", "a long command", command),
-        ("MultiEdit", "many edits", edits),
-        ("Bash", "many ignored objects", ignored),
+        ("Bash", "a long command", command, "command: c"),
+        ("MultiEdit", "many edits", edits, "file_path: f\n"),
+        ("Bash", "many ignored objects", ignored, "command: ls"),
+        (
+            OTHER_TOOL,
+            "many objects of an empty key",
+            list(r#"{"":0}"#),
+            "a: ls",
+        ),
+        (
+            OTHER_TOOL,
+            "many small objects",
+            list(r#"{"a":0}"#),
+            "a: ls",
+        ),
+        (OTHER_TOOL, "many lists of a number", list("[0]"), "a: ls"),
+        (OTHER_TOOL, "many numbers", list("0"), "a: ls"),
+        (OTHER_TOOL, "many keys", falling_keys(), "k0000001: v\n"),
+        (
+            OTHER_TOOL,
+            "a long string",
+            format!(r#"{{"q":"{}"}}"#, "c".repeat(INPUT_BYTES)),
+            "q: c",
+        ),
+        (OTHER_TOOL, "a deep list", deep, "a: ls\nk: \\\u{2026}"),
     ]
 }
 
 #[test]
-fn flattening_the_input_of_a_known_tool_takes_a_bounded_heap() {
-    for (tool, case, input) in inputs() {
+fn flattening_tool_input_takes_a_bounded_heap() {
+    for (tool, case, input, start) in cases() {
         let raw = Sensitive::new(RawValue::from_string(input).expect("JSON"));
-        let start = IN_USE.load(Ordering::SeqCst);
-        PEAK.store(start, Ordering::SeqCst);
+        let begin = IN_USE.load(Ordering::SeqCst);
+        PEAK.store(begin, Ordering::SeqCst);
         let flat = flatten_tool_input(tool, &raw);
-        let peak = PEAK.load(Ordering::SeqCst) - start;
-        let text = flat.text.expose();
-        let kept = text.starts_with("command: ") || text.starts_with("file_path: f\n");
-        assert!(kept, "{case}: the first field is kept");
+        let peak = PEAK.load(Ordering::SeqCst) - begin;
+        assert!(
+            flat.text.expose().starts_with(start),
+            "{case}: the first field is kept"
+        );
         assert!(
             peak < PEAK_BOUND,
             "{case}: {peak} bytes at the peak, {} of input",
