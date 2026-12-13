@@ -1555,4 +1555,37 @@ mod on_disk {
             }
         }
     }
+
+    /// Lines after which a batch commits with the default limits.
+    const DEFAULT_BATCH_LINES: usize = 5000;
+    /// Lines of the transcript of the public indexer, and the bytes of the text of
+    /// each: a read block holds more lines than a batch commits after.
+    const SHORT_LINES: usize = 12_500;
+    const SHORT_TEXT: usize = 100;
+
+    #[test]
+    fn the_public_indexer_commits_in_batches_and_stamps_the_end_of_the_scan() {
+        let tree = Tree::new();
+        let line = json!({"type": "user", "cwd": ALPHA_CWD, "timestamp": "2026-01-02T03:04:05Z",
+                          "message": {"content": "y".repeat(SHORT_TEXT)}})
+        .to_string();
+        assert!(READ_BLOCK / (line.len() + 1) > DEFAULT_BATCH_LINES);
+        tree.put(
+            &tree.default_file(ALPHA, 1),
+            &text_of(&vec![line; SHORT_LINES]),
+            10,
+        );
+        let mut conn = empty_db();
+        let roots = tree.home.accepted(None);
+        let gate = tree.home.gate(&roots, None);
+        let report = Indexer::new(&mut conn, &gate)
+            .run(roots, &AtomicBool::new(false), &mut |_| {})
+            .expect("a pass");
+        // Two read blocks of more lines than a batch, then the rest.
+        assert!(report.commits >= 3, "{}", report.commits);
+        // The sources are added at the start of the pass and stamped at its end, by
+        // the clock of the system, a pass of these lines apart.
+        let times = "SELECT added_at < last_scan_at FROM sources ORDER BY id";
+        assert_eq!(table(&conn, times), ["1", "1"]);
+    }
 }
