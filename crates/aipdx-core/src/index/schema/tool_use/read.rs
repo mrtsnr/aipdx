@@ -20,6 +20,13 @@
 //! goes, and from then on every key from it on is passed over. A kept key that repeats
 //! after that may take lines back, by an empty or a shorter last value, so the object
 //! is then read again, keeping every key.
+//!
+//! What that leaves to cost. An object read again is read once more, whole, objects
+//! inside it included; when each of nested objects is read again, what lies inside
+//! them all is read twice for each of them, at most 2^8 = 256 times in all down to
+//! the limit. Read again, an object takes heap for each of its keys that holds text,
+//! which can come to more than a JSON tree of the object takes. A key that holds an
+//! escape is decoded whole; any other key is lent from the input.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
