@@ -2901,6 +2901,15 @@ bans!(
 RS
 because "$ROOT_BAN: $ROOT_FORBID"
 as_written
+lib_case root-bans-inside-a-macro-call-with-brackets "$FAIL" <<'RS'
+macro_rules! bans { ($($t:tt)*) => { $($t)* }; }
+bans![
+    #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
+    #![cfg_attr(not(target_os = "linux"), deny(unsafe_code))]
+];
+RS
+because "$ROOT_BAN: $ROOT_FORBID"
+as_written
 lib_case root-bans-inside-an-inline-module "$FAIL" <<'RS'
 pub mod inner {
     #![cfg_attr(target_os = "linux", forbid(unsafe_code))]
