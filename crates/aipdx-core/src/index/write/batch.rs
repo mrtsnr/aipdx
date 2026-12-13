@@ -26,7 +26,8 @@ use crate::index::schema::LIVE_FILE_CONFLICT_TARGET;
 use crate::transcript::ParseCounters;
 
 /// Opens the live row of a main transcript path, or finds it, and returns its id. The
-/// update on a conflict changes nothing; it is there so that the row is returned.
+/// update on a conflict writes back the path the row has, so no value changes, though
+/// SQLite counts the row as changed; it is there so that the row is returned.
 static FILE_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO files (source_id, rel_path, kind) VALUES (?1, ?2, 'main') \
