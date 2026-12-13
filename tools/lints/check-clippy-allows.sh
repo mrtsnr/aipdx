@@ -3,70 +3,67 @@
 #
 # The bans of clippy.toml (`disallowed-methods`, `disallowed-types` and
 # `disallowed-macros`) are the clippy lints `clippy::disallowed_methods`,
-# `clippy::disallowed_types` and `clippy::disallowed_macros`. Where a lint stands at
+# `clippy::disallowed_types` and `clippy::disallowed_macros`. Where one stands at
 # `deny`, an attribute or a lower level in a manifest can lift it. This check lets a
 # banned item be used only in the files that `tools/lints/clippy-allow.txt` lists for
-# its lint, whatever lifts the ban there. It runs clippy on the workspace once more
-# with the three lints at `--force-warn`, which no attribute and no level but
-# `forbid` lowers, so clippy reports every use of a banned item in the code it
-# builds, and fails:
+# its lint, whatever lifts the ban there. It runs clippy on the workspace with the
+# three lints at `--force-warn`, which no attribute and no level but `forbid` lowers,
+# so clippy reports every use of a banned item in the code it builds, and fails:
 # - a use in a file that the list does not name for its lint. A use that a macro
 #   writes, also a macro of a crate outside the workspace, counts in the file of the
-#   outermost macro call, where the code is compiled, not in the file of the macro;
-#   a use in a file outside the workspace root, or at a place that the check cannot
-#   read, fails whatever the list says;
-# - an entry of the list that names a file that does not exist, or that no use
-#   matches while every run with lifted bans succeeds;
-# - a run with lifted bans that fails, such as one with an error of the compiler,
-#   whose errors it names, or one that ends without its last line: such a run may
-#   miss uses, so the check does not read it as clean.
-# These runs build every target (`--all-targets`, build scripts too) of every crate
-# of the workspace, once with the default features and once with the TypeScript
-# bindings feature of the core crate, as the Clippy steps of CI do. A use that
-# several targets or runs report counts once.
+#   outermost macro call. A use in a file outside the root, or in one that the check
+#   cannot read, fails whatever the list says;
+# - an entry for a file that does not exist, or that no use matches while every run
+#   with lifted bans succeeds;
+# - a run with lifted bans that fails, whose compiler errors it names, or that ends
+#   without its last line: such a run may miss uses.
+# These runs build every target (build scripts too) of every crate of the workspace,
+# with the default features and with the TypeScript bindings feature of the core
+# crate, as the Clippy steps of CI do. A use that several targets or runs report
+# counts once.
 #
-# The check also makes a path of clippy.toml that leads nowhere fail: clippy only
-# warns about such a path, also under `-D warnings`. It runs clippy as the Clippy
-# steps of CI do, with the same two feature sets, and fails on every message about
-# clippy.toml, such as one about a field that clippy no longer reads, on every
-# message that says a path does not refer to a reachable item, and when the run
-# fails. Right after those CI steps cargo replays their results from its cache.
+# It also runs clippy as the Clippy steps of CI do, with the same two feature sets,
+# and fails on every message with a place in clippy.toml, such as one about a field
+# that clippy no longer reads, on every message that says a path leads to no item or
+# to one of the wrong kind, which clippy only warns about, also under `-D warnings`,
+# and when the run fails.
+#
+# Before these runs, which set CLIPPY_CONF_DIR to the root, it fails and stops on:
+# - a `clippy.toml` or `.clippy.toml` other than clippy.toml at the root, in the
+#   directory of a crate of the workspace or in one above it up to the root: clippy
+#   reads the first one it finds from the crate up, and so would the steps of CI.
+# It refuses to run with environment variables that carry compiler flags, name the
+# compiler or put a program around it.
 #
 # What the check cannot see, so that other means must cover it:
-# - a lint at `forbid`, as the workspace manifest sets the network bans today:
-#   `forbid` wins over `--force-warn`, so an allow of it (error E0453) and a use of it
-#   without one are errors that fail the run and the check. No use of such a lint
-#   can be listed; the list has work to do once its level is `deny`;
+# - a lint at `forbid`, as the network bans stand today: `forbid` wins over
+#   `--force-warn`, so an allow of it (error E0453) and a use without one fail the
+#   run and the check; the list has work to do once the level is `deny`;
 # - cargo configuration files (`.cargo/config.toml`): `--cap-lints allow` in their
 #   `rustflags` silences the runs with lifted bans altogether, so a use in a file
 #   that the list does not name stays unseen (and each entry of the list fails as
-#   unmatched); `-A` and `--cap-lints warn` there do not. A compiler or a wrapper
-#   that they name goes unchecked too. The check refuses to run with the environment
-#   variables that carry compiler flags, name the compiler or put a program around
-#   it;
-# - which attribute lifts a ban: an allow, one that a macro writes, one inside
-#   `cfg_attr`, `expect`, a lint group, `allow(warnings)` and a level in a manifest
-#   are all the same to it. An allow that covers no use lifts nothing and stays
-#   unseen until a use is written below it;
+#   unmatched); `-A` and `--cap-lints warn` there do not. A compiler, a wrapper, an
+#   alias of `cargo clippy`, CLIPPY_ARGS and CLIPPY_CONF_DIR with `force` set there go
+#   unchecked too;
+# - which attribute lifts a ban: an allow, one inside `cfg_attr` or written by a
+#   macro, `expect`, a lint group, `allow(warnings)` and a manifest level are alike;
+#   an allow that covers no use stays unseen until a use is written below it;
 # - how many uses a listed file holds: a new use there needs no new entry;
 # - code that no run builds: code for other targets than the one clippy runs on, and
 #   other feature combinations than those of CI;
-# - a path of clippy.toml with `allow-invalid = true`: clippy is told to keep quiet
-#   about it, so a misspelled one stays unseen;
-# - a path of a crate that no build of the workspace depends on: clippy skips it
-#   without a word, also when it is misspelled;
+# - a path of clippy.toml with `allow-invalid = true`, or of a crate that no build
+#   depends on: clippy keeps quiet about both, also when they are misspelled;
 # - an entry taken out of clippy.toml: what it banned is then allowed everywhere.
 #
 # Usage: tools/lints/check-clippy-allows.sh [ALLOW_FILE]
 #        tools/lints/check-clippy-allows.sh --root DIR [--lifted-json FILE]...
 #            [--normal-json FILE]... [ALLOW_FILE]
 #   ALLOW_FILE defaults to `clippy-allow.txt` next to this script. The first form
-#   runs clippy on the workspace of this repository. The second form runs no cargo:
-#   it reads the JSON messages of earlier runs with lifted bans (`--lifted-json`)
-#   and with the flags of CI (`--normal-json`), at least one of them, and finds the
-#   source files and the files of the list below DIR.
-# Exit status: 0 when every use is listed and every path of clippy.toml leads to an
-# item, 1 when not or when a clippy run fails, 2 on a usage error.
+#   runs clippy on this repository. The second runs no cargo: it reads the JSON
+#   messages of earlier runs with lifted bans and with the flags of CI, at least
+#   one, finds the files below DIR, and looks for clippy configuration files in DIR
+#   alone, as it knows no crates.
+# Exit status: 0 when all passes, 1 on a failure above, 2 on a usage error.
 set -euo pipefail
 
 readonly USAGE="usage: $0 [ALLOW_FILE]
@@ -98,79 +95,27 @@ check_environment() {
     done < <(compgen -e)
 }
 
-# Runs clippy with the given arguments and writes its JSON messages to a file. A
-# clippy configuration directory from the environment would replace the one of the
-# repository. The exit status of cargo does not count: the messages and the last
-# line of the run tell what happened.
+# Runs clippy with the given arguments and writes its JSON messages to a file, with
+# clippy.toml at the root as the configuration. The exit status of cargo does not
+# count: the messages and the last line of the run tell what happened.
 clippy_json() {
     local out=$1
     shift
-    env -u CLIPPY_CONF_DIR cargo clippy --message-format json "$@" </dev/null >"$out" || true
+    CLIPPY_CONF_DIR=$root cargo clippy --message-format json "$@" </dev/null >"$out" || true
 }
 
-root=""
-allow_file=""
-runs=()
-while (($# > 0)); do
-    case $1 in
-        --root | --lifted-json | --normal-json)
-            (($# >= 2)) || usage_error
-            case $1 in
-                --root) root=$2 ;;
-                --lifted-json) runs+=(lifted "$2") ;;
-                *) runs+=(normal "$2") ;;
-            esac
-            shift 2
-            ;;
-        -*) usage_error ;;
-        *)
-            [[ -z $allow_file ]] || usage_error
-            allow_file=$1
-            shift
-            ;;
-    esac
-done
-
-# An empty CDPATH keeps `cd` from printing the directory into the result.
-script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
-allow_file=${allow_file:-$script_dir/clippy-allow.txt}
-if [[ -n $root ]]; then
-    ((${#runs[@]} > 0)) || usage_error
-    if [[ ! -d $root ]]; then
-        echo "error: $root is not a directory" >&2
-        exit 2
-    fi
-else
-    ((${#runs[@]} == 0)) || usage_error
-    check_environment
-    if [[ ! -f $allow_file ]]; then
-        echo "error: $allow_file is not a file" >&2
-        exit 2
-    fi
-    # Cargo reads its configuration from the directory it runs in, so it runs in the
-    # workspace root; the list keeps its place.
-    allow_file=$(CDPATH='' cd -- "$(dirname -- "$allow_file")" && pwd -P)/$(basename -- "$allow_file")
-    root=$(CDPATH='' cd -- "$script_dir/../.." && pwd -P)
-    cd -- "$root"
-    work=$(mktemp -d)
-    trap 'rm -rf -- "$work"' EXIT
-    clippy_json "$work/normal.jsonl" "${RUN_FLAGS[@]}" -- -D warnings
-    clippy_json "$work/normal-bindings.jsonl" "${RUN_FLAGS[@]}" --features "$BINDINGS_FEATURE" -- -D warnings
-    clippy_json "$work/lifted.jsonl" "${RUN_FLAGS[@]}" -- "${LIFT_FLAGS[@]}"
-    clippy_json "$work/lifted-bindings.jsonl" "${RUN_FLAGS[@]}" --features "$BINDINGS_FEATURE" -- "${LIFT_FLAGS[@]}"
-    runs+=(normal "$work/normal.jsonl" normal "$work/normal-bindings.jsonl"
-        lifted "$work/lifted.jsonl" lifted "$work/lifted-bindings.jsonl")
-fi
-
-# Not `exec`: the temporary directory goes when the shell exits.
-perl - "$root" "$allow_file" "${runs[@]}" <<'PERL'
+# Runs the checks in perl: `configuration ROOT [METADATA]` before the clippy runs,
+# `runs ROOT ALLOW_FILE KIND FILE...` on their messages.
+checks() {
+    perl - "$@" <<'PERL'
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use File::Basename qw(dirname);
 use JSON::PP;
 
 binmode(STDERR, ":encoding(UTF-8)");
-my ($root, $allow_file, @runs) = @ARGV;
+my ($phase, $root, @rest) = @ARGV;
 $root =~ s{/+\z}{};
 my $real_root = abs_path($root);
 
@@ -182,15 +127,20 @@ my %CONFIGURATION = map { $_ => 1 } qw(clippy.toml .clippy.toml);
 my $NOWHERE = qr/does not refer to a reachable|expected a (?:function|type|macro), found/;
 
 my $JSON = JSON::PP->new;
-my %listed = read_allow($allow_file);
+my %printed;
+my $status = 0;
 # The uses of banned items, by file and lint, then by `line:column`, with what the
 # runs say about them.
 my %uses;
-my %printed;
-my $status = 0;
 # Whether a run with lifted bans failed: an entry without uses then says nothing.
 my $broken = 0;
 
+if ($phase eq "configuration") {
+    check_clippy_files(@rest ? members(@rest) : ());
+    exit $status;
+}
+my ($allow_file, @runs) = @rest;
+my %listed = read_allow($allow_file);
 while (my ($kind, $file) = splice(@runs, 0, 2)) {
     (my $label = $file) =~ s{.*/}{};
     my @items = read_run($file, $label);
@@ -228,6 +178,35 @@ sub usage_error {
 sub relative {
     my ($name) = @_;
     return $name =~ s{\A\Q$root\E/}{}r;
+}
+
+# The directories of the crates of the workspace, from `cargo metadata`.
+sub members {
+    open(my $in, "<", $_[0]) or usage_error("cannot read $_[0]: $!");
+    my $metadata = eval { $JSON->decode(join("", <$in>)) };
+    return map { dirname($_->{manifest_path}) } @{ $metadata->{packages} // [] } if ref $metadata eq "HASH";
+    report($_[0] =~ s{.*/}{}r, "cargo does not tell the crates of the workspace, so the check cannot run clippy", "");
+    return;
+}
+
+# Fails a clippy configuration file other than clippy.toml at the root in the root or
+# in a directory from a crate up to the root: clippy reads the first one it finds.
+sub check_clippy_files {
+    my %directories = ($real_root => 1);
+    for my $crate (@_) {
+        my $directory = abs_path($crate) // $crate;
+        for (; $directory ne $real_root && $directory ne "/"; $directory = dirname($directory)) {
+            $directories{$directory} = 1;
+        }
+    }
+    for my $directory (sort keys %directories) {
+        for my $name (sort keys %CONFIGURATION) {
+            my $path = "$directory/$name";
+            next if $path eq "$real_root/clippy.toml" || !(-e $path || -l $path);
+            report($path =~ s{\A\Q$real_root\E/}{}r,
+                "a clippy configuration file that clippy reads in place of clippy.toml at the root", "");
+        }
+    }
 }
 
 # Reads the allow list: `<file> <lint>` per line, `#` starts a comment. A file and
@@ -378,3 +357,62 @@ sub by_place {
     return $a[0] <=> $b[0] || $a[1] <=> $b[1];
 }
 PERL
+}
+
+root=""
+allow_file=""
+runs=()
+while (($# > 0)); do
+    case $1 in
+        --root | --lifted-json | --normal-json)
+            (($# >= 2)) || usage_error
+            case $1 in
+                --root) root=$2 ;;
+                --lifted-json) runs+=(lifted "$2") ;;
+                *) runs+=(normal "$2") ;;
+            esac
+            shift 2
+            ;;
+        -*) usage_error ;;
+        *)
+            [[ -z $allow_file ]] || usage_error
+            allow_file=$1
+            shift
+            ;;
+    esac
+done
+
+# An empty CDPATH keeps `cd` from printing the directory into the result.
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+allow_file=${allow_file:-$script_dir/clippy-allow.txt}
+if [[ -n $root ]]; then
+    ((${#runs[@]} > 0)) || usage_error
+    if [[ ! -d $root ]]; then
+        echo "error: $root is not a directory" >&2
+        exit 2
+    fi
+    checks configuration "$root"
+else
+    ((${#runs[@]} == 0)) || usage_error
+    check_environment
+    if [[ ! -f $allow_file ]]; then
+        echo "error: $allow_file is not a file" >&2
+        exit 2
+    fi
+    # Cargo reads its configuration from the directory it runs in, so it runs in the
+    # workspace root; the list keeps its place.
+    allow_file=$(CDPATH='' cd -- "$(dirname -- "$allow_file")" && pwd -P)/$(basename -- "$allow_file")
+    root=$(CDPATH='' cd -- "$script_dir/../.." && pwd -P)
+    cd -- "$root"
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    cargo metadata --no-deps --format-version 1 </dev/null >"$work/metadata.json" || true
+    checks configuration "$root" "$work/metadata.json"
+    clippy_json "$work/normal.jsonl" "${RUN_FLAGS[@]}" -- -D warnings
+    clippy_json "$work/normal-bindings.jsonl" "${RUN_FLAGS[@]}" --features "$BINDINGS_FEATURE" -- -D warnings
+    clippy_json "$work/lifted.jsonl" "${RUN_FLAGS[@]}" -- "${LIFT_FLAGS[@]}"
+    clippy_json "$work/lifted-bindings.jsonl" "${RUN_FLAGS[@]}" --features "$BINDINGS_FEATURE" -- "${LIFT_FLAGS[@]}"
+    runs+=(normal "$work/normal.jsonl" normal "$work/normal-bindings.jsonl"
+        lifted "$work/lifted.jsonl" lifted "$work/lifted-bindings.jsonl")
+fi
+checks runs "$root" "$allow_file" "${runs[@]}"
