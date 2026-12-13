@@ -2029,21 +2029,25 @@ pub(super) fn refuse_commits_from(conn: &mut Connection, first_refused: usize) -
 
 #[test]
 fn side_chain_lines_count_in_the_project_and_time_span_of_a_session() {
-    // The side chain line comes first and has the earliest time.
-    let side = json!({
-        "type": "user",
-        "isSidechain": true,
-        "cwd": "/side",
-        "timestamp": "1970-01-01T00:00:01Z",
-        "message": {"content": "t"},
-    })
-    .to_string();
+    let side_line = |timestamp: &str| {
+        json!({
+            "type": "user",
+            "isSidechain": true,
+            "cwd": "/side",
+            "timestamp": timestamp,
+            "message": {"content": "t"},
+        })
+        .to_string()
+    };
+    // Side chain lines come first and last, with the earliest and the latest time.
+    let first = side_line("1970-01-01T00:00:01Z");
     let main = message_line("user", Some("/main"), Some("1970-01-01T00:00:05Z"));
+    let last = side_line("1970-01-01T00:00:09Z");
     let mut conn = indexed_db(&[FILE]);
-    write_batches(&mut conn, (1, SESSION), &[&[&side, &main]]);
+    write_batches(&mut conn, (1, SESSION), &[&[&first, &main, &last]]);
     let project = ["'s-main' '/side' '/side'"];
     assert_eq!(table(&conn, SESSION_PROJECTS_SQL), project);
-    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 1000 5000"]);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 1000 9000"]);
 }
 
 #[test]
