@@ -32,11 +32,13 @@ pub(in crate::index::schema::tool_use) enum Branch {
     RestDiffers,
     /// Two keys read on like that agreed until one of them ended.
     RestEnds,
+    /// Raw text that two keys read on like that both went on with was passed over.
+    RestSkipped,
 }
 
 /// How many branches there are, and how many of them read an object; those of keys
 /// follow.
-pub(in crate::index::schema::tool_use) const BRANCHES: usize = 12;
+pub(in crate::index::schema::tool_use) const BRANCHES: usize = 13;
 pub(in crate::index::schema::tool_use) const OBJECT_BRANCHES: usize = 7;
 
 thread_local! {

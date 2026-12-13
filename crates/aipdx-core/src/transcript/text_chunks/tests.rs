@@ -257,3 +257,116 @@ fn raw_values_read_from_a_line_hold_no_white_space_around_them() {
     assert_eq!(results[0].get(), r#""y""#);
     assert_eq!(pieces(&results[0]).0.concat(), "y");
 }
+
+/// The escape of the code unit of the four hex digits `digits`.
+fn unit(digits: &str) -> String {
+    format!("\\u{digits}")
+}
+
+/// The bytes of the raw bodies of `left` and `right` that `skip_shared` passes over,
+/// after checking that it passes over the same text in both, and that what is left of
+/// each reads as the rest of its whole text.
+fn skipped(left: &str, right: &str, case: &str) -> usize {
+    let (left, right) = (parsed(left), parsed(right));
+    let mut left_chars = lossy_chars(&left).expect("a string");
+    let mut right_chars = lossy_chars(&right).expect("a string");
+    let before = left_chars.as_str().len();
+    let any = left_chars.skip_shared(&mut right_chars);
+    let skip = before - left_chars.as_str().len();
+    assert_eq!(any, skip > 0, "{case}");
+    let left_rest: String = left_chars.collect();
+    let right_rest: String = right_chars.collect();
+    let left_text = lossy_string(&left).expect("a string");
+    let right_text = lossy_string(&right).expect("a string");
+    assert!(left_text.ends_with(&left_rest), "{case}: left rest");
+    assert!(right_text.ends_with(&right_rest), "{case}: right rest");
+    assert!(
+        left_text[..left_text.len() - left_rest.len()]
+            == right_text[..right_text.len() - right_rest.len()],
+        "{case}: skipped text"
+    );
+    skip
+}
+
+#[test]
+fn shared_raw_text_is_skipped_up_to_where_it_reads_alike() {
+    let (lead, other_lead) = (unit("d83d"), unit("d800"));
+    // Each case: two raw strings and the bytes of their bodies skipped.
+    let cases = [
+        // Plain text up to a character of two bytes that differs in its last byte.
+        ("\"ab\u{e9}\"".to_owned(), "\"ab\u{e8}\"".to_owned(), 2),
+        // An escape that differs in its last digit is not skipped.
+        (
+            format!("\"ab{}\"", unit("00e9")),
+            format!("\"ab{}\"", unit("00e8")),
+            2,
+        ),
+        // Nor a pair that differs in the escape of its trailing surrogate.
+        (
+            format!("\"{lead}{}x\"", unit("de00")),
+            format!("\"{lead}{}x\"", unit("de01")),
+            0,
+        ),
+        // Nor a leading surrogate whose next escape differs: it may be its pair.
+        (
+            format!("\"{other_lead}{}\"", unit("0041")),
+            format!("\"{other_lead}{}\"", unit("dc00")),
+            0,
+        ),
+        // Nor one that ends the shared text: what follows decides its pair.
+        (
+            format!("\"{other_lead}{}\"", unit("dc00")),
+            format!("\"{other_lead}\u{1F600}\""),
+            0,
+        ),
+        // A leading surrogate that a character follows has no pair: it is skipped.
+        (
+            format!("\"{other_lead}z1\""),
+            format!("\"{other_lead}z2\""),
+            7,
+        ),
+        // A leading surrogate at the end of both is not skipped.
+        (format!("\"{other_lead}\""), format!("\"{other_lead}\""), 0),
+        // Escaped backslashes are skipped; a backslash that differs in its escape is
+        // not.
+        (r#""a\\b1""#.to_owned(), r#""a\\b2""#.to_owned(), 4),
+        (r#""x\\y""#.to_owned(), r#""x\"y""#.to_owned(), 1),
+        (r#""x\\\\\ny""#.to_owned(), r#""x\\\\\nz""#.to_owned(), 7),
+        // A whole string, and none.
+        (
+            format!("\"ab{}c\"", unit("0041")),
+            format!("\"ab{}c\"", unit("0041")),
+            9,
+        ),
+        (r#""a""#.to_owned(), r#""b""#.to_owned(), 0),
+        (r#""""#.to_owned(), r#""a""#.to_owned(), 0),
+    ];
+    for (index, (left, right, skip)) in cases.iter().enumerate() {
+        let case = format!("case {index}");
+        assert_eq!(skipped(left, right, &case), *skip, "{case}");
+        assert_eq!(skipped(right, left, &case), *skip, "{case}");
+    }
+}
+
+#[test]
+fn strings_written_alike_up_to_a_point_skip_only_what_reads_alike() {
+    // Two texts that agree up to a random character, written with the same random
+    // escapes as far as they agree, or the same text written two ways.
+    let mut skipped_any = 0;
+    for seed in 0..RANDOM_CASES / 4 {
+        let mut rng = SplitMix64::new(seed);
+        let text = random_text(&mut rng, TEXT_SIZE);
+        let cut = text.floor_char_boundary(rng.below(text.len() + 1));
+        let other = match rng.below(3) {
+            0 => text.clone(),
+            1 => format!("{}{}", &text[..cut], random_text(&mut rng, TEXT_SIZE)),
+            _ => text[..cut].to_owned(),
+        };
+        let left = json_string(&mut SplitMix64::new(seed), &text);
+        let right_seed = seed + u64::from(rng.below(2) == 1);
+        let right = json_string(&mut SplitMix64::new(right_seed), &other);
+        let skip = skipped(&left, &right, &format!("seed {seed}"));
+        skipped_any += u32::from(skip > 0);
+    }
+    assert!(skipped_any > 0);
+}

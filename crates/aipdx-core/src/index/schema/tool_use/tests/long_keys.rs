@@ -191,7 +191,7 @@ fn input_of_long_keys_reads_like_the_tree() {
     assert!(
         seen.iter().all(|count| *count > 0),
         "full, dropped, hidden, read again, rest of a list, left out, no text, \
-         cut, cut in a character, rest equal, rest differs, rest ends: {seen:?}"
+         cut, cut in a character, rest equal, rest differs, rest ends, rest skipped: {seen:?}"
     );
     assert!(
         known > 0 && unreadable > 0,

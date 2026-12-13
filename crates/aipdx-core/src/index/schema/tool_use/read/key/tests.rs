@@ -10,8 +10,10 @@ use crate::index::schema::tool_use::read::reached::{self, Branch};
 use crate::testutil::random::{SplitMix64, push_character};
 use crate::transcript::lossy_string;
 
-/// Random pairs of keys held to the lossy reading.
+/// Random pairs of keys held to the lossy reading, and pairs written alike up to a
+/// point.
 const RANDOM_PAIRS: u64 = 300;
+const ALIKE_PAIRS: u64 = 100;
 /// The whole of a chance.
 const PERCENT: u64 = 100;
 /// Chance that a key is written with only the escapes that JSON needs.
@@ -153,8 +155,38 @@ fn keys_compare_like_their_whole_text() {
     let keys = &seen[reached::OBJECT_BRANCHES..];
     assert!(
         keys.iter().all(|count| *count > 0),
-        "cut, cut in a character, rest equal, rest differs, rest ends: {keys:?}"
+        "cut, cut in a character, rest equal, rest differs, rest ends, rest skipped: {keys:?}"
     );
+}
+
+#[test]
+fn keys_written_alike_up_to_a_point_compare_like_their_whole_text() {
+    // Long keys that agree up to a random character past their starts, written with
+    // the same random escapes as far as they agree: the raw text that both go on with
+    // is passed over, and they still compare as their whole texts do.
+    let mut skipped = 0;
+    for seed in 0..ALIKE_PAIRS {
+        let mut rng = SplitMix64::new(seed);
+        let mut text = "a".repeat(KEY_START - SPREAD + rng.below(2 * SPREAD + 1));
+        let mut other = text.clone();
+        for _ in 0..rng.below(2 * MOST_TAILS + 1) {
+            let tail = *rng.pick(&TAILS);
+            text.push(tail);
+            other.push(tail);
+        }
+        if rng.chance(PERCENT / 2) {
+            other.truncate(other.floor_char_boundary(rng.below(other.len() + 1)));
+            for _ in 0..rng.below(MOST_TAILS + 1) {
+                other.push(*rng.pick(&TAILS));
+            }
+        }
+        let left = spelled(&mut SplitMix64::new(seed), &text);
+        let right = spelled(&mut SplitMix64::new(seed), &other);
+        reached::take();
+        assert_compare_like_text(&left, &right, &format!("seed {seed}"));
+        skipped += u32::from(reached::take()[Branch::RestSkipped as usize] > 0);
+    }
+    assert!(skipped > 0);
 }
 
 #[test]
@@ -279,6 +311,23 @@ fn the_rest_of_two_keys_decides_after_their_starts() {
         (
             format!(r#""\n{start}\ud800""#),
             format!(r#""\n{start}\ud83d\ude00""#),
+            Ordering::Less,
+        ),
+        // Written alike up to the escape of a trailing surrogate or right after the
+        // escape of a leading one, whose pair the next escape may be.
+        (
+            format!(r#""\n{start}\uD83D\uDE00""#),
+            format!(r#""\n{start}\uD83D\uDE01""#),
+            Ordering::Less,
+        ),
+        (
+            format!(r#""\n{start}\ud800\udc00""#),
+            format!("\"\\n{start}\\ud800\u{1F600}\""),
+            Ordering::Greater,
+        ),
+        (
+            format!(r#""\n{start}\ud800\u0041""#),
+            format!(r#""\n{start}\ud800\udc00""#),
             Ordering::Less,
         ),
         // A key without an escape that is longer than the start of another.

@@ -248,6 +248,103 @@ impl Iterator for LossyChars<'_> {
     }
 }
 
+/// Bytes compared at a time while looking for where two raw bodies first differ.
+const SHARED_CHUNK: usize = 64;
+/// Bytes of an escape of one character, and of a code unit, backslash included.
+const SHORT_ESCAPE_LEN: usize = 2;
+const UNIT_ESCAPE_LEN: usize = SHORT_ESCAPE_LEN + UNIT_DIGITS;
+
+impl LossyChars<'_> {
+    /// Skips the raw text that both this string and `other` go on with, as far as it
+    /// reads the same whatever follows it: up to the last place before the first byte
+    /// where they differ that no character or escape spans and where no leading
+    /// surrogate waits for its pair. Both then stand at the same place of their text,
+    /// having passed over the same characters. Returns whether any byte was skipped.
+    pub(crate) fn skip_shared(&mut self, other: &mut LossyChars<'_>) -> bool {
+        let skip = settled(self.rest, shared_len(self.rest, other.rest));
+        self.rest = &self.rest[skip..];
+        other.rest = &other.rest[skip..];
+        skip > 0
+    }
+}
+
+/// Bytes that `left` and `right` start with alike.
+fn shared_len(left: &str, right: &str) -> usize {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let most = left.len().min(right.len());
+    let mut at = 0;
+    while at + SHARED_CHUNK <= most && left[at..at + SHARED_CHUNK] == right[at..at + SHARED_CHUNK] {
+        at += SHARED_CHUNK;
+    }
+    at + left[at..most]
+        .iter()
+        .zip(&right[at..most])
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+/// The last place at or before byte `end` of the raw body `raw` up to which its text
+/// reads the same whatever bytes follow `end`.
+fn settled(raw: &str, end: usize) -> usize {
+    let whole = raw.floor_char_boundary(end);
+    let Some(last) = raw[..whole].rfind(ESCAPE) else {
+        return whole;
+    };
+    // A run of backslashes starts where a character or an escape ends; from there on
+    // they pair up into escaped backslashes, and an odd one out starts an escape.
+    if backslashes_up_to(raw, last).is_multiple_of(SHORT_ESCAPE_LEN)
+        || escape_settles(raw, last, end)
+    {
+        return whole;
+    }
+    before_waiting_lead(raw, last)
+}
+
+/// How many backslashes in a row end at byte `at` of `raw`, it included.
+fn backslashes_up_to(raw: &str, at: usize) -> usize {
+    raw.as_bytes()[..=at]
+        .iter()
+        .rev()
+        .take_while(|byte| char::from(**byte) == ESCAPE)
+        .count()
+}
+
+/// Whether the escape that starts at byte `at` of `raw`, the last backslash before
+/// byte `end`, ends by `end` and reads the same whatever follows `end`. An escape of a
+/// leading surrogate does only once a byte after it shows that no escape follows.
+fn escape_settles(raw: &str, at: usize, end: usize) -> bool {
+    if at + SHORT_ESCAPE_LEN > end {
+        return false;
+    }
+    if raw.get(at + ESCAPE.len_utf8()..at + SHORT_ESCAPE_LEN) != Some(UNIT_ESCAPE) {
+        return true;
+    }
+    let unit_end = at + UNIT_ESCAPE_LEN;
+    let Some(unit) = raw.get(at + SHORT_ESCAPE_LEN..unit_end).and_then(hex_unit) else {
+        return false;
+    };
+    unit_end < end || (unit_end == end && !LEADING.contains(&unit))
+}
+
+/// Byte `at` of `raw`, where an escape starts, or the start of the escape of a leading
+/// surrogate right before it, whose pair that escape may be.
+fn before_waiting_lead(raw: &str, at: usize) -> usize {
+    let Some(lead) = at.checked_sub(UNIT_ESCAPE_LEN) else {
+        return at;
+    };
+    let waits = raw
+        .as_bytes()
+        .get(lead)
+        .is_some_and(|byte| char::from(*byte) == ESCAPE)
+        && !backslashes_up_to(raw, lead).is_multiple_of(SHORT_ESCAPE_LEN)
+        && raw.get(lead + ESCAPE.len_utf8()..lead + SHORT_ESCAPE_LEN) == Some(UNIT_ESCAPE)
+        && raw
+            .get(lead + SHORT_ESCAPE_LEN..at)
+            .and_then(hex_unit)
+            .is_some_and(|unit| LEADING.contains(&unit));
+    if waits { lead } else { at }
+}
+
 /// The code unit that four hex digits write; `None` for anything else.
 fn hex_unit(digits: &str) -> Option<u16> {
     if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {

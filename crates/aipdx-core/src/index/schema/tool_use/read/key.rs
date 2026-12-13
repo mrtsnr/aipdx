@@ -111,9 +111,17 @@ impl PartialEq for Key<'_> {
 
 impl Eq for Key<'_> {}
 
-/// Compares the rest of two keys a piece at a time, as their UTF-8 bytes.
+/// Compares the rest of two keys a piece at a time, as their UTF-8 bytes. Where both
+/// stand between pieces, the raw text that both go on with is passed over at once.
 fn compare_rest(mut left: KeyBytes<'_>, mut right: KeyBytes<'_>) -> Ordering {
     loop {
+        if left.held().is_empty()
+            && right.held().is_empty()
+            && left.rest.skip_shared(&mut right.rest)
+        {
+            #[cfg(test)]
+            reached::note(reached::Branch::RestSkipped);
+        }
         let (left_piece, right_piece) = (left.piece(), right.piece());
         let common = left_piece.len().min(right_piece.len());
         if common == 0 {
