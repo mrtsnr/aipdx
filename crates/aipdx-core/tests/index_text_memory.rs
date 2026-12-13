@@ -1,7 +1,7 @@
-//! The heap that indexing a transcript with a large tool result takes. This binary
-//! has one test, since its allocator counts the allocations of the whole process.
-//! It is built on Unix only: elsewhere the file gate cannot tell files apart, so a
-//! pass reads no transcript.
+//! The heap that indexing a transcript with large content takes: a tool result, and
+//! the string content of a message. This binary has one test, since its allocator
+//! counts the allocations of the whole process. It is built on Unix only: elsewhere
+//! the file gate cannot tell files apart, so a pass reads no transcript.
 
 #![cfg(unix)]
 
@@ -29,6 +29,14 @@ const STORE_ALLOWANCE: usize = 1 << 20;
 /// adds the 64 KiB it keeps. The 4 MiB of room above that holds no more copy of the
 /// text, nor room reserved for one, in the pass that stores no text either.
 const PEAK_BOUND: usize = 36 << 20;
+/// Most bytes the heap may hold at the peak of a pass over a message whose content is
+/// a string of the same text. Reading the line takes about 24 MiB, three times the
+/// text: the reader's buffer and the raw content of the message. The 4 MiB of room
+/// above that holds no copy of the text, decoded or not.
+const STRING_PEAK_BOUND: usize = 28 << 20;
+/// The kinds of the blocks whose stored length is read back.
+const TOOL_RESULT: &str = "tool_result";
+const TEXT: &str = "text";
 /// The project directory and the transcript in it.
 const PROJECT: &str = "-work-alpha";
 const TRANSCRIPT: &str = "00000001-0000-4000-8000-000000000000.jsonl";
@@ -61,11 +69,18 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// A user line whose content is `content`, a JSON value.
+fn user_line(content: &str) -> String {
+    format!(
+        r#"{{"type":"user","cwd":"/work/alpha","timestamp":"2026-01-02T03:04:00Z","message":{{"content":{content}}}}}"#
+    )
+}
+
 /// A user line whose one block is a tool result with `content`, a JSON value.
 fn tool_result_line(content: &str) -> String {
-    format!(
-        r#"{{"type":"user","cwd":"/work/alpha","timestamp":"2026-01-02T03:04:00Z","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu-1","content":{content}}}]}}}}"#
-    )
+    user_line(&format!(
+        r#"[{{"type":"tool_result","tool_use_id":"toolu-1","content":{content}}}]"#
+    ))
 }
 
 /// The deny list of a home directory whose index lives in `data`.
@@ -81,8 +96,8 @@ fn deny_list(home: &Path, data: &Path) -> DenyList {
 
 /// Indexes a home directory that holds one transcript of `line`, and returns the
 /// peak of the heap during the pass over what was in use before it, and the length
-/// of the text stored for the tool result.
-fn peak_of_indexing(line: &str) -> (usize, i64) {
+/// of the text stored for the one block of the kind `kind`.
+fn peak_of_indexing(line: &str, kind: &str) -> (usize, i64) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let base = fs::canonicalize(dir.path()).expect("a real path");
     let (home, data) = (base.join("home"), base.join("data"));
@@ -115,20 +130,22 @@ fn peak_of_indexing(line: &str) -> (usize, i64) {
     let peak = PEAK.load(Ordering::SeqCst) - start;
     let text_len = conn
         .query_row(
-            "SELECT text_len FROM content_blocks WHERE kind = 'tool_result'",
-            [],
+            "SELECT text_len FROM content_blocks WHERE kind = ?1",
+            [kind],
             |row| row.get(0),
         )
-        .expect("the tool result row");
+        .expect("the row of the block");
     (peak, text_len)
 }
 
 #[test]
-fn storing_a_large_tool_result_copies_it_whole_no_more() {
+fn indexing_large_content_keeps_the_heap_within_its_bounds() {
     let text = "a".repeat(TEXT_BYTES);
     // Content of another JSON type stores no text, but is read and kept alike.
-    let (unstored, unstored_len) =
-        peak_of_indexing(&tool_result_line(&format!(r#"{{"data":"{text}"}}"#)));
+    let (unstored, unstored_len) = peak_of_indexing(
+        &tool_result_line(&format!(r#"{{"data":"{text}"}}"#)),
+        TOOL_RESULT,
+    );
     assert_eq!(unstored_len, 0);
     assert!(
         unstored < PEAK_BOUND,
@@ -144,7 +161,7 @@ fn storing_a_large_tool_result_copies_it_whole_no_more() {
         format!("[{}]", [item.as_str(); ITEMS].join(",")),
     ];
     for content in &contents {
-        let (peak, text_len) = peak_of_indexing(&tool_result_line(content));
+        let (peak, text_len) = peak_of_indexing(&tool_result_line(content), TOOL_RESULT);
         assert!(usize::try_from(text_len).expect("a length") >= TEXT_BYTES);
         let added = peak.saturating_sub(unstored);
         assert!(
@@ -153,4 +170,21 @@ fn storing_a_large_tool_result_copies_it_whole_no_more() {
         );
         assert!(peak < PEAK_BOUND, "{peak} bytes at the peak");
     }
+    // A list of many small items: only the first are read, and no list of them all
+    // is built.
+    let small_items = format!("[{}0]", "0,".repeat(TEXT_BYTES / 2 - 1));
+    let (peak, text_len) = peak_of_indexing(&tool_result_line(&small_items), TOOL_RESULT);
+    assert_eq!(text_len, 0);
+    assert!(
+        peak < PEAK_BOUND,
+        "{peak} bytes at the peak with small items"
+    );
+    // String content of a message, ending with an escape: it is stored from the raw
+    // content, not decoded first.
+    let (peak, text_len) = peak_of_indexing(&user_line(&format!("\"{text}\\n\"")), TEXT);
+    assert!(usize::try_from(text_len).expect("a length") >= TEXT_BYTES);
+    assert!(
+        peak < STRING_PEAK_BOUND,
+        "{peak} bytes at the peak with string content"
+    );
 }
