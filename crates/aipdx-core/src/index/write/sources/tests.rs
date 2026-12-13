@@ -125,6 +125,15 @@ fn no_roots_and_no_sources_change_no_row() {
     assert_eq!(commits.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn a_source_found_again_keeps_the_end_of_its_last_scan() {
+    let mut conn = indexed_db(&[]);
+    let id = source_id(&conn, ROOT_A, ORIGIN_DEFAULT, ADDED_AT).expect("added");
+    stamp_scan(&mut conn, [id], ADDED_AT).expect("stamped");
+    assert_eq!(source_id(&conn, ROOT_A, ORIGIN_DEFAULT, LATER), Ok(id));
+    assert_eq!(source_row(&conn, id).3, Some(ADDED_AT));
+}
+
 #[cfg(unix)]
 mod roots {
     use std::path::Path;
