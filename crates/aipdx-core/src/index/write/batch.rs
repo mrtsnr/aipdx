@@ -8,6 +8,9 @@
 //! on where the rows end. A transaction that does not commit takes all of it back, the
 //! commits before it stay, and the model ids that the pass looked up are forgotten,
 //! so no id of a row that the rollback removed is used again.
+//!
+//! The `generation` and `parser_version` of a file row are not written yet and keep
+//! their default of 0.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
