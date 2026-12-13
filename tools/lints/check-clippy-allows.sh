@@ -37,12 +37,13 @@
 #   `forbid` wins over `--force-warn`, so an allow of it (error E0453) and a use of it
 #   without one are errors that fail the run and the check. No use of such a lint
 #   can be listed; the list has work to do once its level is `deny`;
-# - compiler flags from cargo configuration files: `--cap-lints allow` in the
-#   `rustflags` of a `.cargo/config.toml` silences the runs with lifted bans
-#   altogether, so a use in a file that the list does not name stays unseen (and
-#   each entry of the list fails as unmatched); `-A` and `--cap-lints warn` there do
-#   not. The check refuses to run with the environment variables that carry compiler
-#   flags, name the compiler or put a program around it;
+# - cargo configuration files (`.cargo/config.toml`): `--cap-lints allow` in their
+#   `rustflags` silences the runs with lifted bans altogether, so a use in a file
+#   that the list does not name stays unseen (and each entry of the list fails as
+#   unmatched); `-A` and `--cap-lints warn` there do not. A compiler or a wrapper
+#   that they name goes unchecked too. The check refuses to run with the environment
+#   variables that carry compiler flags, name the compiler or put a program around
+#   it;
 # - which attribute lifts a ban: an allow, one that a macro writes, one inside
 #   `cfg_attr`, `expect`, a lint group, `allow(warnings)` and a level in a manifest
 #   are all the same to it. An allow that covers no use lifts nothing and stays
