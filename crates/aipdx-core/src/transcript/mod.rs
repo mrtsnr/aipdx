@@ -14,16 +14,18 @@ mod probe;
 mod records;
 #[cfg(test)]
 mod tests;
+mod text_chunks;
 
 use std::fmt;
 
 use serde::de::DeserializeOwned;
 
-pub(crate) use block::read_list;
 pub use block::{
     Block, Content, ImageBlock, MAX_CONTENT_BLOCKS, TextBlock, ThinkingBlock, ToolResultBlock,
     ToolUseBlock,
 };
+pub(crate) use block::{read_list, text_block_text};
+#[cfg(test)]
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
@@ -32,6 +34,7 @@ pub use records::{
     AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };
+pub(crate) use text_chunks::lossy_chunks;
 
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;

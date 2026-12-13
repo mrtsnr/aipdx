@@ -15,12 +15,11 @@ mod tests;
 
 use std::fmt;
 
-use serde::Deserializer as _;
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::envelope::{
-    Checked, FieldTally, from_raw_json, lenient_struct, lossy_string, lossy_text,
+    Checked, FieldTally, JsonStr, from_raw_json, lenient_struct, lossy_string, lossy_text,
 };
 use super::probe::TypeProbe;
 use super::records::UserLine;
@@ -43,6 +42,13 @@ const INJECTED_TEXT_PREFIXES: [&str; 7] = [
 
 /// Most items of a content list that are read into blocks.
 pub const MAX_CONTENT_BLOCKS: usize = 4096;
+
+/// The type of a text block.
+const TEXT_TYPE: &str = "text";
+/// The key of the text of a text block.
+const TEXT_KEY: &str = "text";
+/// Opens a JSON string.
+const QUOTE: char = '"';
 
 /// The content of a message.
 pub enum Content {
@@ -97,7 +103,7 @@ impl Block {
             return Self::Invalid;
         };
         let block = match probe.name() {
-            "text" => from_raw_json(raw).map(Self::Text),
+            TEXT_TYPE => from_raw_json(raw).map(Self::Text),
             "thinking" => from_raw_json(raw).map(Self::Thinking),
             "tool_use" => from_raw_json(raw).map(Self::ToolUse),
             "tool_result" => from_raw_json(raw).map(Self::ToolResult),
@@ -154,6 +160,50 @@ lenient_struct! {
     pub struct TextBlock ignoring ["type", "citations"] {
         /// The text.
         text: Sensitive<String> = "text" via lossy_text,
+    }
+}
+
+/// The raw JSON string of the text of a list item that [`Block::parse`] reads as a
+/// text block with text; `None` for every other item. The text is found in place,
+/// without the copy that a [`TextBlock`] holds: the keys are read as a text block
+/// reads them, so an item that fails there fails here too, and the last `text` key
+/// counts, `null` included.
+pub(crate) fn text_block_text(item: &RawValue) -> Option<&RawValue> {
+    let probe = TypeProbe::parse(item.get()).ok()?;
+    if probe.name() != TEXT_TYPE {
+        return None;
+    }
+    let TextOfBlock(text) = serde_json::from_str(item.get()).ok()?;
+    text.filter(|text| text.get().starts_with(QUOTE))
+}
+
+/// The raw value of the last `text` key of an object; see [`text_block_text`].
+struct TextOfBlock<'a>(Option<&'a RawValue>);
+
+impl<'de> Deserialize<'de> for TextOfBlock<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextVisitor;
+
+        impl<'de> Visitor<'de> for TextVisitor {
+            type Value = TextOfBlock<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut text = None;
+                while let Some(key) = map.next_key::<JsonStr<'de>>()? {
+                    let value: &'de RawValue = map.next_value()?;
+                    if key.as_str() == TEXT_KEY {
+                        text = Some(value);
+                    }
+                }
+                Ok(TextOfBlock(text))
+            }
+        }
+
+        deserializer.deserialize_map(TextVisitor)
     }
 }
 
