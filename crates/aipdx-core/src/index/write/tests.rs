@@ -624,6 +624,57 @@ fn model_ids_kept_past_a_rollback_break_the_contract() {
     assert_eq!(table(&conn, MESSAGE_MODELS_SQL), wrong);
 }
 
+/// Bytes of the longest model name whose id a pass keeps.
+const LONGEST_KEPT_NAME: usize = 256;
+
+/// Whether the id of the model `name` is kept: the row of the name is renamed behind
+/// the pass, which then adds a row only when it looks the name up.
+fn name_is_kept(name: &str) -> bool {
+    let mut conn = indexed_db(&[FILE]);
+    let tx = conn.transaction().expect("transaction");
+    let mut models = ModelIds::default();
+    let first = models.id(&tx, name).expect("added");
+    tx.execute("UPDATE models SET raw_name = 'renamed'", [])
+        .expect("renamed");
+    let second = models.id(&tx, name).expect("an id");
+    assert_eq!(models.id(&tx, name), Ok(second), "the same id once more");
+    second == first
+}
+
+#[test]
+fn model_names_past_the_longest_kept_are_looked_up_each_time() {
+    let lens = [
+        1,
+        LONGEST_KEPT_NAME,
+        LONGEST_KEPT_NAME + 1,
+        4 * LONGEST_KEPT_NAME,
+    ];
+    let kept = lens.map(|len| name_is_kept(&"m".repeat(len)));
+    assert_eq!(kept, [true, true, false, false]);
+}
+
+#[test]
+fn the_longest_kept_model_name_is_counted_in_bytes() {
+    let wide = "€";
+    // The fewest characters of three bytes each that are past the longest name kept
+    // when counted in bytes; counted in characters, they are not.
+    let past = LONGEST_KEPT_NAME / wide.len() + 1;
+    assert!(wide.repeat(past).len() > LONGEST_KEPT_NAME && past <= LONGEST_KEPT_NAME);
+    assert!(!name_is_kept(&wide.repeat(past)), "too many bytes");
+    assert!(name_is_kept(&wide.repeat(past - 1)), "few enough bytes");
+}
+
+#[test]
+fn a_long_model_name_has_one_row() {
+    let name = "m".repeat(LONGEST_KEPT_NAME + 1);
+    let mut conn = indexed_db(&[FILE]);
+    let mut rows = model_line(&name, 0);
+    rows.extend(model_line(&name, 1000));
+    write_rows(&mut conn, (1, SESSION), rows, &mut ModelIds::default()).expect("written");
+    assert_eq!(table(&conn, MODEL_ROWS_SQL), [format!("1 '{name}'")]);
+    assert_eq!(table(&conn, "SELECT model_id FROM messages"), ["1", "1"]);
+}
+
 #[test]
 fn model_names_differ_in_letter_case() {
     let mut conn = indexed_db(&[FILE, "b.jsonl"]);
@@ -787,7 +838,7 @@ fn a_failed_write_leaves_the_transaction_to_the_caller() {
     let Err(Halt::Database(_)) = writer.write(&tx, second, &mut models) else {
         panic!("the trigger refuses the second block");
     };
-    // The rows written before the error stay in the open transaction.
+    // A refused row leaves the rows written before it in the open transaction.
     assert!(!tx.is_autocommit());
     let held = ["sessions", "models", "messages", "content_blocks"].map(|table| count(&tx, table));
     assert_eq!(held, [1, 1, 2, 2]);
@@ -795,6 +846,173 @@ fn a_failed_write_leaves_the_transaction_to_the_caller() {
     let left =
         ["sessions", "models", "messages", "content_blocks"].map(|table| count(&conn, table));
     assert_eq!(left, [0; 4]);
+}
+
+/// Every table that the writer fills.
+const WRITTEN_TABLES: [&str; 5] = [
+    "sessions",
+    "models",
+    "messages",
+    "content_blocks",
+    "parse_errors",
+];
+/// Pages that the database may grow by, past its size with the schema, before its
+/// disk counts as full.
+const SPARE_PAGES: i64 = 4;
+/// Bytes of the long text of each line that fills the disk: as many as a block keeps,
+/// so that the row holding it takes more pages than [`SPARE_PAGES`].
+const FILL_TEXT: usize = STORED_LIMIT;
+/// Lines that fill the disk, at most; a test that writes them all fails.
+const MAX_FILL_LINES: u64 = 100;
+
+/// A user line whose one block holds the long text. Its message row is short and
+/// seldom needs a new page, so the disk fills while its block is inserted.
+fn block_fill_line() -> String {
+    let text = "z".repeat(FILL_TEXT);
+    format!(r#"{{"type":"user","message":{{"content":"{text}"}}}}"#)
+}
+
+/// An assistant line without blocks whose request id is the long text, so the disk
+/// fills while its message row is inserted.
+fn message_fill_line() -> String {
+    let id = "z".repeat(FILL_TEXT);
+    format!(r#"{{"type":"assistant","requestId":"{id}","message":{{"id":"m"}}}}"#)
+}
+
+/// On a full disk SQLite takes back only the failed statement when the statement
+/// keeps a journal of its own, as an insert that returns the id of its row does: the
+/// message insert. Otherwise it rolls the whole transaction back, as on the block
+/// insert. The disk here fills while a block is inserted: the message row of the last
+/// line is added, its block is not.
+fn full_at_a_block(
+    conn: &mut Connection,
+) -> (rusqlite::Transaction<'_>, LineWriter<'static>, Halt) {
+    let (tx, writer, halt, fitted) = filled_disk(conn, &block_fill_line());
+    let counts = writer.counts();
+    let found = (counts.messages, counts.blocks);
+    assert_eq!(found, (fitted + 2, fitted + 2), "a block met the full disk");
+    (tx, writer, halt)
+}
+
+/// As [`full_at_a_block`], but the disk fills while a message row is inserted, and no
+/// block row of the lines that fill it is written.
+fn full_at_a_message(
+    conn: &mut Connection,
+) -> (rusqlite::Transaction<'_>, LineWriter<'static>, Halt) {
+    let (tx, writer, halt, fitted) = filled_disk(conn, &message_fill_line());
+    let counts = writer.counts();
+    let found = (counts.messages, counts.blocks);
+    assert_eq!(found, (fitted + 1, 2), "a message row met the full disk");
+    (tx, writer, halt)
+}
+
+/// Lets the database of `conn` grow by [`SPARE_PAGES`] pages only, then writes in a
+/// new transaction an assistant line with a model, a bad line and copies of `line`
+/// until the disk is full. Returns the transaction, its writer, the error and how
+/// many copies were written before it.
+fn filled_disk<'c>(
+    conn: &'c mut Connection,
+    line: &str,
+) -> (rusqlite::Transaction<'c>, LineWriter<'static>, Halt, u64) {
+    let pages: i64 = conn
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("page count");
+    let most: i64 = conn
+        .pragma_update_and_check(None, "max_page_count", pages + SPARE_PAGES, |row| {
+            row.get(0)
+        })
+        .expect("page limit");
+    assert_eq!(most, pages + SPARE_PAGES);
+    let tx = conn.transaction().expect("transaction");
+    let mut writer = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut models = ModelIds::default();
+    let start = [TWO_LINES[1], "bad"];
+    for row in rows_of(&start, 0, FIRST_LINE) {
+        writer.write(&tx, row, &mut models).expect("fits");
+    }
+    let held = WRITTEN_TABLES.map(|table| count(&tx, table));
+    assert_eq!(held, [1, 1, 1, 2, 1], "every table holds a row");
+    let mut offset = u64::try_from(text_of(&start).len()).expect("small");
+    let len = u64::try_from(line.len()).expect("small") + 1;
+    for written in 0..MAX_FILL_LINES {
+        for row in rows_of(&[line], offset, FIRST_LINE + 2 + written) {
+            if let Err(halt) = writer.write(&tx, row, &mut models) {
+                return (tx, writer, halt, written);
+            }
+        }
+        offset += len;
+    }
+    panic!("the disk did not fill within {MAX_FILL_LINES} lines");
+}
+
+#[test]
+fn a_full_disk_stops_the_write_with_a_database_error() {
+    let fills: [fn(&mut Connection) -> Halt; 2] = [
+        |conn| full_at_a_block(conn).2,
+        |conn| full_at_a_message(conn).2,
+    ];
+    for fill in fills {
+        let mut conn = indexed_db(&[FILE]);
+        let halt = fill(&mut conn);
+        let Halt::Database(super::WriteError::Database(failure)) = halt else {
+            panic!("a database error, not {halt:?}");
+        };
+        assert_eq!(failure.code, Some(rusqlite::ErrorCode::DiskFull));
+    }
+}
+
+#[test]
+fn a_full_disk_met_by_a_block_ends_the_transaction_with_every_row_taken_back() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, _, _) = full_at_a_block(&mut conn);
+    assert!(tx.is_autocommit(), "SQLite ended the transaction");
+    drop(tx);
+    assert_eq!(WRITTEN_TABLES.map(|table| count(&conn, table)), [0; 5]);
+}
+
+#[test]
+fn a_full_disk_met_by_a_message_row_takes_back_that_row_only() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, writer, _) = full_at_a_message(&mut conn);
+    assert!(!tx.is_autocommit(), "the transaction is still open");
+    let messages = i64::try_from(writer.counts().messages).expect("few");
+    let held = WRITTEN_TABLES.map(|table| count(&tx, table));
+    assert_eq!(held, [1, 1, messages, 2, 1], "the rows written before stay");
+    drop(tx);
+    assert_eq!(WRITTEN_TABLES.map(|table| count(&conn, table)), [0; 5]);
+}
+
+/// Breaks the contract on purpose, to show why nothing more is written through a
+/// transaction after a database error: once SQLite has ended it, a line written
+/// through it is committed on its own, and stays when the transaction is dropped.
+#[test]
+fn writing_on_after_a_full_disk_breaks_the_contract() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, mut writer, _) = full_at_a_block(&mut conn);
+    for row in bad_lines(1, 0) {
+        writer
+            .write(&tx, row, &mut ModelIds::default())
+            .expect("no error");
+    }
+    drop(tx);
+    assert_eq!(count(&conn, "parse_errors"), 1);
+}
+
+#[test]
+fn a_rollback_fails_once_a_full_disk_met_by_a_block_ended_the_transaction() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, _, _) = full_at_a_block(&mut conn);
+    assert!(
+        tx.rollback().is_err(),
+        "no transaction is left to roll back"
+    );
+}
+
+#[test]
+fn a_rollback_succeeds_after_a_full_disk_met_by_a_message_row() {
+    let mut conn = indexed_db(&[FILE]);
+    let (tx, _, _) = full_at_a_message(&mut conn);
+    tx.rollback().expect("the transaction is still open");
 }
 
 #[test]

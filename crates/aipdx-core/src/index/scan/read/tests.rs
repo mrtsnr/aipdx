@@ -4,7 +4,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::{
-    AppendReader, FileState, Limits, Piece, ReadError, ResumePoint, RewriteReason, Start, Tail,
+    AppendReader, FileState, Limits, MAX_LINE_BYTES, Piece, ReadError, ResumePoint, RewriteReason,
+    Start, Tail,
 };
 use crate::index::hash::xxh3;
 use crate::safefs::SafeFsError;
@@ -15,6 +16,10 @@ use crate::transcript::{FIRST_LINE, Lines};
 /// so that a change of either size fails the tests.
 const ANCHOR: usize = 4096;
 const HEAD: usize = 4096;
+/// Longest line the reader hands out, written out for the same reason.
+const LINE_LIMIT: usize = 64 * 1024 * 1024;
+/// A line length past several read blocks of 1 MiB and far below the line limit.
+const SEVERAL_BLOCKS: usize = 3 * 1024 * 1024;
 /// Limits small enough to cross every one of them with a few hundred bytes.
 const SMALL: Limits = Limits {
     max_line: 64,
@@ -29,6 +34,17 @@ const MEDIUM: Limits = Limits {
     large_buffer: 1024,
     shrunk_buffer: 512,
 };
+/// Limits whose line limit is past both hashed windows, as the default one is, and
+/// still small: every skipped line is longer than the windows.
+const PAST_THE_WINDOWS: Limits = Limits {
+    max_line: 4200,
+    read_block: 1000,
+    large_buffer: 16384,
+    shrunk_buffer: 4096,
+};
+/// Lengths of skipped lines over [`PAST_THE_WINDOWS`], one shorter and one longer
+/// than both windows together.
+const LONGER_THAN_THE_WINDOWS: [usize; 2] = [5000, 9000];
 /// Lines in [`long_file`]: past the head window and two anchor windows.
 const LONG_FILE_LINES: usize = 300;
 /// A line number in the middle of a file, for a resume point read elsewhere.
@@ -38,6 +54,8 @@ const INJECTED: io::ErrorKind = io::ErrorKind::TimedOut;
 /// Most bytes a failing source hands out per read, so that a failed read can leave
 /// it part of the way into a block.
 const SHORT_READ: usize = 3;
+/// A byte of the first line of [`long_file`], changed in place while a pass goes on.
+const CHANGED_BYTE: usize = 5;
 
 /// A piece, owned and comparable.
 #[derive(Debug, PartialEq, Eq)]
@@ -415,6 +433,47 @@ fn line_at_the_limit_is_kept_and_one_byte_more_is_skipped() {
 }
 
 #[test]
+fn line_at_the_limit_is_kept_with_every_block_size() {
+    let at_limit = [vec![b'x'; SMALL.max_line - 1], vec![b'\n']].concat();
+    let over = line_over(SMALL);
+    for read_block in 1..=SMALL.max_line {
+        let limits = Limits {
+            read_block,
+            ..SMALL
+        };
+        let (pieces, _) = read_all(&at_limit, Start::Beginning, limits);
+        assert_eq!(pieces, [lines(0, FIRST_LINE, &at_limit)], "{read_block}");
+        let (pieces, _) = read_all(&over, Start::Beginning, limits);
+        assert_eq!(
+            pieces,
+            [Seen::Oversized { offset: 0, line: 1 }],
+            "{read_block}"
+        );
+    }
+}
+
+#[test]
+fn line_limit_is_64_mib() {
+    assert_eq!(MAX_LINE_BYTES, LINE_LIMIT);
+    assert_eq!(Limits::DEFAULT.max_line, LINE_LIMIT);
+}
+
+#[test]
+fn line_longer_than_a_read_block_is_handed_out_with_the_default_limits() {
+    let long_line = [vec![b'x'; SEVERAL_BLOCKS], vec![b'\n']].concat();
+    let bytes = [&b"a\n"[..], &long_line, b"b\n"].concat();
+    let (pieces, point) = read_all(&bytes, Start::Beginning, Limits::DEFAULT);
+    assert!(
+        pieces
+            .iter()
+            .all(|piece| matches!(piece, Seen::Lines { .. })),
+        "a line was skipped"
+    );
+    assert_eq!(joined(&pieces), bytes);
+    assert_eq!(point.lines, 3);
+}
+
+#[test]
 fn oversized_lines_in_a_row_and_lines_after_them_in_one_block() {
     let long_line = [&[b'x'; 70][..], b"\n"].concat();
     let bytes = [&long_line[..], &long_line, b"a\nb\nc"].concat();
@@ -455,11 +514,124 @@ fn reading_ends_only_after_the_lines_left_behind_a_skipped_line() {
 }
 
 #[test]
+fn reading_ends_with_a_skipped_line_when_only_an_unfinished_line_is_left() {
+    let bytes = [&[b'x'; 70][..], b"\nab"].concat();
+    let limits = Limits {
+        read_block: 64,
+        ..SMALL
+    };
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, limits).expect("opened");
+    assert_eq!(
+        tail.next_piece().map(|piece| piece.map(seen)),
+        Ok(Some(Seen::Oversized { offset: 0, line: 1 }))
+    );
+    assert!(tail.at_end());
+    assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), Ok(None));
+    assert!(tail.at_end());
+    assert_eq!(tail.resume_point(), expected_point(&bytes, 71, 1));
+}
+
+#[test]
 fn oversized_line_without_line_feed_consumes_nothing() {
     let bytes = [&b"a\n"[..], &[b'x'; 100]].concat();
     let (pieces, point) = read_all(&bytes, Start::Beginning, SMALL);
     assert_eq!(pieces, [lines(0, FIRST_LINE, b"a\n")]);
     assert_eq!(point, expected_point(&bytes, 2, 1));
+}
+
+/// A line one byte over the line limit of `limits`, its line feed included.
+fn line_over(limits: Limits) -> Vec<u8> {
+    [vec![b'x'; limits.max_line], vec![b'\n']].concat()
+}
+
+/// Reads all of `bytes` and changes byte `index` in place right after the first
+/// piece, checking that every later resume point holds the hashes of the bytes
+/// handed out, not of the changed ones. Returns the last resume point.
+fn read_changed_after_the_first_piece(bytes: &[u8], index: usize) -> ResumePoint {
+    let mut tail = tail_of(bytes, bytes.len(), Start::Beginning, MEDIUM).expect("opened");
+    assert!(tail.next_piece().expect("read").is_some());
+    tail.reader.get_mut()[index] ^= 1;
+    while tail.next_piece().expect("read").is_some() {
+        let offset = narrow(tail.offset);
+        assert!(offset <= bytes.len(), "past the length: {offset}");
+        let expected = expected_point(bytes, offset, line_count(&bytes[..offset]));
+        assert_eq!(tail.resume_point(), expected, "{offset}");
+    }
+    assert!(tail.at_end());
+    tail.resume_point()
+}
+
+#[test]
+fn head_changed_in_place_during_a_pass_is_a_head_mismatch_also_after_a_skipped_line() {
+    let ordinary = long_file();
+    let without_skip = [&ordinary[..], b"z\n"].concat();
+    let with_skip = [&ordinary[..], &line_over(MEDIUM), b"z\n"].concat();
+    let mismatch = Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
+    for bytes in [without_skip, with_skip] {
+        // The changed byte is in the head window, outside the last anchor window.
+        assert!(bytes.len() > CHANGED_BYTE + ANCHOR);
+        let point = read_changed_after_the_first_piece(&bytes, CHANGED_BYTE);
+        assert_eq!(point.offset, widen(bytes.len()));
+        assert_eq!(resume_changed(&bytes, point, CHANGED_BYTE), mismatch);
+    }
+}
+
+#[test]
+fn skipped_lines_while_the_head_is_short_keep_the_bytes_handed_out() {
+    let over = line_over(MEDIUM);
+    let mismatch = Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
+    // The head and the window both hold bytes handed out before the skipped lines,
+    // and the skipped bytes complete them.
+    for skipped in [over.clone(), [&over[..], &over].concat()] {
+        let bytes = [&b"ab\n"[..], &skipped, &long_file()].concat();
+        let point = read_changed_after_the_first_piece(&bytes, 1);
+        assert_eq!(resume_changed(&bytes, point, 1), mismatch);
+    }
+}
+
+#[test]
+fn skipped_line_at_the_start_gives_the_head_its_bytes() {
+    let bytes = [&line_over(MEDIUM)[..], &long_file()].concat();
+    let point = read_changed_after_the_first_piece(&bytes, 0);
+    let mismatch = Err(ReadError::Rewritten(RewriteReason::HeadMismatch));
+    assert_eq!(resume_changed(&bytes, point, 0), mismatch);
+}
+
+/// A line of `len` bytes, its line feed included, whose bytes tell where they are in
+/// it: its first and its last bytes differ.
+fn varied_line(len: usize) -> Vec<u8> {
+    let mut line: Vec<u8> = (0_u32..)
+        .flat_map(|n| format!("{n:07},").into_bytes())
+        .take(len - 1)
+        .collect();
+    line.push(b'\n');
+    line
+}
+
+#[test]
+fn skipped_line_longer_than_the_windows_hashes_its_first_and_last_bytes() {
+    for len in LONGER_THAN_THE_WINDOWS {
+        let line = varied_line(len);
+        // A head short of its window when the line starts, and one already complete.
+        for before in [b"ab\n".to_vec(), long_file()] {
+            let bytes = [&before[..], &line, b"z\n"].concat();
+            let mut tail =
+                tail_of(&bytes, bytes.len(), Start::Beginning, PAST_THE_WINDOWS).expect("opened");
+            let mut skipped = Vec::new();
+            while let Some(piece) = tail.next_piece().expect("read") {
+                if let Piece::Oversized { offset, line } = piece {
+                    skipped.push((offset, line));
+                }
+                let offset = narrow(tail.offset);
+                assert!(offset <= bytes.len(), "past the length: {offset}");
+                let expected = expected_point(&bytes, offset, line_count(&bytes[..offset]));
+                assert_eq!(tail.resume_point(), expected, "{len} {offset}");
+            }
+            let line_number = line_count(&before) + FIRST_LINE;
+            assert_eq!(skipped, [(widen(before.len()), line_number)], "{len}");
+            assert_eq!(narrow(tail.offset), bytes.len());
+        }
+    }
 }
 
 #[test]
@@ -538,6 +710,49 @@ impl Seek for NoSeekBack {
             _ => self.0.seek(to),
         }
     }
+}
+
+/// A source cut short to `len` bytes when it is first sought back, as a file that
+/// shrinks while a skipped line is read.
+struct ShrinksOnSeekBack {
+    bytes: Cursor<Vec<u8>>,
+    len: usize,
+}
+
+impl Read for ShrinksOnSeekBack {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.bytes.read(buf)
+    }
+}
+
+impl Seek for ShrinksOnSeekBack {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if matches!(to, SeekFrom::Start(offset) if offset < self.bytes.position()) {
+            self.bytes.get_mut().truncate(self.len);
+        }
+        self.bytes.seek(to)
+    }
+}
+
+#[test]
+fn file_shorter_than_the_head_after_a_skipped_line_is_an_error() {
+    let bytes = [&b"ab\n"[..], &line_over(SMALL), b"c\n"].concat();
+    let source = ShrinksOnSeekBack {
+        bytes: Cursor::new(bytes.clone()),
+        len: 2,
+    };
+    let mut tail = Tail::new(source, widen(bytes.len()), Start::Beginning, SMALL).expect("opened");
+    assert_eq!(
+        tail.next_piece().map(|piece| piece.map(seen)),
+        Ok(Some(lines(0, FIRST_LINE, b"ab\n")))
+    );
+    let before = tail.resume_point();
+    // The file is now shorter than the head handed out.
+    let failed = Err(ReadError::Io(io::ErrorKind::UnexpectedEof));
+    assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), failed);
+    assert_eq!(tail.resume_point(), before);
+    assert!(!tail.at_end());
+    assert_eq!(tail.next_piece().map(|piece| piece.map(seen)), failed);
 }
 
 /// A source that fails its `fail_at`-th read, after short reads.
