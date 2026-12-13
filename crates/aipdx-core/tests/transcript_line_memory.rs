@@ -1,24 +1,29 @@
-//! The heap that reading one transcript line takes when a large value of the line is
-//! a list of very many small items. This binary has one test, since its allocator
-//! counts the allocations of the whole process.
+//! The heap that reading one transcript line takes when the iterations of its usage
+//! take nearly the whole line: a list of very many small items or of a few long
+//! ones. This binary has one test, since its allocator counts the allocations of the
+//! whole process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use aipdx_core::transcript::{Record, parse_line};
+use aipdx_core::transcript::{Iterations, Record, parse_line};
 
 /// Bytes of each line: 4 MiB.
 const LINE_BYTES: usize = 4 << 20;
-/// Most heap that reading a line may take: 64 KiB. Only the number of items of the
-/// list is kept, and reading the line takes well under a kilobyte, whatever its
-/// length. The bound is a sixty-fourth of the line, so it has no room for a copy of
-/// the list, nor for a byte for each item of any of the lists.
+/// Most heap that reading a line may take: 64 KiB. Only the number of items is
+/// kept, and reading the line takes well under a kilobyte, whatever its length. The
+/// bound is a sixty-fourth of the line, so it has no room for a copy of the list or
+/// of one of its long items, nor for a byte for each item of any of the lists.
 const PEAK_BOUND: usize = 64 << 10;
-/// The start and the end of an assistant line whose usage has an iteration list.
-const LINE_START: &str = r#"{"type":"assistant","message":{"usage":{"iterations":["#;
-const LINE_END: &str = "]}}}";
-/// Items of the lists, from one to seven bytes each.
-const ITEMS: [&str; 5] = ["0", "{}", "[]", r#""""#, r#"{"a":0}"#];
+/// The start and the end of an assistant line around the value of its iterations.
+const LINE_START: &str = r#"{"type":"assistant","message":{"usage":{"iterations":"#;
+const LINE_END: &str = "}}}";
+/// Bytes left for the value of the iterations in a line of [`LINE_BYTES`].
+const VALUE_BYTES: usize = LINE_BYTES - LINE_START.len() - LINE_END.len();
+/// Small items that a list repeats, from one to seven bytes each.
+const SMALL_ITEMS: [&str; 5] = ["0", "{}", "[]", r#""""#, r#"{"a":0}"#];
+/// The numbers of long strings that a list holds.
+const LONG_ITEM_COUNTS: [usize; 2] = [1, 4];
 
 /// The system allocator, counting the bytes in use and their peak.
 struct Counting;
@@ -48,26 +53,60 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// An assistant line of at most [`LINE_BYTES`] whose iteration list repeats `item`,
-/// and the number of items in it.
-fn line_of(item: &str) -> (String, usize) {
-    let mut line = String::with_capacity(LINE_BYTES);
-    line.push_str(LINE_START);
+/// A value of the iterations, its name in a report and the number of items that
+/// reading it gives; `None` for a value that is no list.
+struct Case {
+    name: String,
+    value: String,
+    len: Option<usize>,
+}
+
+/// A list that repeats `item` as often as [`VALUE_BYTES`] allows.
+fn small_items(item: &str) -> Case {
+    let mut value = String::with_capacity(VALUE_BYTES);
+    value.push('[');
     let mut count = 0;
-    while line.len() + 1 + item.len() + LINE_END.len() <= LINE_BYTES {
+    // A comma before the item and the closing bracket after it.
+    while value.len() + 1 + item.len() < VALUE_BYTES {
         if count > 0 {
-            line.push(',');
+            value.push(',');
         }
-        line.push_str(item);
+        value.push_str(item);
         count += 1;
     }
-    line.push_str(LINE_END);
-    (line, count)
+    value.push(']');
+    Case {
+        name: format!("list of {item}"),
+        value,
+        len: Some(count),
+    }
+}
+
+/// A list of `count` strings as long as [`VALUE_BYTES`] allows.
+fn long_items(count: usize) -> Case {
+    // The brackets and the commas take one byte more than there are items.
+    let item = long_string((VALUE_BYTES - count - 1) / count);
+    Case {
+        name: format!("list of long strings: {count}"),
+        value: format!("[{}]", vec![item; count].join(",")),
+        len: Some(count),
+    }
+}
+
+/// A JSON string of `bytes` bytes, the quotes included.
+fn long_string(bytes: usize) -> String {
+    format!("\"{}\"", "x".repeat(bytes - 2))
+}
+
+fn cases() -> Vec<Case> {
+    let small = SMALL_ITEMS.into_iter().map(small_items);
+    small.chain(LONG_ITEM_COUNTS.map(long_items)).collect()
 }
 
 /// Reads `line` and returns the peak of the heap during the read over what was in
-/// use before it, and the number of iterations read.
-fn peak_of_reading(line: &str) -> (usize, Option<usize>) {
+/// use before it, and the number of iterations read, when the line is read as an
+/// assistant line with a usage.
+fn peak_of_reading(line: &str) -> (usize, Option<Option<usize>>) {
     let start = IN_USE.load(Ordering::SeqCst);
     PEAK.store(start, Ordering::SeqCst);
     let record = parse_line(line.as_bytes(), 1);
@@ -77,22 +116,22 @@ fn peak_of_reading(line: &str) -> (usize, Option<usize>) {
             .message
             .as_ref()
             .and_then(|message| message.usage.as_ref())
-            .and_then(|usage| usage.iterations.as_ref())
-            .map(|list| list.len()),
+            .map(|usage| usage.iterations.as_ref().map(Iterations::len)),
         _ => None,
     };
     (peak, read)
 }
 
 #[test]
-fn a_line_of_many_small_iterations_keeps_none_of_its_list() {
+fn reading_the_iterations_of_a_line_keeps_none_of_them() {
     let mut too_large = Vec::new();
-    for item in ITEMS {
-        let (line, count) = line_of(item);
+    for case in cases() {
+        let line = format!("{LINE_START}{}{LINE_END}", case.value);
         let (peak, read) = peak_of_reading(&line);
-        assert_eq!(read, Some(count), "items of {item}");
+        assert_eq!(read, Some(case.len), "{}", case.name);
         let report = format!(
-            "{item}: {peak} bytes at the peak, {} in the line",
+            "{}: {peak} bytes at the peak, {} in the line",
+            case.name,
             line.len()
         );
         println!("{report}");
