@@ -4,91 +4,26 @@
 //! here: the rows that its lines and content blocks become, the time of a record as
 //! Unix milliseconds and the stored form of its text. The rows of the lines go into
 //! the tables of the index; a whole transcript goes in with where its reading
-//! stopped, batch by batch, each batch in a transaction of its own.
+//! stopped, batch by batch, each batch in a transaction of its own. An [`Indexer`]
+//! runs a pass over the transcript roots and reports what became of each transcript
+//! in a [`PassReport`].
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that calls it is not in the crate yet"
-    )
-)]
 mod batch;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
-    )
-)]
 mod blocks;
 mod error;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that calls it is not in the crate yet"
-    )
-)]
 mod gone;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that calls it is not in the crate yet"
-    )
-)]
 mod lines;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that calls it is not in the crate yet"
-    )
-)]
+mod pass;
 mod report;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
-    )
-)]
 mod rows;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
-    )
-)]
 mod session;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that calls it is not in the crate yet"
-    )
-)]
 mod sources;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
-    )
-)]
 mod text;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the indexing pass that reaches it through the writer is not in the crate yet"
-    )
-)]
 mod time;
 
 pub use error::WriteError;
+pub use pass::Indexer;
+pub use report::{FileCounts, PassProgress, PassReport, RewriteCounts};
 
 #[cfg(test)]
 mod tests;

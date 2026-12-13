@@ -4,8 +4,7 @@
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rusqlite::Connection;
@@ -18,7 +17,10 @@ use super::{
 use crate::index::hash::xxh3;
 use crate::index::scan::{Chunk, FileState, Piece, ReadError, ResumePoint};
 use crate::index::write::session::session_uuid_of;
-use crate::index::write::tests::{PARSE_ERROR_ROWS_SQL, count, dump, indexed_db, table};
+use crate::index::write::tests::{
+    FILE_ROWS_SQL, VERSIONS_SQL, count, count_commits, dump_but_versions, full_dump, indexed_db,
+    refuse_commits_from, table,
+};
 use crate::safefs::FileKey;
 use crate::transcript::{FIRST_LINE, ParseCounters};
 
@@ -39,10 +41,6 @@ const HASH_WINDOW: usize = 4096;
 const SOURCE_PANIC: &str = "the made-up source panics";
 /// A time earlier than any run of these tests: 2025-12-06T05:33:20Z.
 const WRITTEN_BEFORE: i64 = 1_765_000_000_000;
-/// The progress columns of every file row.
-const FILE_ROWS_SQL: &str = "SELECT id, rel_path, kind, status, size, mtime_ns, file_key, \
-     head_hash, indexed_offset, indexed_lines, anchor_hash, bad_lines, last_indexed_at \
-     FROM files ORDER BY id";
 /// The type of every column of every file row.
 const FILE_TYPES_SQL: &str = "SELECT typeof(id), typeof(source_id), typeof(rel_path), \
      typeof(kind), typeof(generation), typeof(session_id), typeof(size), typeof(mtime_ns), \
@@ -233,14 +231,6 @@ fn write(conn: &mut Connection, source: &mut FakeSource) -> FileReport {
     write_at(conn, source, PATH, &mut pass()).expect("written")
 }
 
-/// Every table that a write fills.
-fn full_dump(conn: &Connection) -> Vec<Vec<String>> {
-    let mut tables = dump(conn).to_vec();
-    tables.push(table(conn, FILE_ROWS_SQL));
-    tables.push(table(conn, PARSE_ERROR_ROWS_SQL));
-    tables
-}
-
 #[test]
 fn final_commit_writes_size_time_and_key_from_the_opening() {
     let tail = r#"{"type":"user""#;
@@ -357,23 +347,6 @@ fn read_error_mid_file_keeps_what_was_read() {
     );
 }
 
-/// Counts the commits of `conn` and takes each one back when `refuse` is set.
-fn count_commits(conn: &mut Connection, refuse: bool) -> Arc<AtomicUsize> {
-    refuse_commits_from(conn, if refuse { 1 } else { usize::MAX })
-}
-
-/// Counts the commits of `conn` and takes back the one numbered `first_refused`,
-/// counting from 1, and each one after it.
-fn refuse_commits_from(conn: &mut Connection, first_refused: usize) -> Arc<AtomicUsize> {
-    let commits = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&commits);
-    conn.commit_hook(Some(move || {
-        seen.fetch_add(1, Ordering::SeqCst) + 1 >= first_refused
-    }))
-    .expect("hook");
-    commits
-}
-
 #[test]
 fn lost_commit_leaves_rows_and_cursor_together() {
     let text = text_of(&transcript(), "");
@@ -400,20 +373,6 @@ fn lost_commit_leaves_rows_and_cursor_together() {
     write_at(&mut conn, &mut rest, PATH, &mut pass).expect("written");
     assert_eq!(kept.load(Ordering::SeqCst), 1);
     assert_eq!(full_dump(&conn), whole);
-}
-
-/// Every parse error column but the version.
-const PARSE_ERROR_PLACES_SQL: &str = "SELECT f.rel_path, e.byte_offset, e.category, e.line, \
-     e.column, e.code FROM parse_errors e JOIN files f ON f.id = e.file_id \
-     ORDER BY e.file_id, e.byte_offset";
-const VERSIONS_SQL: &str = "SELECT byte_offset, version FROM parse_errors ORDER BY byte_offset";
-
-/// Every table that a write fills, but the versions of the parse errors.
-fn dump_but_versions(conn: &Connection) -> Vec<Vec<String>> {
-    let mut tables = dump(conn).to_vec();
-    tables.push(table(conn, FILE_ROWS_SQL));
-    tables.push(table(conn, PARSE_ERROR_PLACES_SQL));
-    tables
 }
 
 #[test]
