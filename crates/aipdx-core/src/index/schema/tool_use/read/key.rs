@@ -72,6 +72,11 @@ impl<'a> Key<'a> {
         })
     }
 
+    /// Whether the key is `name`.
+    pub(super) fn is(&self, name: &str) -> bool {
+        self.rest.is_none() && self.text == name
+    }
+
     /// The bytes of the key from byte `at` of its text on.
     fn after(&self, at: usize) -> KeyBytes<'_> {
         KeyBytes {

@@ -9,9 +9,11 @@
 //! that key then names no field of a known tool. When a key repeats, its last value
 //! counts, as it does in a JSON tree.
 //!
-//! The input of a known tool is read with the parser, each value lent from the input as
-//! raw JSON. The input of any other tool is walked as the text that the parser checked:
-//! the end of a value is found by counting brackets, so that no depth of nesting takes
+//! The input of a known tool is walked key by key as the text that the parser checked,
+//! and so is each edit of its list of edits; the value of a key that the tool keeps is
+//! read with the parser, lent from the input as raw JSON, and so is the list of edits,
+//! item by item. The input of any other tool is walked as that text throughout: the
+//! end of a value is found by counting brackets, so that no depth of nesting takes
 //! heap, and no object or list deeper than [`NESTING_LIMIT`] is walked into. The lines
 //! of an object come in key order, which is known only once the whole object is read.
 //! So that an object of very many keys takes no more heap than the stored text, the
@@ -26,25 +28,24 @@
 //! them all is read twice for each of them, at most 2^8 = 256 times in all down to
 //! the limit. Read again, an object takes heap for each of its keys that holds text,
 //! which can come to more than a JSON tree of the object takes. A key that holds no
-//! escape is lent from the input. A key of the input of any other tool that holds one
-//! is decoded only up to one byte past the whole stored text: a longer key has a line
-//! that cannot show, whatever its name. Two keys that agree that far are compared, and
-//! told apart when they repeat, by reading the rest of both from the input side by
-//! side. A key of the input of a known tool that holds an escape is decoded whole.
+//! escape is lent from the input. A key that holds one is decoded only up to one byte
+//! past the whole stored text: a longer key has a line that cannot show, whatever its
+//! name. Two keys that agree that far are compared, and told apart when they repeat,
+//! by reading the rest of both from the input side by side.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
 
-use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, Error, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::{
     EDIT_FIELDS, EDIT_LIST_FIELD, INPUT_DEPTH, NAME_SEPARATOR, NESTING_LIMIT, TOOL_INPUT_FIELDS,
     TOOL_INPUT_LIMIT, TRUNCATION_MARKER, value_limit,
 };
-use crate::transcript::{LossyStr, lossy_chunks};
+use crate::transcript::lossy_chunks;
 use key::Key;
 
 /// Opens and ends a JSON string, and starts an escape in one.
@@ -64,7 +65,6 @@ const EMPTY_STRING: &str = "\"\"";
 const WHITE_SPACE: [u8; 4] = *b" \t\n\r";
 
 /// What a reader that fails expects; no error leaves this module.
-const EXPECTED_OBJECT: &str = "a JSON object";
 const EXPECTED_LIST: &str = "a JSON array";
 /// The error of a value that the parser fails on.
 const UNREADABLE_VALUE: &str = "a value that the parser fails on";
@@ -122,7 +122,7 @@ impl<'a> Lines<'a> {
 /// The fields of the input of a known tool in the order they are written: those of
 /// [`TOOL_INPUT_FIELDS`] that hold a non-empty string, then those of each edit of the
 /// list under [`EDIT_LIST_FIELD`]. `None` when the input is no JSON object, or when the
-/// parser fails on it, which it never does on raw JSON that it took before.
+/// parser fails on a value, which it never does on raw JSON that it took before.
 pub(super) fn known_fields(input: &str) -> Option<Vec<Field<'static>>> {
     object_fields(input, &TOOL_INPUT_FIELDS, true)
 }
@@ -134,16 +134,43 @@ pub(super) fn input_fields(input: &str) -> Option<Vec<Field<'_>>> {
     object_lines(input, INPUT_DEPTH).map(|lines| lines.fields)
 }
 
-/// The fields of `names` in the JSON object `json`, and the fields of its edits when
-/// `edits` is set.
+/// The fields of `names` in the JSON object `json`, which the parser checked: the last
+/// value of each, kept when it is a non-empty string, and, when `edits` is set, the
+/// fields of the edits of the last [`EDIT_LIST_FIELD`] key.
 fn object_fields(
     json: &str,
     names: &'static [&'static str],
     edits: bool,
 ) -> Option<Vec<Field<'static>>> {
-    serde_json::Deserializer::from_str(json)
-        .deserialize_map(FieldsOf { names, edits })
-        .ok()
+    let mut walk = Walk { json, at: 0 };
+    let mut values: Vec<Option<String>> = vec![None; names.len()];
+    let mut edit_list = Vec::new();
+    walk.take(OBJECT_START).then_some(())?;
+    let mut more = !walk.take(OBJECT_END);
+    while more {
+        let key = Key::read(walk.value()?)?;
+        walk.take(KEY_END).then_some(())?;
+        let value = walk.value()?;
+        if let Some(slot) = names.iter().position(|name| key.is(name)) {
+            let raw: &RawValue = serde_json::from_str(value).ok()?;
+            values[slot] = string_prefix(raw, prefix_limit(names[slot]));
+        } else if edits && key.is(EDIT_LIST_FIELD) {
+            edit_list = edit_fields(value)?;
+        }
+        more = walk.next_of(OBJECT_END)?;
+    }
+    let mut fields: Vec<Field<'static>> = names
+        .iter()
+        .zip(values)
+        .filter_map(|(&name, value)| {
+            value.map(|value| Field {
+                name: Cow::Borrowed(name),
+                value: Some(value),
+            })
+        })
+        .collect();
+    fields.append(&mut edit_list);
+    Some(fields)
 }
 
 /// The first byte of the raw value `raw`, which tells its type.
@@ -174,12 +201,12 @@ fn string_prefix(raw: &RawValue, limit: usize) -> Option<String> {
     read.and(Some(text)).filter(|text| !text.is_empty())
 }
 
-/// The fields of the edits in the list `raw`; none when `raw` is no list.
-fn edit_fields(raw: &RawValue) -> Option<Vec<Field<'static>>> {
-    if first_byte(raw) != Some(ARRAY_START) {
+/// The fields of the edits in the JSON value `json`; none when it is no list.
+fn edit_fields(json: &str) -> Option<Vec<Field<'static>>> {
+    if json.as_bytes().first() != Some(&ARRAY_START) {
         return Some(Vec::new());
     }
-    serde_json::Deserializer::from_str(raw.get())
+    serde_json::Deserializer::from_str(json)
         .deserialize_seq(EditList)
         .ok()
 }
@@ -413,48 +440,6 @@ fn has_text(json: &str) -> bool {
         }
     }
     false
-}
-
-/// Reads an object for the last value of each key of `names`, kept when it is a
-/// non-empty string, and, when `edits` is set, for the edits of the last
-/// [`EDIT_LIST_FIELD`] key.
-struct FieldsOf {
-    names: &'static [&'static str],
-    edits: bool,
-}
-
-impl<'de> Visitor<'de> for FieldsOf {
-    type Value = Vec<Field<'static>>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(EXPECTED_OBJECT)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut values: Vec<Option<String>> = vec![None; self.names.len()];
-        let mut edits = Vec::new();
-        while let Some(key) = map.next_key::<LossyStr<'de>>()? {
-            let value: &'de RawValue = map.next_value()?;
-            if let Some(slot) = self.names.iter().position(|name| *name == key.as_str()) {
-                values[slot] = string_prefix(value, prefix_limit(self.names[slot]));
-            } else if self.edits && key.as_str() == EDIT_LIST_FIELD {
-                edits = edit_fields(value).ok_or_else(|| A::Error::custom(UNREADABLE_VALUE))?;
-            }
-        }
-        let mut fields: Vec<Field<'static>> = self
-            .names
-            .iter()
-            .zip(values)
-            .filter_map(|(&name, value)| {
-                value.map(|value| Field {
-                    name: Cow::Borrowed(name),
-                    value: Some(value),
-                })
-            })
-            .collect();
-        fields.append(&mut edits);
-        Ok(fields)
-    }
 }
 
 /// Reads a list of edits for the fields of [`EDIT_FIELDS`] of each item that is an

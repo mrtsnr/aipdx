@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use serde_json::value::RawValue;
 
 use super::{KEY_START, Key};
-use crate::index::schema::tool_use::read::reached;
+use crate::index::schema::tool_use::read::reached::{self, Branch};
 use crate::testutil::random::{SplitMix64, push_character};
 use crate::transcript::lossy_string;
 
@@ -298,4 +298,19 @@ fn the_rest_of_two_keys_decides_after_their_starts() {
         assert_eq!(whole(left).cmp(&whole(right)), *order, "{case}");
         assert_compare_like_text(left, right, &case);
     }
+}
+
+#[test]
+fn a_key_is_a_name_only_when_it_is_that_whole_name() {
+    assert!(key(r#""command""#).is("command"));
+    assert!(key(r#""comm\u0061nd""#).is("command"));
+    assert!(!key(r#""command\n""#).is("command"));
+    assert!(!key(r#""Command""#).is("command"));
+    let long = format!(r#""command\n{}""#, "a".repeat(KEY_START));
+    assert!(!key(&long).is("command"));
+    assert!(!key(&long).is(&whole(&long)[..KEY_START]));
+    // Every branch of the comparison counts here too.
+    reached::take();
+    assert!(key(&long) != key(r#""command""#));
+    assert!(reached::take()[Branch::RestEnds as usize] > 0);
 }
