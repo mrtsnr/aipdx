@@ -12,6 +12,8 @@ mod envelope;
 mod lines;
 mod probe;
 mod records;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
@@ -170,6 +172,35 @@ impl ParseCounters {
                 known => self.add_tally(known.field_tally()),
             }
         }
+    }
+
+    /// Adds the counts of other lines, field by field, such as those of another
+    /// transcript.
+    pub fn add_counts(&mut self, other: &Self) {
+        let Self {
+            read,
+            unread,
+            blank,
+            issues,
+            unknown_types,
+            unknown_fields,
+            mismatched_fields,
+            unknown_block_types,
+            invalid_blocks,
+            dropped_blocks,
+            dropped_result_items,
+        } = *other;
+        self.read += read;
+        self.unread += unread;
+        self.blank += blank;
+        self.issues += issues;
+        self.unknown_types += unknown_types;
+        self.unknown_fields += unknown_fields;
+        self.mismatched_fields += mismatched_fields;
+        self.unknown_block_types += unknown_block_types;
+        self.invalid_blocks += invalid_blocks;
+        self.dropped_blocks += dropped_blocks;
+        self.dropped_result_items += dropped_result_items;
     }
 
     /// Adds the key counts of one object.
