@@ -84,6 +84,22 @@ impl<'a> Indexer<'a> {
     /// the pass; only one gone when opened is marked gone. Nothing marks a row
     /// superseded: a rewritten transcript keeps its rows as they were.
     ///
+    /// What a pass does not see: the transcript directory of a root or a project
+    /// directory that cannot be listed counts nowhere in the report, the scan of its
+    /// source is stamped all the same, and no row below it is marked gone. The rows of
+    /// a source whose root is not given to the pass are not looked at, so none of them
+    /// is marked gone either.
+    ///
+    /// Transcripts are read newest first: where the transcripts of one session in two
+    /// roots both give it a generated title and neither a custom one, the session
+    /// keeps that of the older one, written last.
+    ///
+    /// A transcript moved to another project directory is read into a new row, while
+    /// its session keeps the old row as its file and, once that row is marked gone,
+    /// stays flagged gone until the old path is found again. A transcript whose last
+    /// line is not finished is opened and committed again on every pass, since what
+    /// was read of it never reaches its length.
+    ///
     /// # Errors
     /// [`WriteError::Unsupported`] where transcripts cannot be told apart;
     /// [`WriteError::Database`] when the index refused a statement or a commit. The

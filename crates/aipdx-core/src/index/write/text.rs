@@ -78,6 +78,11 @@ impl StoredText {
 /// start tag before it stays. A second start tag inside a reminder does not nest: the
 /// reminder still ends at the first end tag, and what follows, the outer end tag
 /// included, is stored. Only empty text stores nothing; white space is stored.
+///
+/// The rule cannot tell an injected reminder from text that only mentions the start
+/// tag: such text loses everything from the tag to the first end tag after it, or to
+/// its end when none follows, and the stored length and the cut mark count only what
+/// is left, so nothing marks the loss.
 pub(super) fn stored_text(raw: &str) -> StoredText {
     let mut text = StoredTextBuilder::new();
     text.push_str(raw);

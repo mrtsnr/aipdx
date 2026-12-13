@@ -1432,8 +1432,9 @@ fn a_later_pass_keeps_the_project() {
 
 /// Two writers of one session at once, against the contract of one writer at a time:
 /// the writer that holds the session without a project reads the session's project
-/// back when a line of its own names a directory. Blocks it wrote without a project
-/// before that are filled in only because they predate the other writer's project.
+/// back when a line of its own names a directory. The first directory line gives the
+/// project to every block of the session written without one, those of the other
+/// writer included.
 #[test]
 fn a_writer_without_the_project_reads_it_back_with_its_next_directory() {
     let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
@@ -1468,6 +1469,52 @@ fn a_writer_without_the_project_reads_it_back_with_its_next_directory() {
     ];
     assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
     // The second writer looked its directory up before it found the project set.
+    let projects = ["1 '/a' NULL 'a'", "2 '/b' NULL 'b'"];
+    assert_eq!(table(&conn, PROJECT_ROWS_SQL), projects);
+}
+
+/// Two writers of one session at once, against the contract of one writer at a time:
+/// a block that the writer without the project writes after the other writer gave
+/// the session one stays without a project until a line of its own names a
+/// directory, which then gives the block the project of the session.
+#[test]
+fn a_writer_fills_its_later_blocks_with_the_project_of_the_session() {
+    let mut conn = indexed_db(&[FILE, "copy.jsonl"]);
+    let tx = conn.transaction().expect("transaction");
+    let mut models = ModelIds::default();
+    let mut first = LineWriter::new(&tx, 1, SESSION).expect("writer");
+    let mut second = LineWriter::new(&tx, 2, SESSION).expect("writer");
+    for writer in [&mut first, &mut second] {
+        for row in rows_of(&[&plain_line()], 0, FIRST_LINE) {
+            writer.write(&tx, row, &mut models).expect("written");
+        }
+    }
+    for row in rows_of(&[&cwd_line("/a")], OFFSET, FIRST) {
+        first.write(&tx, row, &mut models).expect("written");
+    }
+    let mut later = rows_of(&[&plain_line(), &cwd_line("/b")], OFFSET, FIRST).into_iter();
+    let plain = later.next().expect("plain line");
+    second.write(&tx, plain, &mut models).expect("written");
+    let unfilled = [
+        "'a.jsonl' 1 0 '/a'".to_owned(),
+        format!("'a.jsonl' {FIRST} 0 '/a'"),
+        "'copy.jsonl' 1 0 '/a'".to_owned(),
+        format!("'copy.jsonl' {FIRST} 0 NULL"),
+    ];
+    assert_eq!(table(&tx, BLOCK_PROJECTS_SQL), unfilled);
+    for row in later {
+        second.write(&tx, row, &mut models).expect("written");
+    }
+    tx.commit().expect("commit");
+    let blocks = [
+        "'a.jsonl' 1 0 '/a'".to_owned(),
+        format!("'a.jsonl' {FIRST} 0 '/a'"),
+        "'copy.jsonl' 1 0 '/a'".to_owned(),
+        format!("'copy.jsonl' {FIRST} 0 '/a'"),
+        format!("'copy.jsonl' {} 0 '/a'", FIRST + 1),
+    ];
+    assert_eq!(table(&conn, BLOCK_PROJECTS_SQL), blocks);
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), ["'s-main' '/a' '/a'"]);
     let projects = ["1 '/a' NULL 'a'", "2 '/b' NULL 'b'"];
     assert_eq!(table(&conn, PROJECT_ROWS_SQL), projects);
 }
@@ -1902,7 +1949,7 @@ fn a_batch_without_new_rows_leaves_the_session_row_alone() {
 
 /// Two writers of one session at once, against the contract of one writer at a time:
 /// the writer that holds the session without a project writes its later blocks
-/// without one, and nothing fills them in.
+/// without one, and nothing fills them in while no line of its own names a directory.
 #[test]
 fn a_writer_without_the_project_writes_later_blocks_without_one() {
     let mut conn = indexed_db(&[FILE, "copy.jsonl"]);

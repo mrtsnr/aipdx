@@ -678,6 +678,21 @@ fn the_report_carries_what_the_committed_lines_held() {
     assert_eq!((report.rows.bad_lines, report.lines_read), (1, 4));
 }
 
+#[test]
+fn bad_lines_are_the_lines_not_parsed_and_the_lines_skipped() {
+    let user = r#"{"type":"user"}"#;
+    let lines = [user, "oops", "a line too long to read", user].map(str::to_owned);
+    let text = text_of(&lines, "");
+    let mut conn = indexed_db(&[]);
+    let mut source = FakeSource::new(&text);
+    source.oversized = vec![2];
+    let report = write(&mut conn, &mut source);
+    assert_eq!((report.parsed.issues, report.oversized_lines), (1, 1));
+    assert_eq!((report.rows.bad_lines, report.rows.issues_kept), (2, 2));
+    let kept = "SELECT category, line FROM parse_errors ORDER BY byte_offset";
+    assert_eq!(table(&conn, kept), ["'syntax' 2", "'io' 3"]);
+}
+
 /// A pass whose transactions commit at `limits`.
 fn pass_in(limits: BatchLimits) -> PassWrite {
     PassWrite::new(limits, fixed_clock)

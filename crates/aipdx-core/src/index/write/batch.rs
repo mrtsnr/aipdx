@@ -8,6 +8,9 @@
 //! on where the rows end. A transaction that does not commit takes all of it back, the
 //! commits before it stay, and the model ids that the pass looked up are forgotten,
 //! so no id of a row that the rollback removed is used again.
+//!
+//! The `generation` and `parser_version` of a file row are not written yet and keep
+//! their default of 0.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +26,8 @@ use crate::index::schema::LIVE_FILE_CONFLICT_TARGET;
 use crate::transcript::ParseCounters;
 
 /// Opens the live row of a main transcript path, or finds it, and returns its id. The
-/// update on a conflict changes nothing; it is there so that the row is returned.
+/// update on a conflict writes back the path the row has, so no value changes, though
+/// SQLite counts the row as changed; it is there so that the row is returned.
 static FILE_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO files (source_id, rel_path, kind) VALUES (?1, ?2, 'main') \
@@ -119,6 +123,14 @@ impl PassWrite {
 /// it holds this many lines or bytes, or has been open this long, whichever comes
 /// first. The lines of a piece are never split between two transactions, so a batch
 /// goes past a limit by at most one piece.
+///
+/// Two things can hold a transaction open longer than the limits suggest. The reader
+/// reads a line to its end before it hands out anything of it: a line longer than
+/// [`MAX_LINE_BYTES`](crate::index::scan::MAX_LINE_BYTES), which it skips, and an
+/// unfinished last line, of which it hands out nothing, are read inside the
+/// transaction all the same. And when a session gets its project late, one statement
+/// gives the project to every block of the session written without one, those of
+/// earlier batches and of other files included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BatchLimits {
     /// Lines read, skipped lines included.
@@ -234,7 +246,11 @@ pub(crate) enum Flow {
 /// The caller writes the files of a session one after the other, and opens `source`
 /// at the read position stored for the file, or at the start of a file read again
 /// from its start, never on a rewritten file: a line in the place of a stored line
-/// adds nothing. A position past the integer range ends the write with
+/// adds nothing. Of the bytes before the resume point, the reader checks only the first
+/// 4096 of the file and the 4096 just before the point: a change between them that
+/// keeps the length of what was read, such as a line rewritten in place to one of the
+/// same length, is noticed by neither the reader nor the writer, and the stored rows of
+/// the line stay as they were. A position past the integer range ends the write with
 /// [`FileEnd::OutOfRange`] and nothing of its transaction kept. Whatever ends a
 /// transaction without its commit forgets the model ids of `pass`.
 ///

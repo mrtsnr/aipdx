@@ -145,8 +145,9 @@ impl AddAssign for LineCounts {
 ///
 /// A session has one writer at a time: the caller writes its files one after the
 /// other. A writer that holds its session without a project keeps writing blocks
-/// without one after another writer gives the session a project, until a line of its
-/// own names a working directory; those blocks are not filled in later.
+/// without one after another writer gives the session a project. They are filled in
+/// when a new line of such a writer names a working directory: every block of the
+/// session without a project then gets the project the session has.
 pub(super) struct LineWriter<'f> {
     file_id: i64,
     session_uuid: &'f str,
@@ -202,7 +203,9 @@ impl<'f> LineWriter<'f> {
     /// lost if the writer is dropped first.
     ///
     /// # Errors
-    /// The database refused a statement; the transaction stays open.
+    /// The database refused a statement, after which SQLite may have ended the
+    /// transaction or left it open, and nothing more is written through it either way
+    /// (see the module docs).
     pub(super) fn end_batch(&mut self, tx: &Transaction<'_>) -> Result<(), WriteError> {
         if let Some(session) = self.session {
             self.delta.flush(tx, session.id)?;

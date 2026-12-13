@@ -165,11 +165,16 @@ pub struct PassReport {
     pub messages: u64,
     /// Content block rows added.
     pub blocks: u64,
-    /// Lines that could not be parsed or read.
+    /// Lines that could not be parsed or read: the lines counted in
+    /// [`ParseCounters::issues`] of [`Self::lines`] and the lines skipped for being too
+    /// long, [`Self::oversized_lines`]. A line read again counts again.
     pub bad_lines: u64,
-    /// Parse error rows added.
+    /// Parse error rows added: at most one for each line of [`Self::bad_lines`]. Fewer
+    /// when the file of a line holds the most parse error rows it keeps already, or
+    /// when the place of the line in its file holds one already, as for a line read
+    /// again.
     pub parse_errors: u64,
-    /// Lines skipped for being too long.
+    /// Lines skipped for being too long; each counts in [`Self::bad_lines`] as well.
     pub oversized_lines: u64,
     /// Records whose time is text that is not a time.
     pub unparsed_times: u64,

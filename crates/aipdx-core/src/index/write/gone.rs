@@ -4,6 +4,12 @@
 //! Marking a row changes its status only: its size, time, read position, bad lines
 //! and messages stay. Only a row that a marking changed changes the sessions it is
 //! the file of. A superseded row is left alone.
+//!
+//! A session keeps as its file the row of the transcript that opened it, also once
+//! that row is marked gone. A transcript moved to another project directory gets a row
+//! of its own under its new path, where its lines are stored again; its session is
+//! flagged once the old row is marked gone, and stays flagged although the moved file
+//! is read, until the old path is found again.
 
 use rusqlite::{Connection, TransactionBehavior, params};
 

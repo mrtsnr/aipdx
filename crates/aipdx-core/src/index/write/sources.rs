@@ -11,7 +11,8 @@ use super::error::WriteError;
 use crate::index::scan::{AcceptedRoot, RootOrigin, ScanRoot};
 
 /// Adds the source of a real root path, or finds it, and returns its id. The update
-/// on a conflict changes nothing; it is there so that the row is returned, and it
+/// on a conflict writes back the root path the row has, so no value changes, though
+/// SQLite counts the row as changed; it is there so that the row is returned, and it
 /// leaves the origin and the time of a source added before as they are.
 const SOURCE_ROW_SQL: &str = "INSERT INTO sources (root_path, origin, added_at) \
      VALUES (?1, ?2, ?3) ON CONFLICT (root_path) DO UPDATE SET root_path = excluded.root_path \
