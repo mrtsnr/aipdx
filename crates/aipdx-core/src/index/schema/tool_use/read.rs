@@ -1,29 +1,32 @@
-//! Reads tool input without a JSON tree. Each value is first lent from the input as
-//! raw JSON, and only the values that can show in the stored text are read on: a
-//! string only as far as it can change the stored text, an object or a list only
-//! while its lines can.
+//! Reads tool input without a JSON tree, and reads on only what can show in the stored
+//! text: a string only as far as it can change the stored text, an object or a list
+//! only while its lines can.
 //!
-//! The transcript parser checked the syntax of the raw input, but neither the range
-//! of its numbers nor its escapes of surrogates, and put no limit on its nesting. As
-//! values that are not read go by as raw JSON, none of these costs a field, and no
-//! object or list is read below [`NESTING_LIMIT`] of them. An escape of an unpaired
-//! surrogate in a string read gives U+FFFD; in a key it does too, and that key then
-//! names no field of a known tool. When a key repeats, its last value counts, as it
-//! does in a JSON tree.
+//! The transcript parser checked the syntax of the raw input, but neither the range of
+//! its numbers nor its escapes of surrogates, and put no limit on its nesting. As
+//! values that are not read go by as raw JSON, none of these costs a field. An escape
+//! of an unpaired surrogate in a string read gives U+FFFD; in a key it does too, and
+//! that key then names no field of a known tool. When a key repeats, its last value
+//! counts, as it does in a JSON tree.
 //!
-//! The lines of an object come in key order, which is known only once the whole
-//! object is read. So that an object of very many keys takes no more heap than the
-//! stored text, the keys whose lines can no longer show are dropped as the object is
-//! read: once the lines of the smaller keys take more than the stored text holds, the
-//! largest key goes, and from then on every key from it on is passed over. A kept key
-//! that repeats after that may take lines back, by an empty or a shorter last value,
-//! so the object is then read again, keeping every key.
+//! The input of a known tool is read with the parser, each value lent from the input as
+//! raw JSON. The input of any other tool is walked as the text that the parser checked:
+//! the end of a value is found by counting brackets, so that no depth of nesting takes
+//! heap, and no object or list deeper than [`NESTING_LIMIT`] is walked into. The lines
+//! of an object come in key order, which is known only once the whole object is read.
+//! So that an object of very many keys takes no more heap than the stored text, the
+//! keys whose lines can no longer show are dropped as the object is read: once the
+//! lines of the smaller keys take more than the stored text holds, the largest key
+//! goes, and from then on every key from it on is passed over. A kept key that repeats
+//! after that may take lines back, by an empty or a shorter last value, so the object
+//! is then read again, keeping every key.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
 
+use serde::Deserialize;
 use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
@@ -36,11 +39,16 @@ use crate::transcript::{LossyStr, lossy_chunks};
 /// Opens and ends a JSON string, and starts an escape in one.
 const QUOTE: u8 = b'"';
 const ESCAPE: u8 = b'\\';
-/// Opens a JSON object, and a JSON array.
+/// Open and close a JSON object, and a JSON array.
 const OBJECT_START: u8 = b'{';
+const OBJECT_END: u8 = b'}';
 const ARRAY_START: u8 = b'[';
-/// Ends an object key.
+const ARRAY_END: u8 = b']';
+/// Ends an object key, and a value of an object or a list but the last.
 const KEY_END: u8 = b':';
+const VALUE_END: u8 = b',';
+/// An empty JSON string.
+const EMPTY_STRING: &str = "\"\"";
 /// The white space of JSON.
 const WHITE_SPACE: [u8; 4] = *b" \t\n\r";
 
@@ -166,19 +174,59 @@ fn edit_fields(raw: &RawValue) -> Option<Vec<Field<'static>>> {
 /// The lines of the JSON object `json`, whose values `depth` objects and arrays
 /// surround, with the lines of its keys in key order.
 fn object_lines(json: &str, depth: usize) -> Option<Lines<'_>> {
-    let read = |bounded| {
-        serde_json::Deserializer::from_str(json)
-            .deserialize_map(Entries { depth, bounded })
-            .ok()
-    };
-    match read(true)? {
+    match read_object(json, depth, true)? {
         Some(lines) => Some(lines),
         None => {
             #[cfg(test)]
             reached::note(reached::Branch::ReadAgain);
-            read(false).flatten()
+            read_object(json, depth, false).flatten()
         }
     }
+}
+
+/// Reads the JSON object `json`, whose values `depth` objects and arrays surround,
+/// into the lines of its keys in key order. When `bounded`, the keys whose lines can
+/// no longer show are dropped as the object is read; then `Some(None)` when a kept key
+/// repeats after a key was dropped, and the object has to be read again with every
+/// key. `None` when `json` is no object.
+fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'_>>> {
+    let mut walk = Walk { json, at: 0 };
+    let mut keys = KeyLines::default();
+    walk.take(OBJECT_START).then_some(())?;
+    let mut more = !walk.take(OBJECT_END);
+    while more {
+        let key = key_text(walk.value()?)?;
+        walk.take(KEY_END).then_some(())?;
+        let value = walk.value()?;
+        if keys.hides(&key) {
+            #[cfg(test)]
+            reached::note(reached::Branch::Hidden);
+        } else if keys.dropped.is_some() && keys.lines.contains_key(&key) {
+            return Some(None);
+        } else {
+            let mut lines = Lines::default();
+            Under {
+                name: &key,
+                depth,
+                lines: &mut lines,
+            }
+            .add(value)?;
+            keys.set(key, lines);
+            if bounded {
+                keys.drop_hidden();
+            }
+        }
+        more = walk.next_of(OBJECT_END)?;
+    }
+    Some(Some(keys.into_lines()))
+}
+
+/// The text of the JSON string `json`, an object key, read like [`LossyStr`].
+fn key_text(json: &str) -> Option<Cow<'_, str>> {
+    let mut parser = serde_json::Deserializer::from_str(json);
+    LossyStr::deserialize(&mut parser)
+        .ok()
+        .map(LossyStr::into_cow)
 }
 
 /// Where the lines of a value go: under `name`, the key of the nearest object around
@@ -190,17 +238,18 @@ struct Under<'l, 'a> {
 }
 
 impl<'a> Under<'_, 'a> {
-    /// Adds the lines of the strings in the JSON value `raw`. Numbers, booleans and
-    /// nulls give no line. `None` when the parser fails.
-    fn add(&mut self, raw: &'a RawValue) -> Option<()> {
-        let json = raw.get();
-        match first_byte(raw) {
-            Some(QUOTE) => {
+    /// Adds the lines of the strings in the JSON value `json`. Numbers, booleans and
+    /// nulls give no line. `None` when the value cannot be read, which a value that
+    /// the parser checked never is.
+    fn add(&mut self, json: &'a str) -> Option<()> {
+        match json.bytes().next()? {
+            QUOTE => {
+                let raw: &RawValue = serde_json::from_str(json).ok()?;
                 if let Some(value) = string_prefix(raw, prefix_limit(self.name)) {
                     self.push(Some(value));
                 }
             }
-            Some(OBJECT_START | ARRAY_START) if self.depth >= NESTING_LIMIT => {
+            OBJECT_START | ARRAY_START if self.depth >= NESTING_LIMIT => {
                 let text = has_text(json);
                 #[cfg(test)]
                 reached::note(if text {
@@ -212,18 +261,32 @@ impl<'a> Under<'_, 'a> {
                     self.push(None);
                 }
             }
-            Some(OBJECT_START) => self.lines.append(object_lines(json, self.depth + 1)?),
-            Some(ARRAY_START) => {
-                let items = Items(Under {
-                    name: self.name,
-                    depth: self.depth + 1,
-                    lines: self.lines,
-                });
-                serde_json::Deserializer::from_str(json)
-                    .deserialize_seq(items)
-                    .ok()?;
-            }
+            OBJECT_START => self.lines.append(object_lines(json, self.depth + 1)?),
+            ARRAY_START => self.add_items(json)?,
             _ => {}
+        }
+        Some(())
+    }
+
+    /// Adds the lines of the items of the JSON list `json` until they take more than
+    /// the stored text holds; the items after them are passed over.
+    fn add_items(&mut self, json: &'a str) -> Option<()> {
+        let mut walk = Walk { json, at: 0 };
+        walk.take(ARRAY_START).then_some(())?;
+        let mut items = Under {
+            name: self.name,
+            depth: self.depth + 1,
+            lines: self.lines,
+        };
+        let mut more = !walk.take(ARRAY_END);
+        while more {
+            if items.lines.is_full() {
+                #[cfg(test)]
+                reached::note(reached::Branch::RestOfList);
+                return Some(());
+            }
+            items.add(walk.value()?)?;
+            more = walk.next_of(ARRAY_END)?;
         }
         Some(())
     }
@@ -236,25 +299,111 @@ impl<'a> Under<'_, 'a> {
     }
 }
 
-/// Whether a non-empty string value lies anywhere in the JSON text `json`, which the
-/// parser checked; keys do not count. Goes over the bytes once, with no recursion, so
-/// no depth can exhaust the stack. A string whose raw text is not empty is not empty
-/// once read, as each escape gives a character.
-fn has_text(json: &str) -> bool {
-    let mut bytes = json.bytes();
-    while bytes.any(|byte| byte == QUOTE) {
-        let mut empty = true;
-        while let Some(byte) = bytes.next() {
-            if byte == QUOTE {
-                break;
-            }
-            if byte == ESCAPE {
-                bytes.next();
-            }
-            empty = false;
+/// A walk over JSON text that the parser checked, token by token.
+struct Walk<'a> {
+    json: &'a str,
+    /// Where the walk stands.
+    at: usize,
+}
+
+impl<'a> Walk<'a> {
+    /// The next byte that is no white space, which the walk then stands at.
+    fn peek(&mut self) -> Option<u8> {
+        let rest = self.json.as_bytes().get(self.at..)?;
+        self.at += rest
+            .iter()
+            .take_while(|byte| WHITE_SPACE.contains(byte))
+            .count();
+        self.json.as_bytes().get(self.at).copied()
+    }
+
+    /// Takes `byte` if it comes next.
+    fn take(&mut self, byte: u8) -> bool {
+        let next = self.peek() == Some(byte);
+        self.at += usize::from(next);
+        next
+    }
+
+    /// Takes the next value whole and gives its text.
+    fn value(&mut self) -> Option<&'a str> {
+        self.peek()?;
+        let start = self.at;
+        self.at += value_len(self.json.as_bytes().get(start..)?)?;
+        self.json.get(start..self.at)
+    }
+
+    /// After a value of an object or a list that `end` closes: whether another value
+    /// follows.
+    fn next_of(&mut self, end: u8) -> Option<bool> {
+        if self.take(VALUE_END) {
+            return Some(true);
         }
-        let next = bytes.clone().find(|byte| !WHITE_SPACE.contains(byte));
-        if !empty && next != Some(KEY_END) {
+        self.take(end).then_some(false)
+    }
+}
+
+/// Bytes of the JSON value at the start of `json`, which the parser checked. Brackets
+/// are only counted, as the parser matched them, so no depth takes heap.
+fn value_len(json: &[u8]) -> Option<usize> {
+    match *json.first()? {
+        QUOTE => string_len(json),
+        OBJECT_START | ARRAY_START => {
+            let mut open = 0_usize;
+            let mut at = 0;
+            loop {
+                match *json.get(at)? {
+                    QUOTE => at += string_len(json.get(at..)?)? - 1,
+                    OBJECT_START | ARRAY_START => open += 1,
+                    OBJECT_END | ARRAY_END => {
+                        open -= 1;
+                        if open == 0 {
+                            return Some(at + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+        }
+        // A number or a literal ends where the value does.
+        _ => Some(
+            json.iter()
+                .position(|byte| {
+                    [VALUE_END, OBJECT_END, ARRAY_END].contains(byte) || WHITE_SPACE.contains(byte)
+                })
+                .unwrap_or(json.len()),
+        ),
+    }
+}
+
+/// Bytes of the JSON string at the start of `json`, its quotes included.
+fn string_len(json: &[u8]) -> Option<usize> {
+    let mut at = 1;
+    loop {
+        match *json.get(at)? {
+            QUOTE => return Some(at + 1),
+            ESCAPE => at += 2,
+            _ => at += 1,
+        }
+    }
+}
+
+/// Whether a non-empty string value lies anywhere in the JSON text `json`, which the
+/// parser checked; keys do not count. Goes over the bytes once, with no recursion and
+/// no heap, so no depth can exhaust either. A string whose text in JSON is not empty
+/// is not empty once read, as each escape gives a character.
+fn has_text(json: &str) -> bool {
+    let mut walk = Walk { json, at: 0 };
+    while let Some(start) = json
+        .as_bytes()
+        .get(walk.at..)
+        .and_then(|rest| rest.iter().position(|byte| *byte == QUOTE))
+    {
+        walk.at += start;
+        let Some(string) = walk.value() else {
+            return false;
+        };
+        if string != EMPTY_STRING && walk.peek() != Some(KEY_END) {
             return true;
         }
     }
@@ -333,88 +482,6 @@ impl<'de> Visitor<'de> for EditList {
         // The parser takes a list only whole.
         while items.next_element::<IgnoredAny>()?.is_some() {}
         Ok(lines.fields)
-    }
-}
-
-/// Reads an object, whose values `depth` objects and arrays surround, into the lines
-/// of its keys in key order. When `bounded`, the keys whose lines can no longer show
-/// are dropped as the object is read; then `None` when a kept key repeats after a key
-/// was dropped, and the object has to be read again with every key.
-struct Entries {
-    depth: usize,
-    bounded: bool,
-}
-
-impl<'de> Visitor<'de> for Entries {
-    type Value = Option<Lines<'de>>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(EXPECTED_OBJECT)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut keys = KeyLines::default();
-        while let Some(key) = map.next_key::<LossyStr<'de>>()? {
-            let key = key.into_cow();
-            if keys.hides(&key) {
-                #[cfg(test)]
-                reached::note(reached::Branch::Hidden);
-                map.next_value::<IgnoredAny>()?;
-                continue;
-            }
-            if keys.dropped.is_some() && keys.lines.contains_key(&key) {
-                // The parser takes an object only whole; a key is read like any other,
-                // as a key read strictly fails on an escape of an unpaired surrogate.
-                map.next_value::<IgnoredAny>()?;
-                while map.next_key::<LossyStr<'de>>()?.is_some() {
-                    map.next_value::<IgnoredAny>()?;
-                }
-                return Ok(None);
-            }
-            let raw: &'de RawValue = map.next_value()?;
-            let mut lines = Lines::default();
-            let mut under = Under {
-                name: &key,
-                depth: self.depth,
-                lines: &mut lines,
-            };
-            under
-                .add(raw)
-                .ok_or_else(|| A::Error::custom(UNREADABLE_VALUE))?;
-            keys.set(key, lines);
-            if self.bounded {
-                keys.drop_hidden();
-            }
-        }
-        Ok(Some(keys.into_lines()))
-    }
-}
-
-/// Reads a list for the lines of its items, all under one name, until they take more
-/// than the stored text holds.
-struct Items<'l, 'a>(Under<'l, 'a>);
-
-impl<'de> Visitor<'de> for Items<'_, 'de> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(EXPECTED_LIST)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<Self::Value, A::Error> {
-        while !self.0.lines.is_full() {
-            let Some(item) = items.next_element::<&'de RawValue>()? else {
-                return Ok(());
-            };
-            self.0
-                .add(item)
-                .ok_or_else(|| A::Error::custom(UNREADABLE_VALUE))?;
-        }
-        #[cfg(test)]
-        reached::note(reached::Branch::RestOfList);
-        // The parser takes a list only whole.
-        while items.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(())
     }
 }
 
