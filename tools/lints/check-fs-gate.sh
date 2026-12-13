@@ -242,7 +242,11 @@
 #   reads), a feature of the crate that the manifest of another crate turns on for
 #   some targets only (`[target.'cfg(windows)'.dependencies]`), a condition that a
 #   build flag sets (`--cfg`, see above), and a condition whose name a macro of
-#   another crate puts together from parts (`paste`).
+#   another crate puts together from parts (`paste`);
+# - code for particular targets that a macro of a gate file makes in another file,
+#   such as a macro that adds `#[cfg(windows)]` to each item it is given, called
+#   outside the gate: every change to a gate file, where such a macro has to be
+#   added, needs a review for it.
 #
 # What fails although it opens no file, and the way out:
 # - text that says "attach" and later "as" anywhere in one string literal, at any
