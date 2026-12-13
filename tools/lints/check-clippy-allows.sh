@@ -11,8 +11,9 @@
 # so clippy reports every use of a banned item in the code it builds, and fails:
 # - a use in a file that the list does not name for its lint. A use that a macro
 #   writes, also a macro of a crate outside the workspace, counts in the file of the
-#   outermost macro call. A use in a file outside the root, or in one that the check
-#   cannot read, fails whatever the list says;
+#   outermost macro call. A use in a file outside the root, in one that the check
+#   cannot read or in one that the compiler names by its full path, such as code that
+#   a build script writes, fails whatever the list says;
 # - an entry for a file that does not exist, or that no use matches while every run
 #   with lifted bans succeeds;
 # - a run with lifted bans that fails, whose compiler errors it names, or that ends
@@ -64,7 +65,9 @@
 #   messages of earlier runs with lifted bans and with the flags of CI, at least
 #   one, finds the files below DIR, and looks for clippy configuration files in DIR
 #   alone, as it knows no crates.
-# Exit status: 0 when all passes, 1 on a failure above, 2 on a usage error.
+# Exit status: 0 when all passes, 1 on a failure above, 2 on a usage error, such as
+# an entry of the list that is no plain path from the root, or without a temporary
+# directory.
 set -euo pipefail
 
 readonly USAGE="usage: $0 [ALLOW_FILE]
@@ -129,6 +132,10 @@ my $NOWHERE = qr/does not refer to a reachable|expected a (?:function|type|macro
 # What fails in a cargo configuration file outside a comment: a word that can change
 # what clippy reports, an escape, a multi-line string.
 my $CARGO_WORD = qr/clippy|rustc|rustflags|include|\\|"""|'''/i;
+# Why a use in a file that no entry can name fails.
+my $FULL_PATH = "a use of a banned item in a file that the compiler names by its full path, such as one that a "
+    . "build script writes, which no allow list entry can name";
+my $ELSEWHERE = "a use of a banned item outside the workspace or where the check cannot read";
 
 my $JSON = JSON::PP->new;
 my %printed;
@@ -230,18 +237,21 @@ sub check_clippy_files {
     }
 }
 
-# Reads the allow list: `<file> <lint>` per line, `#` starts a comment. A file and
-# lint may have one entry only.
+# Reads the allow list: `<file> <lint>` per line, `#` starts a comment, the file is a
+# path from the root. A file and lint may have one entry only.
 sub read_allow {
     my ($file) = @_;
     open(my $in, "<", $file) or usage_error("cannot read $file: $!");
     my %entries;
     while (my $line = <$in>) {
+        usage_error("$file:1: a byte order mark, which the list does not take") if $. == 1 && $line =~ /\A\xEF\xBB\xBF/;
         $line =~ s/#.*//;
         next if $line !~ /\S/;
         my @fields = split " ", $line;
         usage_error("$file:$.: expected `<file> <lint>`") if @fields != 2;
         my ($path, $lint) = @fields;
+        usage_error("$file:$.: `$path` is not a path from the root without `.`, `..` or a leading `/`")
+            if $path =~ m{\A/|(?:\A|/)\.\.?(?:/|\z)};
         usage_error("$file:$.: unknown lint `$lint`, expected one of " . join(", ", sort keys %BANS))
             if !$BANS{$lint};
         usage_error("$file:$.: `$path $lint` has an entry already") if exists $entries{"$path\0$lint"};
@@ -321,15 +331,14 @@ sub add_use {
         if $call;
     my $file = $site && workspace_file($site->{file_name});
     if (!defined $file) {
-        report_at($label, $site, "a use of a banned item outside the workspace or where the check cannot read",
-            $detail);
+        report_at($label, $site, $site && $site->{file_name} =~ m{\A/} ? $FULL_PATH : $ELSEWHERE, $detail);
         return;
     }
     $uses{"$file\0$lint"}{"$site->{line_start}:$site->{column_start}"}{$detail} = 1;
 }
 
 # The path of a readable file below the root, relative to it, or undef. The compiler
-# names the files of the workspace relative to its root.
+# names the source files of the workspace relative to its root.
 sub workspace_file {
     my ($name) = @_;
     my $path = abs_path("$root/$name");
@@ -425,7 +434,10 @@ else
     allow_file=$(CDPATH='' cd -- "$(dirname -- "$allow_file")" && pwd -P)/$(basename -- "$allow_file")
     root=$(CDPATH='' cd -- "$script_dir/../.." && pwd -P)
     cd -- "$root"
-    work=$(mktemp -d)
+    if ! work=$(mktemp -d); then
+        echo "error: cannot make a temporary directory; set TMPDIR to a writable one" >&2
+        exit 2
+    fi
     trap 'rm -rf -- "$work"' EXIT
     cargo metadata --no-deps --format-version 1 </dev/null >"$work/metadata.json" || true
     checks configuration "$root" "$work/metadata.json"

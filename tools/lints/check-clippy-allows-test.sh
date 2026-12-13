@@ -235,11 +235,9 @@ helpers/src/lib.rs clippy::disallowed_methods
 TXT
 )"
 because "src/../../outside/opener.rs:4:5: $ELSEWHERE"
-because "$STALE"
-lines 2
+lines 1
 expect use-included-from-outside-the-root "$FAIL" "$CHECK" --root "$FIXTURES/include-from-outside/root" \
-    --lifted-json "$FIXTURES/include-from-outside/root/lifted.jsonl" \
-    "$(list_file outside <<<'src/../../outside/opener.rs clippy::disallowed_methods')"
+    --lifted-json "$FIXTURES/include-from-outside/root/lifted.jsonl" "$empty"
 # Its directories are there, its files are not.
 mkdir -p "$work/no-sources/app/src"
 because "app/src/calls.rs:3:1: $ELSEWHERE"
