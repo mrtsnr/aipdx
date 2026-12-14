@@ -5,6 +5,8 @@ use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
 
+use serde_json::{Value, json};
+
 /// Synthetic text that must never show up in debug output.
 pub(super) const CANARY: &str = "canary-5c1e-shown-text";
 
@@ -12,6 +14,13 @@ pub(super) const CANARY: &str = "canary-5c1e-shown-text";
 const GENERATED_DIR: [&str; 5] = ["..", "..", "src", "lib", "gen"];
 /// The extension of a generated TypeScript file.
 const GENERATED_EXTENSION: &str = ".ts";
+/// A number with a fraction, which a TypeScript `number` allows.
+const NOT_WHOLE: f64 = 1.5;
+/// A number past every 64-bit integer, which a TypeScript `number` allows.
+const PAST_EVERY_INTEGER: f64 = 1e300;
+/// A number below zero, which a TypeScript `number` allows.
+const BELOW_ZERO: i64 = -1;
+
 /// The TypeScript type of whole numbers of any size. JSON carries numbers, which
 /// TypeScript calls `number`; a doc comment that names this type fails the check too.
 const BIGINT: &str = "bigint";
@@ -58,6 +67,26 @@ pub(super) fn assert_debug_hides_canary(value: &impl Debug) {
             "the {form} debug output shows the text"
         );
     }
+}
+
+/// Numbers that a TypeScript `number` allows and a row id does not: a fraction, a
+/// number past every 64-bit integer and the first whole number past `i64::MAX`.
+pub(super) fn numbers_no_row_id_takes() -> [Value; 3] {
+    [
+        json!(NOT_WHOLE),
+        json!(PAST_EVERY_INTEGER),
+        json!(i64::MAX.unsigned_abs() + 1),
+    ]
+}
+
+/// Numbers that a TypeScript `number` allows and a page size does not: a number
+/// below zero, a fraction and the first whole number past `u32::MAX`.
+pub(super) fn numbers_no_limit_takes() -> [Value; 3] {
+    [
+        json!(BELOW_ZERO),
+        json!(NOT_WHOLE),
+        json!(u64::from(u32::MAX) + 1),
+    ]
 }
 
 /// The name of the type that a generated file declares.

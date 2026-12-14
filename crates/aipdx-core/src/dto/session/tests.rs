@@ -5,7 +5,9 @@ use super::{
     SessionSummary, SessionView,
 };
 use crate::dto::page::{Cursor, Page};
-use crate::dto::tests::{CANARY, assert_debug_hides_canary};
+use crate::dto::tests::{
+    CANARY, assert_debug_hides_canary, numbers_no_limit_takes, numbers_no_row_id_takes,
+};
 use crate::dto::text::ShownText;
 
 /// The first whole number that a JavaScript number cannot hold.
@@ -358,6 +360,43 @@ fn requests_refuse_unknown_fields() {
             "the session request took {field}"
         );
     }
+}
+
+#[test]
+fn requests_refuse_ids_and_limits_out_of_their_range() {
+    for number in numbers_no_row_id_takes() {
+        for field in ["project_id", "root_id"] {
+            let mut list = json!({"limit": 1});
+            list[field] = number.clone();
+            assert!(
+                serde_json::from_value::<SessionListRequest>(list).is_err(),
+                "the session list took a number out of range as {field}"
+            );
+        }
+    }
+    for number in numbers_no_limit_takes() {
+        let list = json!({ "limit": number });
+        assert!(serde_json::from_value::<SessionListRequest>(list).is_err());
+        let session = json!({"id": SESSION_ID, "limit": number});
+        assert!(serde_json::from_value::<SessionRequest>(session).is_err());
+    }
+}
+
+/// JavaScript writes `NaN` and the infinities as `null`, so a filter computed as one
+/// of them reads as no filter: the list holds the sessions of every project and root.
+#[test]
+fn a_null_filter_reads_as_no_filter() {
+    let request: SessionListRequest = serde_json::from_value(json!({
+        "project_id": null,
+        "root_id": null,
+        "cursor": null,
+        "limit": 1,
+    }))
+    .expect("valid request");
+    assert_eq!(
+        (request.project_id, request.root_id, request.cursor),
+        (None, None, None)
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::{ProjectListRequest, ProjectSummary, RootRef};
-use crate::dto::tests::{CANARY, assert_debug_hides_canary};
+use crate::dto::tests::{CANARY, assert_debug_hides_canary, numbers_no_row_id_takes};
 use crate::dto::text::ShownText;
 
 /// The first whole number that a JavaScript number cannot hold.
@@ -90,6 +90,14 @@ fn request_reads_a_missing_or_null_root_as_none() {
     let request: ProjectListRequest =
         serde_json::from_value(json!({"root_id": 3})).expect("valid request");
     assert_eq!(request.root_id, Some(3));
+}
+
+#[test]
+fn request_refuses_a_root_id_that_is_not_a_64_bit_whole_number() {
+    for number in numbers_no_row_id_takes() {
+        let body = json!({ "root_id": number });
+        assert!(serde_json::from_value::<ProjectListRequest>(body).is_err());
+    }
 }
 
 #[test]
