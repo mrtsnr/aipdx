@@ -1535,16 +1535,25 @@ mod on_disk {
         run_whole(&tree, &mut conn);
         let before = pass_dump(&conn);
         let alpha = [dir_of(&tree.default_file(ALPHA, 1))];
-        let Some(reports) = while_unreadable(&alpha, || {
-            [run_whole(&tree, &mut conn), run_whole(&tree, &mut conn)]
+        let Some(passes) = while_unreadable(&alpha, || {
+            [
+                unstamped_pass(&mut conn, |conn| run_whole(&tree, conn)),
+                unstamped_pass(&mut conn, |conn| run_whole(&tree, conn)),
+            ]
         }) else {
             return;
         };
+        // Neither of its transcripts is marked gone, and each pass stamps the sources
+        // again.
+        for (_, after) in &passes {
+            assert_eq!(after, &before);
+        }
         // Counted once in each pass, not once more in the second.
         let unlisted = unlisted_report(1, (0, 1));
-        assert_eq!(reports, [unlisted.clone(), unlisted]);
-        // Neither of its transcripts is marked gone, and the sources are stamped.
-        assert_eq!(pass_dump(&conn), before);
+        assert_eq!(
+            passes.map(|(report, _)| report),
+            [unlisted.clone(), unlisted]
+        );
         assert_eq!(run_whole(&tree, &mut conn), unlisted_report(3, (0, 0)));
     }
 
