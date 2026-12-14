@@ -913,6 +913,7 @@ mod typescript {
             .collect();
         let status = IndexStatus {
             phase: IndexPhase::Ready,
+            failure: None,
             files_done: 0,
             files_total: 0,
             bytes_done: 0,
@@ -928,6 +929,12 @@ mod typescript {
             db_bytes: 0,
         };
         samples.push(("IndexStatus", sent(&status)));
+        let failed = IndexStatus {
+            phase: IndexPhase::Failed,
+            failure: Some(ErrorKind::IndexSetupFailed),
+            ..status
+        };
+        samples.push(("IndexStatus", sent(&failed)));
         samples
     }
 }

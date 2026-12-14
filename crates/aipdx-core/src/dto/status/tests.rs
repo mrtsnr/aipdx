@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::{IndexPhase, IndexProgress, IndexStatus};
+use crate::dto::error::ErrorKind;
 use crate::dto::project::RootRef;
 use crate::dto::tests::{CANARY, assert_debug_hides_canary};
 use crate::dto::text::ShownText;
@@ -29,6 +30,7 @@ const PROGRESS: PassProgress = PassProgress {
 fn status(display_path: &str) -> IndexStatus {
     IndexStatus {
         phase: IndexPhase::Ready,
+        failure: None,
         files_done: 0,
         files_total: 1,
         bytes_done: 2,
@@ -92,6 +94,7 @@ fn status_serializes_exactly_its_snake_case_fields() {
         serde_json::to_value(status("~/.claude")).expect("serializes"),
         json!({
             "phase": "ready",
+            "failure": null,
             "files_done": 0,
             "files_total": 1,
             "bytes_done": 2,
@@ -104,6 +107,18 @@ fn status_serializes_exactly_its_snake_case_fields() {
             "db_bytes": 4096,
         })
     );
+}
+
+#[test]
+fn a_failed_status_sends_the_kind_of_its_failure() {
+    let failed = IndexStatus {
+        phase: IndexPhase::Failed,
+        failure: Some(ErrorKind::IndexCrashed),
+        ..status("~/.claude")
+    };
+    let sent = serde_json::to_value(failed).expect("serializes");
+    assert_eq!(sent["phase"], json!("failed"));
+    assert_eq!(sent["failure"], json!("index.crashed"));
 }
 
 #[test]
@@ -125,4 +140,13 @@ fn retention_is_null_only() {
         status.contains("\nretention: Retention | null, "),
         "{status}"
     );
+}
+
+#[cfg(feature = "ts")]
+#[test]
+fn failure_is_an_error_kind_or_null() {
+    use ts_rs::{Config, TS};
+
+    let status = IndexStatus::inline(&Config::new());
+    assert!(status.contains("\nfailure: ErrorKind | null, "), "{status}");
 }

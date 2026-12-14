@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use super::error::ErrorKind;
 use super::project::RootRef;
 use crate::index::write::PassProgress;
 
@@ -72,6 +73,9 @@ pub enum Retention {}
 pub struct IndexStatus {
     /// What the indexing is doing.
     pub phase: IndexPhase,
+    /// Why the indexing stopped: set when the phase is `failed`, and `null` in every
+    /// other phase.
+    pub failure: Option<ErrorKind>,
     /// Planned transcripts done with, whether read or not.
     #[cfg_attr(feature = "ts", ts(as = "f64"))]
     pub files_done: u64,
