@@ -525,6 +525,17 @@ fn reports_print_numbers_only() {
 }
 
 #[test]
+fn reports_print_the_counts_of_directories_not_listed_whole() {
+    let mut report = PassReport::default();
+    report.add_plan(&full_plan());
+    for output in [format!("{report:?}"), format!("{report:#?}")] {
+        for field in ["unlisted_transcript_dirs: 53", "unlisted_project_dirs: 59"] {
+            assert!(output.contains(field), "{field} in {output}");
+        }
+    }
+}
+
+#[test]
 fn report_types_are_send_and_sync() {
     fn send_and_sync<T: Send + Sync>() {}
     fn copy<T: Copy>() {}
