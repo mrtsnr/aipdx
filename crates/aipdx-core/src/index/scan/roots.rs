@@ -143,6 +143,12 @@ impl AcceptedRoot {
     pub(super) fn transcript_dir_key(&self) -> Option<FileKey> {
         RootKeys::of(&self.root).transcript_dir
     }
+
+    /// Nothing carried the name of the transcript directory when the root was
+    /// accepted: not a directory, and not a link whose target is missing.
+    pub(super) const fn transcript_dir_missing(&self) -> bool {
+        matches!(self.root.transcript_dir, DirState::Missing)
+    }
 }
 
 /// Resolves the candidates in order and refuses a later one that reaches the root

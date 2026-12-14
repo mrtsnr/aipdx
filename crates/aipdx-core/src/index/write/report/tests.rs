@@ -160,6 +160,8 @@ fn full_plan() -> ScanCounts {
             denied: 41,
             non_utf8: 43,
             vanished: 47,
+            unlisted_transcript_dirs: 53,
+            unlisted_project_dirs: 59,
         },
     }
 }
@@ -520,6 +522,17 @@ fn reports_print_numbers_only() {
         format!("{report:?}").contains("rewritten: {KeyChanged: 3,"),
         "the plan prints reasons by name"
     );
+}
+
+#[test]
+fn reports_print_the_counts_of_directories_not_listed_whole() {
+    let mut report = PassReport::default();
+    report.add_plan(&full_plan());
+    for output in [format!("{report:?}"), format!("{report:#?}")] {
+        for field in ["unlisted_transcript_dirs: 53", "unlisted_project_dirs: 59"] {
+            assert!(output.contains(field), "{field} in {output}");
+        }
+    }
 }
 
 #[test]
