@@ -5,10 +5,16 @@
 //! answer comes from one state of the database, and ends the transaction before it
 //! returns. The SQL texts are constants that take their values as named parameters.
 
+mod cursor;
 mod error;
 mod projects;
+mod sessions;
 #[cfg(test)]
 mod tests;
 
 pub use error::{Argument, QueryError};
 pub use projects::list_projects;
+pub use sessions::list_sessions;
+
+/// Most sessions on a page of the session list.
+pub const SESSION_PAGE_MAX: u32 = 200;

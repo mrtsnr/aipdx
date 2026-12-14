@@ -20,6 +20,7 @@ const ADD_PROJECT_SQL: &str =
 const ADD_SESSION_SQL: &str = "INSERT INTO sessions (session_uuid, agent_id, file_id, \
      project_id, cwd, title, first_ts, last_ts, source_gone) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id";
+const SESSION_UUID_SQL: &str = "SELECT session_uuid FROM sessions WHERE id = ?1";
 
 /// A new index in a temporary directory, with its writer.
 pub(super) struct TestIndex {
@@ -117,6 +118,13 @@ impl TestIndex {
                 |row| row.get(0),
             )
             .expect("add a session")
+    }
+
+    /// The session id of the session row `id`.
+    pub(super) fn uuid(&mut self, id: i64) -> String {
+        self.writer()
+            .query_row(SESSION_UUID_SQL, [id], |row| row.get(0))
+            .expect("the id of a session")
     }
 }
 

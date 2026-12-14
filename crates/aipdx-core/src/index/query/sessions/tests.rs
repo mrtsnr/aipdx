@@ -1,0 +1,723 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::params;
+use serde_json::json;
+
+use super::list_sessions;
+use crate::dto::page::{Cursor, Page};
+use crate::dto::session::{SessionListRequest, SessionSummary};
+use crate::dto::text::ShownText;
+use crate::index::query::tests::{NewSession, TestIndex};
+use crate::index::query::{Argument, QueryError, SESSION_PAGE_MAX};
+use crate::testutil::random::SplitMix64;
+
+/// Stands for transcript text in a test that checks where it goes.
+const CANARY: &str = "canary-71d2";
+
+/// Seeds of the test that pages through random lists.
+const SEEDS: u64 = 200;
+/// Most sessions of a random list.
+const MOST_SESSIONS: usize = 300;
+/// Lists read from each random index, each with a filter and a limit of its own.
+const LISTS_PER_SEED: usize = 3;
+/// Latest times of random sessions: few, so that many sessions share one, and the
+/// extremes among them.
+const TIMES: [i64; 6] = [i64::MIN, -3, 0, 5, 1_700_000_000_000, i64::MAX];
+/// Limits that random lists often take: the smallest, small ones and the largest.
+const LIMITS: [u32; 5] = [1, 2, 3, 7, SESSION_PAGE_MAX];
+/// Most roots and projects of a random index.
+const MOST_ROOTS: usize = 3;
+const MOST_PROJECTS: usize = 4;
+/// Chances, in percent, of a random session: without file, without project, a
+/// subagent, without a time, gone, titled.
+const NO_FILE_PERCENT: u64 = 15;
+const NO_PROJECT_PERCENT: u64 = 20;
+const SUBAGENT_PERCENT: u64 = 10;
+const UNTIMED_PERCENT: u64 = 20;
+const GONE_PERCENT: u64 = 10;
+const TITLED_PERCENT: u64 = 50;
+/// Chances, in percent, that a random list has no filter of a kind, and that its
+/// filter names nothing in the index.
+const NO_FILTER_PERCENT: u64 = 45;
+const UNKNOWN_FILTER_PERCENT: u64 = 15;
+/// Chance, in percent, that a random list takes one of [`LIMITS`].
+const LISTED_LIMIT_PERCENT: u64 = 50;
+/// Subagent of the subagent sessions.
+const SUBAGENT: &str = "agent-1";
+
+/// More pages than any list of these tests has.
+const MOST_PAGES: usize = 10_000;
+/// Seeds of the test that writes between pages, and the size of its lists.
+const WRITE_SEEDS: u64 = 60;
+const MOST_WRITE_SESSIONS: usize = 60;
+const MOST_WRITE_LIMIT: usize = 6;
+/// Most writes between two pages.
+const MOST_WRITES: usize = 3;
+/// Kinds of write: a later time, a new session, a deletion, the deletion of the last
+/// session shown.
+const WRITE_KINDS: usize = 4;
+const LATER_TIME_SQL: &str =
+    "UPDATE sessions SET last_ts = max(coalesce(last_ts, ?2), ?2) WHERE id = ?1";
+const DELETE_SQL: &str = "DELETE FROM sessions WHERE id = ?1";
+const MAIN_SESSIONS_SQL: &str =
+    "SELECT id, session_uuid, last_ts FROM sessions WHERE agent_id = ''";
+
+fn request(
+    project_id: Option<i64>,
+    root_id: Option<i64>,
+    cursor: Option<Cursor>,
+    limit: u32,
+) -> SessionListRequest {
+    SessionListRequest {
+        project_id,
+        root_id,
+        cursor,
+        limit,
+    }
+}
+
+fn page(
+    index: &TestIndex,
+    request: &SessionListRequest,
+) -> Result<Page<SessionSummary>, QueryError> {
+    let reader = index.reader();
+    let page = list_sessions(reader.connection(), request);
+    assert!(
+        reader.connection().is_autocommit(),
+        "a transaction was left open"
+    );
+    page
+}
+
+/// Every page of a list, read with `limit`; checks that each page but the last is
+/// full, and that the last one has no cursor and is empty only when the list is.
+fn pages(
+    index: &TestIndex,
+    project_id: Option<i64>,
+    root_id: Option<i64>,
+    limit: u32,
+) -> Vec<Vec<SessionSummary>> {
+    let size = usize::try_from(limit).expect("a small limit");
+    let mut pages: Vec<Vec<SessionSummary>> = Vec::new();
+    let mut cursor = None;
+    loop {
+        assert!(pages.len() <= MOST_PAGES, "the pages do not end");
+        let read = page(index, &request(project_id, root_id, cursor, limit)).expect("a page");
+        let last = read.next_cursor.is_none();
+        if last {
+            assert!(read.items.len() <= size);
+            assert!(
+                !read.items.is_empty() || pages.is_empty(),
+                "an empty last page"
+            );
+        } else {
+            assert_eq!(read.items.len(), size, "a page with a cursor is not full");
+        }
+        cursor = read.next_cursor;
+        pages.push(read.items);
+        if last {
+            return pages;
+        }
+    }
+}
+
+/// The session ids of every page of a list, in order.
+fn ids(
+    index: &TestIndex,
+    project_id: Option<i64>,
+    root_id: Option<i64>,
+    limit: u32,
+) -> Vec<Vec<String>> {
+    pages(index, project_id, root_id, limit)
+        .into_iter()
+        .map(|page| page.into_iter().map(|session| session.id).collect())
+        .collect()
+}
+
+/// A main session with the latest time given and nothing else.
+fn at(last_ts: Option<i64>) -> NewSession {
+    NewSession {
+        last_ts,
+        ..NewSession::default()
+    }
+}
+
+/// Adds sessions with the latest times given, and returns their session ids.
+fn add_at(index: &mut TestIndex, times: &[Option<i64>]) -> Vec<String> {
+    times
+        .iter()
+        .map(|&last_ts| {
+            let id = index.add_session(&at(last_ts));
+            index.uuid(id)
+        })
+        .collect()
+}
+
+#[test]
+fn empty_index_gives_an_empty_last_page() {
+    let index = TestIndex::new();
+    for (project_id, root_id) in [
+        (None, None),
+        (Some(1), None),
+        (None, Some(1)),
+        (Some(1), Some(1)),
+    ] {
+        let read = page(&index, &request(project_id, root_id, None, 1)).expect("a page");
+        assert!(read.items.is_empty());
+        assert_eq!(read.next_cursor, None);
+    }
+}
+
+#[test]
+fn limit_outside_one_to_two_hundred_is_refused() {
+    let mut index = TestIndex::new();
+    add_at(&mut index, &[Some(1)]);
+    let refused = Err(QueryError::InvalidArgument(Argument::Limit));
+    for limit in [0, SESSION_PAGE_MAX + 1, u32::MAX] {
+        assert_eq!(page(&index, &request(None, None, None, limit)), refused);
+    }
+    let garbage = Some(Cursor::new("garbage".to_owned()));
+    assert_eq!(page(&index, &request(None, None, garbage, 0)), refused);
+    for limit in [1, SESSION_PAGE_MAX] {
+        let read = page(&index, &request(None, None, None, limit)).expect("a page");
+        assert_eq!(read.items.len(), 1);
+    }
+}
+
+#[test]
+fn exact_multiple_of_the_limit_ends_without_an_empty_page() {
+    let mut index = TestIndex::new();
+    let times: Vec<_> = (1..=6).map(Some).collect();
+    let mut newest_first = add_at(&mut index, &times);
+    newest_first.reverse();
+    let chunks = |size: usize| {
+        newest_first
+            .chunks(size)
+            .map(<[String]>::to_vec)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&index, None, None, 3), chunks(3));
+    assert_eq!(ids(&index, None, None, 6), chunks(6));
+    assert_eq!(ids(&index, None, None, 5), chunks(5));
+    assert_eq!(ids(&index, None, None, 1), chunks(1));
+}
+
+#[test]
+fn equal_times_are_broken_by_id() {
+    let mut index = TestIndex::new();
+    let mut sessions = add_at(&mut index, &[Some(4); 5]);
+    sessions.reverse();
+    assert_eq!(ids(&index, None, None, 2).concat(), sessions);
+    assert_eq!(ids(&index, None, None, 1).concat(), sessions);
+}
+
+#[test]
+fn untimed_sessions_follow_timed_ones() {
+    let mut index = TestIndex::new();
+    let untimed_first = add_at(&mut index, &[None]);
+    let timed = add_at(&mut index, &[Some(3), Some(1), Some(2)]);
+    let untimed_last = add_at(&mut index, &[None, None]);
+    let order = [
+        &timed[0],
+        &timed[2],
+        &timed[1],
+        &untimed_last[1],
+        &untimed_last[0],
+        &untimed_first[0],
+    ];
+    for limit in [1, 2, 3, 4, 6] {
+        let read: Vec<String> = ids(&index, None, None, limit).concat();
+        assert_eq!(read.iter().collect::<Vec<_>>(), order, "limit {limit}");
+    }
+    let first = page(&index, &request(None, None, None, 3)).expect("a page");
+    let timed_cursor = first.next_cursor.expect("a cursor");
+    assert!(
+        timed_cursor.as_str().starts_with("S1._._.T."),
+        "{timed_cursor:?}"
+    );
+    let second = page(&index, &request(None, None, Some(timed_cursor), 2)).expect("a page");
+    let untimed_cursor = second.next_cursor.expect("a cursor");
+    assert!(
+        untimed_cursor.as_str().starts_with("S1._._.N."),
+        "{untimed_cursor:?}"
+    );
+}
+
+#[test]
+fn extreme_times_keep_their_order() {
+    let mut index = TestIndex::new();
+    let sessions = add_at(
+        &mut index,
+        &[Some(i64::MIN), Some(0), Some(i64::MAX), Some(-1), None],
+    );
+    let order = [
+        &sessions[2],
+        &sessions[1],
+        &sessions[3],
+        &sessions[0],
+        &sessions[4],
+    ];
+    for limit in [1, 2, SESSION_PAGE_MAX] {
+        let read: Vec<String> = ids(&index, None, None, limit).concat();
+        assert_eq!(read.iter().collect::<Vec<_>>(), order, "limit {limit}");
+    }
+}
+
+#[test]
+fn project_and_root_filters() {
+    let mut index = TestIndex::new();
+    let one = index.add_root("/roots/one");
+    let two = index.add_root("/roots/two");
+    let alpha = index.add_project("/work/alpha", "alpha");
+    let beta = index.add_project("/work/beta", "beta");
+    let mut added = BTreeMap::new();
+    let cases = [
+        ("alpha-one", Some(one), Some(alpha)),
+        ("alpha-two", Some(two), Some(alpha)),
+        ("beta-one", Some(one), Some(beta)),
+        ("none-one", Some(one), None),
+        ("alpha-nofile", None, Some(alpha)),
+        ("none-nofile", None, None),
+    ];
+    for (last_ts, (name, root, project_id)) in (1..).zip(cases) {
+        let file_id = root.map(|root| index.add_file(root));
+        let id = index.add_session(&NewSession {
+            file_id,
+            project_id,
+            last_ts: Some(last_ts),
+            ..NewSession::default()
+        });
+        added.insert(index.uuid(id), name);
+    }
+    let names = |project_id, root_id| -> Vec<&str> {
+        ids(&index, project_id, root_id, 2)
+            .concat()
+            .iter()
+            .map(|id| added[id])
+            .collect()
+    };
+    assert_eq!(
+        names(None, None),
+        [
+            "none-nofile",
+            "alpha-nofile",
+            "none-one",
+            "beta-one",
+            "alpha-two",
+            "alpha-one"
+        ]
+    );
+    assert_eq!(
+        names(Some(alpha), None),
+        ["alpha-nofile", "alpha-two", "alpha-one"]
+    );
+    assert_eq!(
+        names(None, Some(one)),
+        ["none-one", "beta-one", "alpha-one"]
+    );
+    assert_eq!(names(Some(alpha), Some(one)), ["alpha-one"]);
+    assert_eq!(names(Some(beta), Some(two)), Vec::<&str>::new());
+}
+
+#[test]
+fn unknown_project_or_root_gives_an_empty_page() {
+    let mut index = TestIndex::new();
+    let root = index.add_root("/roots/one");
+    let project = index.add_project("/work/alpha", "alpha");
+    let file_id = Some(index.add_file(root));
+    index.add_session(&NewSession {
+        file_id,
+        project_id: Some(project),
+        last_ts: Some(1),
+        ..NewSession::default()
+    });
+    for (project_id, root_id) in [
+        (Some(project + 1), None),
+        (None, Some(root + 1)),
+        (Some(-1), Some(i64::MIN)),
+    ] {
+        let read = page(&index, &request(project_id, root_id, None, 5)).expect("a page");
+        assert!(read.items.is_empty());
+        assert_eq!(read.next_cursor, None);
+    }
+}
+
+#[test]
+fn subagent_sessions_are_left_out_and_gone_ones_are_flagged() {
+    let mut index = TestIndex::new();
+    let main = index.add_session(&at(Some(1)));
+    index.add_session(&NewSession {
+        agent_id: SUBAGENT,
+        ..at(Some(2))
+    });
+    let gone = index.add_session(&NewSession {
+        source_gone: true,
+        ..at(None)
+    });
+    let read = page(&index, &request(None, None, None, 5)).expect("a page");
+    let flags: Vec<_> = read
+        .items
+        .iter()
+        .map(|session| (session.id.clone(), session.source_gone))
+        .collect();
+    assert_eq!(flags, [(index.uuid(main), false), (index.uuid(gone), true)]);
+}
+
+#[test]
+fn summaries_carry_the_fields_of_the_session() {
+    let mut index = TestIndex::new();
+    let project = index.add_project(&format!("/work/{CANARY}"), CANARY);
+    let id = index.add_session(&NewSession {
+        project_id: Some(project),
+        cwd: Some(format!("/work/{CANARY}")),
+        title: Some(format!("title {CANARY}")),
+        first_ts: Some(-2),
+        last_ts: Some(9),
+        source_gone: true,
+        ..NewSession::default()
+    });
+    let bare = index.add_session(&at(None));
+    let read = page(&index, &request(None, None, None, 5)).expect("a page");
+    assert_eq!(
+        serde_json::to_value(&read).expect("serializes"),
+        json!({
+            "items": [
+                {
+                    "id": index.uuid(id),
+                    "project_id": project,
+                    "title": format!("title {CANARY}"),
+                    "cwd": format!("/work/{CANARY}"),
+                    "first_ts": -2,
+                    "last_ts": 9,
+                    "source_gone": true,
+                },
+                {
+                    "id": index.uuid(bare),
+                    "project_id": null,
+                    "title": null,
+                    "cwd": null,
+                    "first_ts": null,
+                    "last_ts": null,
+                    "source_gone": false,
+                },
+            ],
+            "next_cursor": null,
+        })
+    );
+    for output in [format!("{read:?}"), format!("{read:#?}")] {
+        assert!(!output.contains(CANARY), "the debug output shows the text");
+    }
+}
+
+#[test]
+fn cursor_of_another_filter_is_refused() {
+    let mut index = TestIndex::new();
+    let root = index.add_root("/roots/one");
+    let project = index.add_project("/work/alpha", "alpha");
+    for last_ts in 1..=3 {
+        let file_id = Some(index.add_file(root));
+        index.add_session(&NewSession {
+            file_id,
+            project_id: Some(project),
+            ..at(Some(last_ts))
+        });
+    }
+    let filters = [
+        (None, None),
+        (Some(project), None),
+        (None, Some(root)),
+        (Some(project), Some(root)),
+    ];
+    for (project_id, root_id) in filters {
+        let first = page(&index, &request(project_id, root_id, None, 1)).expect("a page");
+        let cursor = first.next_cursor.expect("a cursor");
+        for (other_project, other_root) in filters {
+            let next = page(
+                &index,
+                &request(other_project, other_root, Some(cursor.clone()), 1),
+            );
+            if (other_project, other_root) == (project_id, root_id) {
+                assert_eq!(next.expect("a page").items.len(), 1);
+            } else {
+                assert_eq!(next, Err(QueryError::InvalidCursor));
+            }
+        }
+    }
+}
+
+#[test]
+fn garbage_cursor_is_refused() {
+    let mut index = TestIndex::new();
+    add_at(&mut index, &[Some(1), Some(2)]);
+    for text in [
+        "",
+        "garbage",
+        "S1._._.N.01",
+        "S1._._.T.1",
+        "M1.1.N.0",
+        CANARY,
+    ] {
+        let cursor = Some(Cursor::new(text.to_owned()));
+        let refused = page(&index, &request(None, None, cursor, 1));
+        assert_eq!(refused, Err(QueryError::InvalidCursor), "{text:?}");
+    }
+}
+
+/// A session of a random index, as the list should show it.
+struct Modeled {
+    row_id: i64,
+    root: Option<i64>,
+    subagent: bool,
+    summary: SessionSummary,
+}
+
+/// Fills a new index with random roots, projects and sessions.
+fn random_index(rng: &mut SplitMix64) -> (TestIndex, Vec<i64>, Vec<i64>, Vec<Modeled>) {
+    let mut index = TestIndex::new();
+    let roots: Vec<i64> = (0..=rng.below(MOST_ROOTS))
+        .map(|n| index.add_root(&format!("/roots/{n}")))
+        .collect();
+    let projects: Vec<(i64, String)> = (0..=rng.below(MOST_PROJECTS))
+        .map(|n| {
+            let cwd = format!("/work/{n}");
+            (index.add_project(&cwd, &n.to_string()), cwd)
+        })
+        .collect();
+    let sessions = (0..rng.below(MOST_SESSIONS + 1))
+        .map(|n| random_session(rng, &mut index, &roots, &projects, n))
+        .collect();
+    let project_ids = projects.into_iter().map(|(id, _)| id).collect();
+    (index, roots, project_ids, sessions)
+}
+
+fn random_session(
+    rng: &mut SplitMix64,
+    index: &mut TestIndex,
+    roots: &[i64],
+    projects: &[(i64, String)],
+    n: usize,
+) -> Modeled {
+    let root = (!rng.chance(NO_FILE_PERCENT)).then(|| *rng.pick(roots));
+    let file_id = root.map(|root| index.add_file(root));
+    let project = (!rng.chance(NO_PROJECT_PERCENT)).then(|| rng.pick(projects).clone());
+    let subagent = rng.chance(SUBAGENT_PERCENT);
+    let new = NewSession {
+        agent_id: if subagent { SUBAGENT } else { "" },
+        file_id,
+        project_id: project.as_ref().map(|(id, _)| *id),
+        cwd: project.map(|(_, cwd)| cwd),
+        title: rng.chance(TITLED_PERCENT).then(|| format!("title {n}")),
+        first_ts: (!rng.chance(UNTIMED_PERCENT)).then(|| *rng.pick(&TIMES)),
+        last_ts: (!rng.chance(UNTIMED_PERCENT)).then(|| *rng.pick(&TIMES)),
+        source_gone: rng.chance(GONE_PERCENT),
+    };
+    let row_id = index.add_session(&new);
+    Modeled {
+        row_id,
+        root,
+        subagent,
+        summary: SessionSummary {
+            id: index.uuid(row_id),
+            project_id: new.project_id,
+            title: new.title.map(ShownText::new),
+            cwd: new.cwd.map(ShownText::new),
+            first_ts: new.first_ts,
+            last_ts: new.last_ts,
+            source_gone: new.source_gone,
+        },
+    }
+}
+
+/// A random filter: none, one of `ids`, or one that names nothing.
+fn random_filter(rng: &mut SplitMix64, ids: &[i64]) -> Option<i64> {
+    if rng.chance(NO_FILTER_PERCENT) {
+        return None;
+    }
+    if rng.chance(UNKNOWN_FILTER_PERCENT) {
+        return Some(ids.iter().max().map_or(1, |id| id + 1));
+    }
+    Some(*rng.pick(ids))
+}
+
+fn random_limit(rng: &mut SplitMix64) -> u32 {
+    if rng.chance(LISTED_LIMIT_PERCENT) {
+        return *rng.pick(&LIMITS);
+    }
+    let below = rng.below(usize::try_from(SESSION_PAGE_MAX).expect("a small limit"));
+    u32::try_from(below + 1).expect("a small limit")
+}
+
+/// Where a session goes in the list: those with a time first, the latest first, then
+/// the higher row id first.
+fn order_key(last_ts: Option<i64>, row_id: i64) -> (bool, Reverse<Option<i64>>, Reverse<i64>) {
+    (last_ts.is_none(), Reverse(last_ts), Reverse(row_id))
+}
+
+#[test]
+fn pages_concatenate_to_the_full_order() {
+    for seed in 0..SEEDS {
+        let mut rng = SplitMix64::new(seed);
+        let (index, roots, projects, sessions) = random_index(&mut rng);
+        for _ in 0..LISTS_PER_SEED {
+            let project_id = random_filter(&mut rng, &projects);
+            let root_id = random_filter(&mut rng, &roots);
+            let limit = random_limit(&mut rng);
+            let mut expected: Vec<&Modeled> = sessions
+                .iter()
+                .filter(|session| !session.subagent)
+                .filter(|session| project_id.is_none() || session.summary.project_id == project_id)
+                .filter(|session| root_id.is_none() || session.root == root_id)
+                .collect();
+            expected.sort_by_key(|session| order_key(session.summary.last_ts, session.row_id));
+            let expected: Vec<&SessionSummary> = expected
+                .into_iter()
+                .map(|session| &session.summary)
+                .collect();
+            let read = pages(&index, project_id, root_id, limit).concat();
+            let case =
+                format!("seed {seed}, project {project_id:?}, root {root_id:?}, limit {limit}");
+            let unique: BTreeSet<&str> = read.iter().map(|session| session.id.as_str()).collect();
+            assert_eq!(unique.len(), read.len(), "{case}: a session repeats");
+            assert_eq!(read.iter().collect::<Vec<_>>(), expected, "{case}");
+        }
+    }
+}
+
+/// The main sessions of the index now: session id to row id and latest time.
+fn main_sessions(index: &mut TestIndex) -> BTreeMap<String, (i64, Option<i64>)> {
+    let conn = index.writer();
+    let mut statement = conn.prepare(MAIN_SESSIONS_SQL).expect("prepare");
+    statement
+        .query_map([], |row| Ok((row.get(1)?, (row.get(0)?, row.get(2)?))))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read the sessions")
+}
+
+/// The first `limit` session ids after `after`, as the index holds them now.
+fn expected_page(
+    sessions: &BTreeMap<String, (i64, Option<i64>)>,
+    after: Option<(Option<i64>, i64)>,
+    limit: usize,
+) -> Vec<String> {
+    let mut rest: Vec<(&String, &(i64, Option<i64>))> = sessions
+        .iter()
+        .filter(|(_, (row_id, last_ts))| {
+            after.is_none_or(|(after_ts, after_id)| {
+                order_key(*last_ts, *row_id) > order_key(after_ts, after_id)
+            })
+        })
+        .collect();
+    rest.sort_by_key(|(_, (row_id, last_ts))| order_key(*last_ts, *row_id));
+    rest.into_iter()
+        .take(limit)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Changes the index between two pages, as the writer may: makes a session later,
+/// adds one, deletes one, or deletes the last session shown. Returns the row ids of
+/// the sessions changed or added.
+fn write_between_pages(rng: &mut SplitMix64, index: &mut TestIndex, last_shown: i64) -> Vec<i64> {
+    let sessions: Vec<i64> = main_sessions(index)
+        .values()
+        .map(|(row_id, _)| *row_id)
+        .collect();
+    let mut touched = Vec::new();
+    for _ in 0..rng.below(MOST_WRITES + 1) {
+        let kind = rng.below(WRITE_KINDS);
+        if kind == 1 || sessions.is_empty() {
+            touched.push(index.add_session(&at(
+                (!rng.chance(UNTIMED_PERCENT)).then(|| *rng.pick(&TIMES)),
+            )));
+            continue;
+        }
+        let row_id = if kind == 3 {
+            last_shown
+        } else {
+            *rng.pick(&sessions)
+        };
+        let sql = if kind == 0 {
+            LATER_TIME_SQL
+        } else {
+            DELETE_SQL
+        };
+        if kind == 0 {
+            index
+                .writer()
+                .execute(sql, params![row_id, *rng.pick(&TIMES)])
+                .expect("make a session later");
+        } else {
+            index
+                .writer()
+                .execute(sql, [row_id])
+                .expect("delete a session");
+        }
+        touched.push(row_id);
+    }
+    touched
+}
+
+#[test]
+fn writes_between_pages_never_repeat_a_session() {
+    for seed in 0..WRITE_SEEDS {
+        let mut rng = SplitMix64::new(seed);
+        let mut index = TestIndex::new();
+        let count = rng.below(MOST_WRITE_SESSIONS + 1);
+        let times: Vec<Option<i64>> = (0..count)
+            .map(|_| (!rng.chance(UNTIMED_PERCENT)).then(|| *rng.pick(&TIMES)))
+            .collect();
+        add_at(&mut index, &times);
+        let at_start = main_sessions(&mut index);
+        let limit = rng.below(MOST_WRITE_LIMIT) + 1;
+        let mut shown = BTreeSet::new();
+        let mut touched = BTreeSet::new();
+        let mut cursor = None;
+        let mut after = None;
+        let mut ended = false;
+        for _ in 0..MOST_PAGES {
+            let now = main_sessions(&mut index);
+            let read = page(
+                &index,
+                &request(
+                    None,
+                    None,
+                    cursor.take(),
+                    u32::try_from(limit).expect("small"),
+                ),
+            )
+            .expect("a page");
+            let read_ids: Vec<String> = read
+                .items
+                .iter()
+                .map(|session| session.id.clone())
+                .collect();
+            assert_eq!(read_ids, expected_page(&now, after, limit), "seed {seed}");
+            for id in &read_ids {
+                assert!(
+                    shown.insert(id.clone()),
+                    "seed {seed}: a session shows twice"
+                );
+            }
+            let Some(next) = read.next_cursor else {
+                ended = true;
+                break;
+            };
+            let last = read.items.last().expect("a full page");
+            let (row_id, last_ts) = now[&last.id];
+            after = Some((last_ts, row_id));
+            cursor = Some(next);
+            touched.extend(write_between_pages(&mut rng, &mut index, row_id));
+        }
+        assert!(ended, "seed {seed}: the pages do not end");
+        for (id, (row_id, _)) in at_start {
+            if !touched.contains(&row_id) {
+                assert!(
+                    shown.contains(&id),
+                    "seed {seed}: a session left alone is missing"
+                );
+            }
+        }
+    }
+}
