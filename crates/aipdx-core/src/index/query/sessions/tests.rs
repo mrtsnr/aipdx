@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::params;
 use serde_json::json;
 
-use super::list_sessions;
+use super::{TIMED_PROJECT_SQL, TIMED_SQL, UNTIMED_PROJECT_SQL, UNTIMED_SQL, list_sessions};
 use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{SessionListRequest, SessionSummary};
 use crate::dto::text::ShownText;
-use crate::index::query::tests::{NewSession, TestIndex};
+use crate::index::query::tests::{NewSession, TestIndex, query_plan};
 use crate::index::query::{Argument, QueryError, SESSION_PAGE_MAX};
 use crate::testutil::random::SplitMix64;
 
@@ -718,6 +718,67 @@ fn writes_between_pages_never_repeat_a_session() {
                     "seed {seed}: a session left alone is missing"
                 );
             }
+        }
+    }
+}
+
+/// How the four queries of the session list walk the sessions, in the order of
+/// [`the_session_list_walks_its_indexes_in_order`]: each along an index in the order of
+/// the list, so that no step sorts.
+const SESSION_LIST_WALKS: [&str; 4] = [
+    "SEARCH s USING INDEX sessions_recent (last_ts<?)",
+    "SEARCH s USING INDEX sessions_project_recent (project_id=? AND last_ts<?)",
+    "SEARCH s USING INDEX sessions_recent (last_ts=? AND id<?)",
+    "SEARCH s USING INDEX sessions_project_recent (project_id=? AND last_ts=? AND id<?)",
+];
+/// The steps of the root filter: a look-up of the file of each session.
+const ROOT_FILTER_STEPS: [&str; 2] = [
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH f USING INTEGER PRIMARY KEY (rowid=?)",
+];
+
+#[test]
+fn the_session_list_walks_its_indexes_in_order() {
+    let (ts, id, limit, project) = (5_i64, 10_i64, 201_i64, 1_i64);
+    for root in [None, Some(1_i64)] {
+        let plans = [
+            query_plan(
+                TIMED_SQL,
+                &[
+                    (":ts", &ts),
+                    (":id", &id),
+                    (":root", &root),
+                    (":limit", &limit),
+                ],
+            ),
+            query_plan(
+                TIMED_PROJECT_SQL,
+                &[
+                    (":project", &project),
+                    (":ts", &ts),
+                    (":id", &id),
+                    (":root", &root),
+                    (":limit", &limit),
+                ],
+            ),
+            query_plan(
+                UNTIMED_SQL,
+                &[(":id", &id), (":root", &root), (":limit", &limit)],
+            ),
+            query_plan(
+                UNTIMED_PROJECT_SQL,
+                &[
+                    (":project", &project),
+                    (":id", &id),
+                    (":root", &root),
+                    (":limit", &limit),
+                ],
+            ),
+        ];
+        for (plan, walk) in plans.iter().zip(SESSION_LIST_WALKS) {
+            let mut expected = vec![walk];
+            expected.extend(ROOT_FILTER_STEPS);
+            assert_eq!(plan, &expected, "root {root:?}");
         }
     }
 }

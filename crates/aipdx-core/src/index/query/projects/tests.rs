@@ -1,10 +1,10 @@
 use serde_json::json;
 
-use super::{ProjectRow, list_projects};
+use super::{LIST_PROJECTS_SQL, ProjectRow, list_projects};
 use crate::dto::project::{ProjectListRequest, ProjectSummary};
 use crate::dto::text::ShownText;
 use crate::index::query::QueryError;
-use crate::index::query::tests::{NewSession, TestIndex};
+use crate::index::query::tests::{NewSession, TestIndex, query_plan};
 
 /// Stands for text of the user's file system in a test that checks where it goes.
 const CANARY: &str = "canary-3f9c";
@@ -250,5 +250,27 @@ fn counts_that_do_not_fit_and_half_known_roots_are_unexpected() {
     ];
     for refused in refused {
         assert_eq!(refused.into_summary(), Err(QueryError::Unexpected));
+    }
+}
+
+#[test]
+fn the_project_list_walks_the_index_of_projects() {
+    // Every main session with a project is read once along the index of projects;
+    // the groups and their order then need sorts of their own, as the root is a column
+    // of the files.
+    let expected = [
+        "SCAN s USING INDEX sessions_project",
+        "SEARCH p USING INTEGER PRIMARY KEY (rowid=?)",
+        "SEARCH f USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+        "SEARCH src USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+        "USE TEMP B-TREE FOR GROUP BY",
+        "USE TEMP B-TREE FOR ORDER BY",
+    ];
+    for root in [None, Some(1_i64)] {
+        assert_eq!(
+            query_plan(LIST_PROJECTS_SQL, &[(":root", &root)]),
+            expected,
+            "root {root:?}"
+        );
     }
 }

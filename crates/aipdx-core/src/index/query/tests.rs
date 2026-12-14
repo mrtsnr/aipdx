@@ -2,6 +2,7 @@
 //! SQL through its writer and read through its pool of read-only connections, as the
 //! application reads it.
 
+use rusqlite::types::ToSql;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -21,6 +22,11 @@ const ADD_SESSION_SQL: &str = "INSERT INTO sessions (session_uuid, agent_id, fil
      project_id, cwd, title, first_ts, last_ts, source_gone) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id";
 const SESSION_UUID_SQL: &str = "SELECT session_uuid FROM sessions WHERE id = ?1";
+
+/// Asks SQLite for the plan of a statement instead of running it.
+const EXPLAIN: &str = "EXPLAIN QUERY PLAN ";
+/// The column of a plan step that says what the step does.
+const PLAN_DETAIL_COLUMN: usize = 3;
 
 /// A new index in a temporary directory, with its writer.
 pub(super) struct TestIndex {
@@ -126,6 +132,23 @@ impl TestIndex {
             .query_row(SESSION_UUID_SQL, [id], |row| row.get(0))
             .expect("the id of a session")
     }
+}
+
+/// The steps of the plan that the bundled SQLite makes for `sql` with `params`, read
+/// through a reader of a new index, which has no statistics, as the application's has
+/// none either.
+pub(super) fn query_plan(sql: &str, params: &[(&str, &dyn ToSql)]) -> Vec<String> {
+    let index = TestIndex::new();
+    let reader = index.reader();
+    let mut statement = reader
+        .connection()
+        .prepare(&format!("{EXPLAIN}{sql}"))
+        .expect("prepare the plan");
+    statement
+        .query_map(params, |row| row.get(PLAN_DETAIL_COLUMN))
+        .expect("ask for the plan")
+        .collect::<Result<_, _>>()
+        .expect("read the plan")
 }
 
 #[test]

@@ -1,8 +1,8 @@
 use serde_json::json;
 
-use super::stored_status;
+use super::{DB_BYTES_SQL, ROOTS_SQL, stored_status};
 use crate::index::query::StoredStatus;
-use crate::index::query::tests::TestIndex;
+use crate::index::query::tests::{TestIndex, query_plan};
 
 /// Stands for a path of the user's file system in a test that checks where it goes.
 const CANARY: &str = "canary-c08e";
@@ -77,4 +77,18 @@ fn db_bytes_follows_the_size_of_the_database() {
     let after = read(&index).db_bytes;
     assert!(after > before, "{after} after {before}");
     assert_eq!(after, writer_bytes(&mut index));
+}
+
+#[test]
+fn the_status_queries_read_small_tables() {
+    // The table of roots holds a row for each root the user has, in the order of its
+    // ids, so it is read whole without a sort.
+    assert_eq!(query_plan(ROOTS_SQL, &[]), ["SCAN sources"]);
+    assert_eq!(
+        query_plan(DB_BYTES_SQL, &[]),
+        [
+            "SCAN pragma_page_count VIRTUAL TABLE INDEX 0:",
+            "SCAN pragma_page_size VIRTUAL TABLE INDEX 0:"
+        ]
+    );
 }
