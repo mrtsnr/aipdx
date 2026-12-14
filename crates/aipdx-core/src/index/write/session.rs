@@ -183,7 +183,7 @@ pub(super) fn display_name(cwd: &str) -> &str {
 
 /// A title as the index stores it: cut to [`STORED_TEXT_LIMIT`] bytes on a character
 /// boundary, holding no more memory than it keeps.
-fn stored_title(text: Sensitive<String>) -> Sensitive<String> {
+pub(super) fn stored_title(text: Sensitive<String>) -> Sensitive<String> {
     let mut text = text.into_inner();
     text.truncate(text.floor_char_boundary(STORED_TEXT_LIMIT));
     text.shrink_to_fit();

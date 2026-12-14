@@ -1183,3 +1183,166 @@ fn session_ids_come_from_main_transcript_paths() {
 fn now_is_later_than_when_this_test_was_written() {
     assert!(unix_now_ms() > WRITTEN_BEFORE);
 }
+
+/// A main transcript other than [`PATH`].
+const OTHER_PATH: &str = "projects/q/0b0c2c8e-1d2a-4f00-9a3b-5c6d7e8f9a0c.jsonl";
+/// A time a minute after [`NOW`], for a later pass.
+const LATER: i64 = NOW + 60_000;
+
+fn later_clock() -> i64 {
+    LATER
+}
+
+#[test]
+fn a_progress_update_writes_only_its_row_with_the_new_file_state_and_time() {
+    let text = text_of(&transcript(), "");
+    let mut conn = indexed_db(&[]);
+    write(&mut conn, &mut FakeSource::new(&text));
+    let mut other = FakeSource::new(&text);
+    write_at(&mut conn, &mut other, OTHER_PATH, &mut pass()).expect("other file");
+    let other_row = table(&conn, FILE_ROWS_SQL)[1].clone();
+    // A later pass finds the first file grown and under another key, and fails to
+    // read it on before its first piece: the point read to stays, while the status,
+    // key, size, modification time and time of the row are written anew.
+    let grown = format!("{text}{}\n", transcript()[0]);
+    let mut again = FakeSource::resumed(&grown, &conn, 1).failing_after(0);
+    again.state.key = FileKey::made_up(DEVICE, INODE + 1, None);
+    let mut later = PassWrite::new(ONE_BATCH, later_clock);
+    write_at(&mut conn, &mut again, PATH, &mut later).expect("written");
+    let read = text.as_bytes();
+    let offset = read.len();
+    let head = xxh3(&read[..HASH_WINDOW]);
+    let anchor = xxh3(&read[offset - HASH_WINDOW..]);
+    let first_row = format!(
+        "1 '{PATH}' 'main' 'partial' NULL NULL '7:43' {head} {offset} 5 {anchor} 1 {LATER}"
+    );
+    assert_eq!(table(&conn, FILE_ROWS_SQL), [first_row, other_row]);
+}
+
+/// A write into an index database on disk, whose write lock another connection can
+/// try to take.
+#[cfg(unix)]
+mod on_disk {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+
+    use super::{FakeSource, ONE_BATCH, PATH, SOURCE_ID, in_pieces, pass_in, text_of, transcript};
+    use crate::index::db::IndexDb;
+    use crate::index::fsmode::DATABASE_FILE;
+    use crate::index::scan::{FileState, Piece, ReadError, ResumePoint};
+    use crate::index::write::batch::{BatchLimits, FileWrite, Flow, PieceSource, index_file};
+
+    const ADD_SOURCE_SQL: &str =
+        "INSERT INTO sources (root_path, origin, added_at) VALUES ('/root', 'default', 0)";
+    /// Limits that every line reaches: a transaction commits after each line.
+    const EACH_LINE: BatchLimits = BatchLimits {
+        lines: 1,
+        ..ONE_BATCH
+    };
+    /// The first statement of a batch whose file row is known: a read.
+    const FIRST_STATEMENT_SQL: &str = "SELECT count(*) FROM parse_errors WHERE file_id = 1";
+
+    /// Whether `other` takes the write lock of its database at once, as another writer
+    /// would; it gives the lock back at once.
+    fn write_lock_is_free(other: &Connection) -> bool {
+        match other.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => {
+                other.execute_batch("ROLLBACK").expect("given back");
+                true
+            }
+            Err(error) => {
+                assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+                false
+            }
+        }
+    }
+
+    /// A made-up source that, before each piece, notes whether another connection could
+    /// take the write lock, and how many rows the writer had changed by then in its open
+    /// transaction.
+    struct Contended {
+        inner: FakeSource,
+        other: Connection,
+        changed: Arc<AtomicUsize>,
+        tries: Vec<(bool, usize)>,
+    }
+
+    impl PieceSource for Contended {
+        fn next_piece(&mut self) -> Result<Option<Piece<'_>>, ReadError> {
+            let free = write_lock_is_free(&self.other);
+            self.tries.push((free, self.changed.load(Ordering::SeqCst)));
+            self.inner.next_piece()
+        }
+
+        fn resume_point(&self) -> ResumePoint {
+            self.inner.resume_point()
+        }
+
+        fn file_state(&self) -> FileState {
+            self.inner.file_state()
+        }
+    }
+
+    #[test]
+    fn each_batch_takes_the_write_lock_when_it_begins() {
+        let data = tempfile::tempdir().expect("data directory");
+        let mut db = IndexDb::open(data.path()).expect("the index");
+        let other = Connection::open(db.data_dir().join(DATABASE_FILE)).expect("another one");
+        other.busy_timeout(Duration::ZERO).expect("no waiting");
+        let mut writer = db.take_writer().expect("the writer");
+        let conn = writer.connection();
+        conn.execute(ADD_SOURCE_SQL, []).expect("source");
+        // The other connection tells the two beginnings apart: a transaction that has
+        // only read leaves the write lock free, an immediate one holds it from the start.
+        let read_only = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .expect("deferred");
+        let stored: i64 = read_only
+            .query_row(FIRST_STATEMENT_SQL, [], |row| row.get(0))
+            .expect("read");
+        assert_eq!(stored, 0);
+        assert!(write_lock_is_free(&other));
+        drop(read_only);
+        let immediate = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("immediate");
+        assert!(!write_lock_is_free(&other));
+        drop(immediate);
+        // Rows changed in the open transaction: counted by each change, cleared by each
+        // commit.
+        let changed = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&changed);
+        conn.update_hook(Some(move |_, _: &str, _: &str, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("update hook");
+        let cleared = Arc::clone(&changed);
+        conn.commit_hook(Some(move || {
+            cleared.store(0, Ordering::SeqCst);
+            false
+        }))
+        .expect("commit hook");
+        // Three lines, each in a batch of its own, and the end of the file in a fourth.
+        let mut source = Contended {
+            inner: in_pieces(&text_of(&transcript()[..3], ""), 1),
+            other,
+            changed,
+            tries: Vec::new(),
+        };
+        let file = FileWrite::main(SOURCE_ID, PATH).expect("a main transcript path");
+        let mut pass = pass_in(EACH_LINE);
+        let report = index_file(conn, &mut source, &file, &mut pass, &mut |_| Flow::Continue);
+        assert_eq!(report.map(|report| report.commits), Ok(4));
+        // No try took the lock. By its first piece, the first batch had written the
+        // file row and each later batch had changed no row yet, so no write that
+        // changed a row took the lock a later batch held. Not seen: a deferred batch
+        // whose first statement writes without changing a row. The zeros also need
+        // the file row to be written in the first batch only: a later batch writing
+        // it again fails here even with the lock taken when it began.
+        let tries = [(false, 1), (false, 0), (false, 0), (false, 0)];
+        assert_eq!(source.tries, tries);
+    }
+}

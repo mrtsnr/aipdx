@@ -56,6 +56,12 @@ const INJECTED: io::ErrorKind = io::ErrorKind::TimedOut;
 const SHORT_READ: usize = 3;
 /// A byte of the first line of [`long_file`], changed in place while a pass goes on.
 const CHANGED_BYTE: usize = 5;
+/// More seeks than a reader makes over the bytes of the seek failure tests: a bound
+/// for their loops.
+const MOST_SEEKS: usize = 16;
+/// Lines after the skipped line in the second seek failure test: their bytes are
+/// several read blocks of [`SMALL`].
+const TAIL_LINES: usize = 40;
 
 /// A piece, owned and comparable.
 #[derive(Debug, PartialEq, Eq)]
@@ -918,6 +924,184 @@ fn reader_types_are_send_and_sync() {
     send_and_sync::<Start>();
     send_and_sync::<FileState>();
     send_and_sync::<ReadError>();
+}
+
+/// A source whose `fail_at`-th seek since the count was last reset fails; 0 fails none.
+struct FailingSeek {
+    bytes: Cursor<Vec<u8>>,
+    seeks: usize,
+    fail_at: usize,
+}
+
+impl Read for FailingSeek {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.bytes.read(buf)
+    }
+}
+
+impl Seek for FailingSeek {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.seeks += 1;
+        if self.seeks == self.fail_at {
+            return Err(INJECTED.into());
+        }
+        self.bytes.seek(to)
+    }
+}
+
+#[test]
+fn failed_seek_after_a_skipped_line_keeps_the_resume_point() {
+    // Shorter than both windows: the skipped line goes into the head and the window.
+    // The lines after it come in the read that finds its line feed.
+    let all = read_with_each_seek_failing(b"a\n", b"b\nc\n");
+    assert_eq!(
+        all,
+        [
+            lines(0, FIRST_LINE, b"a\n"),
+            Seen::Oversized { offset: 2, line: 2 },
+            lines(67, 3, b"b\nc\n"),
+        ]
+    );
+}
+
+#[test]
+fn failed_seek_after_a_skipped_line_keeps_the_resume_point_with_more_left_to_read() {
+    // The read that finds the line feed of the skipped line holds less than a read
+    // block of the lines after it: the rest is read from the source after the seek
+    // back. Each line differs from the others, so bytes read from the wrong place
+    // never look right.
+    let after: Vec<u8> = (0..TAIL_LINES)
+        .flat_map(|line| format!("{line}\n").into_bytes())
+        .collect();
+    assert!(after.len() > SMALL.read_block, "{}", after.len());
+    read_with_each_seek_failing(b"a\n", &after);
+}
+
+/// Reads `before`, a line over the line limit of [`SMALL`] and `after`, once over a
+/// source whose first seek after opening fails, once over one whose second fails,
+/// and so on. Ending the skipped line seeks to read its bytes in the hashed windows
+/// and to go back to where reading goes on; how many seeks it takes is open. Each
+/// run either fails for good with the resume point of the pieces it handed out, from
+/// which a later pass reads the rest, or reads to the end as a reader that never
+/// fails does; at least one run fails, and a run with no failure comes within
+/// [`MOST_SEEKS`]. Returns the pieces of a reader that never fails.
+fn read_with_each_seek_failing(before: &[u8], after: &[u8]) -> Vec<Seen> {
+    let bytes = [before, &line_over(SMALL), after].concat();
+    let mut tail = tail_of(&bytes, bytes.len(), Start::Beginning, SMALL).expect("opened");
+    let mut points = vec![tail.resume_point()];
+    let mut all = Vec::new();
+    while let Some(piece) = tail.next_piece().expect("read") {
+        all.push(seen(piece));
+        points.push(tail.resume_point());
+    }
+    let skipped = Seen::Oversized {
+        offset: widen(before.len()),
+        line: line_count(before) + FIRST_LINE,
+    };
+    assert!(all.contains(&skipped), "{all:?}");
+    assert_eq!(joined(&all), [before, after].concat());
+    let end = expected_point(&bytes, bytes.len(), line_count(&bytes));
+    assert_eq!(points.last(), Some(&end));
+    let mut failed = Vec::new();
+    for fail_at in 1..=MOST_SEEKS {
+        let (tail, pieces, error) = read_failing_at(&bytes, fail_at, all.len());
+        let point = tail.resume_point();
+        let Some(error) = error else {
+            assert_eq!(pieces, all, "{fail_at}");
+            assert!(tail.at_end(), "{fail_at}");
+            assert_eq!(point, end, "{fail_at}");
+            break;
+        };
+        failed.push(fail_at);
+        assert_eq!(error, ReadError::Io(INJECTED), "{fail_at}");
+        assert!(!tail.at_end(), "{fail_at}");
+        assert_eq!(pieces, all[..pieces.len()], "{fail_at}");
+        assert_eq!(point, points[pieces.len()], "{fail_at}");
+        let (rest, _) = read_all(&bytes, Start::Resume(point), SMALL);
+        assert_eq!(rest, all[pieces.len()..], "{fail_at}");
+    }
+    assert!(
+        !failed.is_empty() && failed.len() < MOST_SEEKS,
+        "{failed:?}"
+    );
+    all
+}
+
+/// Reads `bytes` over a source whose `fail_at`-th seek after opening fails, up to the
+/// end or the first error, which a later call must return again. Panics past `most`
+/// pieces, the count a reader that never fails hands out.
+fn read_failing_at(
+    bytes: &[u8],
+    fail_at: usize,
+    most: usize,
+) -> (Tail<FailingSeek>, Vec<Seen>, Option<ReadError>) {
+    let source = FailingSeek {
+        bytes: Cursor::new(bytes.to_vec()),
+        seeks: 0,
+        fail_at: 0,
+    };
+    let mut tail = Tail::new(source, widen(bytes.len()), Start::Beginning, SMALL).expect("opened");
+    // Only the seeks after opening count.
+    tail.reader.seeks = 0;
+    tail.reader.fail_at = fail_at;
+    let mut pieces = Vec::new();
+    let error = loop {
+        match tail.next_piece() {
+            Ok(Some(piece)) => pieces.push(seen(piece)),
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        }
+        assert!(pieces.len() <= most, "{fail_at}");
+    };
+    if let Some(error) = error {
+        let again = tail.next_piece().map(|piece| piece.map(seen));
+        assert_eq!(again, Err(error), "{fail_at}");
+    }
+    (tail, pieces, error)
+}
+
+#[test]
+fn failed_seek_when_opening_past_the_head_is_an_error() {
+    // Opening at a resume point past the head window reads the window before it and
+    // the head, then seeks back to the resume point, where reading goes on.
+    let before = long_file();
+    assert!(before.len() > HEAD, "{}", before.len());
+    let (_, point) = read_all(&before, Start::Beginning, MEDIUM);
+    let later = b"{\"later\":1}\n{\"later\":2}\n";
+    let bytes = [&before[..], later].concat();
+    let (rest, end) = read_all(&bytes, Start::Resume(point), MEDIUM);
+    assert_eq!(joined(&rest), later);
+    let mut failed = Vec::new();
+    for fail_at in 1..=MOST_SEEKS {
+        let source = FailingSeek {
+            bytes: Cursor::new(bytes.clone()),
+            seeks: 0,
+            fail_at,
+        };
+        let mut tail = match Tail::new(source, widen(bytes.len()), Start::Resume(point), MEDIUM) {
+            Ok(tail) => tail,
+            Err(error) => {
+                assert_eq!(error, ReadError::Io(INJECTED), "{fail_at}");
+                failed.push(fail_at);
+                continue;
+            }
+        };
+        let mut pieces = Vec::new();
+        while let Some(piece) = tail.next_piece().expect("read") {
+            pieces.push(seen(piece));
+            assert!(pieces.len() <= rest.len(), "{fail_at}");
+        }
+        assert_eq!(pieces, rest, "{fail_at}");
+        assert!(tail.at_end(), "{fail_at}");
+        assert_eq!(tail.resume_point(), end, "{fail_at}");
+        break;
+    }
+    // Each seek of the opening failed in a run above; the first run that opened read
+    // the rest as a reader that never fails does.
+    assert!(
+        !failed.is_empty() && failed.len() < MOST_SEEKS,
+        "{failed:?}"
+    );
 }
 
 #[cfg(unix)]

@@ -28,7 +28,7 @@ mod on_disk {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use rusqlite::Connection;
     use serde_json::json;
@@ -37,7 +37,7 @@ mod on_disk {
     use crate::index::hash::xxh3;
     use crate::index::scan::tests::PassHome;
     use crate::index::scan::{RewriteReason, ScanCounts};
-    use crate::index::write::batch::BatchLimits;
+    use crate::index::write::batch::{BatchLimits, unix_now_ms};
     use crate::index::write::pass::Indexer;
     use crate::index::write::tests::{
         PARSE_ERROR_ROWS_SQL, VERSIONS_SQL, count, count_commits, dump_but_versions, empty_db,
@@ -1554,5 +1554,71 @@ mod on_disk {
                 assert!(!text.contains(secret), "{secret}");
             }
         }
+    }
+
+    /// Lines after which a batch commits with the default limits.
+    const DEFAULT_BATCH_LINES: usize = 5000;
+    /// Lines of the transcript of the public indexer, and the bytes of the text of
+    /// each: a read block holds more lines than a batch commits after.
+    const SHORT_LINES: usize = 12_500;
+    const SHORT_TEXT: usize = 100;
+    /// Longest a test waits for the clock of the system to move on.
+    const CLOCK_WAIT: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn the_public_indexer_commits_in_batches_and_stamps_the_end_of_the_scan() {
+        let tree = Tree::new();
+        let line = json!({"type": "user", "cwd": ALPHA_CWD, "timestamp": "2026-01-02T03:04:05Z",
+                          "message": {"content": "y".repeat(SHORT_TEXT)}})
+        .to_string();
+        assert!(READ_BLOCK / (line.len() + 1) > DEFAULT_BATCH_LINES);
+        tree.put(
+            &tree.default_file(ALPHA, 1),
+            &text_of(&vec![line; SHORT_LINES]),
+            10,
+        );
+        let mut conn = empty_db();
+        let roots = tree.home.accepted(None);
+        let gate = tree.home.gate(&roots, None);
+        // Progress is told last when the pass is done with the transcript, before it
+        // stamps the sources; the clock has moved past that time when it returns.
+        let mut told_last = None;
+        let report = Indexer::new(&mut conn, &gate)
+            .run(roots, &AtomicBool::new(false), &mut |_| {
+                told_last = Some(read_clock_then_wait());
+            })
+            .expect("a pass");
+        // Two read blocks of more lines than a batch, then the rest.
+        assert!(report.commits >= 3, "{}", report.commits);
+        // The sources are added at the start of the pass and stamped at its end, by
+        // the clock of the system.
+        let told_last = told_last.expect("progress was told");
+        let mut times = conn
+            .prepare("SELECT added_at, last_scan_at FROM sources ORDER BY id")
+            .expect("query");
+        let times: Vec<(i64, i64)> = times
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("times");
+        assert_eq!(times.len(), 2);
+        for (added_at, last_scan_at) in times {
+            assert!(
+                added_at <= told_last && told_last < last_scan_at,
+                "{added_at} {told_last} {last_scan_at}"
+            );
+        }
+    }
+
+    /// Reads the clock of the system, then waits, with no sleep, until it has moved
+    /// past the time read, so that any later reading of it is later.
+    fn read_clock_then_wait() -> i64 {
+        let read = unix_now_ms();
+        let waiting = Instant::now();
+        while unix_now_ms() <= read {
+            assert!(waiting.elapsed() < CLOCK_WAIT, "the clock stands still");
+            std::hint::spin_loop();
+        }
+        read
     }
 }

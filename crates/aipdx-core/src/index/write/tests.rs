@@ -12,11 +12,12 @@ use serde_json::json;
 
 use super::lines::{Halt, LineCounts, LineWriter, ModelIds, int};
 use super::rows::{IssueRow, LineRow, MessageRow, RowMapper};
-use super::session::{FILL_BLOCK_PROJECTS_SQL, display_name};
+use super::session::{FILL_BLOCK_PROJECTS_SQL, display_name, stored_title};
 use crate::index::hash::xxh3;
 use crate::index::migrate::migrate;
 use crate::index::scan::{Chunk, Piece};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
+use crate::sensitive::Sensitive;
 use crate::transcript::FIRST_LINE;
 
 const ADD_SOURCE_SQL: &str =
@@ -2071,4 +2072,36 @@ pub(super) fn refuse_commits_from(conn: &mut Connection, first_refused: usize) -
     }))
     .expect("hook");
     commits
+}
+
+#[test]
+fn side_chain_lines_count_in_the_project_and_time_span_of_a_session() {
+    let side_line = |timestamp: &str| {
+        json!({
+            "type": "user",
+            "isSidechain": true,
+            "cwd": "/side",
+            "timestamp": timestamp,
+            "message": {"content": "t"},
+        })
+        .to_string()
+    };
+    // Side chain lines come first and last, with the earliest and the latest time.
+    let first = side_line("1970-01-01T00:00:01Z");
+    let main = message_line("user", Some("/main"), Some("1970-01-01T00:00:05Z"));
+    let last = side_line("1970-01-01T00:00:09Z");
+    let mut conn = indexed_db(&[FILE]);
+    write_batches(&mut conn, (1, SESSION), &[&[&first, &main, &last]]);
+    let project = ["'s-main' '/side' '/side'"];
+    assert_eq!(table(&conn, SESSION_PROJECTS_SQL), project);
+    assert_eq!(table(&conn, SESSION_TIMES_SQL), ["'s-main' 1000 9000"]);
+}
+
+#[test]
+fn a_cut_title_holds_no_more_memory_than_it_keeps() {
+    let mut long = String::with_capacity(2 * STORED_LIMIT);
+    long.push_str(&"t".repeat(STORED_LIMIT + 10));
+    let stored = stored_title(Sensitive::new(long)).into_inner();
+    assert_eq!(stored.len(), STORED_LIMIT);
+    assert!(stored.capacity() <= STORED_LIMIT, "{}", stored.capacity());
 }
