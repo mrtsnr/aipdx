@@ -2,8 +2,11 @@
 //! SQL through its writer and read through its pool of read-only connections, as the
 //! application reads it.
 
+use std::path::PathBuf;
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ToSql;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use tempfile::TempDir;
 
 use super::{QueryError, list_projects, list_sessions, stored_status};
@@ -11,6 +14,7 @@ use crate::dto::page::Cursor;
 use crate::dto::project::ProjectListRequest;
 use crate::dto::session::SessionListRequest;
 use crate::index::db::{IndexDb, IndexWriter};
+use crate::index::fsmode::DATABASE_FILE;
 use crate::index::pool::{PooledReader, ReaderPool};
 use crate::testutil::take_reader;
 
@@ -26,6 +30,8 @@ const ADD_SESSION_SQL: &str = "INSERT INTO sessions (session_uuid, agent_id, fil
      project_id, cwd, title, first_ts, last_ts, source_gone) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id";
 const SESSION_UUID_SQL: &str = "SELECT session_uuid FROM sessions WHERE id = ?1";
+/// Reads the schema of a database.
+const COUNT_SCHEMA_SQL: &str = "SELECT count(*) FROM sqlite_schema";
 
 /// Asks SQLite for the plan of a statement instead of running it.
 const EXPLAIN: &str = "EXPLAIN QUERY PLAN ";
@@ -82,6 +88,22 @@ impl TestIndex {
         take_reader(&self.db.reader_pool())
     }
 
+    /// The path of the database file.
+    pub(super) fn database_path(&self) -> PathBuf {
+        self.db.data_dir().join(DATABASE_FILE)
+    }
+
+    /// A connection of its own to the database, outside the pool and without the
+    /// settings of the index, which a test can give hooks. It has read the schema, so
+    /// that SQLite prepares each statement of a query once, as on a reader of the pool.
+    pub(super) fn own_connection(&self, flags: OpenFlags) -> Connection {
+        let conn =
+            Connection::open_with_flags(self.database_path(), flags).expect("open the database");
+        conn.query_row(COUNT_SCHEMA_SQL, [], |_| Ok(()))
+            .expect("read the schema");
+        conn
+    }
+
     /// Adds a transcript root with the path `path`.
     pub(super) fn add_root(&mut self, path: &str) -> i64 {
         self.writer()
@@ -136,6 +158,32 @@ impl TestIndex {
             .query_row(SESSION_UUID_SQL, [id], |row| row.get(0))
             .expect("the id of a session")
     }
+}
+
+/// Makes `writer` run `sql` while SQLite prepares a statement of `conn`: at the `nth`
+/// call of the authorizer of `conn` for which `when` holds. A query prepares each of its
+/// statements right before it runs it, so `sql` commits between two statements of one
+/// query.
+pub(super) fn write_while_preparing(
+    conn: &mut Connection,
+    writer: Connection,
+    when: fn(&AuthAction<'_>) -> bool,
+    nth: usize,
+    sql: &'static str,
+) {
+    let mut seen = 0;
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        if when(&context.action) {
+            seen += 1;
+            if seen == nth {
+                writer
+                    .execute_batch(sql)
+                    .expect("write between two statements");
+            }
+        }
+        Authorization::Allow
+    }))
+    .expect("watch the statements");
 }
 
 /// The steps of the plan that the bundled SQLite makes for `sql` with `params`, read

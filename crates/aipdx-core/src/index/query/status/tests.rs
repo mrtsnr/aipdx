@@ -1,12 +1,17 @@
+use rusqlite::OpenFlags;
+use rusqlite::hooks::AuthAction;
 use serde_json::json;
 
 use super::{DB_BYTES_SQL, ROOTS_SQL, stored_status};
 use crate::index::query::StoredStatus;
-use crate::index::query::tests::{TestIndex, query_plan};
+use crate::index::query::tests::{TestIndex, query_plan, write_while_preparing};
 
 /// Stands for a path of the user's file system in a test that checks where it goes.
 const CANARY: &str = "canary-c08e";
 const DISABLE_ROOT_SQL: &str = "UPDATE sources SET enabled = ?2 WHERE id = ?1";
+/// Adds a root with a path long enough to take pages of its own.
+const ADD_LONG_ROOT_SQL: &str = "INSERT INTO sources (root_path, origin, added_at) \
+     VALUES ('/roots/' || hex(zeroblob(10000)), 'user', 0)";
 
 fn read(index: &TestIndex) -> StoredStatus {
     let reader = index.reader();
@@ -77,6 +82,33 @@ fn db_bytes_follows_the_size_of_the_database() {
     let after = read(&index).db_bytes;
     assert!(after > before, "{after} after {before}");
     assert_eq!(after, writer_bytes(&mut index));
+}
+
+#[test]
+fn the_roots_and_the_size_come_from_one_state_of_the_index() {
+    // The root is added after the roots are read and before the size is: a status read
+    // from one state of the index has the size from before.
+    let mut index = TestIndex::new();
+    index.add_root("/roots/one");
+    let before = read(&index);
+    let mut conn = index.own_connection(OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let writer = index.own_connection(OpenFlags::SQLITE_OPEN_READ_WRITE);
+    write_while_preparing(
+        &mut conn,
+        writer,
+        |action| matches!(action, AuthAction::Select),
+        2,
+        ADD_LONG_ROOT_SQL,
+    );
+    let stored = stored_status(&conn).expect("the stored status");
+    assert!(conn.is_autocommit(), "a transaction was left open");
+    assert_eq!(stored, before);
+    let after = read(&index);
+    assert_eq!(after.roots.len(), 2, "the root was not added");
+    assert!(
+        after.db_bytes > before.db_bytes,
+        "the database did not grow"
+    );
 }
 
 #[test]

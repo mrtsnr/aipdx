@@ -1,8 +1,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusqlite::hooks::AuthAction;
 use rusqlite::types::ToSql;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::json;
 
 use super::{
@@ -13,7 +14,7 @@ use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{SessionListRequest, SessionSummary};
 use crate::dto::text::ShownText;
 use crate::index::migrate::migrate;
-use crate::index::query::tests::{NewSession, TestIndex, query_plan};
+use crate::index::query::tests::{NewSession, TestIndex, query_plan, write_while_preparing};
 use crate::index::query::{Argument, QueryError, SESSION_PAGE_MAX};
 use crate::testutil::random::SplitMix64;
 
@@ -57,6 +58,9 @@ const EXTREME_ROW_IDS: [i64; 6] = [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, 
 /// [`EXTREME_ROW_IDS`], for each of them.
 const EXTREME_ROW_ID_PERCENT: u64 = 30;
 const MOVE_SESSION_SQL: &str = "UPDATE sessions SET id = ?2 WHERE id = ?1";
+/// Adds a main session without a time.
+const ADD_UNTIMED_SESSION_SQL: &str =
+    "INSERT INTO sessions (session_uuid) VALUES ('00000000-0000-4000-8000-ffffffffffff')";
 
 /// More pages than any list of these tests has.
 const MOST_PAGES: usize = 10_000;
@@ -341,6 +345,46 @@ fn sessions_at_the_ends_of_the_row_ids_are_listed() {
             }
         }
     }
+}
+
+/// True when SQLite prepares a statement that reads the session ids, as each statement
+/// of the session list does.
+fn reads_session_ids(action: &AuthAction<'_>) -> bool {
+    matches!(
+        action,
+        AuthAction::Read {
+            table_name: "sessions",
+            column_name: "session_uuid"
+        }
+    )
+}
+
+#[test]
+fn a_page_reads_both_parts_from_one_state_of_the_index() {
+    // The session is added after the part with a time is read and before the part
+    // without one is: a page read from one state of the index does not show it. SQLite
+    // prepares each statement of the list twice, the second time as it starts to run
+    // it, so the third statement that reads the session ids is the part without a time.
+    let mut index = TestIndex::new();
+    let timed = add_at(&mut index, &[Some(1)]);
+    let mut conn = index.own_connection(OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let writer = index.own_connection(OpenFlags::SQLITE_OPEN_READ_WRITE);
+    write_while_preparing(
+        &mut conn,
+        writer,
+        reads_session_ids,
+        3,
+        ADD_UNTIMED_SESSION_SQL,
+    );
+    let read = list_sessions(&conn, &request(None, None, None, 5)).expect("a page");
+    assert!(conn.is_autocommit(), "a transaction was left open");
+    let read_ids: Vec<String> = read.items.into_iter().map(|session| session.id).collect();
+    assert_eq!(read_ids, timed);
+    assert_eq!(
+        ids(&index, None, None, 5).concat().len(),
+        2,
+        "the session was not added"
+    );
 }
 
 #[test]
