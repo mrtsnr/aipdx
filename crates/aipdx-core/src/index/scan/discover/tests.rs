@@ -558,11 +558,17 @@ mod on_disk {
                 .join(OsStr::from_bytes(b"\xff.jsonl")),
             CONTENT,
         );
-        fs::create_dir(projects.join(OsStr::from_bytes(b"\xfe"))).expect("directory");
+        // A project directory so named is never listed: its transcript goes unseen and
+        // counts in neither count of directories not listed whole.
+        write(
+            &projects.join(OsStr::from_bytes(b"\xfe")).join(SESSION),
+            CONTENT,
+        );
         let (_, discovery) = discover_all(&home, None);
         assert_eq!(rel_paths(&discovery), [[rel_path(PROJECT, SESSION)]]);
         assert_eq!(discovery.sources[0].counts.non_utf8, 2);
         assert_eq!(discovery.sources[0].state, ListingState::Complete);
+        assert_eq!(unlisted(&discovery), [(0, 0)]);
     }
 
     #[test]
