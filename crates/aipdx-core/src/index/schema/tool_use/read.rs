@@ -34,14 +34,15 @@
 //! the limit, and as only objects of at most [`REREAD_LIMIT`] bytes are read again,
 //! at most 2^7 = 128 times in an input larger than that. Read again, an object takes
 //! heap for each of its keys that holds text, which can come to more than a JSON tree
-//! of the object takes, and so to several times [`REREAD_LIMIT`]. A key that holds no
-//! escape is lent from the input. A key that holds one is decoded only up to one byte
-//! past the whole stored text: a longer key has a line that cannot show, whatever its
-//! name. Two keys that agree that far are compared, and told apart when they repeat,
-//! by reading the rest of both from the input side by side. Each reading of an object
-//! compares its keys anew: like the reading of what lies inside them, comparing long
-//! keys inside nested objects that are each read again takes twice as long for each
-//! of them.
+//! of the object takes: up to about 33 times [`REREAD_LIMIT`] at the peak, when each
+//! key is written with an escape and holds a list of one-byte strings whose lines take
+//! a little more than the stored text holds. A key that holds no escape is lent from
+//! the input. A key that holds one is decoded only up to one byte past the whole stored
+//! text: a longer key has a line that cannot show, whatever its name. Two keys that
+//! agree that far are compared, and told apart when they repeat, by reading the rest of
+//! both from the input side by side. Each reading of an object compares its keys anew:
+//! like the reading of what lies inside them, comparing long keys inside nested objects
+//! that are each read again takes twice as long for each of them.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
