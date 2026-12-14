@@ -275,3 +275,36 @@ fn a_key_that_repeats_after_holding_a_larger_object_leaves_the_keys_after_it() {
         );
     }
 }
+
+#[test]
+fn a_larger_object_is_marked_cut_even_when_no_line_is_left_out() {
+    // `a` repeats after `b` was dropped, so the lines after those of `a` are left out
+    // and the text is marked as cut, also when `b` and every key after it end with a
+    // value that gives no line and nothing follows the object: the tree then has the
+    // same lines and no cut.
+    let long = "x".repeat(LONG);
+    let size = READ_AGAIN_BYTES + 1;
+    let no_line = |rest: &str| spaced(&format!(r#"{{"b":"y","a":"{long}","a":"z"{rest}"#), size);
+    let last = no_line(r#","b":0"#);
+    let cases = [
+        (last.clone(), "a: z"),
+        (no_line(r#","b":"""#), "a: z"),
+        (no_line(r#","b":null"#), "a: z"),
+        (no_line(r#","b":[1],"c":{}"#), "a: z"),
+        (
+            spaced(&format!(r#"{{"b":"y","a":"{long}","b":0,"a":"z""#), size),
+            "a: z",
+        ),
+        (format!(r#"{{"0":"w","i":{last}}}"#), "0: w\na: z"),
+    ];
+    for (index, (input, lines)) in cases.iter().enumerate() {
+        assert!(
+            tree_flatten(OTHER_TOOL, input) == Some(((*lines).to_owned(), false)),
+            "case {index}: the tree"
+        );
+        assert!(
+            flatten_text(OTHER_TOOL, input) == cut_after(lines),
+            "case {index}"
+        );
+    }
+}
