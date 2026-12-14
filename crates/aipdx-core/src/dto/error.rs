@@ -115,6 +115,11 @@ impl From<WriteError> for AppError {
 }
 
 /// The kind of a failure to open or read the index.
+// No wildcard arm: a new variant fails to compile here until it is mapped.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
 const fn db_error_kind(error: DbError) -> ErrorKind {
     match error {
         DbError::Missing => ErrorKind::IndexMissing,
@@ -142,6 +147,11 @@ const fn db_error_kind(error: DbError) -> ErrorKind {
 }
 
 /// The kind of a failure that stopped writing the index.
+// No wildcard arm: a new variant fails to compile here until it is mapped.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
 const fn write_error_kind(error: WriteError) -> ErrorKind {
     match error {
         WriteError::Database(failure) => failure_kind(failure),
