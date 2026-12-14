@@ -9,7 +9,7 @@ use crate::dto::text::ShownText;
 
 /// The enabled roots, in the order they were added.
 const ROOTS_SQL: &str = "SELECT id, root_path FROM sources WHERE enabled = 1 ORDER BY id";
-/// The size of the database file, without its write-ahead log.
+/// The size of the database in the state that the query reads.
 const DB_BYTES_SQL: &str =
     "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()";
 
@@ -18,12 +18,15 @@ const DB_BYTES_SQL: &str =
 pub struct StoredStatus {
     /// The enabled transcript roots, in the order they were added.
     pub roots: Vec<RootRef>,
-    /// Size of the database file in bytes, without its write-ahead log.
+    /// Size of the database in bytes in the state that the query reads: its page count
+    /// times its page size. Free pages count, and so do the pages that commits wrote to
+    /// the write-ahead log and no checkpoint has copied to the database file yet, so the
+    /// size can be larger than that file; the write-ahead log file is not counted.
     pub db_bytes: u64,
 }
 
-/// Reads the enabled transcript roots and the size of the database file, both from one
-/// state of the database.
+/// Reads the enabled transcript roots and the size of the database, both from one state
+/// of the database.
 ///
 /// Reads in one transaction of `conn`, which must have none open.
 ///
