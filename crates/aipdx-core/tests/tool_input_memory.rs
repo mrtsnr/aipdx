@@ -16,6 +16,14 @@ const INPUT_BYTES: usize = 4 << 20;
 const PEAK_BOUND: usize = 1 << 20;
 /// A tool that Claude Code does not have: every string of its input is kept.
 const OTHER_TOOL: &str = "mcp__x";
+/// Bytes of the largest object that is read a second time: 1 MiB.
+const READ_AGAIN_BYTES: usize = 1 << 20;
+/// Most heap that reading an object of [`READ_AGAIN_BYTES`] a second time may take at
+/// its peak. Read again, an object keeps every line of every key; of the inputs
+/// measured, the one that [`read_again_at_the_limit`] builds takes the most, 34,554,591
+/// bytes, about 33 times the object. 35 times leaves room for small changes in what a
+/// line takes, and fails when an object read again takes a good deal more.
+const READ_AGAIN_PEAK_BOUND: usize = 35 * READ_AGAIN_BYTES;
 
 /// The system allocator, counting the bytes in use and their peak.
 struct Counting;
@@ -101,6 +109,26 @@ fn repeat_after_a_drop() -> String {
         "x".repeat(5000),
         keys.join(",")
     )
+}
+
+/// An object of [`READ_AGAIN_BYTES`] that is read a second time: a long string under
+/// `a`, a short one under `z`, which the long one drops, `a` again, then keys of 61
+/// bytes, each written with an escape, so that each line holds a copy of its name, and
+/// each holding a list of one-byte strings one longer than the lines of the key that
+/// fit in the stored text; white space fills the rest.
+fn read_again_at_the_limit() -> String {
+    let items = vec![r#""v""#; 65].join(",");
+    let mut json = format!(r#"{{"a":"{}","z":"x","a":"y""#, "x".repeat(5000));
+    for number in 0.. {
+        let key = format!(r#","k{number:059}\n":[{items}]"#);
+        if json.len() + key.len() >= READ_AGAIN_BYTES {
+            break;
+        }
+        json.push_str(&key);
+    }
+    json.push_str(&" ".repeat(READ_AGAIN_BYTES - json.len() - 1));
+    json.push('}');
+    json
 }
 
 /// The cases: the tool, a name, the input and how its stored text starts. For a known
@@ -207,22 +235,36 @@ fn cases() -> [(&'static str, &'static str, String, &'static str); 18] {
     ]
 }
 
+/// Flattens `input` for `tool`; gives the stored text and the most heap taken.
+fn flatten_and_peak(tool: &str, input: String) -> (String, usize) {
+    let raw = Sensitive::new(RawValue::from_string(input).expect("JSON"));
+    let begin = IN_USE.load(Ordering::SeqCst);
+    PEAK.store(begin, Ordering::SeqCst);
+    let flat = flatten_tool_input(tool, &raw);
+    let peak = PEAK.load(Ordering::SeqCst) - begin;
+    (flat.text.into_inner(), peak)
+}
+
 #[test]
 fn flattening_tool_input_takes_a_bounded_heap() {
     for (tool, case, input, start) in cases() {
-        let raw = Sensitive::new(RawValue::from_string(input).expect("JSON"));
-        let begin = IN_USE.load(Ordering::SeqCst);
-        PEAK.store(begin, Ordering::SeqCst);
-        let flat = flatten_tool_input(tool, &raw);
-        let peak = PEAK.load(Ordering::SeqCst) - begin;
-        assert!(
-            flat.text.expose().starts_with(start),
-            "{case}: the first field is kept"
-        );
+        let bytes = input.len();
+        let (text, peak) = flatten_and_peak(tool, input);
+        assert!(text.starts_with(start), "{case}: the first field is kept");
         assert!(
             peak < PEAK_BOUND,
-            "{case}: {peak} bytes at the peak, {} of input",
-            raw.expose().get().len()
+            "{case}: {peak} bytes at the peak, {bytes} of input"
         );
     }
+    let input = read_again_at_the_limit();
+    assert!(input.len() == READ_AGAIN_BYTES);
+    let (text, peak) = flatten_and_peak(OTHER_TOOL, input);
+    assert!(
+        text.starts_with("a: y\nk0"),
+        "an object read again: the first field is kept"
+    );
+    assert!(
+        peak < READ_AGAIN_PEAK_BOUND,
+        "an object read again: {peak} bytes at the peak"
+    );
 }
