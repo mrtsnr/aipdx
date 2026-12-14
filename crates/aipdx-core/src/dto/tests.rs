@@ -183,6 +183,21 @@ mod typescript {
         "export type Probe = { text: string, count: number, kind: Kind, note: string | null, };",
         "export type Kind = \"a\" | \"b\";",
     ];
+    /// The types and fields that the generated files declare as any string: free
+    /// text, ids and the opaque cursor. A union of strings declared as any string would
+    /// still take every sample, so the list holds the declarations to their width.
+    const PLAIN_STRINGS: [&str; 10] = [
+        "AppError.message",
+        "Cursor",
+        "SessionHeader.id",
+        "SessionRequest.id",
+        "SessionRequest.agent_id",
+        "SessionSummary.id",
+        "ShownText",
+        "SmokeInfo.webkit_version",
+        "SmokeInfo.identifier",
+        "SmokeInfo.data_dir",
+    ];
 
     const ROLES: [Role; 2] = [Role::User, Role::Assistant];
     const BLOCK_KINDS: [BlockKind; 9] = [
@@ -278,6 +293,25 @@ mod typescript {
     fn the_generated_typescript_matches_the_json_of_every_type() {
         let unmet = Contract::of(&GENERATED).unmet_after(samples());
         assert!(unmet.is_empty(), "no sample meets {unmet:?}");
+    }
+
+    #[test]
+    fn only_free_text_ids_and_cursors_are_declared_as_any_string() {
+        let mut plain = Vec::new();
+        for (name, declaration) in Contract::of(&GENERATED).declarations {
+            if takes_any_string(&declaration.body) {
+                plain.push(name.clone());
+            }
+            let TsType::Object(fields) = declaration.body else {
+                continue;
+            };
+            for (field, ty) in fields {
+                if takes_any_string(&ty) {
+                    plain.push(format!("{name}.{field}"));
+                }
+            }
+        }
+        assert_eq!(plain, PLAIN_STRINGS);
     }
 
     #[test]
@@ -530,6 +564,15 @@ mod typescript {
             TsType::Literal(literal) => vec![literal.as_str()],
             TsType::Union(alternatives) => alternatives.iter().flat_map(strings).collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether `ty` is `string` or a union with `string` in it.
+    fn takes_any_string(ty: &TsType) -> bool {
+        match ty {
+            TsType::String => true,
+            TsType::Union(alternatives) => alternatives.contains(&TsType::String),
+            _ => false,
         }
     }
 
