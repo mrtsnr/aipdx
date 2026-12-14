@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::index::db::DbError;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
+use crate::index::write::WriteError;
 
 /// What went wrong, as the frontend tells failures apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -29,13 +30,13 @@ pub enum ErrorKind {
     /// The index database, its directory or one of its files cannot be used.
     #[serde(rename = "index.unusable")]
     IndexUnusable,
-    /// The index database stayed locked for longer than a read waits.
+    /// The index database stayed locked for longer than the application waits.
     #[serde(rename = "index.busy")]
     IndexBusy,
     /// The index database is damaged.
     #[serde(rename = "index.corrupt")]
     IndexCorrupt,
-    /// Reading the index database failed for another reason.
+    /// Reading or writing the index database failed for another reason.
     #[serde(rename = "index.failed")]
     IndexFailed,
     /// The transcript roots, or the gate that reads them, could not be set up, or
@@ -70,7 +71,7 @@ impl ErrorKind {
             Self::IndexUnusable => "the index database cannot be used",
             Self::IndexBusy => "the index database is busy",
             Self::IndexCorrupt => "the index database is damaged",
-            Self::IndexFailed => "the index database could not be read",
+            Self::IndexFailed => "the index database could not be read or written",
             Self::IndexSetupFailed => "the transcript folders could not be prepared for reading",
             Self::IndexCrashed => "indexing hit an unexpected error",
             Self::InvalidCursor => "the page cursor is not valid",
@@ -107,6 +108,12 @@ impl From<DbError> for AppError {
     }
 }
 
+impl From<WriteError> for AppError {
+    fn from(error: WriteError) -> Self {
+        Self::new(write_error_kind(error))
+    }
+}
+
 /// The kind of a failure to open or read the index.
 const fn db_error_kind(error: DbError) -> ErrorKind {
     match error {
@@ -131,6 +138,14 @@ const fn db_error_kind(error: DbError) -> ErrorKind {
         | DbError::Lock(_)
         | DbError::Setting(_) => ErrorKind::IndexUnusable,
         DbError::NoReader => ErrorKind::IndexFailed,
+    }
+}
+
+/// The kind of a failure that stopped writing the index.
+const fn write_error_kind(error: WriteError) -> ErrorKind {
+    match error {
+        WriteError::Database(failure) => failure_kind(failure),
+        WriteError::Unsupported => ErrorKind::IndexSetupFailed,
     }
 }
 

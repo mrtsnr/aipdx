@@ -8,6 +8,7 @@ use super::{AppError, ErrorKind};
 use crate::index::db::{DbError, Setting};
 use crate::index::fsmode::IndexFile;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
+use crate::index::write::WriteError;
 
 /// Every kind with its name on the wire.
 const ALL_KINDS: [(ErrorKind, &str); 14] = [
@@ -114,6 +115,22 @@ fn db_errors() -> Vec<(DbError, ErrorKind)> {
     ]
 }
 
+/// Every form of failure that stops writing the index, with the kind it maps to.
+fn write_errors() -> Vec<(WriteError, ErrorKind)> {
+    let mut errors: Vec<_> = FAILURES
+        .into_iter()
+        .map(|(code, kind)| {
+            let failure = DatabaseFailure {
+                code,
+                extended_code: Some(i32::MAX),
+            };
+            (WriteError::Database(failure), kind)
+        })
+        .collect();
+    errors.push((WriteError::Unsupported, ErrorKind::IndexSetupFailed));
+    errors
+}
+
 /// SQLite codes with the kind each maps to; `None` is an error of rusqlite itself.
 const FAILURES: [(Option<ErrorCode>, ErrorKind); 9] = [
     (Some(ErrorCode::DatabaseBusy), ErrorKind::IndexBusy),
@@ -216,11 +233,22 @@ fn app_error_message_names_no_value() {
         let sent = AppError::from(error);
         assert_eq!(sent.message, sent.kind.message());
     }
+    for (error, _) in write_errors() {
+        let sent = AppError::from(error);
+        assert_eq!(sent.message, sent.kind.message());
+    }
 }
 
 #[test]
 fn index_failures_map_to_their_kinds() {
     for (error, kind) in db_errors() {
+        assert_eq!(AppError::from(error).kind, kind, "{error:?}");
+    }
+}
+
+#[test]
+fn write_failures_map_to_their_kinds() {
+    for (error, kind) in write_errors() {
         assert_eq!(AppError::from(error).kind, kind, "{error:?}");
     }
 }
