@@ -26,6 +26,7 @@ mod bindings {
 
     use ts_rs::{Config, TS, TypeVisitor};
 
+    use crate::dto::error::AppError;
     use crate::dto::page::Page;
     use crate::dto::project::{ProjectListRequest, ProjectSummary};
     use crate::dto::session::{SessionListRequest, SessionRequest, SessionSummary, SessionView};
@@ -33,10 +34,12 @@ mod bindings {
     use crate::dto::status::{IndexProgress, IndexStatus};
 
     /// Every type that the bindings hold, by its TypeScript name.
-    const EXPORTED: [&str; 20] = [
+    const EXPORTED: [&str; 22] = [
+        "AppError",
         "BlockKind",
         "BlockView",
         "Cursor",
+        "ErrorKind",
         "IndexPhase",
         "IndexProgress",
         "IndexStatus",
@@ -92,6 +95,7 @@ mod bindings {
         visitor.visit::<SessionView>();
         visitor.visit::<IndexProgress>();
         visitor.visit::<IndexStatus>();
+        visitor.visit::<AppError>();
         visitor.visit::<SmokeInfo>();
         visitor.found
     }

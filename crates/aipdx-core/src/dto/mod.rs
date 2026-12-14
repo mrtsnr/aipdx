@@ -7,6 +7,7 @@
 //! in milliseconds and byte counts stay far below 2^53, above which a JavaScript number
 //! loses whole values.
 
+pub mod error;
 pub mod page;
 pub mod project;
 pub mod session;
