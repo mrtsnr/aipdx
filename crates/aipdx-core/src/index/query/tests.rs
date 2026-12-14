@@ -6,6 +6,10 @@ use rusqlite::types::ToSql;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
+use super::{QueryError, list_projects, list_sessions, stored_status};
+use crate::dto::page::Cursor;
+use crate::dto::project::ProjectListRequest;
+use crate::dto::session::SessionListRequest;
 use crate::index::db::{IndexDb, IndexWriter};
 use crate::index::pool::PooledReader;
 use crate::testutil::take_reader;
@@ -161,4 +165,66 @@ fn the_fixture_reads_what_its_writer_committed() {
         .query_row("SELECT count(*) FROM sources", [], |row| row.get(0))
         .expect("count the roots");
     assert_eq!(roots, 1);
+}
+
+#[test]
+fn failed_queries_print_no_statement_path_or_text() {
+    // A database without the tables of the index: every query fails as SQLite
+    // prepares it, with a message that quotes the statement.
+    let conn = Connection::open_in_memory().expect("a database in memory");
+    let projects = list_projects(&conn, &ProjectListRequest { root_id: None });
+    let sessions = list_sessions(
+        &conn,
+        &SessionListRequest {
+            project_id: None,
+            root_id: None,
+            cursor: None,
+            limit: 1,
+        },
+    );
+    let status = stored_status(&conn);
+    let refused_cursor = list_sessions(
+        &conn,
+        &SessionListRequest {
+            project_id: None,
+            root_id: None,
+            cursor: Some(Cursor::new("/home/canary/projects SELECT".to_owned())),
+            limit: 1,
+        },
+    );
+    let errors = [
+        projects.expect_err("no table"),
+        sessions.expect_err("no table"),
+        status.expect_err("no table"),
+        refused_cursor.expect_err("a cursor that is not one"),
+    ];
+    assert!(
+        matches!(errors[0], QueryError::Database(_)),
+        "{:?}",
+        errors[0]
+    );
+    assert!(
+        matches!(errors[1], QueryError::Database(_)),
+        "{:?}",
+        errors[1]
+    );
+    assert!(
+        matches!(errors[2], QueryError::Database(_)),
+        "{:?}",
+        errors[2]
+    );
+    assert_eq!(errors[3], QueryError::InvalidCursor);
+    for error in errors {
+        for output in [
+            format!("{error:?}"),
+            format!("{error:#?}"),
+            error.to_string(),
+        ] {
+            for quoted in [
+                "canary", "/", "SELECT", "sessions", "projects", "sources", "no such",
+            ] {
+                assert!(!output.contains(quoted), "{output}");
+            }
+        }
+    }
 }
