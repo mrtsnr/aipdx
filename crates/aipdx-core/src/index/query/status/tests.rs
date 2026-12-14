@@ -17,6 +17,8 @@ const WAL_AUTOCHECKPOINT_PRAGMA: &str = "wal_autocheckpoint";
 const NO_AUTOCHECKPOINT: i64 = 0;
 /// Copies every page of the write-ahead log to the database file and empties the log.
 const CHECKPOINT_SQL: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
+const DELETE_ROOTS_SQL: &str = "DELETE FROM sources";
+const FREELIST_COUNT_PRAGMA: &str = "freelist_count";
 /// Adds a root with a path long enough to take pages of its own.
 const ADD_LONG_ROOT_SQL: &str = "INSERT INTO sources (root_path, origin, added_at) \
      VALUES ('/roots/' || hex(zeroblob(10000)), 'user', 0)";
@@ -106,6 +108,22 @@ fn roots_in_id_order_enabled_only() {
 }
 
 #[test]
+fn roots_keep_the_order_they_were_added_in() {
+    // Neither the order of the paths nor its reverse is the order of the ids.
+    let mut index = TestIndex::new();
+    let ids = ["/roots/m", "/roots/z", "/roots/a"].map(|path| index.add_root(path));
+    let stored = read(&index);
+    assert_eq!(
+        serde_json::to_value(&stored.roots).expect("serializes"),
+        json!([
+            {"id": ids[0], "display_path": "/roots/m"},
+            {"id": ids[1], "display_path": "/roots/z"},
+            {"id": ids[2], "display_path": "/roots/a"},
+        ])
+    );
+}
+
+#[test]
 fn db_bytes_follows_the_size_of_the_database() {
     let mut index = TestIndex::new();
     let before = read(&index).db_bytes;
@@ -113,6 +131,23 @@ fn db_bytes_follows_the_size_of_the_database() {
     let after = read(&index).db_bytes;
     assert!(after > before, "{after} after {before}");
     assert_eq!(after, writer_bytes(&mut index));
+}
+
+#[test]
+fn db_bytes_counts_free_pages() {
+    // Deleted rows leave free pages, which stay in the database until a vacuum.
+    let mut index = TestIndex::new();
+    add_long_roots(&mut index);
+    index
+        .writer()
+        .execute(DELETE_ROOTS_SQL, [])
+        .expect("delete the roots");
+    let free: i64 = index
+        .writer()
+        .pragma_query_value(None, FREELIST_COUNT_PRAGMA, |row| row.get(0))
+        .expect("the free pages");
+    assert!(free > 0, "no free pages");
+    assert_eq!(read(&index).db_bytes, writer_bytes(&mut index));
 }
 
 #[test]
