@@ -219,3 +219,59 @@ fn keys_after_a_repeat_in_a_larger_object_leave_its_text_cut() {
         assert!(flatten_text(OTHER_TOOL, input) == expected, "case {index}");
     }
 }
+
+#[test]
+fn a_key_that_repeats_after_holding_a_larger_object_leaves_the_keys_after_it() {
+    // The larger object under `k` keeps the line of `0`, `n` letters `o`, and `a: z`,
+    // which take `n` + 7 bytes, and leaves out the rest. Up to 4096 bytes they take no
+    // more than the whole text, so `z` is not dropped, and `k` repeating with a small
+    // value is no repeat after a drop: the text is that of the tree.
+    let inner = |n: usize| {
+        let head = format!(
+            r#"{{"b":"y","0":"{}","a":"{}","a":"z""#,
+            "o".repeat(n),
+            "x".repeat(LONG)
+        );
+        sized(&head, "", READ_AGAIN_BYTES + 1)
+    };
+    let replaced = |n: usize, last: &str| format!(r#"{{"k":{},"z":"w","k":{last}}}"#, inner(n));
+    let whole = [
+        (replaced(4086, r#""small""#), "k: small\nz: w"),
+        (replaced(4087, r#""small""#), "k: small\nz: w"),
+        (replaced(4088, r#""small""#), "k: small\nz: w"),
+        (replaced(4089, r#""small""#), "k: small\nz: w"),
+        // `z` first, the larger object one object or one list deeper, and a number as
+        // the last value of `k`.
+        (
+            format!(r#"{{"z":"w","k":{},"k":"small"}}"#, inner(4086)),
+            "k: small\nz: w",
+        ),
+        (
+            format!(r#"{{"k":{{"j":{}}},"z":"w","k":"small"}}"#, inner(4087)),
+            "k: small\nz: w",
+        ),
+        (
+            format!(r#"{{"k":[{}],"z":"w","k":"small"}}"#, inner(4088)),
+            "k: small\nz: w",
+        ),
+        (replaced(4089, "0"), "z: w"),
+    ];
+    for (index, (input, text)) in whole.iter().enumerate() {
+        assert!(
+            flatten_text(OTHER_TOOL, input) == ((*text).to_owned(), false),
+            "case {index}"
+        );
+    }
+    // With one byte more they take more than the whole text, so `z` is dropped, and `k`
+    // repeating after that leaves out every line after its own.
+    let cut = [
+        (replaced(4090, r#""small""#), "k: small"),
+        (replaced(4090, "0"), ""),
+    ];
+    for (index, (input, lines)) in cut.iter().enumerate() {
+        assert!(
+            flatten_text(OTHER_TOOL, input) == cut_after(lines),
+            "cut case {index}"
+        );
+    }
+}
