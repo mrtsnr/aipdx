@@ -20,14 +20,21 @@
 //! keys whose lines can no longer show are dropped as the object is read: once the
 //! lines of the smaller keys take more than the stored text holds, the largest key
 //! goes, and from then on every key from it on is passed over. A kept key that repeats
-//! after that may take lines back, by an empty or a shorter last value, so the object
-//! is then read again, keeping every key.
+//! after that may take lines back, by an empty or a shorter last value, so an object
+//! of at most [`REREAD_LIMIT`] bytes is then read again, keeping every key. A larger
+//! object is read on instead: the kept key takes its last value and keys are dropped
+//! as before, so the lines kept, those of the last value of each key below the
+//! smallest dropped one, are the lines that the object starts with. The lines after
+//! them are left out, and so is every line that would follow them in the stored text,
+//! which then ends with the marker on a line of its own and is cut.
 //!
 //! What that leaves to cost. An object read again is read once more, whole, objects
 //! inside it included; when each of nested objects is read again, what lies inside
 //! them all is read twice for each of them, at most 2^8 = 256 times in all down to
-//! the limit. Read again, an object takes heap for each of its keys that holds text,
-//! which can come to more than a JSON tree of the object takes. A key that holds no
+//! the limit, and as only objects of at most [`REREAD_LIMIT`] bytes are read again,
+//! at most 2^7 = 128 times in an input larger than that. Read again, an object takes
+//! heap for each of its keys that holds text, which can come to more than a JSON tree
+//! of the object takes, and so to several times [`REREAD_LIMIT`]. A key that holds no
 //! escape is lent from the input. A key that holds one is decoded only up to one byte
 //! past the whole stored text: a longer key has a line that cannot show, whatever its
 //! name. Two keys that agree that far are compared, and told apart when they repeat,
@@ -45,8 +52,8 @@ use serde::de::{Deserializer, Error, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::{
-    EDIT_FIELDS, EDIT_LIST_FIELD, INPUT_DEPTH, NAME_SEPARATOR, NESTING_LIMIT, TOOL_INPUT_FIELDS,
-    TOOL_INPUT_LIMIT, TRUNCATION_MARKER, value_limit,
+    EDIT_FIELDS, EDIT_LIST_FIELD, INPUT_DEPTH, NAME_SEPARATOR, NESTING_LIMIT, REREAD_LIMIT,
+    TOOL_INPUT_FIELDS, TOOL_INPUT_LIMIT, TRUNCATION_MARKER, value_limit,
 };
 use crate::transcript::lossy_chunks;
 use key::Key;
@@ -75,22 +82,31 @@ const UNREADABLE_VALUE: &str = "a value that the parser fails on";
 /// One field to write: its name and as much of its value as decides its line.
 pub(super) struct Field<'a> {
     pub(super) name: Cow<'a, str>,
-    /// `None` when something below the name lay deeper than [`NESTING_LIMIT`]: the
-    /// line is then the name and the marker alone.
-    pub(super) value: Option<String>,
+    pub(super) value: Value,
+}
+
+/// What follows the name of a field.
+pub(super) enum Value {
+    /// As much of the text of the value as decides the line.
+    Text(String),
+    /// Something below the name lay deeper than [`NESTING_LIMIT`]: the line is then
+    /// the name and the marker alone.
+    Deep,
+    /// No line: the lines from here on were left out of an object too large to be
+    /// read again, so neither this field nor any after it is written.
+    LeftOut,
 }
 
 impl Field<'_> {
     /// Fewest bytes that the line of this field takes in the stored text, as escaping
     /// never makes a character shorter.
     fn floor(&self) -> usize {
-        let value = self
-            .value
-            .as_ref()
-            .map_or(TRUNCATION_MARKER.len(), |value| {
-                value_limit(&self.name)
-                    .map_or(value.len(), |limit| value.floor_char_boundary(limit))
-            });
+        let value = match &self.value {
+            Value::Text(value) => value_limit(&self.name)
+                .map_or(value.len(), |limit| value.floor_char_boundary(limit)),
+            Value::Deep => TRUNCATION_MARKER.len(),
+            Value::LeftOut => return 0,
+        };
         self.name.len() + NAME_SEPARATOR.len() + value
     }
 }
@@ -113,6 +129,14 @@ impl<'a> Lines<'a> {
     fn append(&mut self, mut lines: Self) {
         self.floor += lines.floor;
         self.fields.append(&mut lines.fields);
+    }
+
+    /// Ends the lines with a field that leaves out what follows.
+    fn leave_out_rest(&mut self) {
+        self.push(Field {
+            name: Cow::Borrowed(""),
+            value: Value::LeftOut,
+        });
     }
 
     /// Whether the lines take more than the stored text holds: no later line can show
@@ -168,7 +192,7 @@ fn object_fields(
         .filter_map(|(&name, value)| {
             value.map(|value| Field {
                 name: Cow::Borrowed(name),
-                value: Some(value),
+                value: Value::Text(value),
             })
         })
         .collect();
@@ -231,10 +255,13 @@ fn object_lines(json: &str, depth: usize) -> Option<Lines<'_>> {
 /// into the lines of its keys in key order. When `bounded`, the keys whose lines can
 /// no longer show are dropped as the object is read; then `Some(None)` when a kept key
 /// repeats after a key was dropped, and the object has to be read again with every
-/// key. `None` when `json` is no object.
+/// key. An object of more than [`REREAD_LIMIT`] bytes is not: the kept key takes its
+/// last value, and the lines after those of the kept keys are left out. `None` when
+/// `json` is no object.
 fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'_>>> {
     let mut walk = Walk { json, at: 0 };
     let mut keys = KeyLines::default();
+    let mut left_out = false;
     walk.take(OBJECT_START).then_some(())?;
     let mut more = !walk.take(OBJECT_END);
     while more {
@@ -244,9 +271,12 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
         if keys.hides(&key) {
             #[cfg(test)]
             reached::note(reached::Branch::Hidden);
-        } else if keys.dropped.is_some() && keys.lines.contains_key(&key) {
-            return Some(None);
         } else {
+            let repeats = keys.dropped.is_some() && keys.lines.contains_key(&key);
+            if repeats && json.len() <= REREAD_LIMIT {
+                return Some(None);
+            }
+            left_out |= repeats;
             let mut lines = Lines::default();
             Under {
                 name: &key.text,
@@ -261,7 +291,11 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
         }
         more = walk.next_of(OBJECT_END)?;
     }
-    Some(Some(keys.into_lines()))
+    let mut lines = keys.into_lines();
+    if left_out {
+        lines.leave_out_rest();
+    }
+    Some(Some(lines))
 }
 
 /// Where the lines of a value go: under `name`, the key of the nearest object around
@@ -281,7 +315,7 @@ impl<'a> Under<'_, 'a> {
             QUOTE => {
                 let raw: &RawValue = serde_json::from_str(json).ok()?;
                 if let Some(value) = string_prefix(raw, prefix_limit(self.name)) {
-                    self.push(Some(value));
+                    self.push(Value::Text(value));
                 }
             }
             OBJECT_START | ARRAY_START if self.depth >= NESTING_LIMIT => {
@@ -293,7 +327,7 @@ impl<'a> Under<'_, 'a> {
                     reached::Branch::NoText
                 });
                 if text {
-                    self.push(None);
+                    self.push(Value::Deep);
                 }
             }
             OBJECT_START => self.lines.append(object_lines(json, self.depth + 1)?),
@@ -326,7 +360,7 @@ impl<'a> Under<'_, 'a> {
         Some(())
     }
 
-    fn push(&mut self, value: Option<String>) {
+    fn push(&mut self, value: Value) {
         self.lines.push(Field {
             name: self.name.clone(),
             value,

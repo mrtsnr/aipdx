@@ -57,6 +57,12 @@
 //! object or array is marked when any of them holds a string, even when its last value
 //! holds none.
 //!
+//! An object of the input of another tool that is larger than [`REREAD_LIMIT`] is read
+//! only once. When a key repeats in it after larger keys were dropped because no line
+//! of theirs could show, its last value might let some of them show after all; the
+//! text then holds only the lines that come before those of the dropped keys, and ends
+//! with the marker on a line of its own.
+//!
 //! What stays ambiguous: a marker at the end of a value can follow the whole value
 //! when the line feed and the marker line no longer fit after it, and a key does not
 //! tell how deep its string lay.
@@ -66,6 +72,7 @@ mod read;
 use serde_json::value::RawValue;
 
 use crate::sensitive::Sensitive;
+use read::Value;
 
 /// Input fields that are kept, in the order they are written.
 pub const TOOL_INPUT_FIELDS: [&str; 9] = [
@@ -114,6 +121,11 @@ pub const TOOL_INPUT_LIMIT: usize = 4 * 1024;
 /// Most objects and arrays around a string kept from the input of a tool outside
 /// [`KNOWN_TOOLS`], the input object included: a top-level string has one.
 pub const NESTING_LIMIT: usize = 8;
+
+/// Most bytes of an object of the input of a tool outside [`KNOWN_TOOLS`], counted in
+/// the input from its opening to its closing brace, that is read a second time when a
+/// key repeats whose lines may then show again; a larger object is read only once.
+const REREAD_LIMIT: usize = 1024 * 1024;
 
 /// Objects and arrays around a top-level field of the input: the input object.
 const INPUT_DEPTH: usize = 1;
@@ -177,11 +189,16 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> 
 }
 
 /// Appends the line of one field; a field of [`EDIT_FIELDS`] is cut to
-/// [`EDIT_FIELD_LIMIT`]. Returns `false` once the text is full.
+/// [`EDIT_FIELD_LIMIT`]. Returns `false` once the text is full, which a field that
+/// leaves out the lines after it makes it.
 fn push_field(text: &mut BoundedText, field: &read::Field<'_>) -> bool {
     match &field.value {
-        Some(value) => text.push_field(&field.name, value, value_limit(&field.name)),
-        None => text.push_omitted(&field.name),
+        Value::Text(value) => text.push_field(&field.name, value, value_limit(&field.name)),
+        Value::Deep => text.push_omitted(&field.name),
+        Value::LeftOut => {
+            text.leave_out_rest();
+            false
+        }
     }
 }
 
@@ -267,6 +284,15 @@ impl BoundedText {
         self.line_start = self.text.len();
         self.in_value = false;
         self.push_escaped(name, true) && self.push(NAME_SEPARATOR)
+    }
+
+    /// Ends the text as when the name of a next line does not fit: lines after the
+    /// last one were left out, so the marker follows it on a line of its own.
+    fn leave_out_rest(&mut self) {
+        if self.started {
+            self.push(FIELD_SEPARATOR);
+        }
+        self.full = true;
     }
 
     fn push_escaped(&mut self, text: &str, in_name: bool) -> bool {
