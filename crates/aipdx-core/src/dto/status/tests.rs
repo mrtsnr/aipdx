@@ -5,6 +5,7 @@ use crate::dto::error::ErrorKind;
 use crate::dto::project::RootRef;
 use crate::dto::tests::{CANARY, assert_debug_hides_canary};
 use crate::dto::text::ShownText;
+use crate::index::query::StoredStatus;
 use crate::index::write::PassProgress;
 
 /// The first whole number that a JavaScript number cannot hold.
@@ -44,6 +45,14 @@ fn status(display_path: &str) -> IndexStatus {
         readonly: true,
         retention: None,
         db_bytes: 4096,
+    }
+}
+
+/// What the index holds: one root at `display_path` and two pages of 4 KiB.
+fn stored(display_path: &str) -> StoredStatus {
+    StoredStatus {
+        roots: status(display_path).roots,
+        db_bytes: 8192,
     }
 }
 
@@ -119,6 +128,54 @@ fn a_failed_status_sends_the_kind_of_its_failure() {
     let sent = serde_json::to_value(failed).expect("serializes");
     assert_eq!(sent["phase"], json!("failed"));
     assert_eq!(sent["failure"], json!("index.crashed"));
+}
+
+#[test]
+fn new_status_takes_the_progress_the_stored_status_and_readonly() {
+    let progress = IndexProgress::new(IndexPhase::Ready, &PROGRESS);
+    for readonly in [false, true] {
+        let made = IndexStatus::new(&progress, None, stored("~/.claude"), readonly);
+        assert_eq!(
+            made,
+            IndexStatus {
+                phase: IndexPhase::Ready,
+                failure: None,
+                files_done: 1,
+                files_total: 2,
+                bytes_done: 3,
+                bytes_total: PAST_EXACT_NUMBERS,
+                bad_lines: u64::MAX,
+                readonly,
+                db_bytes: 8192,
+                ..status("~/.claude")
+            }
+        );
+        assert!(!made.watching);
+        assert_eq!(made.retention, None);
+    }
+}
+
+#[test]
+fn new_status_names_a_failure_in_the_failed_phase_only() {
+    let kinds = [
+        None,
+        Some(ErrorKind::IndexCrashed),
+        Some(ErrorKind::IndexSetupFailed),
+        Some(ErrorKind::IndexBusy),
+    ];
+    for (phase, _) in PHASES {
+        for failure in kinds {
+            let progress = IndexProgress::new(phase, &PROGRESS);
+            let made = IndexStatus::new(&progress, failure, stored("~/.claude"), false);
+            assert_eq!(made.phase, phase);
+            let kept = if phase == IndexPhase::Failed {
+                failure
+            } else {
+                None
+            };
+            assert_eq!(made.failure, kept, "{phase:?} {failure:?}");
+        }
+    }
 }
 
 #[test]

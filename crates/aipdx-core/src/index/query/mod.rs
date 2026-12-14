@@ -9,12 +9,14 @@ mod cursor;
 mod error;
 mod projects;
 mod sessions;
+mod status;
 #[cfg(test)]
 mod tests;
 
 pub use error::{Argument, QueryError};
 pub use projects::list_projects;
 pub use sessions::list_sessions;
+pub use status::{StoredStatus, stored_status};
 
 /// Most sessions on a page of the session list.
 pub const SESSION_PAGE_MAX: u32 = 200;
