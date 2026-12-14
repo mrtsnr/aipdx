@@ -20,10 +20,26 @@ pub(in crate::index::schema::tool_use) enum Branch {
     LeftOut,
     /// An object or a list at the nesting limit held no text.
     NoText,
+    /// A key with an escape was decoded only up to its start.
+    Cut,
+    /// A key was decoded only up to its start, which a character of more than one
+    /// byte ends past the bound.
+    CutInCharacter,
+    /// Two keys that agree up to the start of one that is cut were read on to the
+    /// end of both, and were the same.
+    RestEqual,
+    /// Two keys read on like that differed in a character.
+    RestDiffers,
+    /// Two keys read on like that agreed until one of them ended.
+    RestEnds,
+    /// Raw text that two keys read on like that both went on with was passed over.
+    RestSkipped,
 }
 
-/// How many branches there are.
-pub(in crate::index::schema::tool_use) const BRANCHES: usize = 7;
+/// How many branches there are, and how many of them read an object; those of keys
+/// follow.
+pub(in crate::index::schema::tool_use) const BRANCHES: usize = 13;
+pub(in crate::index::schema::tool_use) const OBJECT_BRANCHES: usize = 7;
 
 thread_local! {
     static COUNTS: Cell<[u32; BRANCHES]> = const { Cell::new([0; BRANCHES]) };

@@ -25,7 +25,6 @@ pub use block::{
     ToolUseBlock,
 };
 pub(crate) use block::{read_list, text_block_text};
-pub(crate) use envelope::LossyStr;
 #[cfg(test)]
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
@@ -35,7 +34,7 @@ pub use records::{
     AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
     TitleKind, TitleLine, Usage, UserLine, UserMessage,
 };
-pub(crate) use text_chunks::lossy_chunks;
+pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
 
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;

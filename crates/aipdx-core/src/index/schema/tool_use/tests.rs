@@ -1314,9 +1314,10 @@ fn input_of_many_keys_reads_like_the_tree() {
             *count += u32::from(taken > 0);
         }
     }
+    let objects = &cases[..reached::OBJECT_BRANCHES];
     assert!(
-        cases.iter().all(|count| *count > 0),
-        "full, dropped, hidden, read again, rest of a list, left out, no text: {cases:?}"
+        objects.iter().all(|count| *count > 0),
+        "full, dropped, hidden, read again, rest of a list, left out, no text: {objects:?}"
     );
 }
 
@@ -1733,3 +1734,5 @@ fn keys_come_in_the_order_of_their_utf8_bytes() {
     assert!(tree_flatten(OTHER_TOOL, &input).is_none());
     assert!(flatten_text(OTHER_TOOL, &input) == expected);
 }
+
+mod long_keys;

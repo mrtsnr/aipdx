@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::ops::{Range, RangeInclusive};
 
 use crate::index::schema::{
-    EDIT_FIELD_LIMIT, EDIT_FIELDS, EDIT_LIST_FIELD, KNOWN_TOOLS, NESTING_LIMIT,
+    EDIT_FIELD_LIMIT, EDIT_FIELDS, EDIT_LIST_FIELD, KNOWN_TOOLS, NESTING_LIMIT, TOOL_INPUT_LIMIT,
 };
 
 /// Added to the state at each step.
@@ -138,11 +138,18 @@ const NUMBERED_KEYS: usize = 1500;
 /// number then follows to make the key differ from the others.
 const DEEP_REPEAT: char = '#';
 /// Keys of random tool input: the fields that a known tool keeps, its list of edits,
+/// keys close to the name of a field, which a known tool keeps none of: the name and a
+/// letter, a control character or a line feed, the name cut short or in another case;
 /// and others: empty, with a colon or a line feed, of two and four bytes, with brackets
 /// and a comma, with a quote and a backslash before a bracket, and ending with a
 /// backslash.
-const INPUT_KEYS: [&str; 22] = [
+const INPUT_KEYS: [&str; 27] = [
     "command",
+    "commands",
+    "command\u{0}",
+    "file_path\n",
+    "comman",
+    "Command",
     "description",
     "file_path",
     "path",
@@ -253,6 +260,38 @@ const READABLE_DEPTH: usize = 20;
 const UNPAIRED: [&str; 4] = ["\\ud800", "\\udc00", "\\uDBFF", "\\uDFFF"];
 /// The escape that a JSON tree holds in place of one: U+FFFD.
 const READABLE_UNPAIRED: &str = "\\ufffd";
+/// For input of long keys: the chance that a key is long, the lengths of the filler
+/// it starts with, around one byte past the whole text and longer, and the characters
+/// that may follow the filler: of one to four bytes, U+FFFD, and ones that JSON
+/// escapes. Few lengths and characters, so that long keys often repeat and share long
+/// starts.
+const LONG_KEY_PERCENT: u64 = 3;
+const LONG_KEY_LENGTHS: [usize; 6] = [
+    TOOL_INPUT_LIMIT - 2,
+    TOOL_INPUT_LIMIT - 1,
+    TOOL_INPUT_LIMIT,
+    TOOL_INPUT_LIMIT + 1,
+    6000,
+    8192,
+];
+const LONG_KEY_TAILS: [char; 8] = [
+    'b',
+    '\u{e9}',
+    '\u{4e2d}',
+    '\u{1F600}',
+    char::REPLACEMENT_CHARACTER,
+    '"',
+    '\\',
+    '\n',
+];
+const MOST_LONG_KEY_TAILS: usize = 2;
+/// Chance that a long key is one written before in the same input, and the bytes of
+/// input of long keys after which every value is a number or a literal.
+const LONG_KEY_REPEAT_PERCENT: u64 = 50;
+const LONG_KEY_BUDGET: usize = 64 * 1024;
+/// Chance that U+FFFD in an escaped string of input of long keys is written as an
+/// escape of an unpaired surrogate.
+const UNPAIRED_REPLACEMENT_PERCENT: u64 = 50;
 /// White space put between tokens, and how often.
 const WHITE_SPACE: [&str; 4] = [" ", "\n", "\t", "\r"];
 const SPACE_PERCENT: u64 = 10;
@@ -350,7 +389,7 @@ pub(crate) fn json_string(rng: &mut SplitMix64, text: &str) -> String {
 
 /// Writes `character` into a JSON string as it is, as its short escape or as its code
 /// units, at random among the forms that JSON allows for it.
-fn push_character(rng: &mut SplitMix64, json: &mut String, character: char) {
+pub(crate) fn push_character(rng: &mut SplitMix64, json: &mut String, character: char) {
     let must_escape = character < ' ' || matches!(character, '"' | '\\');
     let short = SHORT_ESCAPES
         .iter()
@@ -424,6 +463,21 @@ pub(crate) fn random_input_of_many_keys(rng: &mut SplitMix64) -> String {
     InputWriter::write(rng, MANY_KEYS).json
 }
 
+/// Random input of a tool call like that of [`random_tool_input`], whose input object
+/// is wide more often, with keys numbered at random, and with long keys at times: of
+/// thousands of bytes, few of them, so that they often repeat and share their first
+/// thousands of bytes, in any object, written with escapes in random forms at times.
+/// U+FFFD in such a key is written at times as an escape of an unpaired surrogate;
+/// the input comes with the same input where each such escape is that of U+FFFD.
+pub(crate) fn random_input_of_long_keys(rng: &mut SplitMix64) -> (&'static str, UnreadableInput) {
+    let tool = if rng.chance(PERCENT / 2) {
+        *rng.pick(&KNOWN_TOOLS)
+    } else {
+        OTHER_TOOL
+    };
+    (tool, readable_twin(InputWriter::write(rng, LONG_KEYS)))
+}
+
 /// Random tool input like that of [`random_tool_input`], with values put in at
 /// random that a JSON tree cannot hold: numbers past the float range, values nested
 /// past the parser's recursion limit and escapes of unpaired surrogates, in values
@@ -432,7 +486,12 @@ pub(crate) fn random_input_of_many_keys(rng: &mut SplitMix64) -> String {
 /// nesting [`READABLE_DEPTH`] deep for a nested value, the escape of U+FFFD for an
 /// escape of a surrogate.
 pub(crate) fn random_unreadable_input(rng: &mut SplitMix64) -> UnreadableInput {
-    let writer = InputWriter::write(rng, UNREADABLE);
+    readable_twin(InputWriter::write(rng, UNREADABLE))
+}
+
+/// The input that `writer` wrote, and the same input where each value that a JSON
+/// tree cannot hold is the one noted for it.
+fn readable_twin(writer: InputWriter<'_>) -> UnreadableInput {
     let mut readable = String::with_capacity(writer.json.len());
     let mut end = 0;
     for (range, replacement) in &writer.replaced {
@@ -514,13 +573,20 @@ struct Shape {
     wide_percent: u64,
     /// Chance that a key of a wide input object is numbered.
     numbered_percent: u64,
+    /// Chance that a key of any object is long.
+    long_key_percent: u64,
+    /// Bytes of input after which every value is a number or a literal.
+    budget: usize,
 }
 
-/// Input that a tree holds; input with values that it does not; input of many keys.
+/// Input that a tree holds; input with values that it does not; input of many keys;
+/// input of many keys and of long ones.
 const PLAIN: Shape = Shape {
     unreadable_percent: 0,
     wide_percent: WIDE_PERCENT,
     numbered_percent: 0,
+    long_key_percent: 0,
+    budget: INPUT_BUDGET,
 };
 const UNREADABLE: Shape = Shape {
     unreadable_percent: UNREADABLE_PERCENT,
@@ -530,6 +596,11 @@ const MANY_KEYS: Shape = Shape {
     wide_percent: MANY_KEYS_WIDE_PERCENT,
     numbered_percent: NUMBERED_PERCENT,
     ..PLAIN
+};
+const LONG_KEYS: Shape = Shape {
+    long_key_percent: LONG_KEY_PERCENT,
+    budget: LONG_KEY_BUDGET,
+    ..MANY_KEYS
 };
 
 /// Writes random tool input as JSON text.
@@ -543,6 +614,8 @@ struct InputWriter<'a> {
     /// can hold in their place.
     replaced: Vec<(Range<usize>, String)>,
     counts: UnreadableCounts,
+    /// The long keys written so far.
+    long_keys: Vec<String>,
 }
 
 impl<'a> InputWriter<'a> {
@@ -556,6 +629,7 @@ impl<'a> InputWriter<'a> {
             shape,
             replaced: Vec::new(),
             counts: UnreadableCounts::default(),
+            long_keys: Vec::new(),
         };
         if writer.rng.chance(NOT_OBJECT_PERCENT) {
             writer.value(0);
@@ -573,7 +647,7 @@ impl<'a> InputWriter<'a> {
             self.space();
             return;
         }
-        let kind = if self.json.len() > INPUT_BUDGET {
+        let kind = if self.json.len() > self.shape.budget {
             SCALAR_KINDS.start + self.rng.below(SCALAR_KINDS.len())
         } else if depth < self.most_depth {
             self.rng.below(VALUE_KINDS)
@@ -632,10 +706,32 @@ impl<'a> InputWriter<'a> {
 
     /// A key from `keys`, or a numbered one by chance in a `wide` object.
     fn key(&mut self, keys: &[&str], wide: bool) -> String {
+        if self.shape.long_key_percent > 0 && self.rng.chance(self.shape.long_key_percent) {
+            return self.long_key();
+        }
         if wide && self.shape.numbered_percent > 0 && self.rng.chance(self.shape.numbered_percent) {
             return format!("k{:04}", self.rng.below(NUMBERED_KEYS));
         }
         (*self.rng.pick(keys)).to_owned()
+    }
+
+    /// A long key: by chance one written before, else filler of one of
+    /// [`LONG_KEY_LENGTHS`] and a few characters of [`LONG_KEY_TAILS`]. U+FFFD never
+    /// follows U+FFFD, so that no two escapes of unpaired surrogates written for them
+    /// make a pair.
+    fn long_key(&mut self) -> String {
+        if !self.long_keys.is_empty() && self.rng.chance(LONG_KEY_REPEAT_PERCENT) {
+            return self.rng.pick(&self.long_keys).clone();
+        }
+        let mut key = FILLER.to_string().repeat(*self.rng.pick(&LONG_KEY_LENGTHS));
+        for _ in 0..self.rng.below(MOST_LONG_KEY_TAILS + 1) {
+            let tail = *self.rng.pick(&LONG_KEY_TAILS);
+            if !(tail == char::REPLACEMENT_CHARACTER && key.ends_with(tail)) {
+                key.push(tail);
+            }
+        }
+        self.long_keys.push(key.clone());
+        key
     }
 
     /// An array whose items `depth` objects and arrays surround.
@@ -656,7 +752,7 @@ impl<'a> InputWriter<'a> {
     /// edits of a full list.
     fn edits(&mut self, depth: usize) {
         self.space();
-        let full = if self.json.len() <= INPUT_BUDGET && self.rng.chance(FULL_LIST_PERCENT) {
+        let full = if self.json.len() <= self.shape.budget && self.rng.chance(FULL_LIST_PERCENT) {
             between(self.rng, FULL_LIST)
         } else {
             0
@@ -724,6 +820,15 @@ impl<'a> InputWriter<'a> {
                 let escape = *self.rng.pick(&UNPAIRED);
                 self.replaced(escape, READABLE_UNPAIRED.to_owned());
                 self.counts.surrogates += 1;
+            }
+            if character == char::REPLACEMENT_CHARACTER
+                && self.shape.long_key_percent > 0
+                && self.rng.chance(UNPAIRED_REPLACEMENT_PERCENT)
+            {
+                let escape = *self.rng.pick(&UNPAIRED);
+                self.replaced(escape, READABLE_UNPAIRED.to_owned());
+                self.counts.surrogates += 1;
+                continue;
             }
             push_character(self.rng, &mut self.json, character);
         }
