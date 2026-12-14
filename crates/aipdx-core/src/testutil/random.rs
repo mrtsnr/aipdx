@@ -138,11 +138,18 @@ const NUMBERED_KEYS: usize = 1500;
 /// number then follows to make the key differ from the others.
 const DEEP_REPEAT: char = '#';
 /// Keys of random tool input: the fields that a known tool keeps, its list of edits,
+/// keys close to the name of a field, which a known tool keeps none of: the name and a
+/// letter, a control character or a line feed, the name cut short or in another case;
 /// and others: empty, with a colon or a line feed, of two and four bytes, with brackets
 /// and a comma, with a quote and a backslash before a bracket, and ending with a
 /// backslash.
-const INPUT_KEYS: [&str; 22] = [
+const INPUT_KEYS: [&str; 27] = [
     "command",
+    "commands",
+    "command\u{0}",
+    "file_path\n",
+    "comman",
+    "Command",
     "description",
     "file_path",
     "path",
