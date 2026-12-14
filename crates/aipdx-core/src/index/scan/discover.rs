@@ -33,10 +33,16 @@ pub struct ScanRoot {
 pub enum ListingState {
     /// Every entry of the transcript directory was looked at.
     Complete,
-    /// The root holds no transcript directory.
+    /// The root holds no transcript directory: nothing carried its name when the root
+    /// was accepted, and none was found when it was to be listed.
     TranscriptDirMissing,
     /// The transcript directory could not be listed, or it is no longer the directory
     /// the root was accepted with ([`SafeFsError::Changed`]); nothing was listed.
+    ///
+    /// A transcript directory not found although its name was carried when the root
+    /// was accepted is unavailable with [`SafeFsError::NotFound`], not missing: a link
+    /// whose target is missing, as on a drive that is not mounted, or a directory
+    /// removed since the root was accepted.
     ///
     /// A transcript directory the root did not hold when it was accepted, or one
     /// removed and created again since, stays [`SafeFsError::Changed`] on every pass
@@ -113,7 +119,9 @@ pub struct DiscoveryCounts {
     /// those behind a link, a denied entry or the entry limit. A root without a
     /// transcript directory, [`ListingState::TranscriptDirMissing`], counts none, and
     /// no row below it is marked gone: these counts do not tell it from a root whose
-    /// transcript directory is empty.
+    /// transcript directory is empty. A transcript directory that is a link whose
+    /// target is missing, or that was removed after its root was accepted, is not
+    /// missing but could not be listed, and counts here.
     pub unlisted_transcript_dirs: u64,
     /// Project directories that the listing of their transcript directory named, but
     /// whose main session transcripts may not all have been seen: they could not be
@@ -221,6 +229,9 @@ pub struct Discovery {
 /// last seen is still recognised. The counts of each root tell whether its transcript
 /// directory, and how many of the project directories that listing named, were not
 /// listed whole; [`DiscoveryCounts::unlisted_project_dirs`] tells what they leave out.
+/// A transcript directory not found is missing only if nothing carried its name when
+/// its root was accepted; otherwise, as for a link whose target is missing, it could
+/// not be listed.
 ///
 /// The roots hold for one pass: resolve them again with
 /// [`resolve_roots`](super::resolve_roots) before every pass, and build the gate from
@@ -273,7 +284,7 @@ fn discover_root(gate: &SafeFs, root: &ScanRoot) -> Result<SourceDiscovery, Scan
             source.state = ListingState::Unavailable(SafeFsError::Changed);
             return Ok(source);
         }
-        Err(SafeFsError::NotFound) => {
+        Err(SafeFsError::NotFound) if root.root.transcript_dir_missing() => {
             source.state = ListingState::TranscriptDirMissing;
             return Ok(source);
         }

@@ -774,6 +774,63 @@ mod on_disk {
     }
 
     #[test]
+    fn a_transcript_directory_behind_a_dangling_link_counts_as_not_listed() {
+        let home = Home::new();
+        make_root(&home.default_root());
+        make_root(&home.legacy_root());
+        // The transcript directory of the second root moved to a drive, linked to.
+        let legacy_projects = home.legacy_root().join("projects");
+        let drive = home.home.join("drive");
+        fs::rename(&legacy_projects, &drive).expect("moved");
+        symlink(&drive, &legacy_projects).expect("link");
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(discovery.sources[1].state, ListingState::Complete);
+        let found = rel_path(PROJECT, SESSION);
+        assert_eq!(rel_paths(&discovery), [[found.as_str()]; 2]);
+        assert_eq!(unlisted(&discovery), [(0, 0); 2]);
+        // The drive not mounted: the link dangles, and only its root counts.
+        fs::rename(&drive, home.home.join("unmounted")).expect("unmounted");
+        let (_, discovery) = discover_all(&home, None);
+        let source = &discovery.sources[1];
+        assert_eq!(
+            source.state,
+            ListingState::Unavailable(SafeFsError::NotFound)
+        );
+        assert!(source.files.is_empty() && source.seen_slugs.is_empty());
+        assert_eq!(unlisted(&discovery), [(0, 0), (1, 0)]);
+        // Nothing carries the name: the root holds no transcript directory.
+        fs::remove_file(&legacy_projects).expect("link removed");
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(
+            discovery.sources[1].state,
+            ListingState::TranscriptDirMissing
+        );
+        assert_eq!(unlisted(&discovery), [(0, 0); 2]);
+    }
+
+    #[test]
+    fn a_transcript_directory_removed_after_acceptance_counts_as_not_listed() {
+        let home = Home::new();
+        make_root(&home.default_root());
+        let roots = accepted(&home, None);
+        let gate = gate_for(&home, &roots, None);
+        fs::remove_dir_all(home.default_root().join("projects")).expect("removed");
+        let discovery = discover(&gate, &roots).expect("discovered");
+        assert_eq!(
+            discovery.sources[0].state,
+            ListingState::Unavailable(SafeFsError::NotFound)
+        );
+        assert_eq!(unlisted(&discovery), [(1, 0)]);
+        // Resolved again, the root holds no transcript directory.
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(
+            discovery.sources[0].state,
+            ListingState::TranscriptDirMissing
+        );
+        assert_eq!(unlisted(&discovery), [(0, 0)]);
+    }
+
+    #[test]
     fn discovery_is_sorted() {
         let home = Home::new();
         let env_root = home.home.join("env-claude");

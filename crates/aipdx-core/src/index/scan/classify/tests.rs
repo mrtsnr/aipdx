@@ -33,7 +33,7 @@ const REL_PATH: &str = "projects/-home-user-app/0a1b2c3d-4e5f-6789-abcd-ef012345
 const SOURCE: i64 = 1;
 const OTHER_SOURCE: i64 = 2;
 /// Sources the database holds, numbered from 1.
-const SOURCES: i64 = 5;
+const SOURCES: i64 = 6;
 /// Names of project directories: one listed whole, one seen but not listed whole, and
 /// one no longer seen.
 const LISTED: &str = "listed";
@@ -578,6 +578,7 @@ fn gone_only_for_rows_of_fully_listed_directories() {
         ListingState::TranscriptDirMissing,
         ListingState::Unavailable(SafeFsError::PermissionDenied),
         ListingState::Unavailable(SafeFsError::Changed),
+        ListingState::Unavailable(SafeFsError::NotFound),
     ];
     let mut expected = Vec::new();
     let mut sources = Vec::new();

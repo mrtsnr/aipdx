@@ -159,8 +159,11 @@ impl FileCounts {
 pub struct PassReport {
     /// What the plan of the pass left alone, what the listings held, and how many
     /// directories they did not list whole; all zero when the pass was cancelled
-    /// before it planned. The two counts of directories not listed whole at zero do
-    /// not on their own tell that the pass saw every transcript: what else to look at
+    /// before it planned. A root that held no transcript directory when it was
+    /// accepted counts in neither of the two counts of directories not listed whole; a
+    /// transcript directory that is a link whose target is missing, or that was removed
+    /// after its root was accepted, counts as one not listed. The two counts at zero
+    /// do not on their own tell that the pass saw every transcript: what else to look at
     /// is told at
     /// [`unlisted_project_dirs`](crate::index::scan::DiscoveryCounts::unlisted_project_dirs).
     /// A transcript seen is not one read either; what became of each counts in

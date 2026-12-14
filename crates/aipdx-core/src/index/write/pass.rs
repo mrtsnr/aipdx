@@ -91,9 +91,11 @@ impl<'a> Indexer<'a> {
     /// a project directory it named that cannot be listed whole in
     /// [`unlisted_project_dirs`](crate::index::scan::DiscoveryCounts::unlisted_project_dirs);
     /// a project directory whose name is not valid UTF-8 only in
-    /// [`non_utf8`](crate::index::scan::DiscoveryCounts::non_utf8). The scan of the
-    /// source is stamped all the same, and no row below a directory not listed whole
-    /// is marked gone. The rows of a source whose root is not given to the pass are
+    /// [`non_utf8`](crate::index::scan::DiscoveryCounts::non_utf8). A transcript
+    /// directory that is a link whose target is missing, or that was removed after its
+    /// root was accepted, cannot be listed; one the root did not hold when it was
+    /// accepted counts nowhere. The scan of the source is stamped all the same, and no
+    /// row below a directory not listed whole is marked gone. The rows of a source whose root is not given to the pass are
     /// not looked at, so none of them is marked gone either.
     ///
     /// Transcripts are read newest first: where the transcripts of one session in two

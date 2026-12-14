@@ -1512,6 +1512,21 @@ mod on_disk {
         }
     }
 
+    /// Clears the scan stamps of the sources, so that a pass shows whether it stamps
+    /// them although every test pass reads the same time from its clock.
+    const CLEAR_STAMPS_SQL: &str = "UPDATE sources SET last_scan_at = NULL";
+
+    /// Clears the scan stamps of the sources, then runs `pass`. Returns its report and
+    /// the [`pass_dump`] after it, which holds the stamps the pass wrote.
+    fn unstamped_pass(
+        conn: &mut Connection,
+        pass: impl FnOnce(&mut Connection) -> PassReport,
+    ) -> (PassReport, Vec<Vec<String>>) {
+        conn.execute(CLEAR_STAMPS_SQL, []).expect("stamps cleared");
+        let report = pass(conn);
+        (report, pass_dump(conn))
+    }
+
     #[test]
     fn an_unreadable_project_directory_counts_in_each_report_and_loses_no_row() {
         let tree = Tree::new();
@@ -1559,6 +1574,79 @@ mod on_disk {
         fs::remove_file(&legacy).expect("removed");
         fs::rename(&moved, &legacy).expect("moved back");
         assert_eq!(pass_dump(&conn), before);
+        assert_eq!(run_whole(&tree, &mut conn), unlisted_report(3, (0, 0)));
+    }
+
+    #[test]
+    fn a_transcript_directory_behind_a_dangling_link_counts_and_loses_no_row() {
+        let tree = Tree::new();
+        let bytes = three_conversations(&tree);
+        // The transcript directory of the default root moved to a drive, linked to.
+        let projects = tree.home.default_root().join("projects");
+        let drive = tree.stashed("drive");
+        fs::rename(&projects, &drive).expect("moved");
+        symlink(&drive, &projects).expect("link");
+        let mut conn = empty_db();
+        assert_eq!(run_whole(&tree, &mut conn), three_conversations_read(bytes));
+        let before = pass_dump(&conn);
+        // The drive not mounted, over two passes: no row changes, the sources are
+        // stamped again, and the transcript directory behind the link counts.
+        let unmounted = tree.stashed("unmounted");
+        fs::rename(&drive, &unmounted).expect("unmounted");
+        let passes = [
+            unstamped_pass(&mut conn, |conn| run_whole(&tree, conn)),
+            unstamped_pass(&mut conn, |conn| run_whole(&tree, conn)),
+        ];
+        for (_, after) in &passes {
+            assert_eq!(after, &before);
+        }
+        let unlisted = unlisted_report(1, (1, 0));
+        assert_eq!(
+            passes.map(|(report, _)| report),
+            [unlisted.clone(), unlisted]
+        );
+        // Mounted again, every transcript is seen.
+        fs::rename(&unmounted, &drive).expect("mounted");
+        assert_eq!(run_whole(&tree, &mut conn), unlisted_report(3, (0, 0)));
+    }
+
+    #[test]
+    fn a_transcript_directory_removed_after_acceptance_counts_once_and_loses_no_row() {
+        let tree = Tree::new();
+        three_conversations(&tree);
+        let mut conn = empty_db();
+        run_whole(&tree, &mut conn);
+        let before = pass_dump(&conn);
+        let roots = tree.home.accepted(None);
+        let gate = tree.home.gate(&roots, None);
+        let projects = tree.home.default_root().join("projects");
+        let moved = tree.stashed("projects");
+        fs::rename(&projects, &moved).expect("moved away");
+        // A pass over the roots accepted before, then two over roots resolved again,
+        // whose default root holds no transcript directory: no row changes, and the
+        // sources are stamped again.
+        let never = AtomicBool::new(false);
+        let passes = [
+            unstamped_pass(&mut conn, |conn| {
+                Indexer::with(conn, &gate, ONE_BATCH, fixed_clock)
+                    .run(roots, &never, &mut |_| {})
+                    .expect("a pass")
+            }),
+            unstamped_pass(&mut conn, |conn| run_whole(&tree, conn)),
+            unstamped_pass(&mut conn, |conn| run_whole(&tree, conn)),
+        ];
+        for (_, after) in &passes {
+            assert_eq!(after, &before);
+        }
+        assert_eq!(
+            passes.map(|(report, _)| report),
+            [
+                unlisted_report(1, (1, 0)),
+                unlisted_report(1, (0, 0)),
+                unlisted_report(1, (0, 0)),
+            ]
+        );
+        fs::rename(&moved, &projects).expect("moved back");
         assert_eq!(run_whole(&tree, &mut conn), unlisted_report(3, (0, 0)));
     }
 
