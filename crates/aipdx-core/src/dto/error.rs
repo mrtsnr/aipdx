@@ -38,6 +38,13 @@ pub enum ErrorKind {
     /// Reading the index database failed for another reason.
     #[serde(rename = "index.failed")]
     IndexFailed,
+    /// The transcript roots, or the gate that reads them, could not be set up, or
+    /// this platform cannot read transcripts.
+    #[serde(rename = "index.setup_failed")]
+    IndexSetupFailed,
+    /// The indexing stopped on an unexpected error of the application.
+    #[serde(rename = "index.crashed")]
+    IndexCrashed,
     /// The cursor of the request does not belong to the list asked for.
     #[serde(rename = "query.invalid_cursor")]
     InvalidCursor,
@@ -64,6 +71,8 @@ impl ErrorKind {
             Self::IndexBusy => "the index database is busy",
             Self::IndexCorrupt => "the index database is damaged",
             Self::IndexFailed => "the index database could not be read",
+            Self::IndexSetupFailed => "the transcript folders could not be prepared for reading",
+            Self::IndexCrashed => "indexing hit an unexpected error",
             Self::InvalidCursor => "the page cursor is not valid",
             Self::InvalidArgument => "an argument of the request is not valid",
             Self::NotFound => "the session was not found",

@@ -3,4 +3,4 @@
 /**
  * What went wrong, as the frontend tells failures apart.
  */
-export type ErrorKind = "index.unavailable" | "index.missing" | "index.not_ready" | "index.newer_schema" | "index.unusable" | "index.busy" | "index.corrupt" | "index.failed" | "query.invalid_cursor" | "query.invalid_argument" | "query.not_found" | "internal";
+export type ErrorKind = "index.unavailable" | "index.missing" | "index.not_ready" | "index.newer_schema" | "index.unusable" | "index.busy" | "index.corrupt" | "index.failed" | "index.setup_failed" | "index.crashed" | "query.invalid_cursor" | "query.invalid_argument" | "query.not_found" | "internal";

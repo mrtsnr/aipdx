@@ -10,7 +10,7 @@ use crate::index::fsmode::IndexFile;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
 
 /// Every kind with its name on the wire.
-const ALL_KINDS: [(ErrorKind, &str); 12] = [
+const ALL_KINDS: [(ErrorKind, &str); 14] = [
     (ErrorKind::IndexUnavailable, "index.unavailable"),
     (ErrorKind::IndexMissing, "index.missing"),
     (ErrorKind::IndexNotReady, "index.not_ready"),
@@ -19,6 +19,8 @@ const ALL_KINDS: [(ErrorKind, &str); 12] = [
     (ErrorKind::IndexBusy, "index.busy"),
     (ErrorKind::IndexCorrupt, "index.corrupt"),
     (ErrorKind::IndexFailed, "index.failed"),
+    (ErrorKind::IndexSetupFailed, "index.setup_failed"),
+    (ErrorKind::IndexCrashed, "index.crashed"),
     (ErrorKind::InvalidCursor, "query.invalid_cursor"),
     (ErrorKind::InvalidArgument, "query.invalid_argument"),
     (ErrorKind::NotFound, "query.not_found"),
@@ -144,10 +146,12 @@ fn kinds_are_listed_whole() {
         ErrorKind::IndexBusy => 5,
         ErrorKind::IndexCorrupt => 6,
         ErrorKind::IndexFailed => 7,
-        ErrorKind::InvalidCursor => 8,
-        ErrorKind::InvalidArgument => 9,
-        ErrorKind::NotFound => 10,
-        ErrorKind::Internal => 11,
+        ErrorKind::IndexSetupFailed => 8,
+        ErrorKind::IndexCrashed => 9,
+        ErrorKind::InvalidCursor => 10,
+        ErrorKind::InvalidArgument => 11,
+        ErrorKind::NotFound => 12,
+        ErrorKind::Internal => 13,
     };
     for (listed, (kind, _)) in ALL_KINDS.into_iter().enumerate() {
         assert_eq!(position(kind), listed);

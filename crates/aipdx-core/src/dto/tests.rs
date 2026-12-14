@@ -203,7 +203,7 @@ mod typescript {
         IndexPhase::Ready,
         IndexPhase::Failed,
     ];
-    const ERROR_KINDS: [ErrorKind; 12] = [
+    const ERROR_KINDS: [ErrorKind; 14] = [
         ErrorKind::IndexUnavailable,
         ErrorKind::IndexMissing,
         ErrorKind::IndexNotReady,
@@ -212,6 +212,8 @@ mod typescript {
         ErrorKind::IndexBusy,
         ErrorKind::IndexCorrupt,
         ErrorKind::IndexFailed,
+        ErrorKind::IndexSetupFailed,
+        ErrorKind::IndexCrashed,
         ErrorKind::InvalidCursor,
         ErrorKind::InvalidArgument,
         ErrorKind::NotFound,
