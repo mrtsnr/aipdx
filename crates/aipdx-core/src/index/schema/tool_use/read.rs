@@ -31,7 +31,10 @@
 //! escape is lent from the input. A key that holds one is decoded only up to one byte
 //! past the whole stored text: a longer key has a line that cannot show, whatever its
 //! name. Two keys that agree that far are compared, and told apart when they repeat,
-//! by reading the rest of both from the input side by side.
+//! by reading the rest of both from the input side by side. Each reading of an object
+//! compares its keys anew: like the reading of what lies inside them, comparing long
+//! keys inside nested objects that are each read again takes twice as long for each
+//! of them.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
