@@ -160,6 +160,8 @@ fn full_plan() -> ScanCounts {
             denied: 41,
             non_utf8: 43,
             vanished: 47,
+            unlisted_transcript_dirs: 53,
+            unlisted_project_dirs: 59,
         },
     }
 }

@@ -97,7 +97,8 @@ pub struct ScanCounts {
     pub rewritten: BTreeMap<RewriteReason, u64>,
     /// Rows found gone: the length of [`ScanPlan::gone`].
     pub gone: u64,
-    /// What the listings held besides the main session transcripts, over all roots.
+    /// What the listings held besides the main session transcripts, and how many
+    /// directories were not listed whole, over all roots.
     pub discovery: DiscoveryCounts,
 }
 

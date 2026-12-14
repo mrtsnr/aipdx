@@ -85,10 +85,12 @@ impl<'a> Indexer<'a> {
     /// superseded: a rewritten transcript keeps its rows as they were.
     ///
     /// What a pass does not see: the transcript directory of a root or a project
-    /// directory that cannot be listed counts nowhere in the report, the scan of its
-    /// source is stamped all the same, and no row below it is marked gone. The rows of
-    /// a source whose root is not given to the pass are not looked at, so none of them
-    /// is marked gone either.
+    /// directory that cannot be listed whole counts in the report only as a number, in
+    /// [`unlisted_transcript_dirs`](crate::index::scan::DiscoveryCounts::unlisted_transcript_dirs)
+    /// or [`unlisted_project_dirs`](crate::index::scan::DiscoveryCounts::unlisted_project_dirs)
+    /// of its plan counts; the scan of its source is stamped all the same, and no row
+    /// below it is marked gone. The rows of a source whose root is not given to the
+    /// pass are not looked at, so none of them is marked gone either.
     ///
     /// Transcripts are read newest first: where the transcripts of one session in two
     /// roots both give it a generated title and neither a custom one, the session

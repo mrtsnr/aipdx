@@ -1,7 +1,9 @@
 //! What became of the transcripts of an indexing pass, in numbers.
 //!
 //! A pass adds up here what its plan left alone, what the write of each transcript it
-//! read committed and why it read nothing of the others. The reports hold numbers
+//! read committed and why it read nothing of the others. How many directories the
+//! pass could not list whole comes with the counts of its plan, so that a pass that
+//! found nothing because it could not look tells so. The reports hold numbers
 //! only: no path, no SQL text and no transcript text, so they are safe to log.
 
 #[cfg(test)]
@@ -155,7 +157,9 @@ impl FileCounts {
 /// those committed; the parser counts are reported but not stored in the index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
-    /// What the plan of the pass left alone, and what the listings held.
+    /// What the plan of the pass left alone, what the listings held, and how many
+    /// directories they did not list whole; all zero when the pass was cancelled
+    /// before it planned.
     pub plan: ScanCounts,
     /// What became of the transcripts.
     pub files: FileCounts,

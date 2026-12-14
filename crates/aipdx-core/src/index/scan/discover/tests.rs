@@ -165,6 +165,8 @@ fn counts_of_listings_add_up() {
             denied: 4,
             non_utf8: 10,
             vanished: 12,
+            unlisted_transcript_dirs: 0,
+            unlisted_project_dirs: 0,
         }
     );
 }
@@ -611,6 +613,158 @@ mod on_disk {
             assert_eq!(source.seen_slugs, [PROJECT]);
             assert_eq!(source.unlisted_slugs, [PROJECT]);
         }
+    }
+
+    /// Project directories of a root, in byte order.
+    const PROJECTS: [&str; 4] = [
+        "-home-user-a",
+        "-home-user-b",
+        "-home-user-c",
+        "-home-user-d",
+    ];
+
+    /// Of each root, the transcript directories and the project directories that were
+    /// not listed whole.
+    fn unlisted(discovery: &Discovery) -> Vec<(u64, u64)> {
+        discovery
+            .sources
+            .iter()
+            .map(|source| {
+                let counts = source.counts;
+                (
+                    counts.unlisted_transcript_dirs,
+                    counts.unlisted_project_dirs,
+                )
+            })
+            .collect()
+    }
+
+    /// A home whose default root holds a transcript in each of [`PROJECTS`], and the
+    /// transcript directory of that root.
+    fn home_with_projects() -> (Home, PathBuf) {
+        let home = Home::new();
+        let projects = home.default_root().join("projects");
+        for slug in PROJECTS {
+            write(&projects.join(slug).join(SESSION), CONTENT);
+        }
+        (home, projects)
+    }
+
+    /// Discovers the accepted roots while the directories `dirs` grant nobody access;
+    /// `None` where permissions do not keep their owner out, as for a superuser.
+    fn discover_unreadable(home: &Home, dirs: &[PathBuf]) -> Option<Discovery> {
+        for dir in dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(NO_ACCESS)).expect("chmod");
+        }
+        let applies = dirs.iter().all(|dir| fs::read_dir(dir).is_err());
+        let (_, discovery) = discover_all(home, None);
+        for dir in dirs {
+            fs::set_permissions(dir, fs::Permissions::from_mode(OWNER_ONLY)).expect("chmod back");
+        }
+        applies.then_some(discovery)
+    }
+
+    #[test]
+    fn each_unreadable_project_directory_counts_once() {
+        let (home, projects) = home_with_projects();
+        let (_, whole) = discover_all(&home, None);
+        assert_eq!(unlisted(&whole), [(0, 0)]);
+        // The first, one in the middle, the last, two apart, and all of them.
+        let cases: [&[usize]; 5] = [&[0], &[1], &[3], &[0, 2], &[0, 1, 2, 3]];
+        for locked in cases {
+            let dirs: Vec<PathBuf> = locked
+                .iter()
+                .map(|&index| projects.join(PROJECTS[index]))
+                .collect();
+            let Some(discovery) = discover_unreadable(&home, &dirs) else {
+                return;
+            };
+            let expected = u64::try_from(locked.len()).expect("a count");
+            assert_eq!(unlisted(&discovery), [(0, expected)], "{locked:?}");
+            assert_eq!(discovery.sources[0].state, ListingState::Complete);
+        }
+    }
+
+    #[test]
+    fn project_directories_listed_in_part_count_with_the_unreadable_ones() {
+        let (home, projects) = home_with_projects();
+        let outside = home.home.join("outside");
+        write(&outside.join(SECOND_SESSION), CONTENT);
+        // A link named like a transcript in the first, a hard link in the last.
+        let first = projects.join(PROJECTS[0]).join(SECOND_SESSION);
+        symlink(outside.join(SECOND_SESSION), first).expect("link");
+        let last = projects.join(PROJECTS[3]).join(SECOND_SESSION);
+        fs::hard_link(outside.join(SECOND_SESSION), last).expect("hard link");
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(unlisted(&discovery), [(0, 2)]);
+        assert_eq!(discovery.sources[0].state, ListingState::Complete);
+        // And one in the middle that cannot be listed at all.
+        let middle = [projects.join(PROJECTS[1])];
+        if let Some(discovery) = discover_unreadable(&home, &middle) {
+            assert_eq!(unlisted(&discovery), [(0, 3)]);
+        }
+    }
+
+    #[test]
+    fn a_transcript_directory_not_listed_whole_counts_once_for_its_root() {
+        // Listed in part: a linked project directory is not followed, and a project
+        // directory below it that is not listed whole counts on its own.
+        let (home, projects) = home_with_projects();
+        let shared = home.home.join("shared");
+        fs::create_dir(&shared).expect("directory");
+        symlink(&shared, projects.join("-home-user-linked")).expect("link");
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(discovery.sources[0].state, ListingState::Incomplete);
+        assert_eq!(unlisted(&discovery), [(1, 0)]);
+        if let Some(discovery) = discover_unreadable(&home, &[projects.join(PROJECTS[2])]) {
+            assert_eq!(unlisted(&discovery), [(1, 1)]);
+        }
+        // Not listed at all: unreadable, or not a directory.
+        let (home, projects) = home_with_projects();
+        if let Some(discovery) = discover_unreadable(&home, std::slice::from_ref(&projects)) {
+            let state = ListingState::Unavailable(SafeFsError::PermissionDenied);
+            assert_eq!(discovery.sources[0].state, state);
+            assert_eq!(unlisted(&discovery), [(1, 0)]);
+        }
+        fs::remove_dir_all(&projects).expect("removed");
+        write(&projects, CONTENT);
+        let (_, discovery) = discover_all(&home, None);
+        assert!(matches!(
+            discovery.sources[0].state,
+            ListingState::Unavailable(SafeFsError::Io(_))
+        ));
+        assert_eq!(unlisted(&discovery), [(1, 0)]);
+        // A root without a transcript directory has nothing to list.
+        fs::remove_file(&projects).expect("removed");
+        let (_, discovery) = discover_all(&home, None);
+        assert_eq!(
+            discovery.sources[0].state,
+            ListingState::TranscriptDirMissing
+        );
+        assert_eq!(unlisted(&discovery), [(0, 0)]);
+    }
+
+    #[test]
+    fn only_the_root_whose_transcript_directory_changed_counts_it() {
+        let home = Home::new();
+        make_root(&home.default_root());
+        make_root(&home.legacy_root());
+        let roots = accepted(&home, None);
+        let gate = gate_for(&home, &roots, None);
+        assert_eq!(
+            unlisted(&discover(&gate, &roots).expect("discovered")),
+            [(0, 0); 2]
+        );
+        // The transcript directory of the second root, moved away and replaced.
+        let legacy_projects = home.legacy_root().join("projects");
+        fs::rename(&legacy_projects, home.home.join("moved")).expect("moved away");
+        make_root(&home.legacy_root());
+        let discovery = discover(&gate, &roots).expect("discovered");
+        assert_eq!(
+            discovery.sources[1].state,
+            ListingState::Unavailable(SafeFsError::Changed)
+        );
+        assert_eq!(unlisted(&discovery), [(0, 0), (1, 0)]);
     }
 
     #[test]

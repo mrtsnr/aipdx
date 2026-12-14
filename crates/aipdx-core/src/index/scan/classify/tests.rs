@@ -980,6 +980,8 @@ fn counts_add_up_over_the_sources() {
         denied: 5,
         non_utf8: 6,
         vanished: 7,
+        unlisted_transcript_dirs: 8,
+        unlisted_project_dirs: 9,
     };
     let mut second = source(
         OTHER_SOURCE,
@@ -998,6 +1000,8 @@ fn counts_add_up_over_the_sources() {
         denied: 50,
         non_utf8: 60,
         vanished: 70,
+        unlisted_transcript_dirs: 80,
+        unlisted_project_dirs: 90,
     };
     let plan = classified(&conn, vec![first, second]);
     assert!(plan.jobs.is_empty(), "{:?}", plan.jobs);
@@ -1021,6 +1025,8 @@ fn counts_add_up_over_the_sources() {
                 denied: 55,
                 non_utf8: 66,
                 vanished: 77,
+                unlisted_transcript_dirs: 88,
+                unlisted_project_dirs: 99,
             },
         }
     );
