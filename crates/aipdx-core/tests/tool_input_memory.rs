@@ -88,6 +88,21 @@ fn long_strings_after_short_ones() -> String {
     format!("{{{}}}", keys.join(","))
 }
 
+/// An object of a long string under `a`, a short one under `z`, which the long one
+/// drops, `a` again, and keys that differ, each with a short string, together at least
+/// [`INPUT_BYTES`] long: a kept key repeats after a larger key was dropped.
+fn repeat_after_a_drop() -> String {
+    let count = INPUT_BYTES / r#""k0000000":"v","#.len() + 1;
+    let keys: Vec<String> = (1..=count)
+        .map(|number| format!(r#""k{number:07}":"v""#))
+        .collect();
+    format!(
+        r#"{{"a":"{}","z":"x","a":"y",{}}}"#,
+        "x".repeat(5000),
+        keys.join(",")
+    )
+}
+
 /// The cases: the tool, a name, the input and how its stored text starts. For a known
 /// tool, a command of one long string, a list of very many small edits, and a short
 /// command next to a field that the tool does not keep, a list of very many small
@@ -96,8 +111,9 @@ fn long_strings_after_short_ones() -> String {
 /// keys, long strings under keys that drop the larger ones, one long string, and a list
 /// nested as deep as the input is long. For both, a short string next to one long key
 /// with an escape, and for another tool next to a long key written two ways, an escape
-/// in each; for a known tool also in an edit.
-fn cases() -> [(&'static str, &'static str, String, &'static str); 17] {
+/// in each; for a known tool also in an edit. For another tool, very many keys after a
+/// kept key that repeats once a larger one was dropped.
+fn cases() -> [(&'static str, &'static str, String, &'static str); 18] {
     let command = format!(r#"{{"command":"{}"}}"#, "c".repeat(INPUT_BYTES));
     let edits = repeated(
         r#"{"file_path":"f","edits":["#,
@@ -181,6 +197,12 @@ fn cases() -> [(&'static str, &'static str, String, &'static str); 17] {
             "a long escaped key in an edit",
             format!(r#"{{"edits":[{{"{long_key}\n":"x","old_string":"o"}}]}}"#),
             "old_string: o",
+        ),
+        (
+            OTHER_TOOL,
+            "a key repeated after a larger one was dropped",
+            repeat_after_a_drop(),
+            "a: y\nk0000001: v\n",
         ),
     ]
 }
