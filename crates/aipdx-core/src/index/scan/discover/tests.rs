@@ -774,6 +774,36 @@ mod on_disk {
     }
 
     #[test]
+    fn a_transcript_directory_listed_in_part_counts_when_it_names_no_project_directory() {
+        let home = Home::new();
+        let projects = home.default_root().join("projects");
+        fs::create_dir_all(&projects).expect("directory");
+        let elsewhere = home.home.join("elsewhere");
+        write(&elsewhere.join(PROJECT).join(SESSION), CONTENT);
+        // Its one project directory linked, as when that project is on another drive.
+        symlink(elsewhere.join(PROJECT), projects.join(PROJECT)).expect("link");
+        let (_, discovery) = discover_all(&home, None);
+        let source = &discovery.sources[0];
+        assert_eq!(source.state, ListingState::Incomplete);
+        assert!(source.files.is_empty() && source.seen_slugs.is_empty());
+        assert_eq!((source.counts.links, source.counts.denied), (1, 0));
+        assert_eq!(unlisted(&discovery), [(1, 0)]);
+        // Only an entry the gate refuses: a hard link named like a transcript.
+        fs::remove_file(projects.join(PROJECT)).expect("link removed");
+        fs::hard_link(
+            elsewhere.join(PROJECT).join(SESSION),
+            projects.join(SESSION),
+        )
+        .expect("hard link");
+        let (_, discovery) = discover_all(&home, None);
+        let source = &discovery.sources[0];
+        assert_eq!(source.state, ListingState::Incomplete);
+        assert!(source.files.is_empty() && source.seen_slugs.is_empty());
+        assert_eq!((source.counts.links, source.counts.denied), (0, 1));
+        assert_eq!(unlisted(&discovery), [(1, 0)]);
+    }
+
+    #[test]
     fn a_transcript_directory_behind_a_dangling_link_counts_as_not_listed() {
         let home = Home::new();
         make_root(&home.default_root());
