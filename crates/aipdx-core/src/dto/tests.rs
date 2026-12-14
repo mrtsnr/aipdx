@@ -183,9 +183,11 @@ mod typescript {
         "export type Probe = { text: string, count: number, kind: Kind, note: string | null, };",
         "export type Kind = \"a\" | \"b\";",
     ];
-    /// The types and fields that the generated files declare as any string: free
-    /// text, ids and the opaque cursor. A union of strings declared as any string would
-    /// still take every sample, so the list holds the declarations to their width.
+    /// The types and fields that the generated files declare as any string, in the
+    /// order of the files: free text, ids, the opaque cursor, and the version, bundle
+    /// identifier and data directory of the smoke check. A union of strings declared
+    /// as any string would still take every sample, so the list holds the declarations
+    /// to their width.
     const PLAIN_STRINGS: [&str; 10] = [
         "AppError.message",
         "Cursor",
@@ -296,7 +298,7 @@ mod typescript {
     }
 
     #[test]
-    fn only_free_text_ids_and_cursors_are_declared_as_any_string() {
+    fn only_the_listed_types_and_fields_take_any_string() {
         let mut plain = Vec::new();
         for (name, declaration) in Contract::of(&GENERATED).declarations {
             if takes_any_string(&declaration.body) {
