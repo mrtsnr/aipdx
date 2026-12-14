@@ -137,6 +137,11 @@ jobs:
       - name: Check that the core crate reads files only through its gate
         run: tools/lints/check-fs-gate.sh
 
+      # Fails when a use of a banned item that the check must refuse no longer fails
+      # it, so the check below cannot pass by missing it.
+      - name: Test the clippy allow check
+        run: tools/lints/check-clippy-allows-test.sh
+
       # The feature trees cover all gate targets, so their crates must be present.
       - name: Fetch crates
         run: cargo fetch --locked
@@ -172,6 +177,12 @@ jobs:
         run: |
           env -u CLIPPY_CONF_DIR cargo clippy --workspace --all-targets --locked \
             --features aipdx-core/ts -- -D warnings
+
+      # A ban of clippy.toml may be lifted only in the files that
+      # tools/lints/clippy-allow.txt lists, and a path of clippy.toml that leads nowhere
+      # fails instead of warning.
+      - name: Check where the clippy bans are lifted
+        run: tools/lints/check-clippy-allows.sh
 
       - name: Test Rust
         run: cargo test --workspace --locked

@@ -1,0 +1,6 @@
+# The files where a ban of clippy.toml may be lifted: a banned item may be used only
+# in a file listed here for its lint. One entry per line:
+# <file from the repository root> <lint>
+# <lint> is clippy::disallowed_methods, clippy::disallowed_types or clippy::disallowed_macros.
+# Give each entry a comment with its reason, and keep the code that uses the item in
+# as few and as small files as it allows.
