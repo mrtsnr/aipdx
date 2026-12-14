@@ -9,6 +9,23 @@ use crate::testutil::random::{SplitMix64, random_input_of_long_keys};
 
 /// Random inputs of long keys held to the tree flattening.
 const LONG_KEY_INPUTS: u64 = 100;
+/// The branches of the reader that such inputs reach in each hundred of the seeds
+/// 0 to 999, not only in the hundred used. Two keys read past their starts that are
+/// the same, that differ, or whose shared raw text is passed over are rare in them,
+/// so that another hundred seeds can miss one: those branches are reached by hand in
+/// `long_keys_read_past_their_start_reach_each_way_they_compare`.
+const REACHED_AT_RANDOM: [Branch; 10] = [
+    Branch::Full,
+    Branch::Dropped,
+    Branch::Hidden,
+    Branch::ReadAgain,
+    Branch::RestOfList,
+    Branch::LeftOut,
+    Branch::NoText,
+    Branch::Cut,
+    Branch::CutInCharacter,
+    Branch::RestEnds,
+];
 /// One byte more than the whole stored text holds: a key decoded that far and cut
 /// there has a line that never shows.
 const PAST_THE_TEXT: usize = 4097;
@@ -167,6 +184,45 @@ fn a_repeat_of_a_dropped_long_key_is_passed_over() {
 }
 
 #[test]
+fn long_keys_read_past_their_start_reach_each_way_they_compare() {
+    // Long keys that agree on their starts, under objects whose lines show, in both
+    // orders, so that their order and whether they are one key show in the text. Each
+    // pair is written alike up to where it differs, so the raw text that both go on
+    // with is passed over first: up to a plain character, an escape of the same
+    // character, and an escape that the shared raw text ends inside of, of a line feed
+    // against a backslash, of a character in either case, and of a trailing surrogate
+    // after the same leading one.
+    let long = filler(PAST_THE_TEXT + 10);
+    let skipped_then = |branch| [Branch::RestSkipped, branch];
+    let pairs = [
+        ("b", "c", skipped_then(Branch::RestDiffers)),
+        (r"\n", r"\u000a", skipped_then(Branch::RestEqual)),
+        (r"\n", r"\\", skipped_then(Branch::RestDiffers)),
+        (r"\u00E9", r"\u00e8", skipped_then(Branch::RestDiffers)),
+        (
+            r"\ud83d\ude00",
+            r"\ud83d\ude01",
+            skipped_then(Branch::RestDiffers),
+        ),
+    ];
+    for (index, (first, second, branches)) in pairs.iter().enumerate() {
+        let first = format!(r#""\n{long}{first}":{{"p":"1"}}"#);
+        let second = format!(r#""\n{long}{second}":{{"p":"2"}}"#);
+        for input in [
+            format!("{{{first},{second}}}"),
+            format!("{{{second},{first}}}"),
+        ] {
+            reached::take();
+            assert_reads_like_the_tree(&input, &format!("pair {index}"));
+            let taken = reached::take();
+            for branch in branches {
+                assert!(taken[*branch as usize] > 0, "pair {index}");
+            }
+        }
+    }
+}
+
+#[test]
 fn input_of_long_keys_reads_like_the_tree() {
     // How many cases took each branch of the reader, gave input of a known tool, and
     // gave input that no tree reads.
@@ -189,7 +245,9 @@ fn input_of_long_keys_reads_like_the_tree() {
         unreadable += u32::from(tree_flatten(tool, &case.input).is_none());
     }
     assert!(
-        seen.iter().all(|count| *count > 0),
+        REACHED_AT_RANDOM
+            .iter()
+            .all(|branch| seen[*branch as usize] > 0),
         "full, dropped, hidden, read again, rest of a list, left out, no text, \
          cut, cut in a character, rest equal, rest differs, rest ends, rest skipped: {seen:?}"
     );
