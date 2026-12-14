@@ -188,7 +188,9 @@ pub(super) fn write_while_preparing(
 
 /// The steps of the plan that the bundled SQLite makes for `sql` with `params`, read
 /// through a reader of a new index, which has no statistics, as the application's has
-/// none either.
+/// none either. `EXPLAIN` plans with the schema that the reader read last, without
+/// checking it, so a test that changes the schema of the index after the reader read it
+/// must make the reader read again before it asks for a plan.
 pub(super) fn query_plan(sql: &str, params: &[(&str, &dyn ToSql)]) -> Vec<String> {
     let index = TestIndex::new();
     let reader = index.reader();

@@ -18,5 +18,6 @@ pub use projects::list_projects;
 pub use sessions::list_sessions;
 pub use status::{StoredStatus, stored_status};
 
-/// Most sessions on a page of the session list.
+/// Most sessions on a page of the session list; [`list_sessions`] refuses a larger
+/// `limit` and a `limit` of 0.
 pub const SESSION_PAGE_MAX: u32 = 200;

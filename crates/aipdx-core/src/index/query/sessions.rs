@@ -118,6 +118,9 @@ struct SessionRow {
 /// whose transcript is gone are in the list, flagged. An unknown project or root
 /// gives an empty page.
 ///
+/// `limit` must be within 1 to [`SESSION_PAGE_MAX`]: the request type takes any `u32`,
+/// and this function refuses the rest before it reads the cursor.
+///
 /// Reads in one transaction of `conn`, which must have none open.
 ///
 /// # Errors
@@ -154,7 +157,7 @@ impl SessionRow {
     }
 }
 
-/// The page size asked for, when the list allows it.
+/// The page size asked for, when it is within 1 to [`SESSION_PAGE_MAX`].
 fn page_limit(limit: u32) -> Result<usize, QueryError> {
     let refused = QueryError::InvalidArgument(Argument::Limit);
     if !(1..=SESSION_PAGE_MAX).contains(&limit) {

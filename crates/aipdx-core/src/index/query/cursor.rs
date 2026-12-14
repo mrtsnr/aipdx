@@ -11,7 +11,8 @@
 use super::error::QueryError;
 use crate::dto::page::Cursor;
 
-/// Longest cursor read, in bytes; the longest written has 88.
+/// Longest cursor read, in bytes; the longest written has 88, so a longer text is no
+/// cursor anyway, and the limit only spares reading it through.
 const CURSOR_MAX_LEN: usize = 96;
 /// Names the list and the version of its cursor.
 const SESSION_LIST_TAG: &str = "S1";
