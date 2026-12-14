@@ -5,6 +5,9 @@
 //! SQLite finds no row value below a bound when the value holds NULL, so each part is
 //! read with a query of its own, both along an index in the order of the list.
 //!
+//! Each part is read from its first session without a bound, so that every session is
+//! listed, whatever its latest time and row id.
+//!
 //! A page reads one more session than it shows, so that the last page is known: a
 //! page ends the list without a cursor, and never is a page left empty but the first
 //! page of an empty list.
@@ -25,8 +28,25 @@ use crate::dto::page::Page;
 use crate::dto::session::{SessionListRequest, SessionSummary};
 use crate::dto::text::ShownText;
 
-/// Main sessions with a time after `(:ts, :id)`; `:root` keeps those whose file is
-/// under that root.
+/// Main sessions with a time, from the first; `:root` keeps those whose file is under
+/// that root.
+const TIMED_FIRST_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.title, \
+     s.first_ts, s.last_ts, s.source_gone \
+     FROM sessions AS s \
+     WHERE s.agent_id = '' AND s.last_ts IS NOT NULL \
+     AND (:root IS NULL OR EXISTS \
+     (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
+     ORDER BY s.last_ts DESC, s.id DESC LIMIT :limit";
+/// As [`TIMED_FIRST_SQL`], for the project `:project`. A query of its own, since a
+/// condition that may be left out would keep SQLite from the index of the project.
+const TIMED_PROJECT_FIRST_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, \
+     s.title, s.first_ts, s.last_ts, s.source_gone \
+     FROM sessions AS s \
+     WHERE s.agent_id = '' AND s.project_id = :project AND s.last_ts IS NOT NULL \
+     AND (:root IS NULL OR EXISTS \
+     (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
+     ORDER BY s.last_ts DESC, s.id DESC LIMIT :limit";
+/// As [`TIMED_FIRST_SQL`], after the session at `(:ts, :id)`.
 const TIMED_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.title, \
      s.first_ts, s.last_ts, s.source_gone \
      FROM sessions AS s \
@@ -34,8 +54,7 @@ const TIMED_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.tit
      AND (:root IS NULL OR EXISTS \
      (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
      ORDER BY s.last_ts DESC, s.id DESC LIMIT :limit";
-/// As [`TIMED_SQL`], for the project `:project`. A query of its own, since a condition
-/// that may be left out would keep SQLite from the index of the project.
+/// As [`TIMED_PROJECT_FIRST_SQL`], after the session at `(:ts, :id)`.
 const TIMED_PROJECT_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.title, \
      s.first_ts, s.last_ts, s.source_gone \
      FROM sessions AS s \
@@ -43,7 +62,23 @@ const TIMED_PROJECT_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cw
      AND (:root IS NULL OR EXISTS \
      (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
      ORDER BY s.last_ts DESC, s.id DESC LIMIT :limit";
-/// Main sessions without a time after the row id `:id`.
+/// Main sessions without a time, from the first.
+const UNTIMED_FIRST_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.title, \
+     s.first_ts, s.last_ts, s.source_gone \
+     FROM sessions AS s \
+     WHERE s.agent_id = '' AND s.last_ts IS NULL \
+     AND (:root IS NULL OR EXISTS \
+     (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
+     ORDER BY s.id DESC LIMIT :limit";
+/// As [`UNTIMED_FIRST_SQL`], for the project `:project`.
+const UNTIMED_PROJECT_FIRST_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, \
+     s.title, s.first_ts, s.last_ts, s.source_gone \
+     FROM sessions AS s \
+     WHERE s.agent_id = '' AND s.project_id = :project AND s.last_ts IS NULL \
+     AND (:root IS NULL OR EXISTS \
+     (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
+     ORDER BY s.id DESC LIMIT :limit";
+/// As [`UNTIMED_FIRST_SQL`], after the session with the row id `:id`.
 const UNTIMED_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.title, \
      s.first_ts, s.last_ts, s.source_gone \
      FROM sessions AS s \
@@ -51,7 +86,7 @@ const UNTIMED_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.t
      AND (:root IS NULL OR EXISTS \
      (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
      ORDER BY s.id DESC LIMIT :limit";
-/// As [`UNTIMED_SQL`], for the project `:project`.
+/// As [`UNTIMED_PROJECT_FIRST_SQL`], after the session with the row id `:id`.
 const UNTIMED_PROJECT_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.cwd, s.title, \
      s.first_ts, s.last_ts, s.source_gone \
      FROM sessions AS s \
@@ -60,13 +95,16 @@ const UNTIMED_PROJECT_SQL: &str = "SELECT s.id, s.session_uuid, s.project_id, s.
      (SELECT 1 FROM files AS f WHERE f.id = s.file_id AND f.source_id = :root)) \
      ORDER BY s.id DESC LIMIT :limit";
 
-/// Where the first page starts: before every session with a time. A session with the
-/// highest time and the highest row id both would be left out; SQLite gives a row that
-/// id only when it is asked to.
-const FIRST_POSITION: SessionPosition = SessionPosition::Timed {
-    last_ts: i64::MAX,
-    id: i64::MAX,
-};
+/// Where reading a part of the list starts.
+#[derive(Clone, Copy)]
+enum PartStart {
+    /// At the first session with a time, as the first page does.
+    TimedFirst,
+    /// At the first session without a time, once those with one are read.
+    UntimedFirst,
+    /// After the session at this position, in the part that the position is in.
+    After(SessionPosition),
+}
 
 /// A session as read, with its row id.
 struct SessionRow {
@@ -96,8 +134,8 @@ pub fn list_sessions(
         root: request.root_id,
     };
     let start = match &request.cursor {
-        Some(cursor) => read_session_cursor(cursor, filter)?,
-        None => FIRST_POSITION,
+        Some(cursor) => PartStart::After(read_session_cursor(cursor, filter)?),
+        None => PartStart::TimedFirst,
     };
     let rows = read_rows(conn, filter, start, limit + 1)?;
     Ok(into_page(rows, filter, limit))
@@ -129,17 +167,17 @@ fn page_limit(limit: u32) -> Result<usize, QueryError> {
 fn read_rows(
     conn: &Connection,
     filter: SessionFilter,
-    start: SessionPosition,
+    start: PartStart,
     wanted: usize,
 ) -> Result<Vec<SessionRow>, QueryError> {
     let tx = conn.unchecked_transaction()?;
     let mut rows = Vec::with_capacity(wanted);
     let untimed_start = match start {
-        SessionPosition::Timed { .. } => {
+        PartStart::TimedFirst | PartStart::After(SessionPosition::Timed { .. }) => {
             read_part(&tx, filter, start, wanted, &mut rows)?;
-            SessionPosition::Untimed { id: i64::MAX }
+            PartStart::UntimedFirst
         }
-        SessionPosition::Untimed { .. } => start,
+        PartStart::UntimedFirst | PartStart::After(SessionPosition::Untimed { .. }) => start,
     };
     if rows.len() < wanted {
         let left = wanted - rows.len();
@@ -148,27 +186,38 @@ fn read_rows(
     Ok(rows)
 }
 
-/// Adds up to `wanted` sessions after `start` of the part of the list that `start` is
+/// Adds up to `wanted` sessions from `start` of the part of the list that `start` is
 /// in: those with a time or those without.
 fn read_part(
     conn: &Connection,
     filter: SessionFilter,
-    start: SessionPosition,
+    start: PartStart,
     wanted: usize,
     rows: &mut Vec<SessionRow>,
 ) -> Result<(), QueryError> {
-    let (sql, last_ts, id) = match (start, filter.project) {
-        (SessionPosition::Timed { last_ts, id }, None) => (TIMED_SQL, Some(last_ts), id),
-        (SessionPosition::Timed { last_ts, id }, Some(_)) => (TIMED_PROJECT_SQL, Some(last_ts), id),
-        (SessionPosition::Untimed { id }, None) => (UNTIMED_SQL, None, id),
-        (SessionPosition::Untimed { id }, Some(_)) => (UNTIMED_PROJECT_SQL, None, id),
+    let (all_sql, project_sql, last_ts, id) = match start {
+        PartStart::TimedFirst => (TIMED_FIRST_SQL, TIMED_PROJECT_FIRST_SQL, None, None),
+        PartStart::UntimedFirst => (UNTIMED_FIRST_SQL, UNTIMED_PROJECT_FIRST_SQL, None, None),
+        PartStart::After(SessionPosition::Timed { last_ts, id }) => {
+            (TIMED_SQL, TIMED_PROJECT_SQL, Some(last_ts), Some(id))
+        }
+        PartStart::After(SessionPosition::Untimed { id }) => {
+            (UNTIMED_SQL, UNTIMED_PROJECT_SQL, None, Some(id))
+        }
+    };
+    let sql = if filter.project.is_some() {
+        project_sql
+    } else {
+        all_sql
     };
     // At most one more than the largest page, so the conversion holds.
     let limit = i64::try_from(wanted).map_err(|_| QueryError::Unexpected)?;
-    let mut params: Vec<(&str, &dyn ToSql)> =
-        vec![(":id", &id), (":root", &filter.root), (":limit", &limit)];
+    let mut params: Vec<(&str, &dyn ToSql)> = vec![(":root", &filter.root), (":limit", &limit)];
     if let Some(last_ts) = &last_ts {
         params.push((":ts", last_ts));
+    }
+    if let Some(id) = &id {
+        params.push((":id", id));
     }
     if let Some(project) = &filter.project {
         params.push((":project", project));

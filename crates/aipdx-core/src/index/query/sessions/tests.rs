@@ -1,10 +1,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusqlite::types::ToSql;
 use rusqlite::{Connection, params};
 use serde_json::json;
 
-use super::{TIMED_PROJECT_SQL, TIMED_SQL, UNTIMED_PROJECT_SQL, UNTIMED_SQL, list_sessions};
+use super::{
+    TIMED_FIRST_SQL, TIMED_PROJECT_FIRST_SQL, TIMED_PROJECT_SQL, TIMED_SQL, UNTIMED_FIRST_SQL,
+    UNTIMED_PROJECT_FIRST_SQL, UNTIMED_PROJECT_SQL, UNTIMED_SQL, list_sessions,
+};
 use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{SessionListRequest, SessionSummary};
 use crate::dto::text::ShownText;
@@ -46,6 +50,13 @@ const UNKNOWN_FILTER_PERCENT: u64 = 15;
 const LISTED_LIMIT_PERCENT: u64 = 50;
 /// Subagent of the subagent sessions.
 const SUBAGENT: &str = "agent-1";
+/// Row ids at the ends of their range, outside the ids that new rows take, which
+/// random sessions may be moved to.
+const EXTREME_ROW_IDS: [i64; 6] = [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX];
+/// Chance, in percent, that a random index moves a session to a row id of
+/// [`EXTREME_ROW_IDS`], for each of them.
+const EXTREME_ROW_ID_PERCENT: u64 = 30;
+const MOVE_SESSION_SQL: &str = "UPDATE sessions SET id = ?2 WHERE id = ?1";
 
 /// More pages than any list of these tests has.
 const MOST_PAGES: usize = 10_000;
@@ -272,6 +283,66 @@ fn extreme_times_keep_their_order() {
     }
 }
 
+/// The latest time and the row id of four sessions, then the order of the list, as
+/// indexes into them.
+type EndsCase = ([(Option<i64>, i64); 4], [usize; 4]);
+
+#[test]
+fn sessions_at_the_ends_of_the_row_ids_are_listed() {
+    let cases: [EndsCase; 2] = [
+        (
+            [
+                (Some(i64::MAX), i64::MAX),
+                (Some(1), 100),
+                (None, i64::MIN),
+                (None, 101),
+            ],
+            [0, 1, 3, 2],
+        ),
+        (
+            [
+                (Some(1), 100),
+                (None, i64::MAX),
+                (Some(i64::MIN), i64::MIN),
+                (None, 101),
+            ],
+            [0, 2, 1, 3],
+        ),
+    ];
+    for (sessions, order) in cases {
+        let mut index = TestIndex::new();
+        let project = index.add_project("/work/alpha", "alpha");
+        let added: Vec<i64> = sessions
+            .iter()
+            .map(|&(last_ts, _)| {
+                index.add_session(&NewSession {
+                    project_id: Some(project),
+                    ..at(last_ts)
+                })
+            })
+            .collect();
+        let mut uuids = Vec::new();
+        for (from, (_, to)) in added.into_iter().zip(sessions) {
+            index
+                .writer()
+                .execute(MOVE_SESSION_SQL, [from, to])
+                .expect("move a session");
+            uuids.push(index.uuid(to));
+        }
+        let want: Vec<&String> = order.iter().map(|&n| &uuids[n]).collect();
+        for project_id in [None, Some(project)] {
+            for limit in [1, 2, 3, SESSION_PAGE_MAX] {
+                let read = ids(&index, project_id, None, limit).concat();
+                assert_eq!(
+                    read.iter().collect::<Vec<_>>(),
+                    want,
+                    "{sessions:?}, project {project_id:?}, limit {limit}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn project_and_root_filters() {
     let mut index = TestIndex::new();
@@ -492,11 +563,32 @@ fn random_index(rng: &mut SplitMix64) -> (TestIndex, Vec<i64>, Vec<i64>, Vec<Mod
             (index.add_project(&cwd, &n.to_string()), cwd)
         })
         .collect();
-    let sessions = (0..rng.below(MOST_SESSIONS + 1))
+    let mut sessions: Vec<Modeled> = (0..rng.below(MOST_SESSIONS + 1))
         .map(|n| random_session(rng, &mut index, &roots, &projects, n))
         .collect();
+    move_to_extreme_row_ids(rng, &mut index, &mut sessions);
     let project_ids = projects.into_iter().map(|(id, _)| id).collect();
     (index, roots, project_ids, sessions)
+}
+
+/// Moves random sessions to row ids at the ends of their range, each id to one session
+/// at most. Moves them once every session is added: SQLite gives a new row a random id
+/// once the highest one is taken.
+fn move_to_extreme_row_ids(rng: &mut SplitMix64, index: &mut TestIndex, sessions: &mut [Modeled]) {
+    if sessions.is_empty() {
+        return;
+    }
+    for row_id in EXTREME_ROW_IDS {
+        let session = &mut sessions[rng.below(sessions.len())];
+        if !rng.chance(EXTREME_ROW_ID_PERCENT) || EXTREME_ROW_IDS.contains(&session.row_id) {
+            continue;
+        }
+        index
+            .writer()
+            .execute(MOVE_SESSION_SQL, [session.row_id, row_id])
+            .expect("move a session");
+        session.row_id = row_id;
+    }
 }
 
 fn random_session(
@@ -730,10 +822,14 @@ fn writes_between_pages_never_repeat_a_session() {
     }
 }
 
-/// How the four queries of the session list walk the sessions, in the order of
+/// How the eight queries of the session list walk the sessions, in the order of
 /// [`the_session_list_walks_its_indexes_in_order`]: each along an index in the order of
 /// the list, so that no step sorts.
-const SESSION_LIST_WALKS: [&str; 4] = [
+const SESSION_LIST_WALKS: [&str; 8] = [
+    "SEARCH s USING INDEX sessions_recent (last_ts>?)",
+    "SEARCH s USING INDEX sessions_project_recent (project_id=? AND last_ts>?)",
+    "SEARCH s USING INDEX sessions_recent (last_ts=?)",
+    "SEARCH s USING INDEX sessions_project_recent (project_id=? AND last_ts=?)",
     "SEARCH s USING INDEX sessions_recent (last_ts<?)",
     "SEARCH s USING INDEX sessions_project_recent (project_id=? AND last_ts<?)",
     "SEARCH s USING INDEX sessions_recent (last_ts=? AND id<?)",
@@ -749,7 +845,13 @@ const ROOT_FILTER_STEPS: [&str; 2] = [
 fn the_session_list_walks_its_indexes_in_order() {
     let (ts, id, limit, project) = (5_i64, 10_i64, 201_i64, 1_i64);
     for root in [None, Some(1_i64)] {
+        let first = [(":root", &root as &dyn ToSql), (":limit", &limit)];
+        let first_project = [(":project", &project as &dyn ToSql), first[0], first[1]];
         let plans = [
+            query_plan(TIMED_FIRST_SQL, &first),
+            query_plan(TIMED_PROJECT_FIRST_SQL, &first_project),
+            query_plan(UNTIMED_FIRST_SQL, &first),
+            query_plan(UNTIMED_PROJECT_FIRST_SQL, &first_project),
             query_plan(
                 TIMED_SQL,
                 &[
