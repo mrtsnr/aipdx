@@ -28,8 +28,10 @@ const ALL_KINDS: [(ErrorKind, &str); 14] = [
     (ErrorKind::Internal, "internal"),
 ];
 
-/// Every kind with its fixed message, in the order of [`ALL_KINDS`].
-const MESSAGES: [(ErrorKind, &str); 14] = [
+/// Every kind with its fixed message, in the order of [`ALL_KINDS`]. Its length is the
+/// length of that list, so a kind added there fails to compile here until its message
+/// is pinned.
+const MESSAGES: [(ErrorKind, &str); ALL_KINDS.len()] = [
     (ErrorKind::IndexUnavailable, "the index is not open yet"),
     (
         ErrorKind::IndexMissing,
