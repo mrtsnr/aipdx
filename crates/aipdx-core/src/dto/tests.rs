@@ -26,11 +26,30 @@ mod bindings {
 
     use ts_rs::{Config, TS, TypeVisitor};
 
+    use crate::dto::page::Page;
+    use crate::dto::project::{ProjectListRequest, ProjectSummary};
+    use crate::dto::session::{SessionListRequest, SessionRequest, SessionSummary, SessionView};
     use crate::dto::smoke::SmokeInfo;
-    use crate::dto::text::ShownText;
 
     /// Every type that the bindings hold, by its TypeScript name.
-    const EXPORTED: [&str; 2] = ["ShownText", "SmokeInfo"];
+    const EXPORTED: [&str; 16] = [
+        "BlockKind",
+        "BlockView",
+        "Cursor",
+        "MessageView",
+        "Page",
+        "ProjectListRequest",
+        "ProjectSummary",
+        "Role",
+        "RootRef",
+        "SessionHeader",
+        "SessionListRequest",
+        "SessionRequest",
+        "SessionSummary",
+        "SessionView",
+        "ShownText",
+        "SmokeInfo",
+    ];
 
     /// Collects the declaration of every exported type it reaches, by name.
     struct Declarations {
@@ -60,7 +79,12 @@ mod bindings {
             seen: BTreeSet::new(),
             found: BTreeMap::new(),
         };
-        visitor.visit::<ShownText>();
+        visitor.visit::<ProjectListRequest>();
+        visitor.visit::<Vec<ProjectSummary>>();
+        visitor.visit::<SessionListRequest>();
+        visitor.visit::<Page<SessionSummary>>();
+        visitor.visit::<SessionRequest>();
+        visitor.visit::<SessionView>();
         visitor.visit::<SmokeInfo>();
         visitor.found
     }
