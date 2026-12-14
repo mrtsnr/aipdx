@@ -1,13 +1,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde_json::json;
 
 use super::{TIMED_PROJECT_SQL, TIMED_SQL, UNTIMED_PROJECT_SQL, UNTIMED_SQL, list_sessions};
 use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{SessionListRequest, SessionSummary};
 use crate::dto::text::ShownText;
+use crate::index::migrate::migrate;
 use crate::index::query::tests::{NewSession, TestIndex, query_plan};
 use crate::index::query::{Argument, QueryError, SESSION_PAGE_MAX};
 use crate::testutil::random::SplitMix64;
@@ -60,6 +61,13 @@ const WRITE_KINDS: usize = 4;
 const LATER_TIME_SQL: &str =
     "UPDATE sessions SET last_ts = max(coalesce(last_ts, ?2), ?2) WHERE id = ?1";
 const DELETE_SQL: &str = "DELETE FROM sessions WHERE id = ?1";
+/// Drops the indexes that walk the session list in its order.
+const DROP_LIST_INDEXES_SQL: &str =
+    "DROP INDEX sessions_recent; DROP INDEX sessions_project_recent;";
+const ADD_BARE_SESSION_SQL: &str = "INSERT INTO sessions (session_uuid, project_id, last_ts) \
+     VALUES (?1, ?2, ?3)";
+const ADD_BARE_PROJECT_SQL: &str =
+    "INSERT INTO projects (id, cwd, display_name) VALUES (1, '/w', 'w')";
 const MAIN_SESSIONS_SQL: &str =
     "SELECT id, session_uuid, last_ts FROM sessions WHERE agent_id = ''";
 
@@ -780,5 +788,51 @@ fn the_session_list_walks_its_indexes_in_order() {
             expected.extend(ROOT_FILTER_STEPS);
             assert_eq!(plan, &expected, "root {root:?}");
         }
+    }
+}
+
+#[test]
+fn the_order_comes_from_the_statements_not_from_the_indexes() {
+    // Without the indexes in the order of the list, SQLite sorts the sessions by what
+    // the statements ask for alone.
+    let mut conn = Connection::open_in_memory().expect("a database in memory");
+    migrate(&mut conn).expect("migration");
+    conn.execute_batch(DROP_LIST_INDEXES_SQL)
+        .expect("drop the indexes");
+    conn.execute(ADD_BARE_PROJECT_SQL, [])
+        .expect("add a project");
+    let times = [Some(4), Some(4), None, Some(4), None, Some(9), Some(4)];
+    let mut expected: Vec<(Option<i64>, i64, String)> = Vec::new();
+    for (row_id, last_ts) in (1..).zip(times) {
+        let uuid = format!("session-{row_id}");
+        let project = (row_id % 2 == 0).then_some(1_i64);
+        conn.execute(ADD_BARE_SESSION_SQL, params![uuid, project, last_ts])
+            .expect("add a session");
+        expected.push((project, row_id, uuid));
+    }
+    let mut order: Vec<_> = expected.iter().collect();
+    order.sort_by_key(|(_, row_id, _)| {
+        order_key(
+            times[usize::try_from(row_id - 1).expect("an index")],
+            *row_id,
+        )
+    });
+    for project_id in [None, Some(1)] {
+        let want: Vec<&str> = order
+            .iter()
+            .filter(|(project, _, _)| project_id.is_none() || *project == project_id)
+            .map(|(_, _, uuid)| uuid.as_str())
+            .collect();
+        let mut read = Vec::new();
+        let mut cursor = None;
+        for _ in 0..MOST_PAGES {
+            let page = list_sessions(&conn, &request(project_id, None, cursor, 2)).expect("a page");
+            read.extend(page.items.into_iter().map(|session| session.id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(read, want, "project {project_id:?}");
     }
 }
