@@ -183,18 +183,30 @@ mod typescript {
         "export type Probe = { text: string, count: number, kind: Kind, note: string | null, };",
         "export type Kind = \"a\" | \"b\";",
     ];
-    /// The types and fields that the generated files declare as any string, in the
-    /// order of the files: free text, ids, the opaque cursor, and the version, bundle
-    /// identifier and data directory of the smoke check. A union of strings declared
-    /// as any string would still take every sample, so the list holds the declarations
-    /// to their width.
-    const PLAIN_STRINGS: [&str; 10] = [
+    /// The types and fields that the generated files declare as any string, also by
+    /// way of a name that stands for `string`, in the order of the files: free text,
+    /// ids, the opaque cursor, and the version, bundle identifier and data directory of
+    /// the smoke check. A union of strings declared as any string would still take every
+    /// sample, so the list holds the declarations to their width.
+    const PLAIN_STRINGS: [&str; 22] = [
         "AppError.message",
+        "BlockView.text",
+        "BlockView.tool_name",
         "Cursor",
+        "Page.next_cursor",
+        "ProjectSummary.cwd",
+        "ProjectSummary.display_name",
+        "RootRef.display_path",
         "SessionHeader.id",
+        "SessionHeader.title",
+        "SessionHeader.cwd",
+        "SessionListRequest.cursor",
         "SessionRequest.id",
         "SessionRequest.agent_id",
+        "SessionRequest.cursor",
         "SessionSummary.id",
+        "SessionSummary.title",
+        "SessionSummary.cwd",
         "ShownText",
         "SmokeInfo.webkit_version",
         "SmokeInfo.identifier",
@@ -299,21 +311,22 @@ mod typescript {
 
     #[test]
     fn only_the_listed_types_and_fields_take_any_string() {
-        let mut plain = Vec::new();
-        for (name, declaration) in Contract::of(&GENERATED).declarations {
-            if takes_any_string(&declaration.body) {
-                plain.push(name.clone());
-            }
-            let TsType::Object(fields) = declaration.body else {
-                continue;
-            };
-            for (field, ty) in fields {
-                if takes_any_string(&ty) {
-                    plain.push(format!("{name}.{field}"));
-                }
-            }
-        }
-        assert_eq!(plain, PLAIN_STRINGS);
+        assert_eq!(Contract::of(&GENERATED).any_strings(), PLAIN_STRINGS);
+    }
+
+    #[test]
+    fn the_check_finds_any_string_behind_names_arrays_and_type_arguments() {
+        let files = [
+            "export type Wide = { tags: Array<Alias> | null, held: Holder<Alias>, \
+             kind: Kind, count: number, };",
+            "export type Alias = string;",
+            "export type Holder<T> = { item: T, };",
+            PROBE_FILES[1],
+        ];
+        assert_eq!(
+            Contract::of(&files).any_strings(),
+            ["Alias", "Wide.tags", "Wide.held"]
+        );
     }
 
     #[test]
@@ -569,15 +582,6 @@ mod typescript {
         }
     }
 
-    /// Whether `ty` is `string` or a union with `string` in it.
-    fn takes_any_string(ty: &TsType) -> bool {
-        match ty {
-            TsType::String => true,
-            TsType::Union(alternatives) => alternatives.contains(&TsType::String),
-            _ => false,
-        }
-    }
-
     fn is_nullable(ty: &TsType) -> bool {
         match ty {
             TsType::Null => true,
@@ -598,6 +602,45 @@ mod typescript {
             Self {
                 declarations,
                 met: Met::default(),
+            }
+        }
+
+        /// The types, and the fields of objects, whose values may be any string.
+        fn any_strings(&self) -> Vec<String> {
+            let mut plain = Vec::new();
+            for (name, declaration) in &self.declarations {
+                if self.takes_any_string(&declaration.body) {
+                    plain.push(name.clone());
+                }
+                let TsType::Object(fields) = &declaration.body else {
+                    continue;
+                };
+                for (field, ty) in fields {
+                    if self.takes_any_string(ty) {
+                        plain.push(format!("{name}.{field}"));
+                    }
+                }
+            }
+            plain
+        }
+
+        /// Whether a value of `ty` may be any string: `ty` is `string`, or holds it in
+        /// a union, an array, a type argument or a declaration that is no object, such
+        /// as `type ShownText = string`. The fields of an object are not its values.
+        fn takes_any_string(&self, ty: &TsType) -> bool {
+            let any = |types: &[TsType]| types.iter().any(|ty| self.takes_any_string(ty));
+            match ty {
+                TsType::String => true,
+                TsType::Array(item) => self.takes_any_string(item),
+                TsType::Union(alternatives) => any(alternatives),
+                TsType::Named(name, args) => {
+                    any(args)
+                        || self.declarations.get(name).is_some_and(|declaration| {
+                            !matches!(declaration.body, TsType::Object(_))
+                                && self.takes_any_string(&declaration.body)
+                        })
+                }
+                _ => false,
             }
         }
 
