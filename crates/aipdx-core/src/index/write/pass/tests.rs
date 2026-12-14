@@ -26,6 +26,7 @@ fn pass_types_are_send() {
 mod on_disk {
     use std::fs;
     use std::io::Write;
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -1565,6 +1566,10 @@ mod on_disk {
     fn a_cancelled_pass_counts_the_unlisted_directories_once_it_planned() {
         let tree = Tree::new();
         three_conversations(&tree);
+        // A linked project directory leaves the transcript directory of the default root
+        // listed in part, and the project directory of the other root cannot be listed.
+        let projects = tree.home.default_root().join("projects");
+        symlink(&tree.stash, projects.join("-home-user-linked")).expect("link");
         let beta = [dir_of(&tree.legacy_file(BETA, 3))];
         let before_planning = while_unreadable(&beta, || {
             let cancel = AtomicBool::new(true);
@@ -1586,10 +1591,11 @@ mod on_disk {
             ..PassReport::default()
         };
         assert_eq!(before_planning, cancelled);
-        let planned = PassReport {
+        let mut planned = PassReport {
             cancelled: true,
-            ..unlisted_report(0, (0, 1))
+            ..unlisted_report(0, (1, 1))
         };
+        planned.plan.discovery.links = 1;
         assert_eq!(after_planning, planned);
     }
 
