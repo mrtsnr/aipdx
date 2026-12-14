@@ -1,0 +1,14 @@
+//! Read-only queries of the index for the history view.
+//!
+//! A query takes a connection, as a reader of the pool lends it, opens none and writes
+//! nothing. It reads in one transaction of that connection, so that every part of its
+//! answer comes from one state of the database, and ends the transaction before it
+//! returns. The SQL texts are constants that take their values as named parameters.
+
+mod error;
+mod projects;
+#[cfg(test)]
+mod tests;
+
+pub use error::{Argument, QueryError};
+pub use projects::list_projects;
