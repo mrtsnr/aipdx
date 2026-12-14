@@ -1,8 +1,71 @@
+use std::borrow::Borrow;
+use std::fmt::Display;
+use std::marker::PhantomData;
+use std::ops::Deref;
+
 use serde_json::Value;
 
 use super::ShownText;
 use crate::dto::tests::{CANARY, assert_debug_hides_canary};
 use crate::sensitive::REDACTED;
+
+/// How many ways to read text the probe asks about.
+const PROBED: usize = 5;
+
+/// Tells at compile time which ways to read text `T` offers: each inherent method
+/// exists only when its bound holds, otherwise the method of [`Offers`] is picked.
+struct Probe<T>(PhantomData<T>);
+
+/// The answer when `T` lacks the trait.
+trait Offers {
+    fn display(&self) -> bool {
+        false
+    }
+    fn deref(&self) -> bool {
+        false
+    }
+    fn as_ref_str(&self) -> bool {
+        false
+    }
+    fn borrow_str(&self) -> bool {
+        false
+    }
+    fn converts_to_string(&self) -> bool {
+        false
+    }
+}
+
+impl<T> Offers for Probe<T> {}
+
+impl<T: Display> Probe<T> {
+    fn display(&self) -> bool {
+        true
+    }
+}
+
+impl<T: Deref> Probe<T> {
+    fn deref(&self) -> bool {
+        true
+    }
+}
+
+impl<T: AsRef<str>> Probe<T> {
+    fn as_ref_str(&self) -> bool {
+        true
+    }
+}
+
+impl<T: Borrow<str>> Probe<T> {
+    fn borrow_str(&self) -> bool {
+        true
+    }
+}
+
+impl<T: Into<String>> Probe<T> {
+    fn converts_to_string(&self) -> bool {
+        true
+    }
+}
 
 #[test]
 fn serializes_as_a_plain_string() {
@@ -28,6 +91,28 @@ fn debug_is_redacted() {
     assert_debug_hides_canary(&Some(text.clone()));
     assert_debug_hides_canary(&vec![text.clone()]);
     assert!(format!("{text:?}").contains(REDACTED));
+}
+
+#[test]
+fn gives_out_its_text_only_when_serialized() {
+    let shown = Probe::<ShownText>(PhantomData);
+    let offered = [
+        shown.display(),
+        shown.deref(),
+        shown.as_ref_str(),
+        shown.borrow_str(),
+        shown.converts_to_string(),
+    ];
+    assert_eq!(offered, [false; PROBED]);
+    let plain = Probe::<String>(PhantomData);
+    let offered = [
+        plain.display(),
+        plain.deref(),
+        plain.as_ref_str(),
+        plain.borrow_str(),
+        plain.converts_to_string(),
+    ];
+    assert_eq!(offered, [true; PROBED]);
 }
 
 #[cfg(feature = "ts")]
