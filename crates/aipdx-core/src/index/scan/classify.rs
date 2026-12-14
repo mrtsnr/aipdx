@@ -98,7 +98,8 @@ pub struct ScanCounts {
     /// Rows found gone: the length of [`ScanPlan::gone`].
     pub gone: u64,
     /// What the listings held besides the main session transcripts, and how many
-    /// directories were not listed whole, over all roots.
+    /// directories were not listed whole, over all roots. Which unseen directories
+    /// these counts leave out is told at [`DiscoveryCounts::unlisted_project_dirs`].
     pub discovery: DiscoveryCounts,
 }
 

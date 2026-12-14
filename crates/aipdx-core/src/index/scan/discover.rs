@@ -102,14 +102,33 @@ pub struct DiscoveryCounts {
     pub non_utf8: u64,
     /// Entries that went away or could not be read while they were listed.
     pub vanished: u64,
-    /// Transcript directories not listed whole: one of the state
-    /// [`ListingState::Unavailable`], of which nothing was listed, or
-    /// [`ListingState::Incomplete`], listed in part. At most one for each root; a root
-    /// without a transcript directory counts none.
+    /// Transcript directories not listed whole, at most one for each root: one in the
+    /// state [`ListingState::Unavailable`], of which nothing was listed, or
+    /// [`ListingState::Incomplete`], listed in part (more entries than the limit, a
+    /// link, a denied entry, or an entry that went away while it was listed).
+    ///
+    /// The project directories such a listing leaves out count only through their
+    /// transcript directory here, not in [`Self::unlisted_project_dirs`]: all those
+    /// of a transcript directory not listed at all, whose number is not known, and
+    /// those behind a link, a denied entry or the entry limit. A root without a
+    /// transcript directory, [`ListingState::TranscriptDirMissing`], counts none, and
+    /// no row below it is marked gone: these counts do not tell it from a root whose
+    /// transcript directory is empty.
     pub unlisted_transcript_dirs: u64,
-    /// Project directories whose main session transcripts may not all have been seen,
-    /// whether they could not be listed or were listed in part: those of
-    /// [`SourceDiscovery::unlisted_slugs`], each once.
+    /// Project directories that the listing of their transcript directory named, but
+    /// whose main session transcripts may not all have been seen: they could not be
+    /// listed, or held more entries than the limit, an entry that went away, or an
+    /// entry named like a transcript that came back unnamed. These are the names of
+    /// [`SourceDiscovery::unlisted_slugs`], each counted once.
+    ///
+    /// A project directory the listing did not name is not counted here: one of a
+    /// transcript directory not listed whole counts only through
+    /// [`Self::unlisted_transcript_dirs`], and one whose name is not valid UTF-8,
+    /// whose transcripts are never seen, counts only among the entries of
+    /// [`Self::non_utf8`]. Both counts at zero therefore do not tell on their own that
+    /// every main session transcript was seen; that also takes no project directory
+    /// among [`Self::non_utf8`], which counts files as well, so a `non_utf8` above
+    /// zero leaves it open.
     pub unlisted_project_dirs: u64,
 }
 
@@ -199,8 +218,9 @@ pub struct Discovery {
 /// entered, and links are not followed. A transcript directory that is no longer the
 /// one its root was accepted with is not listed. The gate scans its denied
 /// directories once first, so a secret moved next to the transcripts since it was
-/// last seen is still recognised. The counts of each root tell how many of its
-/// directories were not listed whole.
+/// last seen is still recognised. The counts of each root tell whether its transcript
+/// directory, and how many of the project directories that listing named, were not
+/// listed whole; [`DiscoveryCounts::unlisted_project_dirs`] tells what they leave out.
 ///
 /// The roots hold for one pass: resolve them again with
 /// [`resolve_roots`](super::resolve_roots) before every pass, and build the gate from
@@ -278,7 +298,8 @@ fn discover_root(gate: &SafeFs, root: &ScanRoot) -> Result<SourceDiscovery, Scan
 }
 
 /// Counts the directories of a root that its discovery did not list whole: the
-/// transcript directory by its state, the project directories by their names.
+/// transcript directory by its state, the project directories that listing named by
+/// their names.
 fn count_unlisted(mut source: SourceDiscovery) -> SourceDiscovery {
     let transcript_dir_unlisted = matches!(
         source.state,
