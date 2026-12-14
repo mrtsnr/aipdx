@@ -30,16 +30,21 @@ mod bindings {
     use crate::dto::project::{ProjectListRequest, ProjectSummary};
     use crate::dto::session::{SessionListRequest, SessionRequest, SessionSummary, SessionView};
     use crate::dto::smoke::SmokeInfo;
+    use crate::dto::status::{IndexProgress, IndexStatus};
 
     /// Every type that the bindings hold, by its TypeScript name.
-    const EXPORTED: [&str; 16] = [
+    const EXPORTED: [&str; 20] = [
         "BlockKind",
         "BlockView",
         "Cursor",
+        "IndexPhase",
+        "IndexProgress",
+        "IndexStatus",
         "MessageView",
         "Page",
         "ProjectListRequest",
         "ProjectSummary",
+        "Retention",
         "Role",
         "RootRef",
         "SessionHeader",
@@ -85,6 +90,8 @@ mod bindings {
         visitor.visit::<Page<SessionSummary>>();
         visitor.visit::<SessionRequest>();
         visitor.visit::<SessionView>();
+        visitor.visit::<IndexProgress>();
+        visitor.visit::<IndexStatus>();
         visitor.visit::<SmokeInfo>();
         visitor.found
     }

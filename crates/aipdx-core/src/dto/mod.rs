@@ -11,6 +11,7 @@ pub mod page;
 pub mod project;
 pub mod session;
 pub mod smoke;
+pub mod status;
 pub mod text;
 
 #[cfg(test)]
