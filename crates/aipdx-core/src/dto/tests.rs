@@ -159,7 +159,7 @@ mod typescript {
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
 
-    use super::generated;
+    use super::GENERATED;
     use crate::dto::error::{AppError, ErrorKind};
     use crate::dto::page::{Cursor, Page};
     use crate::dto::project::{ProjectListRequest, ProjectSummary, RootRef};
@@ -178,6 +178,11 @@ mod typescript {
     const NUMBER: i64 = 1;
     /// A page size in the samples.
     const LIMIT: u32 = 50;
+    /// Declarations that the check of the check reads instead of the generated files.
+    const PROBE_FILES: [&str; 2] = [
+        "export type Probe = { text: string, count: number, kind: Kind, note: string | null, };",
+        "export type Kind = \"a\" | \"b\";",
+    ];
 
     const ROLES: [Role; 2] = [Role::User, Role::Assistant];
     const BLOCK_KINDS: [BlockKind; 9] = [
@@ -269,12 +274,80 @@ mod typescript {
 
     #[test]
     fn the_generated_typescript_matches_the_json_of_every_type() {
-        let mut contract = Contract::generated();
-        for (name, value) in samples() {
-            contract.check(&TsType::Named(name.to_owned(), Vec::new()), &value, name);
-        }
-        let unmet = contract.unmet();
+        let unmet = Contract::of(&GENERATED).unmet_after(samples());
         assert!(unmet.is_empty(), "no sample meets {unmet:?}");
+    }
+
+    #[test]
+    fn the_check_takes_values_that_fit_and_names_what_they_leave_unmet() {
+        let fitting = vec![("Probe", probe_sample())];
+        let unmet = Contract::of(&PROBE_FILES).unmet_after(fitting);
+        assert_eq!(unmet, ["Kind b", "Probe.note with a value"]);
+        let mut other = probe_sample();
+        other["kind"] = json!("b");
+        other["note"] = json!("");
+        let both = vec![("Probe", probe_sample()), ("Probe", other)];
+        assert!(Contract::of(&PROBE_FILES).unmet_after(both).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit its type String")]
+    fn the_check_refuses_a_number_declared_as_a_string() {
+        check_probe("text", json!(NUMBER));
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit its type Number")]
+    fn the_check_refuses_a_string_declared_as_a_number() {
+        check_probe("count", json!(""));
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit its type String")]
+    fn the_check_refuses_a_null_where_none_is_declared() {
+        check_probe("text", Value::Null);
+    }
+
+    #[test]
+    #[should_panic(expected = "is none of its strings")]
+    fn the_check_refuses_a_string_outside_the_union() {
+        check_probe("kind", json!("c"));
+    }
+
+    #[test]
+    #[should_panic(expected = "the fields of Probe")]
+    fn the_check_refuses_a_field_under_another_name() {
+        let mut sample = probe_sample();
+        let text = sample["text"].take();
+        let fields = sample.as_object_mut().expect("an object");
+        fields.remove("text");
+        fields.insert("txt".to_owned(), text);
+        Contract::of(&PROBE_FILES).unmet_after(vec![("Probe", sample)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "bigint is not a generated type")]
+    fn the_check_refuses_a_bigint() {
+        let files = ["export type Wide = { id: bigint, };"];
+        Contract::of(&files).unmet_after(vec![("Wide", json!({ "id": NUMBER }))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "two files declare Kind")]
+    fn the_check_refuses_two_files_of_one_type() {
+        Contract::of(&[PROBE_FILES[1], PROBE_FILES[1]]);
+    }
+
+    /// A value of the probe declaration with its first string.
+    fn probe_sample() -> Value {
+        json!({"text": "", "count": NUMBER, "kind": "a", "note": null})
+    }
+
+    /// Checks the probe sample with `field` set to `value`.
+    fn check_probe(field: &str, value: Value) {
+        let mut sample = probe_sample();
+        sample[field] = value;
+        Contract::of(&PROBE_FILES).unmet_after(vec![("Probe", sample)]);
     }
 
     /// Splits a generated file into tokens, leaving out white space and comments.
@@ -467,18 +540,27 @@ mod typescript {
     }
 
     impl Contract {
-        /// The declarations of every generated file.
-        fn generated() -> Self {
+        /// The declarations of the given generated files.
+        fn of(files: &[&str]) -> Self {
             let mut declarations = BTreeMap::new();
-            for (name, text) in generated() {
-                let (declared, declaration) = Parser::file(text);
-                assert_eq!(declared, name);
-                declarations.insert(declared, declaration);
+            for text in files {
+                let (name, declaration) = Parser::file(text);
+                let first = declarations.insert(name.clone(), declaration).is_none();
+                assert!(first, "two files declare {name}");
             }
             Self {
                 declarations,
                 met: Met::default(),
             }
+        }
+
+        /// Checks each sample against the type it names, then lists the types, fields
+        /// and strings that no sample has met.
+        fn unmet_after(mut self, samples: Vec<(&str, Value)>) -> Vec<String> {
+            for (name, value) in samples {
+                self.check(&TsType::Named(name.to_owned(), Vec::new()), &value, name);
+            }
+            self.unmet()
         }
 
         /// Fails unless `value` is a value of `ty`; `owner` names the declaration
