@@ -28,6 +28,45 @@ const ALL_KINDS: [(ErrorKind, &str); 14] = [
     (ErrorKind::Internal, "internal"),
 ];
 
+/// Every kind with its fixed message, in the order of [`ALL_KINDS`].
+const MESSAGES: [(ErrorKind, &str); 14] = [
+    (ErrorKind::IndexUnavailable, "the index is not open yet"),
+    (
+        ErrorKind::IndexMissing,
+        "the index database does not exist yet",
+    ),
+    (
+        ErrorKind::IndexNotReady,
+        "the index database is not ready yet",
+    ),
+    (
+        ErrorKind::IndexNewerSchema,
+        "the index database belongs to a newer version",
+    ),
+    (
+        ErrorKind::IndexUnusable,
+        "the index database cannot be used",
+    ),
+    (ErrorKind::IndexBusy, "the index database is busy"),
+    (ErrorKind::IndexCorrupt, "the index database is damaged"),
+    (
+        ErrorKind::IndexFailed,
+        "the index database could not be read or written",
+    ),
+    (
+        ErrorKind::IndexSetupFailed,
+        "the transcript folders could not be prepared for reading",
+    ),
+    (ErrorKind::IndexCrashed, "indexing hit an unexpected error"),
+    (ErrorKind::InvalidCursor, "the page cursor is not valid"),
+    (
+        ErrorKind::InvalidArgument,
+        "an argument of the request is not valid",
+    ),
+    (ErrorKind::NotFound, "the session was not found"),
+    (ErrorKind::Internal, "an unexpected error occurred"),
+];
+
 /// Longest kind the frontend keeps, as its identifier pattern allows.
 const MAX_KIND_LEN: usize = 64;
 /// Kinds that only the frontend's IPC module may give.
@@ -179,6 +218,14 @@ fn kinds_are_listed_whole() {
 fn kinds_have_their_names_on_the_wire() {
     for (kind, name) in ALL_KINDS {
         assert_eq!(kind_name(kind), name);
+    }
+}
+
+#[test]
+fn kinds_have_their_fixed_messages() {
+    for ((kind, message), (listed, _)) in MESSAGES.into_iter().zip(ALL_KINDS) {
+        assert_eq!(kind, listed);
+        assert_eq!(kind.message(), message, "{kind:?}");
     }
 }
 
