@@ -11,7 +11,7 @@ use crate::dto::page::Cursor;
 use crate::dto::project::ProjectListRequest;
 use crate::dto::session::SessionListRequest;
 use crate::index::db::{IndexDb, IndexWriter};
-use crate::index::pool::PooledReader;
+use crate::index::pool::{PooledReader, ReaderPool};
 use crate::testutil::take_reader;
 
 /// `origin` of the roots that the tests add.
@@ -153,6 +153,12 @@ pub(super) fn query_plan(sql: &str, params: &[(&str, &dyn ToSql)]) -> Vec<String
         .expect("ask for the plan")
         .collect::<Result<_, _>>()
         .expect("read the plan")
+}
+
+#[test]
+fn reader_pool_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ReaderPool>();
 }
 
 #[test]
