@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, type = "string"))]
 pub struct Cursor(String);
 
+impl Cursor {
+    /// A cursor that holds `text`; only the queries of the index write one.
+    pub(crate) const fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    /// What the cursor holds, for the query that reads it.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// One page of a list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]

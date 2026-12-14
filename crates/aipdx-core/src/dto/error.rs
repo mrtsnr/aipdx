@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::index::db::DbError;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
+use crate::index::query::QueryError;
 use crate::index::write::WriteError;
 
 /// What went wrong, as the frontend tells failures apart.
@@ -114,6 +115,12 @@ impl From<WriteError> for AppError {
     }
 }
 
+impl From<QueryError> for AppError {
+    fn from(error: QueryError) -> Self {
+        Self::new(query_error_kind(error))
+    }
+}
+
 /// The kind of a failure to open or read the index.
 // No wildcard arm: a new variant fails to compile here until it is mapped.
 #[deny(
@@ -156,6 +163,23 @@ const fn write_error_kind(error: WriteError) -> ErrorKind {
     match error {
         WriteError::Database(failure) => failure_kind(failure),
         WriteError::Unsupported => ErrorKind::IndexSetupFailed,
+    }
+}
+
+/// The kind of a failure of a query of the index.
+// No wildcard arm: a new variant fails to compile here until it is mapped.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+const fn query_error_kind(error: QueryError) -> ErrorKind {
+    match error {
+        QueryError::Database(failure) => failure_kind(failure),
+        QueryError::Pool(error) => db_error_kind(error),
+        QueryError::InvalidCursor => ErrorKind::InvalidCursor,
+        QueryError::InvalidArgument(_) => ErrorKind::InvalidArgument,
+        QueryError::NotFound => ErrorKind::NotFound,
+        QueryError::Unexpected => ErrorKind::Internal,
     }
 }
 

@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use super::error::ErrorKind;
 use super::project::RootRef;
+use crate::index::query::StoredStatus;
 use crate::index::write::PassProgress;
 
 /// What the indexing is doing.
@@ -102,6 +103,36 @@ pub struct IndexStatus {
     /// Size of the index database file in bytes.
     #[cfg_attr(feature = "ts", ts(as = "f64"))]
     pub db_bytes: u64,
+}
+
+impl IndexStatus {
+    /// The status of an index in the phase of `progress`, with its counts, the roots
+    /// and the size that the index holds, and whether this instance only reads it.
+    /// `failure` is kept in the `failed` phase and left out in every other one, so the
+    /// status names a reason only when the indexing stopped; `null` stays when the
+    /// reason is not known. The index follows no changes as they happen and keeps no
+    /// retention rule.
+    pub fn new(
+        progress: &IndexProgress,
+        failure: Option<ErrorKind>,
+        stored: StoredStatus,
+        readonly: bool,
+    ) -> Self {
+        Self {
+            phase: progress.phase,
+            failure: failure.filter(|_| progress.phase == IndexPhase::Failed),
+            files_done: progress.files_done,
+            files_total: progress.files_total,
+            bytes_done: progress.bytes_done,
+            bytes_total: progress.bytes_total,
+            bad_lines: progress.bad_lines,
+            roots: stored.roots,
+            watching: false,
+            readonly,
+            retention: None,
+            db_bytes: stored.db_bytes,
+        }
+    }
 }
 
 #[cfg(test)]

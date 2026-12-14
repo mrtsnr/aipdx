@@ -8,6 +8,7 @@ use super::{AppError, ErrorKind};
 use crate::index::db::{DbError, Setting};
 use crate::index::fsmode::IndexFile;
 use crate::index::migrate::{DatabaseFailure, SchemaError};
+use crate::index::query::{Argument, QueryError};
 use crate::index::write::WriteError;
 
 /// Every kind with its name on the wire.
@@ -172,6 +173,36 @@ fn write_errors() -> Vec<(WriteError, ErrorKind)> {
     errors
 }
 
+/// Every form of failure of a query, with the kind it maps to: each SQLite code and
+/// each index failure, as the query meets them, and each refusal of the query itself.
+fn query_errors() -> Vec<(QueryError, ErrorKind)> {
+    let mut errors: Vec<_> = FAILURES
+        .into_iter()
+        .map(|(code, kind)| {
+            let failure = DatabaseFailure {
+                code,
+                extended_code: Some(i32::MAX),
+            };
+            (QueryError::Database(failure), kind)
+        })
+        .collect();
+    errors.extend(
+        db_errors()
+            .into_iter()
+            .map(|(error, kind)| (QueryError::Pool(error), kind)),
+    );
+    errors.extend([
+        (QueryError::InvalidCursor, ErrorKind::InvalidCursor),
+        (
+            QueryError::InvalidArgument(Argument::Limit),
+            ErrorKind::InvalidArgument,
+        ),
+        (QueryError::NotFound, ErrorKind::NotFound),
+        (QueryError::Unexpected, ErrorKind::Internal),
+    ]);
+    errors
+}
+
 /// SQLite codes with the kind each maps to; `None` is an error of rusqlite itself.
 const FAILURES: [(Option<ErrorCode>, ErrorKind); 9] = [
     (Some(ErrorCode::DatabaseBusy), ErrorKind::IndexBusy),
@@ -286,6 +317,10 @@ fn app_error_message_names_no_value() {
         let sent = AppError::from(error);
         assert_eq!(sent.message, sent.kind.message());
     }
+    for (error, _) in query_errors() {
+        let sent = AppError::from(error);
+        assert_eq!(sent.message, sent.kind.message());
+    }
 }
 
 #[test]
@@ -300,6 +335,31 @@ fn write_failures_map_to_their_kinds() {
     for (error, kind) in write_errors() {
         assert_eq!(AppError::from(error).kind, kind, "{error:?}");
     }
+}
+
+#[test]
+fn query_failures_map_to_their_kinds() {
+    for (error, kind) in query_errors() {
+        assert_eq!(AppError::from(error).kind, kind, "{error:?}");
+    }
+}
+
+#[test]
+fn query_failures_are_listed_whole() {
+    // A new variant fails to compile here until it is added to the list above.
+    let position = |error: QueryError| match error {
+        QueryError::Database(_) => 0,
+        QueryError::Pool(_) => 1,
+        QueryError::InvalidCursor => 2,
+        QueryError::InvalidArgument(Argument::Limit) => 3,
+        QueryError::NotFound => 4,
+        QueryError::Unexpected => 5,
+    };
+    let listed: BTreeSet<usize> = query_errors()
+        .into_iter()
+        .map(|(error, _)| position(error))
+        .collect();
+    assert_eq!(listed, (0..=5).collect());
 }
 
 #[test]
