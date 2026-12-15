@@ -84,7 +84,9 @@ pub struct LaunchInputs {
 }
 
 /// What the indexer is started with, given what the launch found. An empty value
-/// counts as unset.
+/// counts as unset, and so does a data or home directory that is not an absolute path,
+/// as the path resolver gives for a relative `HOME`: the index would land below
+/// whatever the working directory is.
 ///
 /// A release build indexes the roots of the home directory. A development build does
 /// so only when [`DEV_INDEX_VAR`] is exactly `1`; otherwise it opens the index without
@@ -95,14 +97,14 @@ pub struct LaunchInputs {
 /// [`StartFailure::NoHomeDir`] when the roots are to be indexed and there is no home
 /// directory.
 pub fn startup(inputs: LaunchInputs, build: BuildKind) -> Result<Startup, StartFailure> {
-    let data_dir = non_empty(inputs.data_dir).ok_or(StartFailure::NoDataDir)?;
+    let data_dir = absolute(inputs.data_dir).ok_or(StartFailure::NoDataDir)?;
     if !indexes_roots(build, inputs.dev_index.as_deref()) {
         return Ok(Startup {
             data_dir,
             dirs: None,
         });
     }
-    let home = non_empty(inputs.home).ok_or(StartFailure::NoHomeDir)?;
+    let home = absolute(inputs.home).ok_or(StartFailure::NoHomeDir)?;
     let dirs = HomeDirs {
         home,
         claude_config_dir: non_empty(inputs.claude_config_dir),
@@ -196,6 +198,11 @@ fn indexes_roots(build: BuildKind, dev_index: Option<&OsStr>) -> bool {
 /// `value` unless it is empty.
 fn non_empty<T: AsRef<OsStr>>(value: Option<T>) -> Option<T> {
     value.filter(|value| !value.as_ref().is_empty())
+}
+
+/// `dir` when it is an absolute path; an empty one is not.
+fn absolute(dir: Option<PathBuf>) -> Option<PathBuf> {
+    dir.filter(|dir| dir.is_absolute())
 }
 
 #[cfg(test)]

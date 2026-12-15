@@ -292,3 +292,39 @@ fn empty_variables_from_the_environment_count_as_unset() {
     assert_eq!(dirs.claude_config_dir, None);
     assert_eq!(dirs.anthropic_config_dir, None);
 }
+
+#[test]
+fn a_relative_data_directory_counts_as_not_found() {
+    for build in [BuildKind::Release, BuildKind::Development] {
+        let inputs = LaunchInputs {
+            data_dir: Some(PathBuf::from("relhome/.local/share/io.example.app.dev")),
+            ..found(Some("1"))
+        };
+        assert_eq!(
+            startup(inputs, build).err(),
+            Some(StartFailure::NoDataDir),
+            "{build:?}"
+        );
+    }
+}
+
+#[test]
+fn a_relative_home_directory_counts_as_not_found_when_the_home_is_to_be_indexed() {
+    let relative = || LaunchInputs {
+        home: Some(PathBuf::from("relhome")),
+        ..found(Some("1"))
+    };
+    assert_eq!(
+        startup(relative(), BuildKind::Release).err(),
+        Some(StartFailure::NoHomeDir)
+    );
+    assert_eq!(
+        startup(relative(), BuildKind::Development).err(),
+        Some(StartFailure::NoHomeDir)
+    );
+    let unindexed = LaunchInputs {
+        dev_index: None,
+        ..relative()
+    };
+    assert!(started(unindexed, BuildKind::Development).dirs.is_none());
+}
