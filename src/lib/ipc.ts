@@ -7,7 +7,19 @@
  */
 
 import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import type { ErrorKind } from './gen/ErrorKind'
+import type { IndexPhase } from './gen/IndexPhase'
+import type { IndexProgress } from './gen/IndexProgress'
+import type { IndexStatus } from './gen/IndexStatus'
+import type { Page } from './gen/Page'
+import type { ProjectListRequest } from './gen/ProjectListRequest'
+import type { ProjectSummary } from './gen/ProjectSummary'
+import type { SessionListRequest } from './gen/SessionListRequest'
+import type { SessionRequest } from './gen/SessionRequest'
+import type { SessionSummary } from './gen/SessionSummary'
+import type { SessionView } from './gen/SessionView'
 import type { SmokeInfo } from './gen/SmokeInfo'
 
 /**
@@ -60,6 +72,58 @@ export const NOT_ALLOWED_KIND = 'ipc.not_allowed'
 const RUNTIME_KINDS: ReadonlySet<string> = new Set([COMMAND_NOT_FOUND_KIND, NOT_ALLOWED_KIND])
 
 /**
+ * Every error kind a backend command returns, as the generated `ErrorKind` lists them. The type
+ * check fails when a kind is left out or one is not a backend kind.
+ */
+export const BACKEND_ERROR_KINDS = everyMember<ErrorKind>()([
+  'index.unavailable',
+  'index.missing',
+  'index.not_ready',
+  'index.newer_schema',
+  'index.unusable',
+  'index.busy',
+  'index.corrupt',
+  'index.failed',
+  'index.setup_failed',
+  'index.crashed',
+  'query.invalid_cursor',
+  'query.invalid_argument',
+  'query.not_found',
+  'internal',
+])
+
+// Keyed by the kind itself, so a lookup hands back the listed string, never a value it was given.
+const KNOWN_BACKEND_KINDS: ReadonlyMap<unknown, ErrorKind> = new Map(BACKEND_ERROR_KINDS.map((kind) => [kind, kind]))
+
+/** The event the backend sends as the indexing moves on, with an `IndexProgress` payload. */
+const PROGRESS_EVENT = 'index://progress'
+const INDEX_COMPONENT = 'index' satisfies ErrorComponent
+const PROGRESS_REJECTED = 'index.progress_rejected' satisfies ErrorCode
+const PROGRESS_HANDLER_FAILED = 'index.progress_handler_failed' satisfies ErrorCode
+const PROGRESS_STOP_FAILED = 'index.progress_stop_failed' satisfies ErrorCode
+// The message of the error a failed subscription rejects with, in place of the runtime's own.
+const PROGRESS_UNAVAILABLE = 'index.progress_unavailable'
+
+const KNOWN_PHASES: ReadonlySet<unknown> = new Set(
+  everyMember<IndexPhase>()(['starting', 'scanning', 'indexing', 'ready', 'failed']),
+)
+
+/** What the progress handler reads of a Tauri event. */
+interface EventWithPayload {
+  readonly payload: unknown
+}
+
+/** The fields of a progress update that hold a count. */
+type CountField = {
+  [Field in keyof IndexProgress]: IndexProgress[Field] extends number ? Field : never
+}[keyof IndexProgress]
+
+const PHASE_FIELD = 'phase' satisfies keyof IndexProgress
+const COUNT_FIELDS = everyMember<CountField>()(['files_done', 'files_total', 'bytes_done', 'bytes_total', 'bad_lines'])
+// Every field is the phase or a count; a field of another type fails the type check here.
+const PROGRESS_FIELD_COUNT = everyMember<keyof IndexProgress>()([PHASE_FIELD, ...COUNT_FIELDS]).length
+
+/**
  * Every error code the UI may report. Codes are fixed names, never built from runtime
  * values, so a report cannot carry user content. A new failure adds its code here.
  */
@@ -75,10 +139,13 @@ export const ERROR_CODES = [
   'markdown.highlight_failed',
   'markdown.language_load_failed',
   'markdown.output_too_large',
+  'index.progress_rejected',
+  'index.progress_handler_failed',
+  'index.progress_stop_failed',
 ] as const
 
 /** Every part of the UI that reports errors. A new reporting module adds its name here. */
-export const ERROR_COMPONENTS = ['theme', 'markdown'] as const
+export const ERROR_COMPONENTS = ['theme', 'markdown', 'index'] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
 export type ErrorComponent = (typeof ERROR_COMPONENTS)[number]
@@ -141,6 +208,66 @@ export async function invokeCommand<T>(command: CommandName, args?: InvokeArgs):
 /** Web engine version, identifier and data directory. Only debug builds register the command. */
 export async function smokeInfo(): Promise<SmokeInfo> {
   return invokeCommand<SmokeInfo>('smoke_info')
+}
+
+/** The phase, progress, roots and size of the index. */
+export async function indexStatus(): Promise<IndexStatus> {
+  return invokeCommand<IndexStatus>('index_status')
+}
+
+/** The projects of every transcript root, or of the one `request.root_id` names. */
+export async function listProjects(request: ProjectListRequest): Promise<ProjectSummary[]> {
+  return invokeCommand<ProjectSummary[]>('list_projects', { request })
+}
+
+/** A page of the session list, newest first; `request.cursor` is the one the previous page gave. */
+export async function listSessions(request: SessionListRequest): Promise<Page<SessionSummary>> {
+  return invokeCommand<Page<SessionSummary>>('list_sessions', { request })
+}
+
+/** The header of a session and a page of its messages, oldest first. */
+export async function getSession(request: SessionRequest): Promise<SessionView> {
+  return invokeCommand<SessionView>('get_session', { request })
+}
+
+/**
+ * The kind of a failed backend command, for telling failures apart; `null` for anything else:
+ * a value that is not an `IpcError`, a kind this module assigns, or an unknown kind. The kind is
+ * read once; a getter or proxy that throws yields `null`, so its error cannot escape.
+ */
+export function backendErrorKind(error: unknown): ErrorKind | null {
+  try {
+    if (!(error instanceof IpcError)) return null
+    const { kind } = error as { readonly kind: unknown }
+    return KNOWN_BACKEND_KINDS.get(kind) ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Calls `handler` with each index progress update; resolves to the function that stops it.
+ * A payload that is not exactly an `IndexProgress` is dropped and reported, and so is an error
+ * the handler throws or a rejection of the promise an async handler returns; neither ends the
+ * subscription. Rejects outside the app window, without
+ * the runtime's message. The stop function returns nothing and never throws: when the runtime
+ * fails to end the subscription, that is reported without the runtime's message.
+ */
+export async function onIndexProgress(handler: (progress: IndexProgress) => void): Promise<() => void> {
+  let stopped = false
+  let unlisten: () => void
+  try {
+    unlisten = await listen<unknown>(PROGRESS_EVENT, (event) => {
+      if (!stopped) deliverProgress(event, handler)
+    })
+  } catch {
+    throw new Error(PROGRESS_UNAVAILABLE)
+  }
+  return () => {
+    if (stopped) return
+    stopped = true
+    runReported(unlisten, PROGRESS_STOP_FAILED)
+  }
 }
 
 /** The current window theme; `null` when the platform does not report one. Rejects outside the app. */
@@ -219,3 +346,99 @@ function isErrorCode(value: unknown): value is ErrorCode {
 function isErrorComponent(value: unknown): value is ErrorComponent {
   return typeof value === 'string' && KNOWN_COMPONENTS.has(value)
 }
+
+function deliverProgress(event: EventWithPayload, handler: (progress: IndexProgress) => void): void {
+  const progress = readProgress(event)
+  if (progress === null) return reportError({ code: PROGRESS_REJECTED, component: INDEX_COMPONENT })
+  runReported(() => handler(progress), PROGRESS_HANDLER_FAILED)
+}
+
+// Runs `action` and reports `code`, never the error's text, when it throws or returns a promise or
+// another thenable that rejects. Only an object or a function can be a thenable; it is adopted the
+// way `await` adopts it, inside a promise of this module's own, so a `then` getter or method that
+// throws counts as a rejection and nothing escapes.
+function runReported(action: () => unknown, code: ErrorCode): void {
+  const report = (): void => reportError({ code, component: INDEX_COMPONENT })
+  let result: unknown
+  try {
+    result = action()
+  } catch {
+    return report()
+  }
+  if ((typeof result !== 'object' && typeof result !== 'function') || result === null) return
+  Promise.resolve()
+    .then(() => result)
+    .catch(report)
+}
+
+// The payload is a plain object with exactly the fields of `IndexProgress`, each an own data
+// property read once: a known phase and counts that are whole, safe and not negative. As every
+// field must be there, the key count rules out any other key. Anything else, a getter or proxy
+// that throws among it, yields `null`. The result is a fresh frozen copy.
+function readProgress(event: EventWithPayload): IndexProgress | null {
+  try {
+    const { payload } = event
+    if (!isPlainObject(payload) || Reflect.ownKeys(payload).length !== PROGRESS_FIELD_COUNT) return null
+    const phase = ownValue(payload, PHASE_FIELD)
+    if (!isIndexPhase(phase)) return null
+    const counts = {} as Record<CountField, number>
+    for (const field of COUNT_FIELDS) {
+      const count = ownValue(payload, field)
+      if (!isCount(count)) return null
+      // Adding zero turns a -0, which no backend count is, into 0.
+      counts[field] = count + 0
+    }
+    // The copy's type must be exactly `IndexProgress`, so a field type changed in the generated
+    // type, the phase made nullable or free text among them, fails the type check here.
+    return Object.freeze(exactly<IndexProgress>()({ phase, ...counts }))
+  } catch {
+    return null
+  }
+}
+
+/** The value of an own data property; `undefined` for a getter or a missing property. */
+function ownValue(object: object, key: string): unknown {
+  const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined
+}
+
+function isPlainObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype
+}
+
+function isIndexPhase(value: unknown): value is IndexPhase {
+  return KNOWN_PHASES.has(value)
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+}
+
+/**
+ * Takes a list that names every member of `Union` once and nothing else, and returns it as
+ * written. A left-out or repeated member makes the argument `never` and a foreign one is not a
+ * `Union`, so each fails the type check.
+ */
+function everyMember<Union extends string>() {
+  return <const List extends readonly Union[]>(
+    list: List & ([Union] extends [List[number]] ? (HasRepeat<List> extends true ? never : unknown) : never),
+  ): List => list
+}
+
+/**
+ * Takes a value whose type is exactly `Expected` and returns it. A type that differs in either
+ * direction, a field that is wider, narrower or nullable among them, makes the argument `never`.
+ */
+function exactly<Expected>() {
+  return <Actual>(value: Actual & (Equal<Actual, Expected> extends true ? unknown : never)): Actual => value
+}
+
+/** `true` when `A` and `B` are the same type; `T` and `T | null`, or `string` and a union of strings, are not. */
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+
+/** `true` when a member of the tuple `List` appears more than once. */
+type HasRepeat<List extends readonly unknown[]> = List extends readonly [infer Head, ...infer Rest]
+  ? [Head] extends [Rest[number]]
+    ? true
+    : HasRepeat<Rest>
+  : false

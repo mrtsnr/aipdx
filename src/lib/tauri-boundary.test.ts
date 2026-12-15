@@ -35,6 +35,7 @@ const BOUNDARY_MODULE = '/src/lib/ipc.ts'
 
 /** The IPC module's exports: values, then types. A new export updates this list on purpose. */
 const BOUNDARY_VALUES = [
+  'BACKEND_ERROR_KINDS',
   'COMMAND_NOT_FOUND_KIND',
   'ERROR_CODES',
   'ERROR_COMPONENTS',
@@ -42,7 +43,13 @@ const BOUNDARY_VALUES = [
   'NOT_ALLOWED_KIND',
   'UNKNOWN_ERROR_KIND',
   'UNKNOWN_REPORT_FIELD',
+  'backendErrorKind',
+  'getSession',
+  'indexStatus',
   'invokeCommand',
+  'listProjects',
+  'listSessions',
+  'onIndexProgress',
   'onWindowThemeChanged',
   'reportError',
   'reportedErrors',
@@ -353,8 +360,11 @@ const manifest = JSON.parse(configs[PACKAGE_MANIFEST]) as {
 // Hoisted: the IPC module surface test loads the module against these stand-ins.
 const invokeSentinel = vi.hoisted(() => vi.fn())
 const windowSentinel = vi.hoisted(() => ({ theme: vi.fn(), onThemeChanged: vi.fn() }))
+const unlistenSentinel = vi.hoisted(() => vi.fn())
+const listenSentinel = vi.hoisted(() => vi.fn(async () => unlistenSentinel))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeSentinel }))
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => windowSentinel }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: listenSentinel }))
 
 describe('Tauri boundary', () => {
   it('finds the modules to check', () => {
@@ -495,8 +505,16 @@ describe('IPC module surface', () => {
   it('hands out no Tauri function or object at run time', async () => {
     const ipc: Record<string, unknown> = await import('./ipc')
     expect(Object.keys(ipc).sort()).toEqual([...BOUNDARY_VALUES].sort())
-    const tauri = new Set<unknown>([invokeSentinel, windowSentinel, windowSentinel.theme, windowSentinel.onThemeChanged])
+    const tauri = new Set<unknown>([
+      invokeSentinel,
+      windowSentinel,
+      windowSentinel.theme,
+      windowSentinel.onThemeChanged,
+      listenSentinel,
+      unlistenSentinel,
+    ])
     expect((await handedOut(ipc)).filter((value) => tauri.has(value))).toEqual([])
+    expect(listenSentinel).toHaveBeenCalled()
   })
 
   it('finds a Tauri value hung deep, on a prototype, as a getter or handed out by a call', async () => {
