@@ -617,13 +617,34 @@ describe('SessionListStore refresh', () => {
     expect(store.refresh()).toBe(false)
   })
 
-  it('does nothing while the first page is on its way or after it failed', async () => {
+  it('does nothing while the first page is on its way, and loads it again after it failed', async () => {
     const store = new SessionListStore()
     store.select(ALL)
     expect(store.refresh()).toBe(false)
     await fail(0, new IpcError('list_sessions', 'index.busy'))
+    expect(store.refresh()).toBe(true)
     expect(store.refresh()).toBe(false)
-    expect(calls).toHaveLength(1)
+    expect(calls).toHaveLength(2)
+    await answer(1, ['a'], null)
+    expect(store.load).toEqual({ kind: 'ready' })
+  })
+
+  it('loads again after a failed reload of one page, keeping its items until the answer', async () => {
+    const store = await firstPage()
+    store.reload()
+    await fail(1, new IpcError('list_sessions', 'index.busy'))
+    expect(store.refresh()).toBe(true)
+    expect(ids(store)).toEqual(['a', 'b'])
+  })
+
+  it('does nothing after a failed reload of a list scrolled further', async () => {
+    const store = await firstPage()
+    store.loadMore()
+    await answer(1, ['c'], 'c2')
+    store.reload()
+    await fail(2, new IpcError('list_sessions', 'index.busy'))
+    expect(store.refresh()).toBe(false)
+    expect(ids(store)).toEqual(['a', 'b', 'c'])
   })
 
   it('asks again while the index is still opening, one request at a time', async () => {
@@ -722,7 +743,8 @@ interface ModelCall {
  * first page: a choice and a reload start a new one, and so does a refused cursor, once per choice
  * or reload. A call counts only while its list is the latest. A first page replaces the items, a
  * next page adds the ids not shown; the cursor is the latest page's; the last page has none. A
- * refresh reloads a list of at most one page whose first page is in or waits for the index.
+ * refresh reloads a list of at most one page whose first page is in, failed or waits for the
+ * index.
  */
 class ListModel {
   readonly requests: SessionListRequest[] = []
@@ -760,7 +782,7 @@ class ListModel {
 
   /** Whether the store should load again on a refresh now. */
   refreshes(): boolean {
-    const settled = this.load.kind === 'ready' || this.waiting
+    const settled = this.load.kind === 'ready' || this.load.kind === 'error' || this.waiting
     return settled && this.more.kind !== 'loading' && this.pages <= 1
   }
 
