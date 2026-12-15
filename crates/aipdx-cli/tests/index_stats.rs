@@ -644,11 +644,15 @@ fn a_data_dir_reached_through_a_link_is_not_read() {
 
 #[cfg(unix)]
 #[test]
-fn a_missing_data_dir_is_created_and_an_existing_one_keeps_its_files() {
+fn a_missing_data_dir_is_created_also_when_relative_and_an_existing_one_keeps_its_files() {
     let fixture = Fixture::new();
     let created = fixture.scratch.path("new/deeper/data");
     assert_eq!(fixture.stats(&created, &[&fixture.root_a]).code, DONE);
     assert!(created.join("index.db").is_file());
+    let relative = Path::new("relative/data");
+    assert_eq!(fixture.stats(relative, &[&fixture.root_a]).code, DONE);
+    let from_the_working_dir = fixture.scratch.path("relative/data/index.db");
+    assert!(from_the_working_dir.is_file());
     let existing = fixture.scratch.path("existing");
     fs::create_dir_all(&existing).expect("a directory");
     fs::write(existing.join("keep.txt"), "kept").expect("a file");
