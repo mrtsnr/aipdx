@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::hooks::AuthAction;
 use rusqlite::types::ToSql;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, named_params, params};
 use serde_json::json;
 
 use super::{
@@ -15,6 +15,7 @@ use crate::dto::session::{
 };
 use crate::dto::text::ShownText;
 use crate::index::migrate::migrate;
+use crate::index::query::preview::TEXT_PREFIX;
 use crate::index::query::tests::{NewSession, TestIndex, query_plan, write_while_preparing};
 use crate::index::query::{Argument, MESSAGE_PAGE_MAX, QueryError};
 use crate::testutil::random::SplitMix64;
@@ -1075,6 +1076,33 @@ fn a_message_that_does_not_fit_is_read_no_further() {
 }
 
 #[test]
+fn the_statement_of_the_blocks_reads_the_start_of_each_text_only() {
+    // The longest text that the index stores, 64 KiB: the statement hands out one byte
+    // more than the largest preview, so the page never holds the whole text.
+    let mut index = TestIndex::new();
+    let session = bare_session(&mut index);
+    let id = add_message(
+        &mut index,
+        &session,
+        &message(
+            None,
+            vec![text(&filler(64 * 1024)), text("ab"), NewBlock::default()],
+        ),
+    );
+    let reader = index.reader();
+    let mut statement = reader.connection().prepare(BLOCKS_SQL).expect("prepare");
+    let prefix = i64::try_from(TEXT_PREFIX).expect("a few kilobytes");
+    let lens: Vec<Option<usize>> = statement
+        .query_map(named_params! {":message": id, ":prefix": prefix}, |row| {
+            Ok(row.get::<_, Option<Vec<u8>>>(4)?.map(|text| text.len()))
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read the blocks");
+    assert_eq!(lens, [Some(TEXT_PREVIEW + 1), Some(2), None]);
+}
+
+#[test]
 fn text_is_cut_at_eight_kib_on_a_character_boundary() {
     cut_at_the_preview("text", TEXT_PREVIEW);
 }
@@ -1736,7 +1764,16 @@ fn random_message(rng: &mut SplitMix64) -> NewMessage {
 /// the messages of the session with their row ids.
 fn random_session(rng: &mut SplitMix64) -> (TestIndex, TestSession, Vec<(i64, NewMessage)>) {
     let mut index = TestIndex::new();
-    let session = bare_session(&mut index);
+    let project = index.add_project("/work/random", "random");
+    let titled = NewSession {
+        project_id: Some(project),
+        cwd: Some("/work/random".to_owned()),
+        title: Some("a title".to_owned()),
+        first_ts: Some(1),
+        last_ts: Some(2),
+        ..NewSession::default()
+    };
+    let session = add_session(&mut index, titled);
     let other = bare_session(&mut index);
     let mut extremes: Vec<i64> = EXTREME_ROW_IDS
         .into_iter()
@@ -1938,9 +1975,13 @@ fn the_view_walks_its_indexes_in_order() {
 
 /// Drops the index of the messages of a session, and makes the table of blocks again
 /// without its indexes.
-const DROP_VIEW_INDEXES_SQL: &str = "DROP INDEX messages_session_order; \
+/// Puts the messages of a session and the blocks of a message in indexes of the reverse
+/// order of their row ids and positions in place of those of the order of the view.
+const REVERSE_VIEW_INDEXES_SQL: &str = "DROP INDEX messages_session_order; \
+     CREATE INDEX messages_reversed ON messages(session_id, ts, id DESC); \
      CREATE TABLE blocks_copy AS SELECT * FROM content_blocks; DROP TABLE content_blocks; \
-     ALTER TABLE blocks_copy RENAME TO content_blocks;";
+     ALTER TABLE blocks_copy RENAME TO content_blocks; \
+     CREATE INDEX blocks_reversed ON content_blocks(message_id, block_index DESC);";
 const ADD_BARE_ROWS_SQL: &str = "INSERT INTO sources (id, root_path, origin, added_at) \
      VALUES (1, '/r', 'user', 0); \
      INSERT INTO files (id, source_id, rel_path, kind) VALUES (1, 1, 'p/1.jsonl', 'main'); \
@@ -1954,13 +1995,13 @@ const BARE_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 
 #[test]
 fn the_order_comes_from_the_statements_not_from_the_indexes() {
-    // Without the indexes that hold messages and blocks in the order of the view, SQLite
-    // sorts them by what the statements ask for alone. Times fall as row ids rise, and
-    // blocks are added last first.
+    // With indexes that hold row ids and block positions in reverse, SQLite returns the
+    // order of the view only as far as the statements ask for it. Times fall as row ids
+    // rise, two messages share a time, and blocks are added last first.
     let mut conn = Connection::open_in_memory().expect("a database in memory");
     migrate(&mut conn).expect("migration");
-    conn.execute_batch(DROP_VIEW_INDEXES_SQL)
-        .expect("drop the indexes");
+    conn.execute_batch(REVERSE_VIEW_INDEXES_SQL)
+        .expect("reverse the indexes");
     conn.execute_batch(ADD_BARE_ROWS_SQL)
         .expect("add a session");
     let times = [Some(9), None, Some(7), Some(7), None, Some(3)];
