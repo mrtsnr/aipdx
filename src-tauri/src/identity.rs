@@ -17,7 +17,15 @@ pub const fn requires_dev_identity(debug_assertions: bool, loads_dev_server: boo
 /// `cargo build --release` and `tauri dev --release` leave off.
 #[must_use]
 pub const fn binary_requires_dev_identity() -> bool {
-    requires_dev_identity(cfg!(debug_assertions), tauri::is_dev())
+    build_requires_dev_identity(tauri::is_dev())
+}
+
+/// [`requires_dev_identity`] for a binary compiled like this one, given whether it
+/// loads the development server. Test binaries always load it, so their tests reach
+/// the part that the debug assertions decide through this.
+#[must_use]
+pub const fn build_requires_dev_identity(loads_dev_server: bool) -> bool {
+    requires_dev_identity(cfg!(debug_assertions), loads_dev_server)
 }
 
 /// Raised when the identifier still lacks [`DEV_SUFFIX`] after it was applied.

@@ -49,7 +49,13 @@ impl BuildKind {
     /// identity and data directory.
     #[must_use]
     pub const fn current() -> Self {
-        if identity::binary_requires_dev_identity() {
+        Self::of(identity::binary_requires_dev_identity())
+    }
+
+    /// Development when `dev_identity` is set, release otherwise.
+    #[must_use]
+    pub const fn of(dev_identity: bool) -> Self {
+        if dev_identity {
             Self::Development
         } else {
             Self::Release
