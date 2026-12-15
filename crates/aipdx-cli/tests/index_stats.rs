@@ -810,6 +810,64 @@ fn expect_untouched(missing: &Path, existing: &Path) {
     assert_eq!(mode & MODE_BITS, OPEN_MODE);
 }
 
+/// Transcripts, and characters in each, of a root too large for [`FILE_LIMIT`].
+#[cfg(target_os = "linux")]
+const BIG_SESSIONS: u64 = 20;
+#[cfg(target_os = "linux")]
+const BIG_TEXT: usize = 60_000;
+/// A file size limit, in the blocks of 512 bytes of the shell: room for a new index,
+/// not for a few of the large transcripts.
+#[cfg(target_os = "linux")]
+const FILE_LIMIT: u32 = 2048;
+/// The lines of the roots and of the progress.
+#[cfg(target_os = "linux")]
+const PASS_LINES: usize = 12;
+
+/// A database that fails in the middle of the pass, as a write meets the file size
+/// limit, exits 4 after the lines of the roots and of the last progress.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_failure_in_the_middle_of_the_pass_prints_how_far_it_got() {
+    let fixture = Fixture::new();
+    let root = fixture.scratch.path("roots/big");
+    let text = format!("{CANARY}{}", "z".repeat(BIG_TEXT));
+    for n in 0..BIG_SESSIONS {
+        let line = said(&format!("u{n}"), "p7", &text);
+        fixture.write(
+            &root,
+            "p7",
+            &format!("00000000-0000-4000-8000-{n:012}"),
+            &[line],
+        );
+    }
+    let data = fixture.scratch.path("data");
+    // The signal of the limit is ignored, so the write fails instead of the program.
+    let script = format!("trap '' XFSZ; ulimit -f {FILE_LIMIT}; exec \"$0\" \"$@\"");
+    let ran = run(
+        program_in(Path::new("/bin/sh"), &fixture.home, &fixture.scratch.dir)
+            .arg("-c")
+            .arg(script)
+            .arg(BIN)
+            .args(stats_args(&data, &[&root])),
+    );
+    assert_eq!(
+        (ran.code, ran.stderr.as_str()),
+        (
+            INDEX_FAILED,
+            "aipdx-cli: index.failed: the index database could not be read or written\n"
+        )
+    );
+    let counts = ran.counts();
+    let names: Vec<&str> = counts.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, NAMES[..PASS_LINES]);
+    let (done, total) = (
+        ran.count("progress_files_done"),
+        ran.count("progress_files_total"),
+    );
+    assert_eq!((ran.count("roots_accepted"), total), (1, BIG_SESSIONS));
+    assert!(done > 0 && done < total, "{done}");
+}
+
 /// The full device, on which every write fails.
 #[cfg(target_os = "linux")]
 fn full_device() -> fs::File {
