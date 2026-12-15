@@ -4,6 +4,10 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Before any thread starts: every file and directory the process creates from now
+    // on is closed to the group and to others.
+    aipdx_core::index::fsmode::restrict_umask();
+
     #[cfg(target_os = "linux")]
     apply_render_overrides();
 
