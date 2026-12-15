@@ -14,7 +14,11 @@ export class ProjectTreeStore {
   readonly nodes = $derived(buildTree(this.rows))
   /** The state of the latest load; the rows stay while a new one is on its way or after it fails. */
   load = $state.raw<LoadState>(IDLE)
-  /** The key of the chosen node; the node of every session at first. */
+  /**
+   * The key of the chosen node; the node of every session at first. A load whose rows no longer
+   * give that node keeps the key, so it can name no node; the scope chosen with it stays the
+   * caller's until it chooses again.
+   */
   selectedKey = $state<string>(ALL_KEY)
 
   readonly #source: HistorySource

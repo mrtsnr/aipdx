@@ -16,7 +16,8 @@ export type HiddenReason = 'compact' | 'sidechain' | 'meta' | 'empty'
  * conversation, added by Claude Code, empty; `null` when it is shown. A message is empty when
  * every block is a text block whose text is `null` and that is not cut short, so a message with
  * no blocks is empty, while one with a thinking or tool block, or with a block left out for
- * the page size, is not.
+ * the page size, is not. The index stores an empty text as no text, so `empty` covers a line
+ * that held only a system reminder and a line sent with no text alike.
  */
 export function hiddenReason(message: MessageView): HiddenReason | null {
   if (message.is_compact_summary) return 'compact'
