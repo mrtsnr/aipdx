@@ -95,10 +95,14 @@ const NAMES: [&str; 65] = [
 
 /// Exit statuses, as the usage text names them.
 const DONE: i32 = 0;
+const OUTPUT_FAILED: i32 = 1;
 const USAGE: i32 = 2;
 const SETUP_FAILED: i32 = 3;
 const INDEX_FAILED: i32 = 4;
 const NO_ROOT_ACCEPTED: i32 = 5;
+
+/// The line on stderr when stdout cannot be written.
+const OUTPUT_FAILED_LINE: &str = "aipdx-cli: output.failed: the output could not be written\n";
 
 /// What one run of the program gave.
 struct Run {
@@ -778,6 +782,69 @@ fn expect_untouched(missing: &Path, existing: &Path) {
         .permissions()
         .mode();
     assert_eq!(mode & MODE_BITS, OPEN_MODE);
+}
+
+/// The full device, on which every write fails.
+#[cfg(target_os = "linux")]
+fn full_device() -> fs::File {
+    fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("the full device")
+}
+
+/// Counts that cannot be written exit 1, also when no root was accepted, and the line
+/// of that failure follows; a failure with nothing to print keeps its own status.
+#[cfg(target_os = "linux")]
+#[test]
+fn counts_that_cannot_be_written_exit_1_whatever_else_failed() {
+    let fixture = Fixture::new();
+    let data = fixture.scratch.path("data");
+    let full = |args: Vec<PathBuf>| run(fixture.program().stdout(full_device()).args(args));
+    let done = full(stats_args(&data, &[&fixture.root_a]));
+    assert_eq!(
+        (done.code, done.stderr.as_str()),
+        (OUTPUT_FAILED, OUTPUT_FAILED_LINE)
+    );
+    let none = full(stats_args(&data, &[&fixture.scratch.path("missing")]));
+    assert_eq!(none.code, OUTPUT_FAILED);
+    assert_eq!(
+        none.stderr,
+        format!(
+            "{OUTPUT_FAILED_LINE}aipdx-cli: roots.none_accepted: no transcript root was accepted\n"
+        )
+    );
+    let help = full(vec![PathBuf::from("--help")]);
+    assert_eq!(
+        (help.code, help.stderr.as_str()),
+        (OUTPUT_FAILED, OUTPUT_FAILED_LINE)
+    );
+    let args = stats_args(&data, &[&fixture.root_a]);
+    let unset = run(fixture
+        .program()
+        .env_remove(HOME_VAR)
+        .stdout(full_device())
+        .args(args));
+    unset.expect_failure(SETUP_FAILED, "home.missing: the home directory is not set");
+}
+
+/// A Rust program ignores the signal of a pipe without a reader, so the write fails
+/// and the program exits 1 with its line, without a panic.
+#[cfg(unix)]
+#[test]
+fn a_pipe_without_a_reader_exits_1_without_a_panic() {
+    let fixture = Fixture::new();
+    let data = fixture.scratch.path("data");
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let ran = run(fixture
+        .program()
+        .stdout(writer)
+        .args(stats_args(&data, &[&fixture.root_a])));
+    assert_eq!(
+        (ran.code, ran.stderr.as_str()),
+        (OUTPUT_FAILED, OUTPUT_FAILED_LINE)
+    );
 }
 
 /// The program with the arguments, in an empty scratch directory that is also its

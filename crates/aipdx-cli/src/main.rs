@@ -73,7 +73,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `index --stats`, prints its lines and tells why it failed, if it did.
+/// Runs `index --stats`, prints its lines and tells why it failed, if it did. Counts
+/// that cannot be written give exit status 1 whatever else failed, as they are lost;
+/// the line of the other failure still goes to stderr.
 fn run_index_stats(data_dir: &Path, roots: &[PathBuf]) -> ExitCode {
     let outcome = match home_dirs() {
         Some(dirs) => index_stats(data_dir, roots, &dirs),
@@ -82,12 +84,14 @@ fn run_index_stats(data_dir: &Path, roots: &[PathBuf]) -> ExitCode {
             failure: Some(Failure::NoHome),
         },
     };
-    let printed = print(&counts(&outcome.lines));
-    let Some(failure) = outcome.failure else {
-        return printed;
-    };
-    fail(failure.id(), failure.message());
-    ExitCode::from(failure.code())
+    let printed = write_out(&counts(&outcome.lines));
+    if let Some(failure) = outcome.failure {
+        fail(failure.id(), failure.message());
+        if printed {
+            return ExitCode::from(failure.code());
+        }
+    }
+    exit_of(printed)
 }
 
 /// The home and configuration directories from the environment; `None` without a
@@ -111,17 +115,26 @@ fn counts(lines: &[Line]) -> String {
 
 /// Writes `text` to stdout: exit status 0, or 1 with an error line when it cannot.
 fn print(text: &str) -> ExitCode {
+    exit_of(write_out(text))
+}
+
+/// Writes `text` to stdout; false, after an error line, when it cannot.
+fn write_out(text: &str) -> bool {
     let mut out = io::stdout().lock();
-    if out
-        .write_all(text.as_bytes())
-        .and_then(|()| out.flush())
-        .is_ok()
-    {
-        return ExitCode::SUCCESS;
+    let written = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    if written.is_err() {
+        fail(OUTPUT_FAILED.1, OUTPUT_FAILED.2);
     }
-    let (code, id, message) = OUTPUT_FAILED;
-    fail(id, message);
-    ExitCode::from(code)
+    written.is_ok()
+}
+
+/// Exit status 0 after a write to stdout, 1 after a failed one.
+fn exit_of(written: bool) -> ExitCode {
+    if written {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(OUTPUT_FAILED.0)
+    }
 }
 
 /// Writes one error line to stderr.
