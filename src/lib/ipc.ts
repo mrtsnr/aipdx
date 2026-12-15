@@ -92,7 +92,8 @@ export const BACKEND_ERROR_KINDS = everyMember<ErrorKind>()([
   'internal',
 ])
 
-const KNOWN_BACKEND_KINDS: ReadonlySet<string> = new Set(BACKEND_ERROR_KINDS)
+// Keyed by the kind itself, so a lookup hands back the listed string, never a value it was given.
+const KNOWN_BACKEND_KINDS: ReadonlyMap<unknown, ErrorKind> = new Map(BACKEND_ERROR_KINDS.map((kind) => [kind, kind]))
 
 /** The event the backend sends as the indexing moves on, with an `IndexProgress` payload. */
 const PROGRESS_EVENT = 'index://progress'
@@ -229,10 +230,17 @@ export async function getSession(request: SessionRequest): Promise<SessionView> 
 
 /**
  * The kind of a failed backend command, for telling failures apart; `null` for anything else:
- * a value that is not an `IpcError`, a kind this module assigns, or an unknown kind.
+ * a value that is not an `IpcError`, a kind this module assigns, or an unknown kind. The kind is
+ * read once; a getter or proxy that throws yields `null`, so its error cannot escape.
  */
 export function backendErrorKind(error: unknown): ErrorKind | null {
-  return error instanceof IpcError && isBackendErrorKind(error.kind) ? error.kind : null
+  try {
+    if (!(error instanceof IpcError)) return null
+    const { kind } = error as { readonly kind: unknown }
+    return KNOWN_BACKEND_KINDS.get(kind) ?? null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -333,10 +341,6 @@ function isErrorCode(value: unknown): value is ErrorCode {
 
 function isErrorComponent(value: unknown): value is ErrorComponent {
   return typeof value === 'string' && KNOWN_COMPONENTS.has(value)
-}
-
-function isBackendErrorKind(value: string): value is ErrorKind {
-  return KNOWN_BACKEND_KINDS.has(value)
 }
 
 function deliverProgress(event: EventWithPayload, handler: (progress: IndexProgress) => void): void {

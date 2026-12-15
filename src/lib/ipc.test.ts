@@ -466,6 +466,83 @@ describe('backendErrorKind', () => {
     expect(backendErrorKind(Object.create(IpcError.prototype))).toBeNull()
   })
 
+  it('reads the kind of a forged IPC error once and gives the listed kind, never later text', async () => {
+    const { IpcError, backendErrorKind } = await loadIpc()
+    let reads = 0
+    const forged = Object.defineProperty(Object.create(IpcError.prototype) as object, 'kind', {
+      get: () => {
+        reads += 1
+        return reads === 1 ? 'internal' : SECRET
+      },
+    })
+    expect(backendErrorKind(forged)).toBe('internal')
+    expect(reads).toBe(1)
+  })
+
+  it('reads the kind of a proxied IPC error once and gives the listed kind, never later text', async () => {
+    const { IpcError, backendErrorKind } = await loadIpc()
+    let reads = 0
+    const proxy = new Proxy(new IpcError('get_session', 'internal'), {
+      get: (target, key, receiver) => {
+        if (key !== 'kind') return Reflect.get(target, key, receiver) as unknown
+        reads += 1
+        return reads === 1 ? 'internal' : SECRET
+      },
+    })
+    expect(backendErrorKind(proxy)).toBe('internal')
+    expect(reads).toBe(1)
+  })
+
+  it.each([
+    [
+      'a kind getter that throws',
+      (IpcError: object) =>
+        Object.defineProperty(Object.create(IpcError) as object, 'kind', {
+          get: () => {
+            throw new Error(SECRET)
+          },
+        }),
+    ],
+    [
+      'a proxy whose prototype read throws',
+      () =>
+        new Proxy(
+          {},
+          {
+            getPrototypeOf: () => {
+              throw new Error(SECRET)
+            },
+          },
+        ),
+    ],
+    [
+      'a proxy whose kind read throws',
+      (IpcError: object) =>
+        new Proxy(Object.create(IpcError) as object, {
+          get: () => {
+            throw new Error(SECRET)
+          },
+        }),
+    ],
+  ])('gives null for %s without throwing', async (_case, make) => {
+    const { IpcError, backendErrorKind } = await loadIpc()
+    const value = make(IpcError.prototype)
+    expect(() => backendErrorKind(value)).not.toThrow()
+    expect(backendErrorKind(value)).toBeNull()
+  })
+
+  it.each([
+    ['a String object', new String('internal')],
+    ['an object that prints as a kind', { toString: () => 'internal' }],
+    ['a number', 0],
+    ['a symbol', Symbol('internal')],
+    ['null', null],
+  ])('gives null for an IPC error whose kind is %s', async (_case, kind) => {
+    const { IpcError, backendErrorKind } = await loadIpc()
+    const forged = Object.defineProperty(Object.create(IpcError.prototype) as object, 'kind', { value: kind })
+    expect(backendErrorKind(forged)).toBeNull()
+  })
+
   it.each([
     ['a missing command', 'Command get_session not found'],
     ['a refused command', 'get_session not allowed. Command not found'],
