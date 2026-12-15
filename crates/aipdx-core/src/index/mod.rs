@@ -9,4 +9,5 @@ pub mod pool;
 pub mod query;
 pub mod scan;
 pub mod schema;
+pub mod service;
 pub mod write;
