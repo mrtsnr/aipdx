@@ -252,9 +252,12 @@ fn queries_without_readers_get_why() {
     cell.set_open_error(ErrorKind::IndexMissing);
     assert_eq!(cell.no_reader_kind(), ErrorKind::IndexMissing);
     assert_eq!(cell.status().failure, None);
-    cell.enter(Stage::Failed(ErrorKind::IndexNotReady));
     cell.set_open_error(ErrorKind::IndexNotReady);
     assert_eq!(cell.no_reader_kind(), ErrorKind::IndexNotReady);
+    // Once failed, the queries get the reason that the status shows.
+    cell.enter(Stage::Failed(ErrorKind::IndexCrashed));
+    assert_eq!(cell.no_reader_kind(), ErrorKind::IndexCrashed);
+    assert_eq!(cell.status().failure, Some(ErrorKind::IndexCrashed));
     let crashed = cell_in(Stage::Failed(ErrorKind::IndexCrashed));
     assert_eq!(crashed.no_reader_kind(), ErrorKind::IndexCrashed);
 }

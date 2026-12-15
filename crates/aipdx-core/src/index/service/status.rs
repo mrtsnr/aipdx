@@ -155,13 +155,15 @@ impl StatusCell {
         )
     }
 
-    /// Why there are no readers: the failure of the last attempt to open the index,
-    /// otherwise that of the indexing, otherwise that the index is not open yet.
+    /// Why there are no readers: the reason of the failed stage, so that the queries
+    /// tell what the status tells; before that, the failure of the last attempt to
+    /// open the index; otherwise that the index is not open yet.
     pub fn no_reader_kind(&self) -> ErrorKind {
         let state = self.lock();
         state
-            .open_error
-            .or(state.stage.failure())
+            .stage
+            .failure()
+            .or(state.open_error)
             .unwrap_or(ErrorKind::IndexUnavailable)
     }
 

@@ -138,8 +138,9 @@ impl IndexService {
     /// The readers of the index, for queries.
     ///
     /// # Errors
-    /// While the index is not open: the kind of the last failure to open it, or of the
-    /// failure that stopped the indexing before, otherwise `index.unavailable`.
+    /// While the index is not open: the reason of the failed status once the indexing
+    /// has failed, the same kind as [`Self::status`] shows; before that, the kind of
+    /// the last failed attempt to open it; otherwise `index.unavailable`.
     pub fn readers(&self) -> Result<ReaderPool, AppError> {
         self.readers
             .get()

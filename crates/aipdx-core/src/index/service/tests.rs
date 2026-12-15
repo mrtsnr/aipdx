@@ -19,6 +19,7 @@ use crate::index::db::IndexDb;
 use crate::index::fsmode::{DATABASE_FILE, DataDir};
 use crate::index::lock::{LockAttempt, WriterLock};
 use crate::index::scan::RootState;
+use crate::index::schema::{META_SCHEMA_VERSION_KEY, SCHEMA_VERSION};
 
 /// How often a read-only index is opened again, a second apart, as documented.
 const RETRIES: usize = 30;
@@ -320,6 +321,70 @@ fn a_read_only_index_opens_once_the_other_instance_has_set_it_up() {
     assert!(status.readonly);
     assert_eq!(count(&service, "sources"), 0);
     assert!(lock(&writer).is_some());
+}
+
+#[test]
+fn the_queries_get_the_kind_of_the_last_attempt_to_open_then_the_failure() {
+    let newer = data_dir();
+    let newer_file = newer_schema_database(newer.path());
+    let data = data_dir();
+    let _other = hold_the_lock(data.path());
+    let service = service();
+    let clock = FakeClock::new(Duration::ZERO);
+    let sink = Recorder::new(&clock);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (watched, seen_there) = (Arc::clone(&service), Arc::clone(&seen));
+    let database = data.path().join(DATABASE_FILE);
+    // The other instance creates its database, empty at first, then of a newer schema.
+    clock.on_sleep(move |count| {
+        lock(&seen_there).push(query_error(&watched));
+        let created = match count {
+            1 => std::fs::write(&database, ""),
+            _ => std::fs::copy(&newer_file, &database).map(drop),
+        };
+        created.expect("the database of the other instance");
+    });
+    run(&service, startup_without_roots(data.path()), &sink, &clock);
+    let waiting = [
+        Some(ErrorKind::IndexMissing),
+        Some(ErrorKind::IndexNotReady),
+    ];
+    assert_eq!(*lock(&seen), waiting);
+    let status = service.status();
+    let failed = (IndexPhase::Failed, Some(ErrorKind::IndexNewerSchema));
+    assert_eq!((status.phase, status.failure), failed);
+    assert_eq!(query_error(&service), failed.1);
+}
+
+#[test]
+fn a_panic_between_the_attempts_to_open_fails_the_queries_alike() {
+    let data = data_dir();
+    let _other = hold_the_lock(data.path());
+    let service = service();
+    let clock = FakeClock::new(Duration::ZERO);
+    let sink = Recorder::new(&clock);
+    clock.on_sleep(|_| panic!("a panic while the index is opened again"));
+    run(&service, startup_without_roots(data.path()), &sink, &clock);
+    let status = service.status();
+    let crashed = (IndexPhase::Failed, Some(ErrorKind::IndexCrashed));
+    assert_eq!((status.phase, status.failure), crashed);
+    assert_eq!(query_error(&service), crashed.1);
+    assert_eq!(sink.phases(), [IndexPhase::Failed]);
+}
+
+/// Makes in `dir` an index of a schema newer than this version knows, and returns its
+/// database file.
+fn newer_schema_database(dir: &Path) -> PathBuf {
+    drop(IndexDb::open(dir).expect("an index"));
+    let file = dir.join(DATABASE_FILE);
+    let conn = rusqlite::Connection::open(&file).expect("a connection");
+    let newer = (SCHEMA_VERSION + 1).to_string();
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = ?2",
+        (newer, META_SCHEMA_VERSION_KEY),
+    )
+    .expect("a newer schema");
+    file
 }
 
 #[test]
