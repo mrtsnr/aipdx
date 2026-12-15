@@ -697,6 +697,27 @@ describe('TranscriptStore pause of loading on its own', () => {
     expect(store.emptyPagesInRow).toBe(1)
   })
 
+  it('keeps the count when the switch is turned off', async () => {
+    const store = await hiddenPages(3)
+    store.setShowHidden(false)
+    expect(store.emptyPagesInRow).toBe(3)
+  })
+
+  it('counts a first page that comes again from one, not on from the pages before', async () => {
+    const store = await hiddenPages(3)
+    store.reload()
+    await answer(3, [message(1, 'meta')], 'mr')
+    expect(store.emptyPagesInRow).toBe(1)
+  })
+
+  it('starts the count again at once when a session opens', async () => {
+    const store = await hiddenPages(3)
+    store.open(SESSION_B)
+    expect(store.emptyPagesInRow).toBe(0)
+    await answer(3, [message(9, 'meta')], 'mb')
+    expect(store.emptyPagesInRow).toBe(1)
+  })
+
   it('starts the count again when another session opens or the first page comes again', async () => {
     const store = await hiddenPages(3)
     store.reload()
