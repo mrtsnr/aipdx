@@ -8,6 +8,15 @@
 
 import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import type { ErrorKind } from './gen/ErrorKind'
+import type { IndexStatus } from './gen/IndexStatus'
+import type { Page } from './gen/Page'
+import type { ProjectListRequest } from './gen/ProjectListRequest'
+import type { ProjectSummary } from './gen/ProjectSummary'
+import type { SessionListRequest } from './gen/SessionListRequest'
+import type { SessionRequest } from './gen/SessionRequest'
+import type { SessionSummary } from './gen/SessionSummary'
+import type { SessionView } from './gen/SessionView'
 import type { SmokeInfo } from './gen/SmokeInfo'
 
 /**
@@ -58,6 +67,29 @@ export const NOT_ALLOWED_KIND = 'ipc.not_allowed'
 
 // Kinds only this module assigns; a backend error that claims one of them gets the unknown kind.
 const RUNTIME_KINDS: ReadonlySet<string> = new Set([COMMAND_NOT_FOUND_KIND, NOT_ALLOWED_KIND])
+
+/**
+ * Every error kind a backend command returns, as the generated `ErrorKind` lists them. The type
+ * check fails when a kind is left out or one is not a backend kind.
+ */
+export const BACKEND_ERROR_KINDS = everyMember<ErrorKind>()([
+  'index.unavailable',
+  'index.missing',
+  'index.not_ready',
+  'index.newer_schema',
+  'index.unusable',
+  'index.busy',
+  'index.corrupt',
+  'index.failed',
+  'index.setup_failed',
+  'index.crashed',
+  'query.invalid_cursor',
+  'query.invalid_argument',
+  'query.not_found',
+  'internal',
+])
+
+const KNOWN_BACKEND_KINDS: ReadonlySet<string> = new Set(BACKEND_ERROR_KINDS)
 
 /**
  * Every error code the UI may report. Codes are fixed names, never built from runtime
@@ -143,6 +175,34 @@ export async function smokeInfo(): Promise<SmokeInfo> {
   return invokeCommand<SmokeInfo>('smoke_info')
 }
 
+/** The phase, progress, roots and size of the index. */
+export async function indexStatus(): Promise<IndexStatus> {
+  return invokeCommand<IndexStatus>('index_status')
+}
+
+/** The projects of every transcript root, or of the one `request.root_id` names. */
+export async function listProjects(request: ProjectListRequest): Promise<ProjectSummary[]> {
+  return invokeCommand<ProjectSummary[]>('list_projects', { request })
+}
+
+/** A page of the session list, newest first; `request.cursor` is the one the previous page gave. */
+export async function listSessions(request: SessionListRequest): Promise<Page<SessionSummary>> {
+  return invokeCommand<Page<SessionSummary>>('list_sessions', { request })
+}
+
+/** The header of a session and a page of its messages, oldest first. */
+export async function getSession(request: SessionRequest): Promise<SessionView> {
+  return invokeCommand<SessionView>('get_session', { request })
+}
+
+/**
+ * The kind of a failed backend command, for telling failures apart; `null` for anything else:
+ * a value that is not an `IpcError`, a kind this module assigns, or an unknown kind.
+ */
+export function backendErrorKind(error: unknown): ErrorKind | null {
+  return error instanceof IpcError && isBackendErrorKind(error.kind) ? error.kind : null
+}
+
 /** The current window theme; `null` when the platform does not report one. Rejects outside the app. */
 export async function windowTheme(): Promise<WindowTheme | null> {
   return getCurrentWindow().theme()
@@ -218,4 +278,18 @@ function isErrorCode(value: unknown): value is ErrorCode {
 
 function isErrorComponent(value: unknown): value is ErrorComponent {
   return typeof value === 'string' && KNOWN_COMPONENTS.has(value)
+}
+
+function isBackendErrorKind(value: string): value is ErrorKind {
+  return KNOWN_BACKEND_KINDS.has(value)
+}
+
+/**
+ * Takes a list that names every member of `Union` and nothing else, and returns it as written.
+ * A left-out member makes the argument `never` and a foreign one is not a `Union`, so either
+ * fails the type check.
+ */
+function everyMember<Union extends string>() {
+  return <const List extends readonly Union[]>(list: List & ([Union] extends [List[number]] ? unknown : never)): List =>
+    list
 }

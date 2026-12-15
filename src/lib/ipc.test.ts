@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ProjectListRequest } from './gen/ProjectListRequest'
+import type { SessionListRequest } from './gen/SessionListRequest'
+import type { SessionRequest } from './gen/SessionRequest'
 import type { SmokeInfo } from './gen/SmokeInfo'
 
 // Hoisted so every fresh copy of the module under test sees the same mocks.
@@ -363,5 +366,113 @@ describe('smokeInfo', () => {
     const error = await smokeInfo().catch((e: unknown) => e)
     expect(error).toBeInstanceOf(IpcError)
     expect(error).toMatchObject({ command: 'smoke_info', kind: COMMAND_NOT_FOUND_KIND })
+  })
+})
+
+describe('index and history commands', () => {
+  type Ipc = Awaited<ReturnType<typeof loadIpc>>
+  const projectRequest: ProjectListRequest = { root_id: null }
+  const sessionListRequest: SessionListRequest = { project_id: 3, root_id: null, cursor: null, limit: 50 }
+  const sessionRequest: SessionRequest = {
+    id: '0b6f2c1e-4d3a-4f7b-9c2d-1a2b3c4d5e6f',
+    agent_id: null,
+    cursor: 'opaque',
+    limit: 200,
+  }
+
+  beforeEach(() => {
+    invokeMock.mockReset()
+  })
+
+  it('asks for the index status with no arguments and returns the status as given', async () => {
+    const { indexStatus } = await loadIpc()
+    const status = { phase: 'ready' }
+    invokeMock.mockResolvedValueOnce(status)
+    await expect(indexStatus()).resolves.toBe(status)
+    expect(invokeMock.mock.calls).toEqual([['index_status', undefined]])
+  })
+
+  it.each([
+    ['list_projects', (ipc: Ipc) => ipc.listProjects(projectRequest), projectRequest],
+    ['list_sessions', (ipc: Ipc) => ipc.listSessions(sessionListRequest), sessionListRequest],
+    ['get_session', (ipc: Ipc) => ipc.getSession(sessionRequest), sessionRequest],
+  ])('calls %s with the request under its argument name and returns the result as given', async (command, call, request) => {
+    const ipc = await loadIpc()
+    const result = { items: [], next_cursor: null }
+    invokeMock.mockResolvedValueOnce(result)
+    await expect(call(ipc)).resolves.toBe(result)
+    expect(invokeMock.mock.calls).toEqual([[command, { request }]])
+    const [[, args]] = invokeMock.mock.calls as [[string, { readonly request: unknown }]]
+    expect(Object.keys(args)).toEqual(['request'])
+    expect(args.request).toBe(request)
+  })
+
+  it.each([
+    ['index_status', (ipc: Ipc) => ipc.indexStatus()],
+    ['list_projects', (ipc: Ipc) => ipc.listProjects(projectRequest)],
+    ['list_sessions', (ipc: Ipc) => ipc.listSessions(sessionListRequest)],
+    ['get_session', (ipc: Ipc) => ipc.getSession(sessionRequest)],
+  ])('rejects %s with only the kind of the backend error', async (command, call) => {
+    const ipc = await loadIpc()
+    invokeMock.mockRejectedValueOnce({ kind: 'query.not_found', message: SECRET })
+    const error = await call(ipc).catch((e: unknown) => e)
+    expect(Object.getPrototypeOf(error)).toBe(ipc.IpcError.prototype)
+    expect(error).toMatchObject({ command, kind: 'query.not_found' })
+    expect(reachableValues(error).filter((value) => typeof value === 'string' && value.includes(SECRET))).toEqual([])
+    expect(ipc.backendErrorKind(error)).toBe('query.not_found')
+  })
+})
+
+describe('backendErrorKind', () => {
+  it('lists each backend kind once', async () => {
+    const { BACKEND_ERROR_KINDS } = await loadIpc()
+    expect(new Set(BACKEND_ERROR_KINDS).size).toBe(BACKEND_ERROR_KINDS.length)
+  })
+
+  it('gives the kind of an IPC error for every backend kind', async () => {
+    const { BACKEND_ERROR_KINDS, IpcError, backendErrorKind } = await loadIpc()
+    for (const kind of BACKEND_ERROR_KINDS) expect(backendErrorKind(new IpcError('get_session', kind))).toBe(kind)
+  })
+
+  it.each([
+    ['the unknown kind', 'unknown'],
+    ['the missing command kind', 'ipc.command_not_found'],
+    ['the refused command kind', 'ipc.not_allowed'],
+    ['a kind no backend has', 'index.gone'],
+    ['a backend kind in another case', 'INDEX.MISSING'],
+    ['a backend kind with a trailing space', 'index.missing '],
+    ['a prefix of a backend kind', 'index'],
+  ])('gives null for an IPC error with %s', async (_case, kind) => {
+    const { IpcError, backendErrorKind } = await loadIpc()
+    expect(backendErrorKind(new IpcError('get_session', kind))).toBeNull()
+  })
+
+  it.each([
+    ['an object with a backend kind', { kind: 'index.missing' }],
+    ['an Error with a backend kind', Object.assign(new Error('x'), { kind: 'index.missing' })],
+    ['a backend kind as a string', 'index.missing'],
+    ['null', null],
+    ['undefined', undefined],
+  ])('gives null for %s', async (_case, value) => {
+    const { backendErrorKind } = await loadIpc()
+    expect(backendErrorKind(value)).toBeNull()
+  })
+
+  it('gives null for an IPC error made without its fields', async () => {
+    const { IpcError, backendErrorKind } = await loadIpc()
+    expect(backendErrorKind(Object.create(IpcError.prototype))).toBeNull()
+  })
+
+  it.each([
+    ['a missing command', 'Command get_session not found'],
+    ['a refused command', 'get_session not allowed. Command not found'],
+    ['a backend error that claims a runtime kind', { kind: 'ipc.not_allowed' }],
+    ['a backend error with an unknown kind', { kind: 'index.gone' }],
+  ])('gives null for a command rejected with %s', async (_case, rejection) => {
+    const { getSession, backendErrorKind } = await loadIpc()
+    invokeMock.mockReset()
+    invokeMock.mockRejectedValueOnce(rejection)
+    const error = await getSession({ id: 'x', agent_id: null, cursor: null, limit: 1 }).catch((e: unknown) => e)
+    expect(backendErrorKind(error)).toBeNull()
   })
 })

@@ -35,6 +35,7 @@ const BOUNDARY_MODULE = '/src/lib/ipc.ts'
 
 /** The IPC module's exports: values, then types. A new export updates this list on purpose. */
 const BOUNDARY_VALUES = [
+  'BACKEND_ERROR_KINDS',
   'COMMAND_NOT_FOUND_KIND',
   'ERROR_CODES',
   'ERROR_COMPONENTS',
@@ -42,7 +43,12 @@ const BOUNDARY_VALUES = [
   'NOT_ALLOWED_KIND',
   'UNKNOWN_ERROR_KIND',
   'UNKNOWN_REPORT_FIELD',
+  'backendErrorKind',
+  'getSession',
+  'indexStatus',
   'invokeCommand',
+  'listProjects',
+  'listSessions',
   'onWindowThemeChanged',
   'reportError',
   'reportedErrors',
