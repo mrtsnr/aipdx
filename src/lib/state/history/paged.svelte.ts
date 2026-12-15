@@ -12,7 +12,7 @@ import { IDLE, LOADING, READY, failure, firstFailure, type LoadState } from './s
 const STALE_CURSOR = 'query.invalid_cursor' satisfies AppErrorKind
 
 /** Asks for the page that starts at `cursor`; `null` asks for the first page. */
-export type PageFetcher<Fetched> = (cursor: Cursor | null) => Promise<Fetched>
+type PageFetcher<Fetched> = (cursor: Cursor | null) => Promise<Fetched>
 
 /**
  * A list loaded page by page. `load` is the state of the first page and `more` that of the next
