@@ -7,8 +7,11 @@
  */
 
 import { invoke, type InvokeArgs } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { ErrorKind } from './gen/ErrorKind'
+import type { IndexPhase } from './gen/IndexPhase'
+import type { IndexProgress } from './gen/IndexProgress'
 import type { IndexStatus } from './gen/IndexStatus'
 import type { Page } from './gen/Page'
 import type { ProjectListRequest } from './gen/ProjectListRequest'
@@ -91,6 +94,33 @@ export const BACKEND_ERROR_KINDS = everyMember<ErrorKind>()([
 
 const KNOWN_BACKEND_KINDS: ReadonlySet<string> = new Set(BACKEND_ERROR_KINDS)
 
+/** The event the backend sends as the indexing moves on, with an `IndexProgress` payload. */
+const PROGRESS_EVENT = 'index://progress'
+const INDEX_COMPONENT = 'index' satisfies ErrorComponent
+const PROGRESS_REJECTED = 'index.progress_rejected' satisfies ErrorCode
+const PROGRESS_HANDLER_FAILED = 'index.progress_handler_failed' satisfies ErrorCode
+// The message of the error a failed subscription rejects with, in place of the runtime's own.
+const PROGRESS_UNAVAILABLE = 'index.progress_unavailable'
+
+const KNOWN_PHASES: ReadonlySet<unknown> = new Set(
+  everyMember<IndexPhase>()(['starting', 'scanning', 'indexing', 'ready', 'failed']),
+)
+
+/** What the progress handler reads of a Tauri event. */
+interface EventWithPayload {
+  readonly payload: unknown
+}
+
+/** The fields of a progress update that hold a count. */
+type CountField = {
+  [Field in keyof IndexProgress]: IndexProgress[Field] extends number ? Field : never
+}[keyof IndexProgress]
+
+const PHASE_FIELD = 'phase' satisfies keyof IndexProgress
+const COUNT_FIELDS = everyMember<CountField>()(['files_done', 'files_total', 'bytes_done', 'bytes_total', 'bad_lines'])
+// Every field is the phase or a count; a field of another type fails the type check here.
+const PROGRESS_FIELD_COUNT = everyMember<keyof IndexProgress>()([PHASE_FIELD, ...COUNT_FIELDS]).length
+
 /**
  * Every error code the UI may report. Codes are fixed names, never built from runtime
  * values, so a report cannot carry user content. A new failure adds its code here.
@@ -107,10 +137,12 @@ export const ERROR_CODES = [
   'markdown.highlight_failed',
   'markdown.language_load_failed',
   'markdown.output_too_large',
+  'index.progress_rejected',
+  'index.progress_handler_failed',
 ] as const
 
 /** Every part of the UI that reports errors. A new reporting module adds its name here. */
-export const ERROR_COMPONENTS = ['theme', 'markdown'] as const
+export const ERROR_COMPONENTS = ['theme', 'markdown', 'index'] as const
 
 export type ErrorCode = (typeof ERROR_CODES)[number]
 export type ErrorComponent = (typeof ERROR_COMPONENTS)[number]
@@ -203,6 +235,29 @@ export function backendErrorKind(error: unknown): ErrorKind | null {
   return error instanceof IpcError && isBackendErrorKind(error.kind) ? error.kind : null
 }
 
+/**
+ * Calls `handler` with each index progress update; resolves to the function that stops it.
+ * A payload that is not exactly an `IndexProgress` is dropped and reported, and so is an error
+ * the handler throws; neither ends the subscription. Rejects outside the app window, without
+ * the runtime's message.
+ */
+export async function onIndexProgress(handler: (progress: IndexProgress) => void): Promise<() => void> {
+  let stopped = false
+  let unlisten: () => void
+  try {
+    unlisten = await listen<unknown>(PROGRESS_EVENT, (event) => {
+      if (!stopped) deliverProgress(event, handler)
+    })
+  } catch {
+    throw new Error(PROGRESS_UNAVAILABLE)
+  }
+  return () => {
+    if (stopped) return
+    stopped = true
+    unlisten()
+  }
+}
+
 /** The current window theme; `null` when the platform does not report one. Rejects outside the app. */
 export async function windowTheme(): Promise<WindowTheme | null> {
   return getCurrentWindow().theme()
@@ -282,6 +337,56 @@ function isErrorComponent(value: unknown): value is ErrorComponent {
 
 function isBackendErrorKind(value: string): value is ErrorKind {
   return KNOWN_BACKEND_KINDS.has(value)
+}
+
+function deliverProgress(event: EventWithPayload, handler: (progress: IndexProgress) => void): void {
+  const progress = readProgress(event)
+  if (progress === null) return reportError({ code: PROGRESS_REJECTED, component: INDEX_COMPONENT })
+  try {
+    handler(progress)
+  } catch {
+    reportError({ code: PROGRESS_HANDLER_FAILED, component: INDEX_COMPONENT })
+  }
+}
+
+// The payload is a plain object with exactly the fields of `IndexProgress`, each an own data
+// property read once: a known phase and counts that are whole, safe and not negative. As every
+// field must be there, the key count rules out any other key. Anything else, a getter or proxy
+// that throws among it, yields `null`. The result is a fresh frozen copy.
+function readProgress(event: EventWithPayload): IndexProgress | null {
+  try {
+    const { payload } = event
+    if (!isPlainObject(payload) || Reflect.ownKeys(payload).length !== PROGRESS_FIELD_COUNT) return null
+    const phase = ownValue(payload, PHASE_FIELD)
+    if (!isIndexPhase(phase)) return null
+    const counts = {} as Record<CountField, number>
+    for (const field of COUNT_FIELDS) {
+      const count = ownValue(payload, field)
+      if (!isCount(count)) return null
+      counts[field] = count
+    }
+    return Object.freeze({ phase, ...counts })
+  } catch {
+    return null
+  }
+}
+
+/** The value of an own data property; `undefined` for a getter or a missing property. */
+function ownValue(object: object, key: string): unknown {
+  const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
+  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined
+}
+
+function isPlainObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype
+}
+
+function isIndexPhase(value: unknown): value is IndexPhase {
+  return KNOWN_PHASES.has(value)
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0
 }
 
 /**

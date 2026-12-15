@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { IndexProgress } from './gen/IndexProgress'
 import type { ProjectListRequest } from './gen/ProjectListRequest'
 import type { SessionListRequest } from './gen/SessionListRequest'
 import type { SessionRequest } from './gen/SessionRequest'
@@ -9,6 +10,8 @@ const invokeMock = vi.hoisted(() => vi.fn())
 const currentWindow = vi.hoisted(() => ({ theme: vi.fn(), onThemeChanged: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }))
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => currentWindow }))
+const listenMock = vi.hoisted(() => vi.fn())
+vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
 
 const SECRET = 'transcript text that must not travel'
 
@@ -474,5 +477,286 @@ describe('backendErrorKind', () => {
     invokeMock.mockRejectedValueOnce(rejection)
     const error = await getSession({ id: 'x', agent_id: null, cursor: null, limit: 1 }).catch((e: unknown) => e)
     expect(backendErrorKind(error)).toBeNull()
+  })
+})
+
+describe('onIndexProgress', () => {
+  const EVENT = 'index://progress'
+  const REJECTED = { code: 'index.progress_rejected', component: 'index' }
+  const HANDLER_FAILED = { code: 'index.progress_handler_failed', component: 'index' }
+  const valid = (): IndexProgress => ({
+    phase: 'indexing',
+    files_done: 3,
+    files_total: 10,
+    bytes_done: 4096,
+    bytes_total: 65536,
+    bad_lines: 0,
+  })
+  const FIELDS = Object.keys(valid())
+  const COUNTS = FIELDS.filter((field) => field !== 'phase')
+
+  beforeEach(() => {
+    listenMock.mockReset()
+  })
+
+  /** Subscribes against a stand-in for `listen`; `send` plays the backend sending an event. */
+  const subscribe = async () => {
+    const ipc = await loadIpc()
+    const unlisten = vi.fn()
+    listenMock.mockResolvedValueOnce(unlisten)
+    const handler = vi.fn()
+    const stop = await ipc.onIndexProgress(handler)
+    const [[name, listener]] = listenMock.mock.calls as [[string, (event: unknown) => void]]
+    const sendEvent = (event: unknown): void => listener(event)
+    const send = (payload: unknown): void => sendEvent({ event: EVENT, id: 1, payload })
+    return { ipc, unlisten, handler, stop, name, send, sendEvent }
+  }
+
+  it('listens to the progress event and passes a valid payload on as a frozen copy', async () => {
+    const { handler, name, send } = await subscribe()
+    const payload = valid()
+    send(payload)
+    expect(name).toBe(EVENT)
+    expect(handler).toHaveBeenCalledTimes(1)
+    const [[progress]] = handler.mock.calls as [[IndexProgress]]
+    expect(progress).toEqual(payload)
+    expect(progress).not.toBe(payload)
+    expect(Object.isFrozen(progress)).toBe(true)
+  })
+
+  it.each(['starting', 'scanning', 'indexing', 'ready', 'failed'])('passes on the phase %s', async (phase) => {
+    const { handler, send, ipc } = await subscribe()
+    send({ ...valid(), phase })
+    expect(handler).toHaveBeenCalledWith({ ...valid(), phase })
+    expect(ipc.reportedErrors()).toEqual([])
+  })
+
+  it('passes on counts from zero to the largest safe integer, and from JSON', async () => {
+    const { handler, send } = await subscribe()
+    const zero = { ...valid(), files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0, bad_lines: 0 }
+    const largest = { ...valid(), bytes_done: Number.MAX_SAFE_INTEGER, bytes_total: Number.MAX_SAFE_INTEGER }
+    send(zero)
+    send(largest)
+    send(JSON.parse(JSON.stringify(valid())))
+    expect(handler.mock.calls).toEqual([[zero], [largest], [valid()]])
+  })
+
+  const withField = (field: string, value: unknown): unknown => ({ ...valid(), [field]: value })
+  const withoutField = (field: string): unknown => {
+    const payload: Record<string, unknown> = { ...valid() }
+    delete payload[field]
+    return payload
+  }
+  const nullPrototype = Object.assign(Object.create(null) as object, valid())
+  const otherPrototype = Object.assign(Object.create({ injected: SECRET }) as object, valid())
+  class Progress {
+    phase = 'ready'
+    files_done = 0
+    files_total = 0
+    bytes_done = 0
+    bytes_total = 0
+    bad_lines = 0
+  }
+
+  it.each<[string, unknown]>([
+    ['a phase outside the list', withField('phase', 'done')],
+    ['a phase in another case', withField('phase', 'READY')],
+    ['a phase with a trailing space', withField('phase', 'ready ')],
+    ['an empty phase', withField('phase', '')],
+    ['a phase that is free text', withField('phase', SECRET)],
+    ['a phase that is a number', withField('phase', 0)],
+    ['a phase that is null', withField('phase', null)],
+    ['a phase that is a String object', withField('phase', new String('ready'))],
+    ...COUNTS.flatMap((field): Array<[string, unknown]> => [
+      [`NaN in ${field}`, withField(field, Number.NaN)],
+      [`Infinity in ${field}`, withField(field, Number.POSITIVE_INFINITY)],
+      [`a negative count in ${field}`, withField(field, -1)],
+      [`a fraction in ${field}`, withField(field, 1.5)],
+      [`a count as a string in ${field}`, withField(field, '3')],
+      [`null in ${field}`, withField(field, null)],
+    ]),
+    ['minus Infinity', withField('bytes_done', Number.NEGATIVE_INFINITY)],
+    ['a count past the largest safe integer', withField('bytes_total', 2 ** 53)],
+    ['a big integer count', withField('files_done', 1n)],
+    ['a count as a Number object', withField('files_done', new Number(1))],
+    ['a count that is a boolean', withField('bad_lines', true)],
+    ...FIELDS.map((field): [string, unknown] => [`no ${field}`, withoutField(field)]),
+    ['a field set to undefined', withField('bad_lines', undefined)],
+    ['an extra field', withField('extra', 1)],
+    ['an extra field with text', withField('message', SECRET)],
+    ['an extra field that is not enumerable', Object.defineProperty(valid(), 'hidden', { value: SECRET })],
+    ['an extra symbol key', Object.assign(valid(), { [Symbol('text')]: SECRET })],
+    ['a __proto__ key from JSON', JSON.parse(`{"__proto__": "${SECRET}", ${JSON.stringify(valid()).slice(1)}`)],
+    ['null', null],
+    ['undefined', undefined],
+    ['an array', [valid()]],
+    ['an array with the fields', Object.assign([], valid())],
+    ['a string', SECRET],
+    ['a JSON string of a valid payload', JSON.stringify(valid())],
+    ['a number', 42],
+    ['a boolean', true],
+    ['a function', () => valid()],
+    ['an object without a prototype', nullPrototype],
+    ['an object with another prototype', otherPrototype],
+    ['an instance of a class', new Progress()],
+    ['a date', new Date(0)],
+  ])('drops a payload with %s and reports it', async (_case, payload) => {
+    const { handler, send, ipc } = await subscribe()
+    expect(() => send(payload)).not.toThrow()
+    expect(handler).not.toHaveBeenCalled()
+    expect(ipc.reportedErrors()).toEqual([REJECTED])
+    expect(JSON.stringify(ipc.reportedErrors())).not.toContain(SECRET)
+  })
+
+  it('reads a getter at most once and drops its payload', async () => {
+    const { handler, send, ipc } = await subscribe()
+    let reads = 0
+    const payload = Object.defineProperty(valid(), 'files_done', {
+      enumerable: true,
+      get: () => {
+        reads += 1
+        return reads === 1 ? 1 : SECRET
+      },
+    })
+    send(payload)
+    expect(reads).toBeLessThanOrEqual(1)
+    expect(handler).not.toHaveBeenCalled()
+    expect(ipc.reportedErrors()).toEqual([REJECTED])
+  })
+
+  it.each([
+    [
+      'a getter that throws',
+      Object.defineProperty(valid(), 'phase', {
+        enumerable: true,
+        get: () => {
+          throw new Error(SECRET)
+        },
+      }),
+    ],
+    [
+      'a proxy that throws in every trap',
+      new Proxy(valid(), {
+        getPrototypeOf: () => {
+          throw new Error(SECRET)
+        },
+        ownKeys: () => {
+          throw new Error(SECRET)
+        },
+        getOwnPropertyDescriptor: () => {
+          throw new Error(SECRET)
+        },
+        get: () => {
+          throw new Error(SECRET)
+        },
+      }),
+    ],
+    [
+      'a proxy that throws when a field is read',
+      new Proxy(valid(), {
+        getOwnPropertyDescriptor: () => {
+          throw new Error(SECRET)
+        },
+        get: () => {
+          throw new Error(SECRET)
+        },
+      }),
+    ],
+  ])('drops a payload with %s without throwing', async (_case, payload) => {
+    const { handler, send, ipc } = await subscribe()
+    expect(() => send(payload)).not.toThrow()
+    expect(handler).not.toHaveBeenCalled()
+    expect(ipc.reportedErrors()).toEqual([REJECTED])
+  })
+
+  it('reads each field of a payload once', async () => {
+    const { handler, send } = await subscribe()
+    const reads = new Map<PropertyKey, number>()
+    const count = (key: PropertyKey): void => {
+      reads.set(key, (reads.get(key) ?? 0) + 1)
+    }
+    const payload = new Proxy(valid(), {
+      getOwnPropertyDescriptor: (target, key) => {
+        count(key)
+        return Reflect.getOwnPropertyDescriptor(target, key)
+      },
+      get: (target, key, receiver) => {
+        count(key)
+        return Reflect.get(target, key, receiver)
+      },
+    })
+    send(payload)
+    expect(handler).toHaveBeenCalledWith(valid())
+    expect(Object.fromEntries(reads)).toEqual(Object.fromEntries(FIELDS.map((field) => [field, 1])))
+  })
+
+  it.each([
+    ['an event that is null', null],
+    ['an event without a payload', { event: EVENT, id: 1 }],
+    [
+      'an event whose payload getter throws',
+      {
+        get payload(): unknown {
+          throw new Error(SECRET)
+        },
+      },
+    ],
+  ])('drops %s and reports it', async (_case, event) => {
+    const { handler, sendEvent, ipc } = await subscribe()
+    expect(() => sendEvent(event)).not.toThrow()
+    expect(handler).not.toHaveBeenCalled()
+    expect(ipc.reportedErrors()).toEqual([REJECTED])
+  })
+
+  it('keeps the subscription after a dropped payload', async () => {
+    const { handler, send, unlisten } = await subscribe()
+    send(null)
+    send(valid())
+    expect(handler).toHaveBeenCalledTimes(1)
+    expect(unlisten).not.toHaveBeenCalled()
+  })
+
+  it('reports an error the handler throws and keeps the subscription', async () => {
+    const { handler, send, unlisten, ipc } = await subscribe()
+    handler.mockImplementationOnce(() => {
+      throw new Error(SECRET)
+    })
+    expect(() => send(valid())).not.toThrow()
+    send(valid())
+    expect(handler).toHaveBeenCalledTimes(2)
+    expect(unlisten).not.toHaveBeenCalled()
+    expect(ipc.reportedErrors()).toEqual([HANDLER_FAILED])
+  })
+
+  it('hands out its own stop function, which ends the runtime subscription once', async () => {
+    const { stop, unlisten, send, handler } = await subscribe()
+    expect(stop).not.toBe(unlisten)
+    stop()
+    stop()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+    send(valid())
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['rejects', () => Promise.reject(new Error(SECRET, { cause: SECRET }))],
+    ['rejects with a runtime message', () => Promise.reject(`event.listen not allowed. ${SECRET}`)],
+    [
+      'throws',
+      () => {
+        throw new TypeError(SECRET)
+      },
+    ],
+  ])('rejects outside the app window, where listen %s, without its message', async (_case, failure) => {
+    const { onIndexProgress } = await loadIpc()
+    listenMock.mockImplementationOnce(failure)
+    const error = await onIndexProgress(() => {}).then(
+      () => undefined,
+      (e: unknown) => e,
+    )
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).cause).toBeUndefined()
+    expect(reachableValues(error).filter((value) => typeof value === 'string' && value.includes(SECRET))).toEqual([])
+    expect(String((error as Error).stack)).not.toContain(SECRET)
   })
 })
