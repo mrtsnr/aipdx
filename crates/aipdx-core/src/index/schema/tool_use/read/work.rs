@@ -12,7 +12,7 @@
 //! again; and each byte of the input read to compare the rest of two long keys
 //! [`REST_BYTE_WORK`]. The weights were fitted to the times of several hundred shapes of
 //! input, so that a unit takes about as long whatever the shape: on the laptop
-//! measured, in a release build, at most about 0.6 ns, and the shapes that take the
+//! measured, in a release build, at most about 0.7 ns, and the shapes that take the
 //! longest for their size near that. Where a step is not counted, its cost is bound to
 //! one that is: a key, a string and a value too deep to be walked into are gone over
 //! within the reading of the object or list around them, at most a few times each, and
