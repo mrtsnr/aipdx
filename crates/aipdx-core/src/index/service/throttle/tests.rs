@@ -129,6 +129,22 @@ fn an_update_that_went_out_late_counts_from_when_it_went_out() {
 }
 
 #[test]
+fn an_update_that_must_go_out_after_a_quiet_spell_counts_from_now() {
+    let start = Instant::now();
+    let soon = Duration::from_millis(100);
+    let mut throttle = Throttle::new(INTERVAL);
+    assert_eq!(throttle.reserve(start), Duration::ZERO);
+    // A second later the interval after the last update is long over: the update goes
+    // out at once and holds back the next ones from now, not from the end of that
+    // interval.
+    let late = start + SECOND;
+    assert_eq!(throttle.reserve(late), Duration::ZERO);
+    assert!(!throttle.admit(late + soon));
+    assert!(!throttle.admit(late + INTERVAL - Duration::from_nanos(1)));
+    assert_eq!(throttle.reserve(late + soon), INTERVAL - soon);
+}
+
+#[test]
 fn an_instant_going_back_lets_nothing_through_and_does_not_panic() {
     let start = Instant::now() + SECOND;
     let mut throttle = Throttle::new(INTERVAL);
