@@ -1,8 +1,9 @@
 //! Runs the program over synthetic transcripts in temporary directories, with a
-//! temporary home directory and a cleared environment: never over the home directory,
-//! the transcripts or the data directory of the user. Every directory of a test has
-//! the canary in its path, as do the transcripts, their projects and their working
-//! directories; every run checks that neither stdout nor stderr holds it.
+//! temporary home directory, a temporary working directory and a cleared environment:
+//! never over the home directory, the transcripts or the data directory of the user.
+//! Every run starts through [`program_in`], which a test checks. Every directory of a
+//! test has the canary in its path, as do the transcripts, their projects and their
+//! working directories; every run checks that neither stdout nor stderr holds it.
 
 use std::env;
 use std::fs;
@@ -11,6 +12,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_aipdx-cli");
+/// Where the program finds the home directory.
+#[cfg(not(windows))]
+const HOME_VAR: &str = "HOME";
+#[cfg(windows)]
+const HOME_VAR: &str = "USERPROFILE";
 /// Text that no output may hold.
 const CANARY: &str = "canary";
 
@@ -158,6 +164,14 @@ impl Run {
     }
 }
 
+/// The one way the tests start a program: with nothing in its environment but the
+/// home directory `home`, in the working directory `dir`.
+fn program_in(program: &Path, home: &Path, dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().env(HOME_VAR, home).current_dir(dir);
+    command
+}
+
 /// Runs `command` and checks that the canary is in neither of its outputs.
 fn run(command: &mut Command) -> Run {
     let output = command.output().expect("the program runs");
@@ -302,12 +316,7 @@ impl Fixture {
     /// The program in the scratch directory, with nothing in its environment but the
     /// home directory.
     fn program(&self) -> Command {
-        let mut command = Command::new(BIN);
-        command
-            .env_clear()
-            .env("HOME", &self.home)
-            .current_dir(&self.scratch.dir);
-        command
+        program_in(Path::new(BIN), &self.home, &self.scratch.dir)
     }
 
     /// Runs `index --stats` with `data_dir` over `roots`.
@@ -605,9 +614,39 @@ fn without_a_usable_home_directory_it_fails_with_3() {
     );
 }
 
-/// The program with the arguments, the environment left as it is.
+/// The program with the arguments, in an empty scratch directory that is also its
+/// home directory; checks that the run left the directory empty.
 fn bare(args: &[&str]) -> Run {
-    run(Command::new(BIN).args(args))
+    let scratch = Scratch::new();
+    let ran = run(program_in(Path::new(BIN), &scratch.dir, &scratch.dir).args(args));
+    let left = fs::read_dir(&scratch.dir)
+        .expect("the scratch directory")
+        .count();
+    assert_eq!(left, 0, "{args:?}");
+    ran
+}
+
+/// Every program a test runs is started by [`program_in`], and that clears the
+/// environment and sets the home and working directories.
+#[test]
+fn every_run_starts_through_the_one_builder() {
+    let source = include_str!("index_stats.rs");
+    let start = concat!("Command", "::new(");
+    assert_eq!(
+        source.matches(start).count(),
+        1,
+        "one place starts programs"
+    );
+    let builder = source.split_once("fn program_in(").expect("the builder").1;
+    let body = &builder[..builder.find("\n}\n").expect("its end")];
+    for call in [
+        start,
+        ".env_clear()",
+        ".env(HOME_VAR, home)",
+        ".current_dir(dir)",
+    ] {
+        assert!(body.contains(call), "{call}");
+    }
 }
 
 #[test]
@@ -686,10 +725,8 @@ fn help_goes_to_stdout_and_no_argument_prints_the_version() {
 fn roots_are_out_of_reach_on_windows() {
     let fixture = Fixture::new();
     let data = fixture.scratch.path("data");
-    let ran = run(Command::new(BIN)
-        .env("USERPROFILE", &fixture.home)
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("ANTHROPIC_CONFIG_DIR")
+    let ran = run(fixture
+        .program()
         .args(stats_args(&data, &[&fixture.root_a, &fixture.root_b])));
     assert_eq!(ran.code, NO_ROOT_ACCEPTED);
     ran.expect_counts(&[("roots_given", 2), ("roots_unavailable", 2)]);
