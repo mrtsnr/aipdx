@@ -7,9 +7,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    BLOCK_ENVELOPE, BLOCKS_SQL, HEADER_SQL, HEADER_TEXT_MAX, MESSAGE_ENVELOPE, PAGE_BUDGET,
-    TIMED_FIRST_SQL, TIMED_SQL, TOOL_NAME_MAX, UNTIMED_FIRST_SQL, UNTIMED_SQL, get_session,
-    read_view,
+    BARE_BLOCKS_SQL, BLOCK_ENVELOPE, BLOCKS_SQL, HEADER_SQL, HEADER_TEXT_MAX, MESSAGE_ENVELOPE,
+    PAGE_BUDGET, TIMED_FIRST_SQL, TIMED_SQL, TOOL_NAME_MAX, UNTIMED_FIRST_SQL, UNTIMED_SQL,
+    get_session, read_view,
 };
 use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{
@@ -1514,7 +1514,7 @@ fn a_message_that_does_not_fit_is_read_no_further() {
 }
 
 #[test]
-fn the_statement_of_the_blocks_reads_the_start_of_each_text_only() {
+fn the_statement_of_the_blocks_hands_out_the_start_of_each_text_only() {
     // The longest text that the index stores, 64 KiB: the statement hands out one byte
     // more than the largest preview, so the page never holds the whole text.
     let mut index = TestIndex::new();
@@ -1538,6 +1538,67 @@ fn the_statement_of_the_blocks_reads_the_start_of_each_text_only() {
         .collect::<Result<_, _>>()
         .expect("read the blocks");
     assert_eq!(lens, [Some(TEXT_PREVIEW + 1), Some(2), None]);
+}
+
+#[test]
+fn blocks_after_the_room_runs_out_are_read_without_their_text() {
+    // The room runs out after 10 bytes of the first block. The blocks after it show no
+    // tool name and no text, and their text is not read: the bytes that are not text
+    // in the second block fail only a page with room for them.
+    let mut index = TestIndex::new();
+    let session = bare_session(&mut index);
+    let blocks = vec![
+        text(&filler(20)),
+        text("stored"),
+        NewBlock {
+            kind: "tool_use",
+            tool_name: Some("Bash".to_owned()),
+            ..NewBlock::default()
+        },
+        NewBlock {
+            kind: "thinking",
+            truncated: true,
+            ..NewBlock::default()
+        },
+        text(""),
+        NewBlock {
+            is_error: Some(true),
+            ..block("tool_result", "ok")
+        },
+        NewBlock {
+            tool_name: Some(String::new()),
+            ..NewBlock::default()
+        },
+    ];
+    let id = add_message(&mut index, &session, &message(None, blocks));
+    index
+        .writer()
+        .execute(RAW_TEXT_SQL, params![id, 1, b"\xff\xfe".as_slice()])
+        .expect("store bytes that are not text");
+    let budget = MESSAGE_ENVELOPE + BLOCK_ENVELOPE + 10;
+    let read = view_within(&index, &request(&session.uuid, None, 1), budget).expect("a page");
+    let got: Vec<(Option<String>, bool, Option<bool>)> = read.page.items[0]
+        .blocks
+        .iter()
+        .map(|block| {
+            assert_eq!(block.tool_name, None);
+            (shown(block), block.truncated, block.is_error)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Some(filler(10)), true, None),
+            (None, true, None),
+            (None, true, None),
+            (None, true, None),
+            (None, false, None),
+            (None, true, Some(true)),
+            (None, false, None),
+        ]
+    );
+    let roomy = view_within(&index, &request(&session.uuid, None, 1), PAGE_BUDGET);
+    assert_eq!(roomy, Err(QueryError::Unexpected));
 }
 
 #[test]
@@ -2392,13 +2453,15 @@ fn both_parts_of_the_messages_come_from_one_state_of_the_index() {
 /// How the statements of the view find their rows, in the order of
 /// [`the_view_walks_its_indexes_in_order`]: each by the index that holds them in the
 /// order of the view, so that no step sorts and none reads a whole table.
-const SESSION_VIEW_STEPS: [&str; 6] = [
+const SESSION_VIEW_STEPS: [&str; 7] = [
     "SEARCH sessions USING INDEX sqlite_autoindex_sessions_1 (session_uuid=? AND agent_id=?)",
     "SEARCH messages USING INDEX messages_session_order (session_id=? AND ts=?)",
     "SEARCH messages USING INDEX messages_session_order (session_id=? AND ts=? AND id>?)",
     "SEARCH messages USING INDEX messages_session_order (session_id=? AND ts>?)",
     "SEARCH messages USING INDEX messages_session_order (session_id=? AND ts>?)",
     "SEARCH content_blocks USING INDEX sqlite_autoindex_content_blocks_1 (message_id=?)",
+    "SEARCH content_blocks USING INDEX sqlite_autoindex_content_blocks_1 \
+     (message_id=? AND block_index>?)",
 ];
 
 #[test]
@@ -2429,6 +2492,7 @@ fn the_view_walks_its_indexes_in_order() {
             ],
         ),
         query_plan(BLOCKS_SQL, &[(":message", &message), (":prefix", &prefix)]),
+        query_plan(BARE_BLOCKS_SQL, &[(":message", &message), (":after", &id)]),
     ];
     for (plan, step) in plans.iter().zip(SESSION_VIEW_STEPS) {
         assert_eq!(plan, &[step]);
@@ -2500,6 +2564,16 @@ fn the_order_comes_from_the_statements_not_from_the_indexes() {
             assert_eq!(blocks, want);
         }
     }
+    // Room for one byte of text: the room runs out in the first block, and the blocks
+    // after it come from the statement that does not read their text.
+    let budget = MESSAGE_ENVELOPE + BLOCK_ENVELOPE + 1;
+    let read = read_view(&conn, &request(BARE_SESSION, None, 1), budget).expect("a page");
+    let indexes: Vec<u32> = read.page.items[0]
+        .blocks
+        .iter()
+        .map(|block| block.index)
+        .collect();
+    assert_eq!(indexes, [0, 1, 2]);
 }
 
 #[test]

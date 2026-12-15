@@ -30,8 +30,12 @@
 //! takes its envelope past the budget: with at most 4 096 blocks in a message, as the
 //! index stores them (a block at a later position is an error), at most 1 008 091 bytes.
 //!
-//! Only the first bytes of each stored text are read, and a message that does not fit
-//! is read no further, so a page takes little more memory than it returns.
+//! SQLite reads the whole stored text and tool name of each block that a page reads,
+//! though it hands out only the first 8 KiB and one byte of the text: the index keeps
+//! at most 64 KiB of the text of a block, and does not cut tool names. A message that
+//! does not fit is read no further than the block that runs past the budget, and the
+//! blocks of the first message of a page after its room runs out are read without
+//! their tool names and text.
 //!
 //! Pages are read in transactions of their own. When the index is written between two
 //! pages, a message never shows twice, since its time and row id never change, though a
@@ -103,6 +107,14 @@ const TIMED_SQL: &str = "SELECT id, role, ts, is_sidechain, is_meta, is_compact_
 const BLOCKS_SQL: &str = "SELECT block_index, kind, tool_name, is_error, \
      substr(CAST(text AS BLOB), 1, :prefix), truncated \
      FROM content_blocks WHERE message_id = :message ORDER BY block_index";
+/// The blocks of the message `:message` after the block at `:after`, in order, and
+/// whether each has a tool name or text, or a stored text that was cut: the lengths
+/// come from the header of the row, so neither the tool name nor the text is read.
+const BARE_BLOCKS_SQL: &str = "SELECT block_index, kind, is_error, \
+     CASE WHEN octet_length(tool_name) > 0 OR octet_length(text) > 0 THEN 1 \
+     ELSE truncated END \
+     FROM content_blocks WHERE message_id = :message AND block_index > :after \
+     ORDER BY block_index";
 
 /// Where reading a part of the messages starts.
 #[derive(Clone, Copy)]
@@ -306,7 +318,8 @@ fn fill_page(
 
 /// Gives `message` its blocks and returns the bytes that it counts, or returns `None`,
 /// and stops reading, once they run past `left`. The `first` message of a page always
-/// gets its blocks, each with as much of its tool name and text as fits in `left`.
+/// gets its blocks, each with as much of its tool name and text as fits in `left`; once
+/// none is left, the blocks after are read without either.
 fn add_blocks(
     conn: &Connection,
     message: &mut MessageView,
@@ -328,9 +341,39 @@ fn add_blocks(
         };
         let (block, bytes) = read_block(row, &mut room)?;
         used += bytes;
+        let after = block.index;
         message.blocks.push(block);
+        if room == 0 {
+            drop(rows);
+            let shown = message.blocks.len();
+            add_bare_blocks(conn, message, after)?;
+            return Ok(Some(used + (message.blocks.len() - shown) * BLOCK_ENVELOPE));
+        }
     }
     Ok(None)
+}
+
+/// Gives `message` its blocks after the block at `after` without their tool names and
+/// text, which are not read; each is marked as cut when it has either, or when its
+/// stored text was cut.
+fn add_bare_blocks(
+    conn: &Connection,
+    message: &mut MessageView,
+    after: u32,
+) -> Result<(), QueryError> {
+    let mut statement = conn.prepare_cached(BARE_BLOCKS_SQL)?;
+    let mut rows = statement.query(named_params! {":message": message.id, ":after": after})?;
+    while let Some(row) = rows.next()? {
+        message.blocks.push(BlockView {
+            index: block_index(row.get(0)?)?,
+            kind: block_kind(row.get_ref(1)?)?,
+            text: None,
+            truncated: row.get(3)?,
+            tool_name: None,
+            is_error: row.get(2)?,
+        });
+    }
+    Ok(())
 }
 
 /// A block as its row holds it, with as much of its tool name and of the preview of its

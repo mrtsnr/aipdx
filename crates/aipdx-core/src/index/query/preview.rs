@@ -13,8 +13,8 @@ const TEXT_PREVIEW: usize = 8 * 1024;
 const TOOL_INPUT_PREVIEW: usize = 4 * 1024;
 /// Most bytes shown of the text of a tool result: 2 KiB.
 const TOOL_RESULT_PREVIEW: usize = 2 * 1024;
-/// Bytes read of the stored text of a block: one more than the largest preview, so that
-/// a text longer than its preview shows as such.
+/// Bytes handed out of the stored text of a block: one more than the largest preview, so
+/// that a text longer than its preview shows as such.
 pub(super) const TEXT_PREFIX: usize = TEXT_PREVIEW + 1;
 
 /// Most bytes shown of the text of a block of `kind`: none for a block of thinking, an
