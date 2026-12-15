@@ -7,6 +7,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,6 +20,9 @@ const HOME_VAR: &str = "HOME";
 const HOME_VAR: &str = "USERPROFILE";
 /// Text that no output may hold.
 const CANARY: &str = "canary";
+/// Text of a transcript in a folder that is never read: no output and no file of the
+/// index may hold it.
+const SECRET: &str = "secretcanary";
 
 /// Every name of a run that gets to the pass, in order.
 const NAMES: [&str; 65] = [
@@ -244,14 +248,21 @@ const SESSIONS: [&str; 3] = [
     "00000000-0000-4000-8000-000000000002",
     "00000000-0000-4000-8000-000000000003",
 ];
+/// Session id of a link to a transcript.
+const LINKED: &str = "00000000-0000-4000-8000-000000000009";
 /// Longer than the stored text of a block keeps (64 KiB).
 const LONG_TEXT: usize = 70_000;
 /// Longer than the stored input of a tool call keeps (4 KiB).
 const LONG_INPUT: usize = 5_000;
 
 fn user_line(uuid: &str, project: &str) -> String {
+    said(uuid, project, &format!("{CANARY} says hello"))
+}
+
+/// A line of the user in `project` with the text `text`.
+fn said(uuid: &str, project: &str, text: &str) -> String {
     format!(
-        r#"{{"type":"user","uuid":"{uuid}","timestamp":"2026-01-02T03:04:05Z","cwd":"/work/{CANARY}-{project}","message":{{"role":"user","content":"{CANARY} says hello"}}}}"#
+        r#"{{"type":"user","uuid":"{uuid}","timestamp":"2026-01-02T03:04:05Z","cwd":"/work/{CANARY}-{project}","message":{{"role":"user","content":"{text}"}}}}"#
     )
 }
 
@@ -336,6 +347,22 @@ impl Fixture {
             })
             .sum()
     }
+}
+
+/// Whether a file in `data` holds `text`.
+fn data_holds(data: &Path, text: &str) -> bool {
+    let entries = fs::read_dir(data).expect("the data directory");
+    entries.flatten().any(|entry| {
+        let mut bytes = Vec::new();
+        fs::OpenOptions::new()
+            .read(true)
+            .open(entry.path())
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .expect("a file of the data directory");
+        bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    })
 }
 
 fn stats_args(data_dir: &Path, roots: &[&Path]) -> Vec<PathBuf> {
@@ -433,6 +460,71 @@ fn refused_missing_repeated_and_relative_roots_are_counted() {
     ] {
         assert_eq!(ran.count(name), count, "{name}");
     }
+}
+
+/// Puts a transcript holding [`SECRET`] into a folder `secret` that a location of
+/// `env` makes secret, and runs over root `a`, `secret` itself and a link to it from
+/// outside, with a link to the transcript inside root `a`. Checks that both roots are
+/// refused, that the link inside root `a` is not followed, and that the index holds
+/// the text of root `a` but nothing of `secret`.
+#[cfg(unix)]
+fn expect_kept_out(fixture: &Fixture, secret: &Path, env: &[(&str, &Path)]) {
+    use std::os::unix::fs::symlink;
+
+    fixture.write(secret, "p9", SESSIONS[0], &[said("u9", "p9", SECRET)]);
+    let transcript = Fixture::project(secret, "p9").join(format!("{}.jsonl", SESSIONS[0]));
+    let inside = Fixture::project(&fixture.root_a, "p1").join(format!("{}.jsonl", LINKED));
+    symlink(&transcript, inside).expect("a link to the transcript");
+    let link = fixture.scratch.path("outside");
+    symlink(secret, &link).expect("a link to the folder");
+    let data = fixture.scratch.path("data");
+    let mut program = fixture.program();
+    for (name, value) in env {
+        program.env(name, value);
+    }
+    let ran = run(program.args(stats_args(&data, &[&fixture.root_a, secret, &link])));
+    assert_eq!((ran.code, ran.stderr.as_str()), (DONE, ""));
+    for (name, count) in [
+        ("roots_given", 3),
+        ("roots_accepted", 1),
+        ("roots_denied", 2),
+        ("scan_links", 1),
+        ("files_read_to_end", 2),
+        ("messages_added", 3),
+    ] {
+        assert_eq!(ran.count(name), count, "{name}");
+    }
+    assert!(data_holds(&data, "says hello"), "the index holds root a");
+    assert!(
+        !data_holds(&data, SECRET),
+        "the index holds nothing of the secret"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_home_variable_keeps_the_folders_of_keys_out() {
+    let fixture = Fixture::new();
+    let secret = fixture.home.join(".ssh").join("claude");
+    expect_kept_out(&fixture, &secret, &[]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_configuration_variable_keeps_its_state_folders_out() {
+    let fixture = Fixture::new();
+    let config = fixture.scratch.path("config");
+    let secret = config.join("shell-snapshots");
+    expect_kept_out(&fixture, &secret, &[("CLAUDE_CONFIG_DIR", &config)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_profile_variable_keeps_the_profile_folder_out() {
+    let fixture = Fixture::new();
+    let profiles = fixture.scratch.path("profiles");
+    let secret = profiles.join("claude");
+    expect_kept_out(&fixture, &secret, &[("ANTHROPIC_CONFIG_DIR", &profiles)]);
 }
 
 #[cfg(unix)]
