@@ -1,7 +1,7 @@
 /**
  * Counts, sizes, durations, shares and times as the interface writes them, for a locale and,
- * for times, a time zone. An input that is not a valid amount gives the no-value text instead
- * of a misleading number.
+ * for times, a time zone. An input that is not a finite number in the range of its formatter,
+ * of any type, gives the no-value text instead of a misleading number.
  */
 
 import { LOCALE, t } from './i18n/messages'
@@ -57,13 +57,13 @@ export function formatDuration(ms: number, locale: string = LOCALE): string {
 
 /** A share from 0 to 1 as a whole percentage: `42%`. */
 export function formatPercent(ratio: number, locale: string = LOCALE): string {
-  if (!(ratio >= 0 && ratio <= 1)) return noValue()
+  if (!isNumberWithin(ratio, 0, 1)) return noValue()
   return new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }).format(ratio + 0)
 }
 
 /** A time in milliseconds since the epoch, with a 24-hour clock: `Dec 14, 2026, 14:02`. */
 export function formatDateTime(ms: number, { locale = LOCALE, timeZone }: TimeOptions = {}): string {
-  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_TIME_MS) return noValue()
+  if (!isNumberWithin(ms, -MAX_TIME_MS, MAX_TIME_MS)) return noValue()
   return new Intl.DateTimeFormat(locale, {
     year: 'numeric',
     month: 'short',
@@ -76,8 +76,16 @@ export function formatDateTime(ms: number, { locale = LOCALE, timeZone }: TimeOp
 }
 
 /** A whole, safe and not negative number. `-0` is one; adding zero writes it as `0`. */
-function isAmount(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0
+function isAmount(value: unknown): value is number {
+  return isNumberWithin(value, 0, Number.MAX_SAFE_INTEGER) && Number.isInteger(value)
+}
+
+/**
+ * The one input check of every formatter: a finite number from `min` to `max`. A value of any
+ * other type is not one, even when a comparison would coerce it (`null >= 0` holds).
+ */
+function isNumberWithin(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
 }
 
 function roundSize(value: number): number {

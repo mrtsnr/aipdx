@@ -20,6 +20,45 @@ const NOT_AMOUNTS: readonly number[] = [
   Number.MAX_VALUE,
 ]
 
+// Values a caller can pass once the type check is bypassed, and numbers that are not finite.
+// A comparison would coerce several of them (`null >= 0`, `true <= 1`, `[1] <= 1`).
+const NOT_FINITE_NUMBERS: ReadonlyArray<readonly [string, unknown]> = [
+  ['null', null],
+  ['undefined', undefined],
+  ['true', true],
+  ['false', false],
+  ['the string 1', '1'],
+  ['the string 0.5', '0.5'],
+  ['an empty string', ''],
+  ['NaN', Number.NaN],
+  ['Infinity', Number.POSITIVE_INFINITY],
+  ['-Infinity', Number.NEGATIVE_INFINITY],
+  ['the bigint 1', BigInt(1)],
+  ['the bigint 0', BigInt(0)],
+  ['an empty object', {}],
+  ['an object whose value is 1', { valueOf: () => 1 }],
+  ['the array [1]', [1]],
+]
+
+// Each formatter with its input alone; the time zone is fixed so no output follows the system.
+const FORMATTERS: ReadonlyArray<readonly [string, (value: number) => string]> = [
+  ['formatCount', (value) => formatCount(value)],
+  ['formatBytes', (value) => formatBytes(value)],
+  ['formatDuration', (value) => formatDuration(value)],
+  ['formatPercent', (value) => formatPercent(value)],
+  ['formatDateTime', (value) => formatDateTime(value, { timeZone: 'UTC' })],
+]
+
+describe('every formatter', () => {
+  it.each(
+    FORMATTERS.flatMap(([name, format]) =>
+      NOT_FINITE_NUMBERS.map(([label, value]) => [name, label, format, value] as const),
+    ),
+  )('%s gives the no-value text for %s', (_name, _label, format, value) => {
+    expect(format(value as number)).toBe(NO_VALUE)
+  })
+})
+
 describe('formatCount', () => {
   it.each([
     [0, '0'],
