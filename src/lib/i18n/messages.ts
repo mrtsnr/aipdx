@@ -51,6 +51,8 @@ export const en = {
   'error.kind.ipc_command_not_found': 'this build does not have that feature yet',
   'error.kind.ipc_not_allowed': 'the app did not allow this request',
   'error.kind.unknown': 'something went wrong',
+  'format.noValue': 'unknown',
+  'format.underOneMinute': 'under 1 min',
 } as const satisfies Dictionary
 
 export type MessageKey = TextKey<typeof en>
