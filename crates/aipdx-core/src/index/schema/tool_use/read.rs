@@ -40,7 +40,9 @@
 //! the input. A key that holds one is decoded only up to one byte past the whole stored
 //! text: a longer key has a line that cannot show, whatever its name. Two keys that
 //! agree that far are compared, and told apart when they repeat, by reading the rest of
-//! both from the input side by side. Each reading of an object compares its keys anew:
+//! both from the input side by side. Read again, an object keeps each key with its
+//! lines in the order read and sorts them once at its end. Each reading of an object
+//! compares its keys anew:
 //! like the reading of what lies inside them, comparing long keys inside nested objects
 //! that are each read again takes twice as long for each of them.
 
@@ -262,6 +264,7 @@ fn object_lines(json: &str, depth: usize) -> Option<Lines<'_>> {
 fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'_>>> {
     let mut walk = Walk { json, at: 0 };
     let mut keys = KeyLines::default();
+    let mut every = Vec::new();
     let mut left_out = false;
     walk.take(OBJECT_START).then_some(())?;
     let mut more = !walk.take(OBJECT_END);
@@ -285,18 +288,44 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
                 lines: &mut lines,
             }
             .add(value)?;
-            keys.set(key, lines);
             if bounded {
+                keys.set(key, lines);
                 keys.drop_hidden();
+            } else {
+                every.push((key, lines));
             }
         }
         more = walk.next_of(OBJECT_END)?;
     }
-    let mut lines = keys.into_lines();
+    let mut lines = if bounded {
+        keys.into_lines()
+    } else {
+        in_key_order(every)
+    };
     if left_out {
         lines.leave_out_rest();
     }
     Some(Some(lines))
+}
+
+/// The lines of the keys of an object, each key with the lines of its last value, in
+/// key order, up to those that take more than the stored text holds. `every` holds each
+/// key read with the lines of its value, in the order read. Sorting them once goes over
+/// the memory in order, where putting each key in its place in a tree goes all over it.
+fn in_key_order<'a>(mut every: Vec<(Key<'a>, Lines<'a>)>) -> Lines<'a> {
+    every.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut all = Lines::default();
+    let mut keys = every.into_iter().peekable();
+    while let Some((key, lines)) = keys.next() {
+        if keys.peek().is_some_and(|(next, _)| *next == key) {
+            continue;
+        }
+        if all.is_full() {
+            break;
+        }
+        all.append(lines);
+    }
+    all
 }
 
 /// Where the lines of a value go: under `name`, the key of the nearest object around
