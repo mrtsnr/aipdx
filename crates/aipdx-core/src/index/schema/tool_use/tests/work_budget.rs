@@ -29,7 +29,8 @@ const WHITE_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 /// Units of work that the reader counts, written out here so that a change of them
 /// fails the tests: for each byte of a reading, each reading of an object and of a
 /// list besides, each key, each key written with an escape besides, each item of a
-/// list, each string and each line.
+/// list, each string and each line, and besides each line that the reading again of an
+/// object keeps until its end.
 const READ: usize = 2;
 const OBJECT: usize = 130;
 const LIST: usize = 48;
@@ -38,12 +39,16 @@ const ESCAPED_KEY: usize = 108;
 const ITEM: usize = 3;
 const STRING: usize = 28;
 const LINE: usize = 94;
+const KEPT_LINE: usize = 10;
 /// Units for each comparison of two keys, and besides for one that sorts the keys of
 /// an object read again.
 const COMPARE: usize = 10;
 const SORT: usize = 14;
 /// Units for each byte read to compare the rest of two long keys, of either key.
 const REST_BYTE: usize = 8;
+/// Bytes of a key written with an escape that are decoded: the rest of a longer key is
+/// read again from the input only to compare it.
+const DECODED_KEY: usize = 4097;
 /// Units for each byte of an input, and besides, that its flattening may take.
 const PER_BYTE: usize = 80;
 const PER_INPUT: usize = 1024;
@@ -360,6 +365,21 @@ fn the_work_counts_each_reading_key_item_and_line() {
         compared >= COMPARE && compared.is_multiple_of(COMPARE),
         "{compared}"
     );
+    // Read again at once, after a long key and a key that it drops: one string more in
+    // the list counts in both readings, and the second keeps its line to the end.
+    let read_again = |count: usize| {
+        let input = format!(
+            r#"{{"!":"{}","~~~":{},"!":"y"}}"#,
+            "x".repeat(LONG),
+            strings(count)
+        );
+        spent(OTHER_TOOL, &input)
+    };
+    let item = r#","v""#.len();
+    assert_eq!(
+        read_again(2) - read_again(1),
+        2 * (READ * 2 * item + ITEM + STRING + LINE) + KEPT_LINE
+    );
     assert_eq!(input_budget(1000), PER_BYTE * 1000 + PER_INPUT);
 }
 
@@ -491,8 +511,12 @@ fn comparing_the_rest_of_two_long_keys_counts_the_bytes_read() {
     assert_eq!(same.len(), differ.len());
     let read_through = spent(OTHER_TOOL, &same);
     let read_little = spent(OTHER_TOOL, &differ);
-    assert!(
-        read_through >= read_little + REST_BYTE * 2 * rest,
+    // Each key is decoded up to its first `DECODED_KEY` bytes; the rest of both, up to
+    // the end of their escapes, is read to compare them, once.
+    let rest_read = 2 * (start.len() + rest) + r"\n\u000a".len() - 2 * DECODED_KEY;
+    assert_eq!(
+        read_through - read_little,
+        REST_BYTE * rest_read,
         "{read_through} {read_little}"
     );
 }
