@@ -45,7 +45,7 @@
 //! one that is deleted is not found.
 
 use rusqlite::types::{ToSql, ValueRef};
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{CachedStatement, Connection, Row, named_params};
 
 use super::cursor::{MessagePosition, message_cursor, read_message_cursor};
 use super::error::{Argument, QueryError};
@@ -297,12 +297,13 @@ fn fill_page(
     limit: usize,
     budget: usize,
 ) -> Result<Page<MessageView>, QueryError> {
+    let mut statement = conn.prepare_cached(BLOCKS_SQL)?;
     let mut more = messages.len() > limit;
     let mut left = budget;
     let mut items: Vec<MessageView> = Vec::with_capacity(limit);
     for mut message in messages.into_iter().take(limit) {
         let first = items.is_empty();
-        let Some(used) = add_blocks(conn, &mut message, (left, first))? else {
+        let Some(used) = add_blocks(conn, &mut statement, &mut message, (left, first))? else {
             more = true;
             break;
         };
@@ -316,12 +317,14 @@ fn fill_page(
     Ok(Page { items, next_cursor })
 }
 
-/// Gives `message` its blocks and returns the bytes that it counts, or returns `None`,
-/// and stops reading, once they run past `left`. The `first` message of a page always
-/// gets its blocks, each with as much of its tool name and text as fits in `left`; once
-/// none is left, the blocks after are read without either.
+/// Gives `message` its blocks, read with `statement`, prepared from [`BLOCKS_SQL`], and
+/// returns the bytes that it counts, or returns `None`, and stops reading, once they run
+/// past `left`. The `first` message of a page always gets its blocks, each with as much
+/// of its tool name and text as fits in `left`; once none is left, the blocks after are
+/// read without either.
 fn add_blocks(
     conn: &Connection,
+    statement: &mut CachedStatement<'_>,
     message: &mut MessageView,
     (left, first): (usize, bool),
 ) -> Result<Option<usize>, QueryError> {
@@ -333,7 +336,6 @@ fn add_blocks(
     };
     // A few kilobytes, so the conversion holds.
     let prefix = i64::try_from(TEXT_PREFIX).map_err(|_| QueryError::Unexpected)?;
-    let mut statement = conn.prepare_cached(BLOCKS_SQL)?;
     let mut rows = statement.query(named_params! {":message": message.id, ":prefix": prefix})?;
     while first || used <= left {
         let Some(row) = rows.next()? else {
