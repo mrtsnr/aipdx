@@ -78,6 +78,7 @@ export const en = {
 export type MessageKey = TextKey<typeof en>
 
 export type PluralMessageKey = PluralKey<typeof en>
+
 /**
  * Text of the debug smoke page. Only that page imports it, and the page exists only in debug
  * builds, so none of this text ships in a release build.
