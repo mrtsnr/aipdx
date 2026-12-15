@@ -3,13 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::hooks::AuthAction;
 use rusqlite::types::ToSql;
 use rusqlite::{Connection, OpenFlags, named_params, params};
+use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    BLOCKS_SQL, HEADER_SQL, PAGE_TEXT_BUDGET, TIMED_FIRST_SQL, TIMED_SQL, UNTIMED_FIRST_SQL,
-    UNTIMED_SQL, get_session, read_view,
+    BLOCK_ENVELOPE, BLOCKS_SQL, HEADER_SQL, HEADER_TEXT_MAX, MESSAGE_ENVELOPE, PAGE_BUDGET,
+    TIMED_FIRST_SQL, TIMED_SQL, TOOL_NAME_MAX, UNTIMED_FIRST_SQL, UNTIMED_SQL, get_session,
+    read_view,
 };
-use crate::dto::page::Cursor;
+use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{
     BlockKind, BlockView, MessageView, Role, SessionHeader, SessionRequest, SessionView,
 };
@@ -19,6 +21,7 @@ use crate::index::query::preview::TEXT_PREFIX;
 use crate::index::query::tests::{NewSession, TestIndex, query_plan, write_while_preparing};
 use crate::index::query::{Argument, MESSAGE_PAGE_MAX, QueryError};
 use crate::testutil::random::SplitMix64;
+use crate::transcript::MAX_CONTENT_BLOCKS;
 
 /// Stands for transcript text and paths in a test that checks where they go.
 const CANARY: &str = "canary-3be9";
@@ -34,6 +37,19 @@ const RESULT_PREVIEW: usize = 2 * 1024;
 const INPUT_PREVIEW: usize = 4 * 1024;
 /// More pages than any session of these tests has.
 const MOST_PAGES: usize = 10_000;
+/// Bytes of JSON of a page besides its header and the messages in its list: the frame
+/// of the view, with a cursor of the most bytes that a cursor holds.
+const PAGE_FRAME: usize = 144;
+/// Most bytes that a cursor holds.
+const CURSOR_MAX_LEN: usize = 96;
+/// Most bytes of JSON of a header: a title and a working directory of control
+/// characters only, cut to their limit.
+const HEADER_JSON_MAX: usize = 49_334;
+/// Most bytes of JSON of a page, as the documentation of the view gives it.
+const PAGE_JSON_MAX: usize = 573_766;
+/// Most bytes of JSON of a page of one message that does not fit, as the documentation
+/// of the view gives it.
+const ONE_MESSAGE_PAGE_JSON_MAX: usize = 1_008_091;
 
 const ROOT_COUNT_SQL: &str = "SELECT count(*) FROM sources";
 const ADD_AGENT_SESSION_SQL: &str = "INSERT INTO sessions (session_uuid, agent_id, file_id) \
@@ -282,10 +298,7 @@ fn pages(index: &TestIndex, uuid: &str, limit: u32, budget: usize) -> Vec<Vec<Me
             !read.page.items.is_empty() || pages.is_empty(),
             "a page without messages after the first"
         );
-        assert!(
-            text_bytes(&read.page.items) <= budget,
-            "more text than the budget"
-        );
+        check_size(&read, budget);
         if let Some(first) = &header {
             assert_eq!(&read.header, first, "the header changed between pages");
         }
@@ -306,13 +319,35 @@ fn page_ids(index: &TestIndex, uuid: &str, limit: u32, budget: usize) -> Vec<Vec
         .collect()
 }
 
-/// Bytes of the text of the blocks of `messages`.
-fn text_bytes(messages: &[MessageView]) -> usize {
-    messages
-        .iter()
-        .flat_map(|message| &message.blocks)
-        .map(|block| shown(block).map_or(0, |text| text.len()))
-        .sum()
+/// Bytes of the JSON of `value`.
+fn json_size_of<T: Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_vec(value).expect("serializes").len()
+}
+
+/// Bytes that JSON takes for `text`, quotes left out.
+fn json_size(text: &str) -> usize {
+    json_size_of(text) - 2
+}
+
+/// Checks that the JSON of `read`, a page read with `budget`, takes no more than the
+/// budget, its header and its frame; only a page of one message may take more, by the
+/// envelopes of that message and of its blocks.
+fn check_size(read: &SessionView, budget: usize) {
+    let size = json_size_of(read);
+    let most = PAGE_FRAME + json_size_of(&read.header) + budget;
+    let first_blocks = read
+        .page
+        .items
+        .first()
+        .map_or(0, |first| first.blocks.len());
+    let over = MESSAGE_ENVELOPE + first_blocks * BLOCK_ENVELOPE;
+    assert!(
+        size <= most + over,
+        "{size} bytes of JSON, {most} + {over} at most"
+    );
+    if read.page.items.len() > 1 {
+        assert!(size <= most, "{size} bytes of JSON, {most} at most");
+    }
 }
 
 /// The text that a block shows, read through its serialized form.
@@ -356,40 +391,67 @@ fn role_of(role: Option<&str>) -> Role {
     }
 }
 
-/// What a page shows of `block`, the block at `index`, with at most `room` bytes of
-/// text, the bytes of text shown, and whether `room` cut the text, which leaves no room
-/// for the blocks after it.
-fn expected_block(index: u32, block: &NewBlock, room: usize) -> (BlockView, usize, bool) {
-    let preview = preview_of(block.kind);
-    let most = preview.min(room);
-    let (text, cut) = match &block.text {
-        None => ("", false),
-        Some(text) if text.len() <= most => (text.as_str(), false),
-        Some(text) => (&text[..text.floor_char_boundary(most)], true),
+/// What a page shows of a stored text or tool name `part`: its first `most` bytes, cut
+/// on a character boundary, and of those the characters that fit in `room` bytes of
+/// JSON, which they are taken from; no room is left once a part is cut. Also whether
+/// any of `part` is left out, and the bytes of JSON that what is shown takes.
+fn expected_part(
+    part: Option<&str>,
+    most: usize,
+    room: &mut usize,
+) -> (Option<String>, bool, usize) {
+    let Some(part) = part else {
+        return (None, false, 0);
     };
+    let start = &part[..part.floor_char_boundary(most)];
+    let whole = json_size(start);
+    if whole <= *room {
+        *room -= whole;
+        let shown = (!start.is_empty()).then(|| start.to_owned());
+        return (shown, start.len() < part.len(), whole);
+    }
+    let mut kept = String::new();
+    let mut used = 0;
+    for character in start.chars() {
+        let bytes = json_size(character.encode_utf8(&mut [0; 4]));
+        if used + bytes > *room {
+            break;
+        }
+        used += bytes;
+        kept.push(character);
+    }
+    *room = 0;
+    ((!kept.is_empty()).then_some(kept), true, used)
+}
+
+/// What a page shows of `block`, the block at `index`, with what is left of `room`
+/// bytes, which it takes from, and the bytes that the block counts.
+fn expected_block(index: u32, block: &NewBlock, room: &mut usize) -> (BlockView, usize) {
+    *room = room.saturating_sub(BLOCK_ENVELOPE);
+    let (tool_name, name_cut, name_bytes) =
+        expected_part(block.tool_name.as_deref(), TOOL_NAME_MAX, room);
+    let (text, text_cut, text_bytes) =
+        expected_part(block.text.as_deref(), preview_of(block.kind), room);
     let view = BlockView {
         index,
         kind: kind_of(block.kind),
-        text: (!text.is_empty()).then(|| ShownText::new(text.to_owned())),
-        truncated: block.truncated || cut,
-        tool_name: block.tool_name.clone().map(ShownText::new),
+        text: text.map(ShownText::new),
+        truncated: block.truncated || name_cut || text_cut,
+        tool_name: tool_name.map(ShownText::new),
         is_error: block.is_error,
     };
-    (view, text.len(), cut && room <= preview)
+    (view, BLOCK_ENVELOPE + name_bytes + text_bytes)
 }
 
-/// What a page shows of `message`, the message with the row id `id`, and the bytes of
-/// text shown; the first message of a page has at most `room` bytes of text in all.
+/// What a page shows of `message`, the message with the row id `id`, and the bytes that
+/// it counts; the first message of a page shows what fits in `room` bytes.
 fn expected_message(id: i64, message: &NewMessage, room: Option<usize>) -> (MessageView, usize) {
-    let mut left = room.unwrap_or(usize::MAX);
-    let mut used = 0;
+    let mut used = MESSAGE_ENVELOPE;
+    let mut left = room.map_or(usize::MAX, |room| room.saturating_sub(MESSAGE_ENVELOPE));
     let mut blocks = Vec::new();
     for (index, block) in (0..).zip(&message.blocks) {
-        let (view, bytes, ran_out) = expected_block(index, block, left);
+        let (view, bytes) = expected_block(index, block, &mut left);
         used += bytes;
-        if room.is_some() {
-            left = if ran_out { 0 } else { left - bytes };
-        }
         blocks.push(view);
     }
     let view = MessageView {
@@ -428,10 +490,10 @@ fn expected_pages(
             let (id, message) = messages[at];
             let first = page.is_empty();
             let (view, used) = expected_message(id, message, first.then_some(left));
-            if used > left {
+            if !first && used > left {
                 break;
             }
-            left -= used;
+            left = left.saturating_sub(used);
             page.push(view);
             at += 1;
         }
@@ -780,7 +842,7 @@ fn messages_come_untimed_first_then_by_time_and_row_id() {
     let ids = add_messages(&mut index, &session, &messages);
     let order = [1, 5, 6, 3, 7, 0, 4, 8, 2].map(|n| ids[n]);
     for limit in [1, 2, 3, 4, 9, MESSAGE_PAGE_MAX] {
-        let read = page_ids(&index, &session.uuid, limit, PAGE_TEXT_BUDGET).concat();
+        let read = page_ids(&index, &session.uuid, limit, PAGE_BUDGET).concat();
         assert_eq!(read, order, "limit {limit}");
     }
 }
@@ -819,7 +881,7 @@ fn messages_at_the_ends_of_the_row_ids_are_shown() {
         let refs: Vec<(i64, &NewMessage)> = added.iter().map(|(id, new)| (*id, new)).collect();
         let want: Vec<i64> = in_view_order(&refs).iter().map(|(id, _)| *id).collect();
         for limit in [1, 2, 3, MESSAGE_PAGE_MAX] {
-            let read = page_ids(&index, &session.uuid, limit, PAGE_TEXT_BUDGET).concat();
+            let read = page_ids(&index, &session.uuid, limit, PAGE_BUDGET).concat();
             assert_eq!(read, want, "{messages:?}, limit {limit}");
         }
     }
@@ -854,7 +916,7 @@ fn title_records_and_other_sessions_are_left_out() {
         add_message(&mut index, &other, &message(Some(ts), Vec::new()));
         add_message(&mut index, &other, &message(None, Vec::new()));
     }
-    let read = page_ids(&index, &session.uuid, 2, PAGE_TEXT_BUDGET).concat();
+    let read = page_ids(&index, &session.uuid, 2, PAGE_BUDGET).concat();
     assert_eq!(read, kept);
 }
 
@@ -864,7 +926,7 @@ fn two_hundred_and_one_messages_take_two_pages() {
     let session = bare_session(&mut index);
     let messages = vec![message(None, Vec::new()); 201];
     let ids = add_messages(&mut index, &session, &messages);
-    let read = page_ids(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_TEXT_BUDGET);
+    let read = page_ids(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_BUDGET);
     assert_eq!(read, [ids[..200].to_vec(), ids[200..].to_vec()]);
 }
 
@@ -891,7 +953,7 @@ fn a_smaller_limit_takes_more_pages() {
     let chunks = |size: usize| order.chunks(size).map(<[i64]>::to_vec).collect::<Vec<_>>();
     for limit in [1_u32, 2, 3, 6, 7] {
         let size = usize::try_from(limit).expect("small");
-        let read = page_ids(&index, &session.uuid, limit, PAGE_TEXT_BUDGET);
+        let read = page_ids(&index, &session.uuid, limit, PAGE_BUDGET);
         assert_eq!(read, chunks(size), "limit {limit}");
     }
     let first = view(&index, &request(&session.uuid, None, 3)).expect("a page");
@@ -913,22 +975,47 @@ fn filler(len: usize) -> String {
     "a".repeat(len)
 }
 
+/// Bytes that a message of one block of 8 KiB of text counts.
+const FULL_MESSAGE: usize = 149 + 106 + 8192;
+
+/// Adds the messages given to `session` in one transaction and returns their row ids.
+fn add_many(index: &mut TestIndex, session: &TestSession, messages: &[NewMessage]) -> Vec<i64> {
+    index.writer().execute_batch(BEGIN_SQL).expect("begin");
+    let ids = add_messages(index, session, messages);
+    index.writer().execute_batch(COMMIT_SQL).expect("commit");
+    ids
+}
+
+/// The number of messages on each page of the session `uuid`, read with `budget`.
+fn page_lengths(index: &TestIndex, uuid: &str, budget: usize) -> Vec<usize> {
+    pages(index, uuid, MESSAGE_PAGE_MAX, budget)
+        .iter()
+        .map(Vec::len)
+        .collect()
+}
+
 #[test]
-fn a_page_holds_exactly_the_text_budget() {
-    // 64 messages of 8 KiB of text are 512 KiB: they fill the first page, and the
-    // message after them, of one byte, starts the second.
+fn a_page_holds_exactly_its_budget() {
+    // 62 messages of 8 KiB of text count 523 714 bytes; a message of 319 bytes of text
+    // counts the 574 bytes left, so 63 messages fill the first page, and the message
+    // after them, of one byte, starts the second.
+    assert_eq!(
+        FULL_MESSAGE,
+        MESSAGE_ENVELOPE + BLOCK_ENVELOPE + TEXT_PREVIEW
+    );
+    assert_eq!(PAGE_BUDGET - 62 * FULL_MESSAGE, 574);
     let mut index = TestIndex::new();
     let session = bare_session(&mut index);
-    let mut messages = vec![message(None, vec![text(&filler(TEXT_PREVIEW))]); 64];
+    let mut messages = vec![message(None, vec![text(&filler(TEXT_PREVIEW))]); 62];
+    messages.push(message(None, vec![text(&filler(319))]));
     messages.push(message(None, vec![text("z")]));
-    let ids = add_messages(&mut index, &session, &messages);
-    let read = pages(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_TEXT_BUDGET);
-    assert_eq!(text_bytes(&read[0]), 512 * 1024);
+    let ids = add_many(&mut index, &session, &messages);
+    let read = pages(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_BUDGET);
     let read_ids: Vec<Vec<i64>> = read
         .iter()
         .map(|page| page.iter().map(|message| message.id).collect())
         .collect();
-    assert_eq!(read_ids, [ids[..64].to_vec(), ids[64..].to_vec()]);
+    assert_eq!(read_ids, [ids[..63].to_vec(), ids[63..].to_vec()]);
     assert!(
         read.concat()
             .iter()
@@ -937,40 +1024,335 @@ fn a_page_holds_exactly_the_text_budget() {
 }
 
 #[test]
-fn a_page_stops_before_the_text_budget() {
-    // One byte more than 512 KiB: the message that holds it starts the second page.
+fn a_page_stops_before_its_budget() {
+    // One byte more than the budget: the message that holds it starts the second page.
     let mut index = TestIndex::new();
     let session = bare_session(&mut index);
-    let mut messages = vec![message(None, vec![text(&filler(TEXT_PREVIEW))]); 64];
-    messages[63].blocks.push(text("z"));
+    let mut messages = vec![message(None, vec![text(&filler(TEXT_PREVIEW))]); 62];
+    messages.push(message(None, vec![text(&filler(320))]));
     messages.push(message(None, vec![text("y")]));
-    let ids = add_messages(&mut index, &session, &messages);
-    let read = page_ids(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_TEXT_BUDGET);
-    assert_eq!(read, [ids[..63].to_vec(), ids[63..].to_vec()]);
+    let ids = add_many(&mut index, &session, &messages);
+    let read = page_ids(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_BUDGET);
+    assert_eq!(read, [ids[..62].to_vec(), ids[62..].to_vec()]);
 }
 
 #[test]
 fn the_budget_counts_bytes_not_characters() {
-    // Characters of two bytes: 4 096 of them fill the 8 KiB preview of a block, and 64
-    // such blocks fill the budget.
+    // Characters of two bytes: 4 096 of them fill the 8 KiB preview of a block, and
+    // the pages are those of the same bytes of ASCII.
     let mut index = TestIndex::new();
     let session = bare_session(&mut index);
     let wide = "\u{e9}".repeat(TEXT_PREVIEW / 2);
-    let mut messages = vec![message(None, vec![text(&wide)]); 64];
+    let mut messages = vec![message(None, vec![text(&wide)]); 62];
+    let last = format!("a{}", "\u{e9}".repeat(159));
+    messages.push(message(None, vec![text(&last)]));
     messages.push(message(None, vec![text("z")]));
-    let ids = add_messages(&mut index, &session, &messages);
-    let read = page_ids(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_TEXT_BUDGET);
-    assert_eq!(read, [ids[..64].to_vec(), ids[64..].to_vec()]);
+    let ids = add_many(&mut index, &session, &messages);
+    let read = page_ids(&index, &session.uuid, MESSAGE_PAGE_MAX, PAGE_BUDGET);
+    assert_eq!(read, [ids[..63].to_vec(), ids[63..].to_vec()]);
+}
+
+#[test]
+fn escapes_count_as_json_writes_them() {
+    // 64 messages of 8 KiB of one character each: a control character takes six bytes
+    // of JSON, a quote two, the delete character one; so 10, 31 or 62 messages fit on
+    // a page.
+    let cases = [
+        ("\u{1}", vec![10, 10, 10, 10, 10, 10, 4]),
+        ("\"", vec![31, 31, 2]),
+        ("\\", vec![31, 31, 2]),
+        ("\n", vec![31, 31, 2]),
+        ("\u{7f}", vec![62, 2]),
+    ];
+    for (character, lengths) in cases {
+        let mut index = TestIndex::new();
+        let session = bare_session(&mut index);
+        let block = text(&character.repeat(TEXT_PREVIEW));
+        let messages = vec![message(None, vec![block]); 64];
+        add_many(&mut index, &session, &messages);
+        let read = page_lengths(&index, &session.uuid, PAGE_BUDGET);
+        assert_eq!(read, lengths, "{character:?}");
+    }
+}
+
+#[test]
+fn blocks_without_text_count_their_envelopes() {
+    // 200 messages of 64 calls of a tool without input: each message counts 149 bytes,
+    // and each block 106 and the 4 bytes of its tool name, 7 189 bytes in all; 72 such
+    // messages fit on a page.
+    let mut index = TestIndex::new();
+    let session = bare_session(&mut index);
+    let call = NewBlock {
+        kind: "tool_use",
+        tool_name: Some("Bash".to_owned()),
+        ..NewBlock::default()
+    };
+    let messages = vec![message(None, vec![call; 64]); 200];
+    add_many(&mut index, &session, &messages);
+    assert_eq!(
+        page_lengths(&index, &session.uuid, PAGE_BUDGET),
+        [72, 72, 56]
+    );
+}
+
+#[test]
+fn tool_names_are_cut_and_counted() {
+    let mut index = TestIndex::new();
+    let session = bare_session(&mut index);
+    let names = [
+        (filler(TOOL_NAME_MAX), Some(filler(TOOL_NAME_MAX)), false),
+        (filler(TOOL_NAME_MAX + 1), Some(filler(TOOL_NAME_MAX)), true),
+        (format!("{}\u{e9}", filler(255)), Some(filler(255)), true),
+        (format!("{}\u{1f600}", filler(253)), Some(filler(253)), true),
+        (filler(1 << 20), Some(filler(TOOL_NAME_MAX)), true),
+        (String::new(), None, false),
+    ];
+    let blocks: Vec<NewBlock> = names
+        .iter()
+        .map(|(name, ..)| NewBlock {
+            kind: "tool_use",
+            tool_name: Some(name.clone()),
+            ..NewBlock::default()
+        })
+        .collect();
+    add_message(&mut index, &session, &message(None, blocks));
+    let read = view(&index, &request(&session.uuid, None, 1)).expect("a page");
+    for (block, (name, shown_name, cut)) in read.page.items[0].blocks.iter().zip(&names) {
+        let got = serde_json::to_value(&block.tool_name).expect("serializes");
+        assert_eq!(got, json!(shown_name), "{}", name.len());
+        assert_eq!(block.truncated, *cut, "{}", name.len());
+    }
+    // Messages of a tool call with a name of 300 bytes count the 256 bytes shown of
+    // it: 511 bytes each, so a budget of 1 533 bytes takes three of them, and one of
+    // 1 532 bytes takes two.
+    let mut index = TestIndex::new();
+    let session = bare_session(&mut index);
+    let call = NewBlock {
+        kind: "tool_use",
+        tool_name: Some(filler(300)),
+        ..NewBlock::default()
+    };
+    add_many(&mut index, &session, &vec![message(None, vec![call]); 6]);
+    assert_eq!(page_lengths(&index, &session.uuid, 1533), [3, 3]);
+    assert_eq!(page_lengths(&index, &session.uuid, 1532), [2, 2, 2]);
+}
+
+#[test]
+fn the_header_shows_the_start_of_a_long_title_and_working_directory() {
+    let mut index = TestIndex::new();
+    let control = "\u{1}".repeat(HEADER_TEXT_MAX + 7);
+    let session = add_session(
+        &mut index,
+        NewSession {
+            title: Some(control.clone()),
+            cwd: Some(format!("{}\u{20ac}", filler(HEADER_TEXT_MAX - 1))),
+            ..NewSession::default()
+        },
+    );
+    let read = view(&index, &request(&session.uuid, None, 1)).expect("a page");
+    let header = serde_json::to_value(&read.header).expect("serializes");
+    assert_eq!(header["title"], json!(control[..HEADER_TEXT_MAX]));
+    assert_eq!(header["cwd"], json!(filler(HEADER_TEXT_MAX - 1)));
+    assert!(json_size_of(&read.header) <= HEADER_JSON_MAX);
+    let exact = add_session(
+        &mut index,
+        NewSession {
+            title: Some(filler(HEADER_TEXT_MAX)),
+            cwd: Some(String::new()),
+            ..NewSession::default()
+        },
+    );
+    let read = view(&index, &request(&exact.uuid, None, 1)).expect("a page");
+    let header = serde_json::to_value(&read.header).expect("serializes");
+    assert_eq!(header["title"], json!(filler(HEADER_TEXT_MAX)));
+    assert_eq!(header["cwd"], json!(""));
+}
+
+#[test]
+fn the_envelopes_hold_any_message_and_block_without_text() {
+    let kinds = [
+        BlockKind::Text,
+        BlockKind::ToolUse,
+        BlockKind::ToolResult,
+        BlockKind::Thinking,
+        BlockKind::RedactedThinking,
+        BlockKind::Image,
+        BlockKind::Document,
+        BlockKind::Title,
+        BlockKind::Other,
+    ];
+    let last = u32::try_from(MAX_CONTENT_BLOCKS - 1).expect("small");
+    let mut blocks = Vec::new();
+    for (kind, index) in kinds.iter().flat_map(|kind| [(*kind, 0), (*kind, last)]) {
+        for (truncated, is_error) in [false, true].into_iter().flat_map(|truncated| {
+            [None, Some(false), Some(true)].map(|is_error| (truncated, is_error))
+        }) {
+            for empty in [None, Some(String::new())] {
+                blocks.push(BlockView {
+                    index,
+                    kind,
+                    text: empty.clone().map(ShownText::new),
+                    truncated,
+                    tool_name: empty.map(ShownText::new),
+                    is_error,
+                });
+            }
+        }
+    }
+    let block_sizes = blocks.iter().map(|block| json_size_of(block) + 1);
+    assert_eq!(block_sizes.max(), Some(BLOCK_ENVELOPE));
+    let mut message_sizes = Vec::new();
+    for (role, id) in [Role::User, Role::Assistant]
+        .into_iter()
+        .flat_map(|role| [i64::MIN, -1, 0, i64::MAX].map(|id| (role, id)))
+    {
+        for (ts, flags) in [None, Some(i64::MIN), Some(i64::MAX)]
+            .into_iter()
+            .flat_map(|ts| (0..8_u8).map(move |flags| (ts, flags)))
+        {
+            let message = MessageView {
+                id,
+                role,
+                ts,
+                is_sidechain: flags & 1 != 0,
+                is_meta: flags & 2 != 0,
+                is_compact_summary: flags & 4 != 0,
+                blocks: Vec::new(),
+            };
+            message_sizes.push(json_size_of(&message) + 1);
+        }
+    }
+    assert_eq!(message_sizes.into_iter().max(), Some(MESSAGE_ENVELOPE));
+    // With text and a tool name, a block takes at most its envelope and their JSON, and
+    // a message its envelope and its blocks.
+    let texts = ["", "a", "\u{1}\"\\\n", "\u{1f600}"];
+    let mut message = MessageView {
+        id: i64::MIN,
+        role: Role::Assistant,
+        ts: Some(i64::MIN),
+        is_sidechain: false,
+        is_meta: false,
+        is_compact_summary: false,
+        blocks: Vec::new(),
+    };
+    let mut counted = MESSAGE_ENVELOPE;
+    for (text, name) in texts
+        .iter()
+        .flat_map(|text| texts.map(|name| (*text, name)))
+    {
+        let block = BlockView {
+            text: Some(ShownText::new(text.to_owned())),
+            tool_name: Some(ShownText::new(name.to_owned())),
+            ..blocks[blocks.len() - 1].clone()
+        };
+        let bytes = BLOCK_ENVELOPE + json_size(text) + json_size(name);
+        assert!(json_size_of(&block) < bytes, "{text:?} {name:?}");
+        counted += bytes;
+        message.blocks.push(block);
+    }
+    assert!(json_size_of(&message) < counted);
+}
+
+#[test]
+fn the_page_bounds_add_up() {
+    let largest = "\u{1}".repeat(HEADER_TEXT_MAX);
+    let header = SessionHeader {
+        id: UNKNOWN_ID.to_owned(),
+        project_id: Some(i64::MIN),
+        title: Some(ShownText::new(largest.clone())),
+        cwd: Some(ShownText::new(largest)),
+        first_ts: Some(i64::MIN),
+        last_ts: Some(i64::MIN),
+        source_gone: false,
+    };
+    assert_eq!(json_size_of(&header), HEADER_JSON_MAX);
+    let frame = SessionView {
+        header,
+        page: Page {
+            items: Vec::new(),
+            next_cursor: Some(Cursor::new("1".repeat(CURSOR_MAX_LEN))),
+        },
+    };
+    assert_eq!(json_size_of(&frame), HEADER_JSON_MAX + PAGE_FRAME);
+    assert_eq!(PAGE_BUDGET + HEADER_JSON_MAX + PAGE_FRAME, PAGE_JSON_MAX);
+    let over = MESSAGE_ENVELOPE + MAX_CONTENT_BLOCKS * BLOCK_ENVELOPE;
+    assert_eq!(PAGE_JSON_MAX + over, ONE_MESSAGE_PAGE_JSON_MAX);
+    const { assert!(ONE_MESSAGE_PAGE_JSON_MAX < 1 << 20) };
+}
+
+#[test]
+fn a_page_of_the_largest_message_stays_within_its_bound() {
+    // The largest header, then a message of the most blocks, the first 30 of them with
+    // the longest tool name and 4 KiB of input, all of control characters, and the
+    // others with the tool name only: the page holds that message alone, past the
+    // budget, and the next page holds the message after it.
+    let mut index = TestIndex::new();
+    let control = "\u{1}".repeat(HEADER_TEXT_MAX);
+    let session = add_session(
+        &mut index,
+        NewSession {
+            title: Some(control.clone()),
+            cwd: Some(control),
+            first_ts: Some(i64::MIN),
+            last_ts: Some(i64::MIN),
+            ..NewSession::default()
+        },
+    );
+    let name = "\u{1}".repeat(TOOL_NAME_MAX);
+    let call = NewBlock {
+        kind: "tool_use",
+        tool_name: Some(name.clone()),
+        ..block("tool_use", &"\u{1}".repeat(INPUT_PREVIEW))
+    };
+    let named = NewBlock {
+        text: None,
+        ..call.clone()
+    };
+    let mut blocks = vec![call; 30];
+    blocks.resize(MAX_CONTENT_BLOCKS, named);
+    let largest = NewMessage {
+        kind: "assistant",
+        role: Some("assistant"),
+        ts: Some(i64::MIN),
+        blocks,
+        ..NewMessage::default()
+    };
+    let ids = add_many(
+        &mut index,
+        &session,
+        &[largest, message(None, vec![text("a")])],
+    );
+    let first = view(&index, &request(&session.uuid, None, MESSAGE_PAGE_MAX)).expect("a page");
+    let first_ids: Vec<i64> = first.page.items.iter().map(|message| message.id).collect();
+    assert_eq!(first_ids, [ids[1]]);
+    let next = first.page.next_cursor;
+    let read = view(&index, &request(&session.uuid, next, MESSAGE_PAGE_MAX)).expect("a page");
+    let read_ids: Vec<i64> = read.page.items.iter().map(|message| message.id).collect();
+    assert_eq!(read_ids, [ids[0]]);
+    let size = json_size_of(&read);
+    assert!(size > PAGE_JSON_MAX, "{size}");
+    assert!(size <= ONE_MESSAGE_PAGE_JSON_MAX, "{size}");
+    // Each of the first 19 blocks counts 26 218 bytes, so the room runs out inside the
+    // input of the block at index 19.
+    let truncated: Vec<bool> = read.page.items[0]
+        .blocks
+        .iter()
+        .map(|block| block.truncated)
+        .collect();
+    let mut expected = vec![false; 19];
+    expected.resize(MAX_CONTENT_BLOCKS, true);
+    assert_eq!(truncated, expected);
+    assert_eq!(read.page.next_cursor, None);
 }
 
 #[test]
 fn a_single_message_over_the_budget_comes_alone_with_later_blocks_withheld() {
     // 1 000 bytes, then 70 blocks of 8 KiB: the budget runs out inside the block at
-    // index 64, after 7 192 of its bytes, where a character of three bytes starts at
-    // byte 7 191; the blocks after it show no text.
+    // index 64, after 152 of its bytes, where a character of three bytes starts; the
+    // blocks after it show no text.
     let mut index = TestIndex::new();
     let session = bare_session(&mut index);
-    let straddling = format!("{}\u{20ac}{}", filler(7191), filler(1000));
+    let straddling = format!("{}\u{20ac}{}", filler(152), filler(1000));
     let mut blocks = vec![text(&filler(1000))];
     blocks.extend(vec![text(&filler(TEXT_PREVIEW)); 63]);
     blocks.push(text(&straddling));
@@ -995,7 +1377,7 @@ fn a_single_message_over_the_budget_comes_alone_with_later_blocks_withheld() {
         .collect();
     let mut expected = vec![Some(1000)];
     expected.extend([Some(TEXT_PREVIEW); 63]);
-    expected.push(Some(7191));
+    expected.push(Some(152));
     expected.extend([None; 8]);
     assert_eq!(lens, expected);
     let truncated: Vec<bool> = shown_blocks.iter().map(|block| block.truncated).collect();
@@ -1003,8 +1385,7 @@ fn a_single_message_over_the_budget_comes_alone_with_later_blocks_withheld() {
     expected.extend([true; 7]);
     expected.extend([false, true]);
     assert_eq!(truncated, expected);
-    assert_eq!(shown(&shown_blocks[64]).expect("text"), filler(7191));
-    assert_eq!(text_bytes(&first.page.items), 512 * 1024 - 1);
+    assert_eq!(shown(&shown_blocks[64]).expect("text"), filler(152));
     let cursor = first.page.next_cursor.expect("a cursor");
     let second = view(
         &index,
@@ -1018,14 +1399,25 @@ fn a_single_message_over_the_budget_comes_alone_with_later_blocks_withheld() {
 
 #[test]
 fn every_page_moves_on() {
-    // Each message holds more text than the budget: each page holds one, cut.
+    // Each message counts more than the budget: each page holds one, cut. The message
+    // and its first block count 255 bytes before its text.
     let mut index = TestIndex::new();
     let session = bare_session(&mut index);
     let messages: Vec<NewMessage> = (0..5)
         .map(|n| message(Some(n), vec![text(&filler(150)), text(&filler(30))]))
         .collect();
     let ids = add_messages(&mut index, &session, &messages);
-    for budget in [0, 1, 99, 100, 149] {
+    let cases = [
+        (0, 0),
+        (1, 0),
+        (254, 0),
+        (255, 0),
+        (256, 1),
+        (354, 99),
+        (355, 100),
+        (404, 149),
+    ];
+    for (budget, first_text) in cases {
         let read = pages(&index, &session.uuid, MESSAGE_PAGE_MAX, budget);
         let read_ids: Vec<Vec<i64>> = read
             .iter()
@@ -1037,7 +1429,7 @@ fn every_page_moves_on() {
             let blocks = &page[0].blocks;
             assert_eq!(
                 shown(&blocks[0]).map_or(0, |text| text.len()),
-                budget,
+                first_text,
                 "budget {budget}"
             );
             assert_eq!(shown(&blocks[1]), None);
@@ -1048,7 +1440,8 @@ fn every_page_moves_on() {
 
 #[test]
 fn a_message_that_does_not_fit_is_read_no_further() {
-    // The second message does not fit after the first: the page ends before it without
+    // The first message counts 260 bytes, so 260 of the budget of 520 are left; the
+    // second counts 261 with its first block, so the page ends before it without
     // reading its second block, whose stored bytes are not text. Read as the first of
     // the next page, the block is refused.
     let mut index = TestIndex::new();
@@ -1065,12 +1458,12 @@ fn a_message_that_does_not_fit_is_read_no_further() {
         .writer()
         .execute(RAW_TEXT_SQL, params![ids[1], 1, b"\xff\xfe".as_slice()])
         .expect("store bytes that are not text");
-    let first = view_within(&index, &request(&session.uuid, None, 5), 10).expect("a page");
+    let first = view_within(&index, &request(&session.uuid, None, 5), 520).expect("a page");
     let first_ids: Vec<i64> = first.page.items.iter().map(|message| message.id).collect();
     assert_eq!(first_ids, [ids[0]]);
     let next = first.page.next_cursor;
     assert_eq!(
-        view_within(&index, &request(&session.uuid, next, 5), 10),
+        view_within(&index, &request(&session.uuid, next, 5), 520),
         Err(QueryError::Unexpected)
     );
 }
@@ -1313,6 +1706,7 @@ fn values_a_message_cannot_have_are_unexpected() {
         "UPDATE messages SET role = 'User'",
         "UPDATE content_blocks SET block_index = -1",
         "UPDATE content_blocks SET block_index = 4294967296",
+        "UPDATE content_blocks SET block_index = 4096",
         "UPDATE content_blocks SET text = CAST(x'61ff62' AS TEXT)",
         "PRAGMA ignore_check_constraints = 1; UPDATE content_blocks SET kind = 'Text'",
     ];
@@ -1679,7 +2073,7 @@ const LIMITS: [u32; 5] = [1, 2, 3, 7, MESSAGE_PAGE_MAX];
 /// Chance, in percent, that random pages take one of [`LIMITS`].
 const LISTED_LIMIT_PERCENT: u64 = 50;
 /// Budgets that random pages take besides small random ones.
-const BUDGETS: [usize; 3] = [0, 1, PAGE_TEXT_BUDGET];
+const BUDGETS: [usize; 3] = [0, 1, PAGE_BUDGET];
 /// Chance, in percent, that random pages take one of [`BUDGETS`].
 const LISTED_BUDGET_PERCENT: u64 = 20;
 /// Most bytes of a small random budget.
@@ -1696,7 +2090,17 @@ const ASSISTANT_PERCENT: u64 = 50;
 const MOST_SHORT_TEXT: usize = 40;
 const LONG_SPREAD: usize = 8;
 /// Characters of random text, of one to four bytes.
-const CHARACTERS: [&str; 5] = ["a", "b", "\u{e9}", "\u{20ac}", "\u{1f600}"];
+const CHARACTERS: [&str; 9] = [
+    "a",
+    "b",
+    "\u{e9}",
+    "\u{20ac}",
+    "\u{1f600}",
+    "\"",
+    "\\",
+    "\n",
+    "\u{1}",
+];
 /// Row ids at the ends of their range, which random messages may take.
 const EXTREME_ROW_IDS: [i64; 6] = [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX];
 /// Chance, in percent, that a random session gives a message each id of
@@ -1731,13 +2135,23 @@ fn random_block(rng: &mut SplitMix64) -> NewBlock {
         kind,
         text,
         truncated: rng.chance(STORED_CUT_PERCENT),
-        tool_name: (kind == "tool_use").then(|| format!("tool-{}", rng.below(3))),
+        tool_name: (kind == "tool_use").then(|| random_tool_name(rng)),
         is_error: (kind == "tool_result").then(|| rng.chance(PERCENT_HALF)),
     }
 }
 
 /// Half the chances.
 const PERCENT_HALF: u64 = 50;
+/// Chance, in percent, that a random tool name ends a few bytes around its limit.
+const LONG_NAME_PERCENT: u64 = 30;
+
+fn random_tool_name(rng: &mut SplitMix64) -> String {
+    if rng.chance(LONG_NAME_PERCENT) {
+        let len = TOOL_NAME_MAX + rng.below(2 * LONG_SPREAD) - LONG_SPREAD;
+        return random_text(rng, len);
+    }
+    format!("tool-{}", rng.below(3))
+}
 
 fn random_message(rng: &mut SplitMix64) -> NewMessage {
     let (kind, role) = if rng.chance(ASSISTANT_PERCENT) {
@@ -1834,12 +2248,15 @@ fn message_pages_concatenate_to_the_full_view() {
         let ids: Vec<i64> = read.concat().iter().map(|message| message.id).collect();
         let want: Vec<i64> = ordered.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, want, "{case}");
-        let full = expected_pages(&ordered, usize::MAX, usize::MAX).concat();
         for page in &read {
             for (n, message) in page.iter().enumerate() {
-                let whole = full.iter().find(|m| m.id == message.id).expect("a message");
-                if n > 0 || text_bytes(std::slice::from_ref(whole)) <= budget {
-                    assert_eq!(message, whole, "{case}");
+                let (_, new) = ordered
+                    .iter()
+                    .find(|(id, _)| *id == message.id)
+                    .expect("a message");
+                let (whole, counted) = expected_message(message.id, new, None);
+                if n > 0 || counted <= budget {
+                    assert_eq!(message, &whole, "{case}");
                 }
             }
         }
@@ -1923,7 +2340,7 @@ fn both_parts_of_the_messages_come_from_one_state_of_the_index() {
     assert!(conn.is_autocommit(), "a transaction was left open");
     let ids: Vec<i64> = read.page.items.iter().map(|m| m.id).collect();
     assert_eq!(ids, [untimed]);
-    let after = page_ids(&index, &session.uuid, 5, PAGE_TEXT_BUDGET).concat();
+    let after = page_ids(&index, &session.uuid, 5, PAGE_BUDGET).concat();
     assert_eq!(after.len(), 2, "the message was not added");
 }
 

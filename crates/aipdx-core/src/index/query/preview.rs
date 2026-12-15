@@ -1,5 +1,6 @@
 //! What a page of a session shows of the stored text of a block: its first bytes, up
-//! to a limit that depends on the kind of the block, cut on a character boundary.
+//! to a limit that depends on the kind of the block, cut on a character boundary; and
+//! how much of a text fits in what is left of a page, counted as JSON writes it.
 
 use std::str;
 
@@ -50,6 +51,38 @@ pub(super) fn cut(text: &[u8], most: usize) -> Option<(&str, bool)> {
         Err(_) => return None,
     };
     Some((shown, true))
+}
+
+/// The longest start of `text`, ended on a character boundary, that JSON writes in at
+/// most `room` bytes, quotes left out; whether any of `text` is left out; and the bytes
+/// of JSON that the start takes, which are taken from `room`. Once `text` is cut, no
+/// room is left.
+pub(super) fn take<'a>(text: &'a str, room: &mut usize) -> (&'a str, bool, usize) {
+    let mut used = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        let next = used + json_len(byte);
+        if next > *room {
+            let end = text.floor_char_boundary(at);
+            *room = 0;
+            // The bytes between the boundary and the cut belong to one character past
+            // ASCII, one byte of JSON each.
+            return (&text[..end], true, used - (at - end));
+        }
+        used = next;
+    }
+    *room -= used;
+    (text, false, used)
+}
+
+/// Bytes that JSON takes for `byte` of a string: two for a quote, a backslash and the
+/// control characters with a short escape, six for the other control characters, one
+/// for any other byte.
+const fn json_len(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 2,
+        0..=0x1f => 6,
+        _ => 1,
+    }
 }
 
 #[cfg(test)]

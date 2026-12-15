@@ -9,15 +9,27 @@
 //! is read with a query of its own along the index of the messages of a session, from
 //! its first message without a bound.
 //!
-//! A page holds at most `limit` messages and at most [`PAGE_TEXT_BUDGET`] bytes of block
-//! text, tool names not counted. Each block shows the start of its stored text, as
-//! [`preview`](super::preview) cuts it, and is marked as cut when any of it is left out.
-//! A message whose text does not fit in what is left of the budget ends the page before
-//! it, unless it is the first message of the page: that one is always shown. Its blocks
-//! show their previews until one does not fit in what is left; that block shows what
-//! fits, cut on a character boundary, and the blocks after it show no text. Every block
-//! that the budget cuts is marked as cut. So every page moves on, and none holds more
-//! text than the budget.
+//! A page holds at most `limit` messages, and its messages count at most
+//! [`PAGE_BUDGET`] bytes: [`MESSAGE_ENVELOPE`] for each message and [`BLOCK_ENVELOPE`]
+//! for each block, as much as JSON takes for them besides the text that their blocks
+//! show, and the bytes that JSON takes for the tool name and the text that each block
+//! shows, escapes included. A block shows at most [`TOOL_NAME_MAX`] bytes of its tool
+//! name and the start of its stored text that [`preview`](super::preview) cuts, both
+//! cut on a character boundary, and is marked as cut when any of either is left out.
+//! A message that does not fit in what is left of the budget ends the page before it,
+//! unless it is the first message of the page: that one is always shown. Its blocks
+//! show their tool names and texts as long as they fit in what is left; the first one
+//! that does not fit shows what fits, and the blocks after it show neither. Every block
+//! that the budget cuts is marked as cut. So every page moves on. The header shows at
+//! most [`HEADER_TEXT_MAX`] bytes of the title and of the working directory, cut on a
+//! character boundary, and is not counted.
+//!
+//! So a page takes at most 573 766 bytes of JSON: the budget, 49 334 bytes for a header
+//! whose title and working directory are control characters only, and 144 bytes around
+//! them. Only a page of one message that does not fit takes more, as each of its blocks
+//! takes its envelope past the budget: with at most 4 096 blocks in a message, as the
+//! index stores them (a block at a later position is an error), at most 1 008 091 bytes.
+//!
 //! Only the first bytes of each stored text are read, and a message that does not fit
 //! is read no further, so a page takes little more memory than it returns.
 //!
@@ -29,20 +41,33 @@
 //! one that is deleted is not found.
 
 use rusqlite::types::{ToSql, ValueRef};
-use rusqlite::{CachedStatement, Connection, OptionalExtension, Row, named_params};
+use rusqlite::{Connection, Row, named_params};
 
 use super::cursor::{MessagePosition, message_cursor, read_message_cursor};
 use super::error::{Argument, QueryError};
-use super::preview::{TEXT_PREFIX, cut, preview_limit};
+use super::preview::{TEXT_PREFIX, cut, preview_limit, take};
 use super::{MESSAGE_PAGE_MAX, page_limit};
 use crate::dto::page::Page;
 use crate::dto::session::{BlockKind, BlockView, MessageView, Role, SessionHeader};
 use crate::dto::session::{SessionRequest, SessionView};
 use crate::dto::text::ShownText;
 use crate::index::scan::is_session_id;
+use crate::transcript::MAX_CONTENT_BLOCKS;
 
-/// Most bytes of block text on a page: 512 KiB.
-const PAGE_TEXT_BUDGET: usize = 512 * 1024;
+/// Most bytes that the messages of a page count: 512 KiB.
+const PAGE_BUDGET: usize = 512 * 1024;
+/// Bytes that a message counts besides its blocks: the most that JSON takes for a
+/// message without blocks, a comma after it included, as for an assistant message at
+/// the lowest row id and time.
+const MESSAGE_ENVELOPE: usize = 149;
+/// Bytes that a block counts besides the tool name and the text it shows: the most that
+/// JSON takes for a block without either, a comma after it included, as for a block of
+/// redacted thinking at the last position that the index gives a block.
+const BLOCK_ENVELOPE: usize = 106;
+/// Most bytes shown of the tool name of a block.
+const TOOL_NAME_MAX: usize = 256;
+/// Most bytes shown of the title and of the working directory of a session: 4 KiB.
+const HEADER_TEXT_MAX: usize = 4 * 1024;
 /// Longest subagent id, in bytes.
 const AGENT_ID_MAX_LEN: usize = 64;
 /// The characters besides ASCII letters and digits that a subagent id may hold.
@@ -95,8 +120,9 @@ enum PartStart {
 /// `id` must be a session id as in the name of a transcript file, and `agent_id`, when
 /// it is set and not empty, at most 64 ASCII letters, digits, `_` and `-`; the main
 /// conversation of the session is read when it is not set or empty. `limit` must be
-/// within 1 to [`MESSAGE_PAGE_MAX`]. A page holds at most `limit` messages and at most
-/// 512 KiB of block text; the module documentation says how a page is cut.
+/// within 1 to [`MESSAGE_PAGE_MAX`]. A page holds at most `limit` messages, and its
+/// messages count at most 512 KiB; the module documentation says how they are counted
+/// and how a page is cut.
 ///
 /// Reads in one transaction of `conn`, which must have none open.
 ///
@@ -108,10 +134,10 @@ enum PartStart {
 /// [`QueryError::Unexpected`] when the index holds a role, a kind, a block position or
 /// a text that a message cannot have.
 pub fn get_session(conn: &Connection, request: &SessionRequest) -> Result<SessionView, QueryError> {
-    read_view(conn, request, PAGE_TEXT_BUDGET)
+    read_view(conn, request, PAGE_BUDGET)
 }
 
-/// As [`get_session`], with at most `budget` bytes of block text on the page.
+/// As [`get_session`], with messages that count at most `budget` bytes on the page.
 fn read_view(
     conn: &Connection,
     request: &SessionRequest,
@@ -150,22 +176,31 @@ fn read_header(
     uuid: &str,
     agent: &str,
 ) -> Result<(i64, SessionHeader), QueryError> {
-    let params = named_params! {":uuid": uuid, ":agent": agent};
-    let found = conn.query_row(HEADER_SQL, params, |row| {
-        Ok((
-            row.get(0)?,
-            SessionHeader {
-                id: uuid.to_owned(),
-                project_id: row.get(1)?,
-                cwd: row.get::<_, Option<String>>(2)?.map(ShownText::new),
-                title: row.get::<_, Option<String>>(3)?.map(ShownText::new),
-                first_ts: row.get(4)?,
-                last_ts: row.get(5)?,
-                source_gone: row.get(6)?,
-            },
-        ))
-    });
-    found.optional()?.ok_or(QueryError::NotFound)
+    let mut statement = conn.prepare(HEADER_SQL)?;
+    let mut rows = statement.query(named_params! {":uuid": uuid, ":agent": agent})?;
+    let row = rows.next()?.ok_or(QueryError::NotFound)?;
+    let header = SessionHeader {
+        id: uuid.to_owned(),
+        project_id: row.get(1)?,
+        cwd: header_text(row.get_ref(2)?)?,
+        title: header_text(row.get_ref(3)?)?,
+        first_ts: row.get(4)?,
+        last_ts: row.get(5)?,
+        source_gone: row.get(6)?,
+    };
+    Ok((row.get(0)?, header))
+}
+
+/// A title or a working directory as the header shows it: its first
+/// [`HEADER_TEXT_MAX`] bytes, cut on a character boundary.
+fn header_text(value: ValueRef<'_>) -> Result<Option<ShownText>, QueryError> {
+    let stored = match value {
+        ValueRef::Null => return Ok(None),
+        ValueRef::Text(stored) => stored,
+        _ => return Err(QueryError::Unexpected),
+    };
+    let (start, _) = cut(stored, HEADER_TEXT_MAX).ok_or(QueryError::Unexpected)?;
+    Ok(Some(ShownText::new(start.to_owned())))
 }
 
 /// Up to `wanted` messages after `start`, without their blocks: those without a time
@@ -241,8 +276,8 @@ fn read_message(row: &Row<'_>) -> Result<MessageView, QueryError> {
     })
 }
 
-/// The page of the first `limit` of `messages`, as many of them as the text budget
-/// takes, with their blocks, and the cursor after the last one when more follow.
+/// The page of the first `limit` of `messages`, as many of them as the budget takes,
+/// with their blocks, and the cursor after the last one when more follow.
 fn fill_page(
     conn: &Connection,
     session: i64,
@@ -250,19 +285,16 @@ fn fill_page(
     limit: usize,
     budget: usize,
 ) -> Result<Page<MessageView>, QueryError> {
-    let mut statement = conn.prepare_cached(BLOCKS_SQL)?;
-    // A few kilobytes, so the conversion holds.
-    let prefix = i64::try_from(TEXT_PREFIX).map_err(|_| QueryError::Unexpected)?;
     let mut more = messages.len() > limit;
     let mut left = budget;
     let mut items: Vec<MessageView> = Vec::with_capacity(limit);
     for mut message in messages.into_iter().take(limit) {
         let first = items.is_empty();
-        let Some(used) = add_blocks(&mut statement, prefix, &mut message, (left, first))? else {
+        let Some(used) = add_blocks(conn, &mut message, (left, first))? else {
             more = true;
             break;
         };
-        left -= used;
+        left = left.saturating_sub(used);
         items.push(message);
     }
     let next_cursor = items
@@ -272,55 +304,80 @@ fn fill_page(
     Ok(Page { items, next_cursor })
 }
 
-/// Gives `message` its blocks, with the first `prefix` bytes of their stored text read,
-/// and returns the bytes of their text, or returns `None`, and stops reading, once
-/// their text runs past `left` bytes. The `first` message of a page always gets its
-/// blocks, each cut to what is left of `left`.
+/// Gives `message` its blocks and returns the bytes that it counts, or returns `None`,
+/// and stops reading, once they run past `left`. The `first` message of a page always
+/// gets its blocks, each with as much of its tool name and text as fits in `left`.
 fn add_blocks(
-    statement: &mut CachedStatement<'_>,
-    prefix: i64,
+    conn: &Connection,
     message: &mut MessageView,
     (left, first): (usize, bool),
 ) -> Result<Option<usize>, QueryError> {
-    let params = named_params! {":message": message.id, ":prefix": prefix};
-    let mut rows = statement.query(params)?;
-    let mut room = if first { left } else { usize::MAX };
-    let mut used = 0;
-    while let Some(row) = rows.next()? {
-        let (block, bytes, ran_out) = read_block(row, room)?;
+    let mut used = MESSAGE_ENVELOPE;
+    let mut room = if first {
+        left.saturating_sub(used)
+    } else {
+        usize::MAX
+    };
+    // A few kilobytes, so the conversion holds.
+    let prefix = i64::try_from(TEXT_PREFIX).map_err(|_| QueryError::Unexpected)?;
+    let mut statement = conn.prepare_cached(BLOCKS_SQL)?;
+    let mut rows = statement.query(named_params! {":message": message.id, ":prefix": prefix})?;
+    while first || used <= left {
+        let Some(row) = rows.next()? else {
+            return Ok(Some(used));
+        };
+        let (block, bytes) = read_block(row, &mut room)?;
         used += bytes;
-        if used > left {
-            return Ok(None);
-        }
-        if first {
-            room = if ran_out { 0 } else { room - bytes };
-        }
         message.blocks.push(block);
     }
-    Ok(Some(used))
+    Ok(None)
 }
 
-/// A block as its row holds it, its text cut to its preview and to `room` bytes, the
-/// bytes of the text kept, and whether `room` cut the text, which leaves no room for
-/// the blocks after it.
-fn read_block(row: &Row<'_>, room: usize) -> Result<(BlockView, usize, bool), QueryError> {
-    let index = u32::try_from(row.get::<_, i64>(0)?).map_err(|_| QueryError::Unexpected)?;
+/// A block as its row holds it, with as much of its tool name and of the preview of its
+/// text as fits in `room` bytes, which it takes them from, and the bytes it counts.
+fn read_block(row: &Row<'_>, room: &mut usize) -> Result<(BlockView, usize), QueryError> {
+    let index = block_index(row.get(0)?)?;
     let kind = block_kind(row.get_ref(1)?)?;
-    let preview = preview_limit(kind);
-    let (text, cut_short) = match row.get_ref(4)? {
-        ValueRef::Null => ("", false),
-        ValueRef::Blob(stored) => cut(stored, preview.min(room)).ok_or(QueryError::Unexpected)?,
-        _ => return Err(QueryError::Unexpected),
-    };
+    *room = room.saturating_sub(BLOCK_ENVELOPE);
+    let (tool_name, name_cut, name_bytes) = shown_part(row.get_ref(2)?, TOOL_NAME_MAX, room)?;
+    let (text, text_cut, text_bytes) = shown_part(row.get_ref(4)?, preview_limit(kind), room)?;
     let block = BlockView {
         index,
         kind,
-        text: (!text.is_empty()).then(|| ShownText::new(text.to_owned())),
-        truncated: row.get::<_, bool>(5)? || cut_short,
-        tool_name: row.get::<_, Option<String>>(2)?.map(ShownText::new),
+        text,
+        truncated: row.get::<_, bool>(5)? || name_cut || text_cut,
+        tool_name,
         is_error: row.get(3)?,
     };
-    Ok((block, text.len(), cut_short && room <= preview))
+    Ok((block, BLOCK_ENVELOPE + name_bytes + text_bytes))
+}
+
+/// What a block shows of a stored text or tool name: its first `most` bytes, and of
+/// those as many as fit in `room` bytes of JSON, which they are taken from; `None` when
+/// that is empty. Also whether any of it is left out, and the bytes of JSON it takes.
+fn shown_part(
+    value: ValueRef<'_>,
+    most: usize,
+    room: &mut usize,
+) -> Result<(Option<ShownText>, bool, usize), QueryError> {
+    let stored = match value {
+        ValueRef::Null => return Ok((None, false, 0)),
+        ValueRef::Text(stored) | ValueRef::Blob(stored) => stored,
+        _ => return Err(QueryError::Unexpected),
+    };
+    let (start, cut_to_most) = cut(stored, most).ok_or(QueryError::Unexpected)?;
+    let (kept, cut_to_room, bytes) = take(start, room);
+    let shown = (!kept.is_empty()).then(|| ShownText::new(kept.to_owned()));
+    Ok((shown, cut_to_most || cut_to_room, bytes))
+}
+
+/// The position of a block, which the index keeps below [`MAX_CONTENT_BLOCKS`].
+fn block_index(stored: i64) -> Result<u32, QueryError> {
+    usize::try_from(stored)
+        .ok()
+        .filter(|index| *index < MAX_CONTENT_BLOCKS)
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or(QueryError::Unexpected)
 }
 
 /// The kind that the `kind` column names.

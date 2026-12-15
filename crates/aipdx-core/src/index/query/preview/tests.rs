@@ -1,5 +1,5 @@
 use super::{
-    TEXT_PREFIX, TEXT_PREVIEW, TOOL_INPUT_PREVIEW, TOOL_RESULT_PREVIEW, cut, preview_limit,
+    TEXT_PREFIX, TEXT_PREVIEW, TOOL_INPUT_PREVIEW, TOOL_RESULT_PREVIEW, cut, preview_limit, take,
 };
 use crate::dto::session::BlockKind;
 use crate::index::schema::TOOL_INPUT_LIMIT;
@@ -104,4 +104,52 @@ fn bytes_that_are_not_text_are_refused() {
     assert_eq!(cut(b"ab\xe9", 3), None);
     // A broken character cut off by the limit is not shown either way.
     assert_eq!(cut(b"ab\xe9zz", 3), Some(("ab", true)));
+}
+
+#[test]
+fn a_text_counts_the_bytes_that_json_takes_for_it() {
+    let mut texts: Vec<String> = (0..=0x7f_u8)
+        .map(|byte| char::from(byte).to_string())
+        .collect();
+    texts.extend(WIDE.iter().map(|wide| wide.repeat(3)));
+    texts.push("a\"b\\c\nd\u{1}e\u{7f}f\u{2028}g\u{0}".to_owned());
+    for text in &texts {
+        let mut room = usize::MAX;
+        let json = serde_json::to_string(text).expect("serializes").len() - 2;
+        assert_eq!(
+            take(text, &mut room),
+            (text.as_str(), false, json),
+            "{text:?}"
+        );
+        assert_eq!(room, usize::MAX - json, "{text:?}");
+    }
+}
+
+#[test]
+fn a_text_keeps_the_characters_that_fit_in_the_room() {
+    // Text, room; what is kept, whether it is cut, the bytes it takes, the room left.
+    let cases = [
+        ("abc", 4, "abc", false, 3, 1),
+        ("abc", 3, "abc", false, 3, 0),
+        ("abc", 2, "ab", true, 2, 0),
+        ("\u{1}a", 7, "\u{1}a", false, 7, 0),
+        ("\u{1}a", 6, "\u{1}", true, 6, 0),
+        ("\u{1}a", 5, "", true, 0, 0),
+        ("\"\"", 3, "\"", true, 2, 0),
+        ("a\u{20ac}b", 5, "a\u{20ac}b", false, 5, 0),
+        ("a\u{20ac}b", 4, "a\u{20ac}", true, 4, 0),
+        ("a\u{20ac}b", 3, "a", true, 1, 0),
+        ("\u{1f600}", 3, "", true, 0, 0),
+        ("a", 0, "", true, 0, 0),
+        ("", 0, "", false, 0, 0),
+    ];
+    for (text, room, kept, cut, bytes, left) in cases {
+        let mut at = room;
+        assert_eq!(
+            take(text, &mut at),
+            (kept, cut, bytes),
+            "{text:?} in {room}"
+        );
+        assert_eq!(at, left, "{text:?} in {room}");
+    }
 }
