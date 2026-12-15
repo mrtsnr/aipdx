@@ -34,6 +34,23 @@ export const en = {
   'route.usage': 'Usage',
   'route.settings': 'Settings',
   'route.notFound': 'Page not found',
+  'error.kind.index_unavailable': 'the index is still opening',
+  'error.kind.index_missing': 'the index has not been created yet',
+  'error.kind.index_not_ready': 'another AIPDX window is still preparing the index',
+  'error.kind.index_newer_schema': 'the index was made by a newer AIPDX version',
+  'error.kind.index_unusable': 'the index cannot be opened',
+  'error.kind.index_busy': 'the index is busy; try again in a moment',
+  'error.kind.index_corrupt': 'the index file is damaged',
+  'error.kind.index_failed': 'reading or writing the index failed',
+  'error.kind.index_setup_failed': 'the transcript folders could not be prepared for reading',
+  'error.kind.index_crashed': 'indexing hit an unexpected error',
+  'error.kind.query_invalid_cursor': 'the list changed while loading; reload it',
+  'error.kind.query_invalid_argument': 'the request was not valid',
+  'error.kind.query_not_found': 'this session is no longer in the index',
+  'error.kind.internal': 'something unexpected went wrong',
+  'error.kind.ipc_command_not_found': 'this build does not have that feature yet',
+  'error.kind.ipc_not_allowed': 'the app did not allow this request',
+  'error.kind.unknown': 'something went wrong',
 } as const satisfies Dictionary
 
 export type MessageKey = TextKey<typeof en>
