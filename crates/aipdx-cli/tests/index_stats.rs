@@ -650,6 +650,11 @@ fn a_missing_data_dir_is_created_also_when_relative_and_an_existing_one_keeps_it
     let created = fixture.scratch.path("new/deeper/data");
     assert_eq!(fixture.stats(&created, &[&fixture.root_a]).code, DONE);
     assert!(created.join("index.db").is_file());
+    // A relative root shows first that the program runs in the scratch directory, so a
+    // run in any other directory stops the test before a relative data directory is
+    // created there.
+    let probe = fixture.stats(&fixture.scratch.path("probe"), &[Path::new("roots/a")]);
+    assert_eq!((probe.code, probe.count("roots_accepted")), (DONE, 1));
     let relative = Path::new("relative/data");
     assert_eq!(fixture.stats(relative, &[&fixture.root_a]).code, DONE);
     let from_the_working_dir = fixture.scratch.path("relative/data/index.db");
