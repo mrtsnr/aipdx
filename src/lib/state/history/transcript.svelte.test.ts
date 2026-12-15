@@ -424,6 +424,36 @@ describe('TranscriptStore pause of loading on its own', () => {
     expect(store.autoPaused).toBe(false)
   })
 
+  it.each([
+    ['four such pages', MAX_AUTO_PAGES_WITHOUT_VISIBLE - 1, 'm', false],
+    ['four such pages, the last page among them', MAX_AUTO_PAGES_WITHOUT_VISIBLE - 1, null, false],
+    ['five such pages', MAX_AUTO_PAGES_WITHOUT_VISIBLE, 'm', true],
+    ['five such pages, the last page among them', MAX_AUTO_PAGES_WITHOUT_VISIBLE, null, false],
+  ])('pauses after pages without a shown line only before the last page: %s', async (_, pages, last, paused) => {
+    const store = await hiddenPages(pages - 1)
+    expect(store.loadMore('auto')).toBe(true)
+    await answer(pages - 1, [message(100, 'meta')], last)
+    expect(store.emptyPagesInRow).toBe(pages)
+    expect(store.done).toBe(last === null)
+    expect(store.autoPaused).toBe(paused)
+  })
+
+  it('never pauses while the switch is on, the last page or not', async () => {
+    const store = new TranscriptStore()
+    store.setShowHidden(true)
+    store.open(SESSION_A)
+    await answer(0, [message(1, 'meta')], 'm0')
+    for (let index = 1; index < MAX_AUTO_PAGES_WITHOUT_VISIBLE; index += 1) {
+      expect(store.loadMore('auto')).toBe(true)
+      const last = index === MAX_AUTO_PAGES_WITHOUT_VISIBLE - 1 ? null : `m${index}`
+      await answer(index, [message(index + 1, 'meta')], last)
+      expect([store.emptyPagesInRow, store.autoPaused]).toEqual([0, false])
+    }
+    expect(store.done).toBe(true)
+    store.setShowHidden(false)
+    expect([store.emptyPagesInRow, store.autoPaused]).toEqual([0, false])
+  })
+
   it('stops at five pages in a row that hold no message at all', async () => {
     const store = new TranscriptStore()
     store.open(SESSION_A)
