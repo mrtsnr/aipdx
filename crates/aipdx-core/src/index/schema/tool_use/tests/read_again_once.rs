@@ -14,16 +14,19 @@ use crate::index::schema::tool_use::read::reached::{self, Branch};
 use crate::testutil::random::SplitMix64;
 
 /// The work that the costliest of the shapes below takes, in hundredths of the budget of
-/// its input: at least and at most.
-const COSTLIEST_PERCENT: usize = 118;
-const MOST_PERCENT: usize = 120;
+/// its input: at least and at most. This is no bound that the reading keeps: it holds
+/// the weights of the work where they were fitted, so that a change of a weight that
+/// makes the costliest shape cheaper or costlier fails here, and the weights, the
+/// budget and these numbers are then fitted again.
+const COSTLIEST_PERCENT: usize = 121;
+const MOST_PERCENT: usize = 123;
 
-/// Bytes of the objects of every shape, of the costliest shapes besides, and of the
-/// costliest shapes inside other objects and lists or side by side.
+/// Bytes of the objects of most shapes, alone and inside other objects and lists or side
+/// by side, and of the costliest shapes besides.
 const SMALL: usize = 64 * 1024;
 const MIDDLE: usize = 256 * 1024;
 /// The costliest shapes, also at the most bytes that are read again.
-const COSTLIEST: usize = 8;
+const COSTLIEST: usize = 12;
 
 /// Characters of the keys that the shapes number, in the order of their bytes.
 const KEY_DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -55,12 +58,14 @@ enum Again {
     Last,
 }
 
-/// An object of numbered keys, each with the start `key` and the value `value`.
+/// An object of numbered keys, each with the start `key` and the value `value`, of
+/// `bytes` bytes alone and inside other objects and lists.
 struct Shape {
     order: Order,
     again: Again,
     key: &'static str,
     value: String,
+    bytes: usize,
 }
 
 impl Shape {
@@ -70,16 +75,18 @@ impl Shape {
             again: Again::Last,
             key,
             value,
+            bytes: SMALL,
         }
     }
 
     fn name(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {}",
+            "{:?} {:?} {:?} {} at {}",
             self.order,
             self.again,
             self.key,
-            &self.value[..self.value.len().min(40)]
+            &self.value[..self.value.len().min(40)],
+            self.bytes
         )
     }
 
@@ -186,6 +193,7 @@ fn values() -> Vec<String> {
     values.extend([
         in_lists(2, &strings),
         in_lists(6, &strings),
+        in_lists(6, &list(600, r#""v""#)),
         in_lists(1, &list(60, &list(10, r#""v""#))),
         keys(30, r#""v""#),
         keys(300, r#""v""#),
@@ -206,7 +214,9 @@ fn values() -> Vec<String> {
 
 /// The shapes: each value under plain keys and keys written with an escape; then the
 /// shapes that took the most work for their size in other orders and with the key
-/// that repeats elsewhere; then long keys, which hold fewer values.
+/// that repeats elsewhere; then long keys, which hold fewer values; then lists of a
+/// string and many empty objects, whose lines drop no key below some hundreds of KiB,
+/// so that they are read again only from there on.
 fn shapes() -> Vec<Shape> {
     let mut shapes = Vec::new();
     for value in values() {
@@ -237,8 +247,7 @@ fn shapes() -> Vec<Shape> {
                 shapes.push(Shape {
                     order,
                     again,
-                    key,
-                    value: value.clone(),
+                    ..Shape::new(key, value.clone())
                 });
             }
         }
@@ -261,6 +270,13 @@ fn shapes() -> Vec<Shape> {
         ),
     ] {
         shapes.push(Shape::new(key, list(count, r#""v""#)));
+    }
+    let empty_objects = format!(r#"["v",{}]"#, vec!["{}"; 99].join(","));
+    for key in ["", "\\n"] {
+        shapes.push(Shape {
+            bytes: MIDDLE,
+            ..Shape::new(key, empty_objects.clone())
+        });
     }
     shapes
 }
@@ -286,7 +302,7 @@ fn read_whole(input: &str, case: &str) -> usize {
 fn costliest() -> Vec<(usize, Shape)> {
     let mut shares: Vec<(usize, Shape)> = shapes()
         .into_iter()
-        .map(|shape| (read_whole(&shape.object(SMALL), &shape.name()), shape))
+        .map(|shape| (read_whole(&shape.object(shape.bytes), &shape.name()), shape))
         .collect();
     shares.sort_by_key(|(percent, _)| usize::MAX - percent);
     shares.truncate(COSTLIEST);
@@ -297,7 +313,7 @@ fn costliest() -> Vec<(usize, Shape)> {
 fn objects_read_again_once_are_read_whole() {
     let most = shapes()
         .iter()
-        .map(|shape| read_whole(&shape.object(SMALL), &shape.name()))
+        .map(|shape| read_whole(&shape.object(shape.bytes), &shape.name()))
         .max()
         .expect("a shape");
     assert!(
@@ -321,7 +337,7 @@ fn the_costliest_objects_read_again_once_are_read_whole_up_to_the_limit() {
 fn objects_read_again_once_are_read_whole_inside_others_and_side_by_side() {
     let mut stopped_after = 0;
     for (_, shape) in costliest() {
-        let object = shape.object(SMALL);
+        let object = shape.object(shape.bytes);
         let name = shape.name();
         for depth in AROUND {
             let around = r#"{"w":"#.repeat(depth);
