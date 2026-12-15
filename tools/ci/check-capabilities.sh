@@ -23,7 +23,7 @@ readonly EXPECTED_FILES=(default.json)
 readonly EXPECTED_CAPABILITY='{
   "identifier": "default",
   "windows": ["main"],
-  "permissions": ["allow-smoke-info", "core:default"]
+  "permissions": ["allow-index-status", "allow-smoke-info", "core:default"]
 }'
 
 if (($# > 0)); then

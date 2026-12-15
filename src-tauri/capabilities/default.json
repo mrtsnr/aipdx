@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Main window: core defaults and the application commands. No plugin permission is exposed to the webview.",
   "windows": ["main"],
-  "permissions": ["core:default", "allow-smoke-info"]
+  "permissions": ["core:default", "allow-index-status", "allow-smoke-info"]
 }
