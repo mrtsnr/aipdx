@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { formatBytes, formatCount, formatDateTime, formatDuration, formatPercent } from './format'
 
 const NO_VALUE = 'unknown'
@@ -49,6 +49,52 @@ const FORMATTERS: ReadonlyArray<readonly [string, (value: number) => string]> = 
   ['formatDateTime', (value) => formatDateTime(value, { timeZone: 'UTC' })],
 ]
 
+// Tags `Intl` rejects: not well formed, or with a part that is too long.
+const BAD_LOCALES: readonly string[] = ['en_US_bad!', 'x', 'en-abcdefghi']
+
+// Each formatter with a valid input and the given locale; a duration of a minute or more needs `Intl`.
+const LOCALE_FORMATTERS: ReadonlyArray<readonly [string, (locale: string) => string]> = [
+  ['formatCount', (locale) => formatCount(1234, locale)],
+  ['formatBytes', (locale) => formatBytes(12_400_000, locale)],
+  ['formatDuration', (locale) => formatDuration(HOUR + MINUTE, locale)],
+  ['formatPercent', (locale) => formatPercent(0.5, locale)],
+  ['formatDateTime', (locale) => formatDateTime(0, { locale, timeZone: 'UTC' })],
+]
+
+type FormatModule = typeof import('./format')
+type FormatterName = 'formatCount' | 'formatBytes' | 'formatDuration' | 'formatPercent' | 'formatDateTime'
+type IntlConstructor = 'NumberFormat' | 'ListFormat' | 'DateTimeFormat'
+
+// Every `Intl` constructor each formatter builds.
+const INTL_USES: ReadonlyArray<readonly [FormatterName, IntlConstructor]> = [
+  ['formatCount', 'NumberFormat'],
+  ['formatBytes', 'NumberFormat'],
+  ['formatDuration', 'NumberFormat'],
+  ['formatDuration', 'ListFormat'],
+  ['formatPercent', 'NumberFormat'],
+  ['formatDateTime', 'DateTimeFormat'],
+]
+
+// More time zones than a bounded cache keeps.
+const MANY_TIME_ZONES = 100
+
+/** The module loaded again, so no `Intl` object an earlier test built is kept. */
+async function freshFormat(): Promise<FormatModule> {
+  vi.resetModules()
+  return import('./format')
+}
+
+function callWithValidInput(module: FormatModule, name: FormatterName): string {
+  const calls: Record<FormatterName, () => string> = {
+    formatCount: () => module.formatCount(1234),
+    formatBytes: () => module.formatBytes(12_400_000),
+    formatDuration: () => module.formatDuration(HOUR + MINUTE),
+    formatPercent: () => module.formatPercent(0.5),
+    formatDateTime: () => module.formatDateTime(0, { timeZone: 'UTC' }),
+  }
+  return calls[name]()
+}
+
 describe('every formatter', () => {
   it.each(
     FORMATTERS.flatMap(([name, format]) =>
@@ -56,6 +102,57 @@ describe('every formatter', () => {
     ),
   )('%s gives the no-value text for %s', (_name, _label, format, value) => {
     expect(format(value as number)).toBe(NO_VALUE)
+  })
+
+  it.each(
+    LOCALE_FORMATTERS.flatMap(([name, format]) => BAD_LOCALES.map((locale) => [name, locale, format] as const)),
+  )('%s gives the no-value text for the locale %j instead of throwing', (_name, locale, format) => {
+    expect(() => format(locale)).not.toThrow()
+    expect(format(locale)).toBe(NO_VALUE)
+  })
+
+  it.each(INTL_USES)('%s gives the no-value text when Intl.%s cannot be built', async (name, constructor) => {
+    const fresh = await freshFormat()
+    vi.spyOn(Intl, constructor).mockImplementation(function refuse(): never {
+      throw new RangeError('refused')
+    })
+    expect(callWithValidInput(fresh, name)).toBe(NO_VALUE)
+  })
+})
+
+describe('formatDateTime settings', () => {
+  const afternoon = Date.UTC(2026, 11, 14, 14, 2)
+
+  it.each(['Not/AZone', 'UTC+25', ''])('gives the no-value text for the time zone %j instead of throwing', (timeZone) => {
+    expect(() => formatDateTime(afternoon, { timeZone })).not.toThrow()
+    expect(formatDateTime(afternoon, { timeZone })).toBe(NO_VALUE)
+  })
+
+  it('writes a valid time zone again after an invalid one', () => {
+    expect(formatDateTime(afternoon, { timeZone: 'Not/AZone' })).toBe(NO_VALUE)
+    expect(formatDateTime(afternoon, { timeZone: 'UTC' })).toBe('Dec 14, 2026, 14:02')
+  })
+
+  it('builds one formatter for each locale and time zone and keeps it', async () => {
+    const fresh = await freshFormat()
+    const built = vi.spyOn(Intl, 'DateTimeFormat')
+    expect(fresh.formatDateTime(afternoon, { timeZone: 'UTC' })).toBe('Dec 14, 2026, 14:02')
+    expect(fresh.formatDateTime(afternoon, { timeZone: 'UTC' })).toBe('Dec 14, 2026, 14:02')
+    expect(fresh.formatDateTime(afternoon, { timeZone: 'Asia/Tokyo' })).toBe('Dec 14, 2026, 23:02')
+    expect(fresh.formatDateTime(afternoon, { locale: 'en-GB', timeZone: 'UTC' })).toBe('14 Dec 2026, 14:02')
+    expect(fresh.formatDateTime(afternoon, { timeZone: 'UTC' })).toBe('Dec 14, 2026, 14:02')
+    expect(built).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps a bounded number of formatters, dropping the one made first', async () => {
+    const fresh = await freshFormat()
+    const zones = Intl.supportedValuesOf('timeZone').slice(0, MANY_TIME_ZONES)
+    for (const timeZone of zones) fresh.formatDateTime(afternoon, { timeZone })
+    const built = vi.spyOn(Intl, 'DateTimeFormat')
+    fresh.formatDateTime(afternoon, { timeZone: zones[zones.length - 1] })
+    expect(built).not.toHaveBeenCalled()
+    fresh.formatDateTime(afternoon, { timeZone: zones[0] })
+    expect(built).toHaveBeenCalledTimes(1)
   })
 })
 
