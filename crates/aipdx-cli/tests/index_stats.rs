@@ -1,7 +1,8 @@
 //! Runs the program over synthetic transcripts in temporary directories, with a
 //! temporary home directory, a temporary working directory and a cleared environment:
 //! never over the home directory, the transcripts or the data directory of the user.
-//! Every run starts through [`program_in`], which a test checks. Every directory of a
+//! Every run starts through [`program_in`], which one test checks in the code of this
+//! file and another by running a program through it. Every directory of a
 //! test has the canary in its path, as do the transcripts, their projects and their
 //! working directories; every run checks that neither stdout nor stderr holds it.
 
@@ -947,26 +948,280 @@ fn bare(args: &[&str]) -> Run {
     ran
 }
 
+/// The forms in which the code of this file may name the type that starts programs,
+/// as the text before and after the name: its one import, the type that a builder
+/// returns, the type that [`run`] takes and the one call that makes one. An import
+/// under another name, a type alias or a constructor reached any other way fails.
+const COMMAND_FORMS: [(&str, &str); 4] = [
+    ("use std::process::", ";"),
+    ("-> ", " {"),
+    ("&mut ", ")"),
+    ("", "::new("),
+];
+/// What may follow the name of the process module in the code of this file: the
+/// import of the type and the id of this process. A renamed module or a group
+/// import fails.
+const PROCESS_FORMS: [&str; 2] = ["::Command;", "::id()"];
+
 /// Every program a test runs is started by [`program_in`], and that clears the
-/// environment and sets the home and working directories.
+/// environment and sets the home and working directories. The source is read without
+/// its comments and literals, so a call left in a comment does not count.
 #[test]
 fn every_run_starts_through_the_one_builder() {
-    let source = include_str!("index_stats.rs");
-    let start = concat!("Command", "::new(");
+    let code = code_only(include_str!("index_stats.rs"));
+    let command = "Command";
     assert_eq!(
-        source.matches(start).count(),
+        code.matches("Command::new(").count(),
         1,
         "one place starts programs"
     );
-    let builder = source.split_once("fn program_in(").expect("the builder").1;
+    for at in places_of(&code, command) {
+        let (before, after) = (&code[..at], &code[at + command.len()..]);
+        let known = COMMAND_FORMS
+            .iter()
+            .any(|(head, tail)| before.ends_with(head) && after.starts_with(tail));
+        assert!(known, "{}", line_at(&code, at));
+    }
+    let module = "process";
+    for at in places_of(&code, module) {
+        let after = &code[at + module.len()..];
+        let known = PROCESS_FORMS.iter().any(|form| after.starts_with(form));
+        assert!(known, "{}", line_at(&code, at));
+    }
+    let builder = code.split_once("fn program_in(").expect("the builder").1;
     let body = &builder[..builder.find("\n}\n").expect("its end")];
     for call in [
-        start,
+        "Command::new(",
         ".env_clear()",
         ".env(HOME_VAR, home)",
         ".current_dir(dir)",
     ] {
         assert!(body.contains(call), "{call}");
+    }
+}
+
+/// The comments and literals that the scan removes are gone, the code around them
+/// stays, and a lifetime is not taken for a character literal.
+#[test]
+fn the_scan_of_the_source_keeps_code_only() {
+    let source = concat!(
+        "a // b.env_clear()\n",
+        "c /* d /* e */ f */ g\n",
+        "h \"i \\\" // j\" k 'l' '\\'' '\"' m\n",
+        "n r#\"o \" p\"# b\"q\" br\"s\" t\n",
+        "fn u<'v>(w: &'v X) {}\n",
+    );
+    assert_eq!(
+        code_only(source),
+        concat!(
+            "a \n",
+            "c   g\n",
+            "h \"\" k '' '' '' m\n",
+            "n \"\" b\"\" b\"\" t\n",
+            "fn u<'v>(w: &'v X) {}\n",
+        )
+    );
+}
+
+/// The code of `source`: its comments removed, each block comment left as one space,
+/// and its string and character literals emptied, so that a search meets code only.
+fn code_only(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut code = String::with_capacity(source.len());
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        let next = chars.get(at + 1).copied();
+        let literal = match (c, next) {
+            ('/', Some('/')) => {
+                at = line_end(&chars, at);
+                continue;
+            }
+            ('/', Some('*')) => {
+                code.push(' ');
+                at = block_comment_end(&chars, at);
+                continue;
+            }
+            ('"', _) => Some(("\"\"", quoted_end(&chars, at + 1, '"'))),
+            ('\'', _) => char_literal_end(&chars, at).map(|end| ("''", end)),
+            ('r', _) if may_start_raw_string(&chars, at) => {
+                raw_string_end(&chars, at).map(|end| ("\"\"", end))
+            }
+            _ => None,
+        };
+        match literal {
+            Some((empty, end)) => {
+                code.push_str(empty);
+                at = end;
+            }
+            None => {
+                code.push(c);
+                at += 1;
+            }
+        }
+    }
+    code
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether the `r` at `at` can open a raw string: no name goes on before it, but the
+/// `b` of a raw byte string may.
+fn may_start_raw_string(chars: &[char], at: usize) -> bool {
+    match at.checked_sub(1).map(|before| chars[before]) {
+        Some(before) => !is_name_char(before) || before == 'b',
+        None => true,
+    }
+}
+
+/// Where the line comment at `start` ends: at its newline, which stays.
+fn line_end(chars: &[char], start: usize) -> usize {
+    chars[start..]
+        .iter()
+        .position(|&c| c == '\n')
+        .map_or(chars.len(), |n| start + n)
+}
+
+/// Where the block comment at `start` ends, after the comments nested in it.
+fn block_comment_end(chars: &[char], start: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut at = start;
+    while at < chars.len() {
+        match (chars[at], chars.get(at + 1)) {
+            ('/', Some('*')) => {
+                depth += 1;
+                at += 2;
+            }
+            ('*', Some('/')) => {
+                depth -= 1;
+                at += 2;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Where a literal that opened before `from` ends: after the first `quote` that no
+/// backslash escapes.
+fn quoted_end(chars: &[char], from: usize, quote: char) -> usize {
+    let mut at = from;
+    while let Some(&c) = chars.get(at) {
+        match c {
+            '\\' => at += 2,
+            _ if c == quote => return at + 1,
+            _ => at += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Where the character literal at `start` ends; `None` for a lifetime or a label.
+fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    match (chars.get(start + 1), chars.get(start + 2)) {
+        (Some('\\'), _) => Some(quoted_end(chars, start + 1, '\'')),
+        (Some(_), Some('\'')) => Some(start + 3),
+        _ => None,
+    }
+}
+
+/// Where the raw string that starts with the `r` at `start` ends; `None` when the `r`
+/// starts no raw string.
+fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
+    let hashes = chars[start + 1..].iter().take_while(|&&c| c == '#').count();
+    let open = start + 1 + hashes;
+    if chars.get(open) != Some(&'"') {
+        return None;
+    }
+    let closes =
+        |at: &usize| chars[*at] == '"' && (1..=hashes).all(|n| chars.get(at + n) == Some(&'#'));
+    (open + 1..chars.len())
+        .find(closes)
+        .map(|at| at + 1 + hashes)
+}
+
+/// The places of `name` in `code` where it stands as a whole name.
+fn places_of<'a>(code: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    code.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            !code[..at].ends_with(is_name_char)
+                && !code[at + name.len()..].starts_with(is_name_char)
+        })
+}
+
+/// The line of `code` around `at`.
+fn line_at(code: &str, at: usize) -> &str {
+    let start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+    let end = code[at..].find('\n').map_or(code.len(), |n| at + n);
+    &code[start..end]
+}
+
+/// Set for a run of this test program that [`a_program_sees_nothing_of_the_test_environment`]
+/// starts: the root and the data directory of the program that the run starts.
+#[cfg(unix)]
+const INSIDE_ROOT_VAR: &str = "AIPDX_CLI_TEST_ROOT";
+#[cfg(unix)]
+const INSIDE_DATA_VAR: &str = "AIPDX_CLI_TEST_DATA";
+/// The test that such a run runs.
+#[cfg(unix)]
+const INSIDE_TEST: &str = "inside_a_test_run_that_has_the_configuration_variable";
+/// The variable that makes the state folders of a directory secret.
+#[cfg(unix)]
+const CLAUDE_CONFIG_VAR: &str = "CLAUDE_CONFIG_DIR";
+
+/// The builder keeps the environment of the tests from the programs it starts. This
+/// test program is started again through the builder with `CLAUDE_CONFIG_DIR` set,
+/// and its one test there runs the program over a state folder of that directory: a
+/// variable that went through would make the folder secret and refuse the root.
+#[cfg(unix)]
+#[test]
+fn a_program_sees_nothing_of_the_test_environment() {
+    let fixture = Fixture::new();
+    let config = fixture.scratch.path("config");
+    let root = config.join("shell-snapshots");
+    fixture.write(&root, "p9", SESSIONS[0], &[user_line("u9", "p9")]);
+    let tests = env::current_exe().expect("this test program");
+    let ran = run(program_in(&tests, &fixture.home, &fixture.scratch.dir)
+        .env(CLAUDE_CONFIG_VAR, &config)
+        .env(INSIDE_ROOT_VAR, &root)
+        .env(INSIDE_DATA_VAR, fixture.scratch.path("data"))
+        .args(["--exact", INSIDE_TEST, "--ignored"]));
+    assert_eq!(ran.code, DONE, "{}", ran.stdout);
+    assert!(ran.stdout.contains(" 1 passed;"), "{}", ran.stdout);
+}
+
+/// Run only by [`a_program_sees_nothing_of_the_test_environment`]; elsewhere, without
+/// its variables, it does nothing.
+#[cfg(unix)]
+#[test]
+#[ignore = "started by a_program_sees_nothing_of_the_test_environment"]
+fn inside_a_test_run_that_has_the_configuration_variable() {
+    let (Some(root), Some(data), Some(home)) = (
+        env::var_os(INSIDE_ROOT_VAR),
+        env::var_os(INSIDE_DATA_VAR),
+        env::var_os(HOME_VAR),
+    ) else {
+        return;
+    };
+    assert!(
+        env::var_os(CLAUDE_CONFIG_VAR).is_some(),
+        "the variable is set"
+    );
+    let dir = env::current_dir().expect("the working directory");
+    let args = stats_args(Path::new(&data), &[Path::new(&root)]);
+    let ran = run(program_in(Path::new(BIN), Path::new(&home), &dir).args(args));
+    assert_eq!((ran.code, ran.stderr.as_str()), (DONE, ""));
+    for (name, count) in [
+        ("roots_accepted", 1),
+        ("roots_denied", 0),
+        ("messages_added", 1),
+    ] {
+        assert_eq!(ran.count(name), count, "{name}");
     }
 }
 
