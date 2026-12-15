@@ -284,6 +284,21 @@ describe('formatDateTime', () => {
     expect(formatDateTime(pastMidnight, { timeZone: 'UTC' })).toBe('Dec 14, 2026, 00:30')
   })
 
+  it('writes midnight itself as 00:00', () => {
+    expect(formatDateTime(Date.UTC(2026, 11, 14), { timeZone: 'UTC' })).toBe('Dec 14, 2026, 00:00')
+  })
+
+  // Node writes the same text for `hour12: false`, so only the options Intl gets tell them apart.
+  it('asks Intl for the h23 clock and leaves hour12 out', async () => {
+    const fresh = await freshFormat()
+    const built = vi.spyOn(Intl, 'DateTimeFormat')
+    fresh.formatDateTime(afternoon, { timeZone: 'UTC' })
+    expect(built).toHaveBeenCalledTimes(1)
+    const options = built.mock.calls[0][1]
+    expect(options?.hourCycle).toBe('h23')
+    expect(options).not.toHaveProperty('hour12')
+  })
+
   it('writes the time in the given time zone', () => {
     expect(formatDateTime(afternoon, { timeZone: 'Asia/Tokyo' })).toBe('Dec 14, 2026, 23:02')
     expect(formatDateTime(pastMidnight, { timeZone: 'America/New_York' })).toBe('Dec 13, 2026, 19:30')
