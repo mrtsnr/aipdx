@@ -3,7 +3,7 @@
 //! starting once. On Unix: whole passes over synthetic transcripts in a temporary home
 //! directory.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use super::gate::HomeDirs;
+use super::gate::{HomeDirs, default_pass_gate};
 use super::{Clock, IndexService, ProgressSink, StartFailure, Startup};
 use crate::dto::error::ErrorKind;
 use crate::dto::status::{IndexPhase, IndexProgress};
 use crate::index::db::IndexDb;
 use crate::index::fsmode::{DATABASE_FILE, DataDir};
 use crate::index::lock::{LockAttempt, WriterLock};
+use crate::index::scan::RootState;
 
 /// How often a read-only index is opened again, a second apart, as documented.
 const RETRIES: usize = 30;
@@ -351,6 +352,64 @@ fn a_service_that_cannot_find_its_directories_fails_unusable() {
         );
         assert_eq!(query_error(&service), Some(ErrorKind::IndexUnusable));
     }
+}
+
+#[test]
+fn a_home_whose_only_transcript_folder_is_refused_ends_ready_without_roots() {
+    let (home, data) = (data_dir(), data_dir());
+    let dirs = no_roots(&home_with_a_refused_folder(home.path()));
+    let gate = default_pass_gate(dirs.as_ref().expect("home directories"), data.path());
+    let gate = gate.expect("the gate of the roots");
+    let reported = gate.not_accepted.iter().map(|report| &report.state);
+    let refused = reported.filter(|state| !matches!(state, RootState::Missing));
+    assert_eq!((gate.roots.len(), refused.count()), (0, 1));
+    let service = service();
+    let clock = FakeClock::new(Duration::ZERO);
+    let sink = Recorder::new(&clock);
+    let startup = Startup {
+        data_dir: data.path().to_path_buf(),
+        dirs,
+    };
+    run(&service, startup, &sink, &clock);
+    // The same status as a home without any transcript folder.
+    let status = service.status();
+    assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
+    let phases = [
+        IndexPhase::Scanning,
+        IndexPhase::Indexing,
+        IndexPhase::Ready,
+    ];
+    assert_eq!(sink.phases(), phases);
+    assert!(status.roots.is_empty());
+    assert_eq!((status.files_total, status.bytes_total), (0, 0));
+    assert_eq!(count(&service, "sources"), 0);
+}
+
+/// Makes `dir` a home whose default transcript folder holds a transcript and is a
+/// link into a secret directory, which the gate refuses.
+#[cfg(unix)]
+fn home_with_a_refused_folder(dir: &Path) -> PathBuf {
+    let home = dir.canonicalize().expect("a canonical home");
+    let refused = home.join(".ssh").join("claude");
+    write_a_transcript(&refused);
+    std::os::unix::fs::symlink(&refused, home.join(".claude")).expect("a link");
+    home
+}
+
+/// Makes `dir` a home whose default transcript folder holds a transcript. Without file
+/// identities the gate takes it for not reachable.
+#[cfg(not(unix))]
+fn home_with_a_refused_folder(dir: &Path) -> PathBuf {
+    write_a_transcript(&dir.join(".claude"));
+    dir.to_path_buf()
+}
+
+/// Writes a transcript of one line into `root`.
+fn write_a_transcript(root: &Path) {
+    let project = root.join("projects").join("-w");
+    std::fs::create_dir_all(&project).expect("a project directory");
+    let transcript = project.join("00000000-0000-4000-8000-000000000001.jsonl");
+    std::fs::write(transcript, "{\"type\": \"user\"}\n").expect("a transcript");
 }
 
 #[test]

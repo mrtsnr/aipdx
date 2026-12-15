@@ -101,6 +101,11 @@ impl IndexService {
     /// be set up, the kind of the database error, or `index.crashed` on a panic, whose
     /// message goes nowhere. A thread that cannot be started fails the status with
     /// `index.failed`.
+    ///
+    /// The status keeps no candidate root that was not accepted: a pass with no root
+    /// accepted and at least one refused or out of reach shows as ready with no roots,
+    /// the same as no transcript folder at all. On Windows, where the gate has no file
+    /// identities, every root is out of reach, so every pass ends that way.
     pub fn start(self: &Arc<Self>, startup: Startup, sink: Arc<dyn ProgressSink>) {
         let thread = thread::Builder::new().name(THREAD_NAME.to_owned());
         self.start_on(thread, startup, sink, Arc::new(SystemClock));
