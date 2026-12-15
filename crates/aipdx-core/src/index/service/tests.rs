@@ -27,6 +27,11 @@ const RETRIES: usize = 30;
 const SECOND: Duration = Duration::from_secs(1);
 /// Longest a test waits for the indexer thread before it fails.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Longest a call that must not wait for the indexer thread may take before the test
+/// fails.
+const AT_ONCE: Duration = Duration::from_secs(3);
+/// Most waits that a clock lets a test make: as many as the attempts to open again.
+const MOST_SLEEPS: usize = RETRIES;
 /// Least time between two updates: four a second, as documented.
 const INTERVAL: Duration = Duration::from_millis(250);
 /// Most updates that may go out in any second.
@@ -34,7 +39,8 @@ const MOST_PER_SECOND: usize = 4;
 
 /// A clock that moves by `step` each time it is read and by the time of each wait,
 /// and by `overrun` more after each wait, and runs a hook, if set, after each wait with
-/// the number of waits so far.
+/// the number of waits so far. A wait past [`MOST_SLEEPS`] panics, so that waits
+/// without end fail the test instead of holding it.
 struct FakeClock {
     start: Instant,
     ticks: Mutex<Ticks>,
@@ -101,6 +107,10 @@ impl Clock for FakeClock {
             ticks.elapsed += duration + overrun;
             ticks.sleeps.len()
         };
+        assert!(
+            count <= MOST_SLEEPS,
+            "wait {count}, more than any test makes"
+        );
         if let Some(hook) = lock(&self.on_sleep).as_mut() {
             hook(count);
         }
@@ -218,6 +228,20 @@ fn count(service: &IndexService, table: &str) -> i64 {
 /// The kind of error that the queries get now.
 fn query_error(service: &IndexService) -> Option<ErrorKind> {
     service.readers().err().map(|error| error.kind)
+}
+
+/// Asks `service` to stop, on another thread, and fails the test when the call has
+/// not returned within [`AT_ONCE`]: a cancel never waits for the indexer thread.
+fn cancel(service: &Arc<IndexService>) {
+    let (done, returned) = mpsc::channel();
+    let caller = Arc::clone(service);
+    thread::spawn(move || {
+        caller.cancel();
+        done.send(()).ok();
+    });
+    returned
+        .recv_timeout(AT_ONCE)
+        .expect("a cancel that returns at once");
 }
 
 #[test]
@@ -442,7 +466,7 @@ fn a_cancel_stops_the_attempts_to_open() {
     let clock = FakeClock::new(Duration::ZERO);
     let sink = Recorder::new(&clock);
     let cancelled = Arc::clone(&service);
-    clock.on_sleep(move |_| cancelled.cancel());
+    clock.on_sleep(move |_| cancel(&cancelled));
     let startup = Startup {
         data_dir: data.path().to_path_buf(),
         dirs: None,
@@ -556,7 +580,7 @@ fn the_service_starts_once_and_its_thread_is_not_waited_for() {
         Arc::clone(&clock) as Arc<dyn Clock>,
     );
     service.fail_to_start(StartFailure::NoDataDir);
-    service.cancel();
+    cancel(&service);
     assert_eq!(service.status().phase, IndexPhase::Starting);
     assert_eq!(query_error(&service), Some(ErrorKind::IndexMissing));
     go.send(()).expect("the thread waits");
@@ -645,7 +669,7 @@ fn a_second_start_starts_no_thread() {
         Arc::clone(&clock) as Arc<dyn Clock>,
     );
     assert_eq!(service.status().phase, IndexPhase::Starting);
-    service.cancel();
+    cancel(&service);
     go.send(()).expect("the thread waits");
     ended.recv_timeout(PATIENCE).expect("the indexing ends");
     assert_eq!(sink.phases(), [IndexPhase::Failed]);
@@ -669,9 +693,9 @@ mod on_disk {
     use tempfile::TempDir;
 
     use super::{
-        Clock, FakeClock, INTERVAL, IndexService, MOST_PER_SECOND, PATIENCE, ProgressSink,
-        Recorder, SendHook, Startup, count, data_dir, indexer_thread, lock, most_in_a_second,
-        no_roots, run, service,
+        AT_ONCE, Clock, FakeClock, INTERVAL, IndexService, MOST_PER_SECOND, PATIENCE, ProgressSink,
+        Recorder, SendHook, Startup, cancel, count, data_dir, indexer_thread, lock,
+        most_in_a_second, no_roots, run, service,
     };
     use crate::dto::error::ErrorKind;
     use crate::dto::status::{IndexPhase, IndexProgress};
@@ -793,11 +817,22 @@ mod on_disk {
         let service = service();
         let clock = FakeClock::new(Duration::from_millis(100));
         let sink = Recorder::new(&clock);
-        let behind = Arc::new(Mutex::new(Vec::new()));
+        /// The status read, if it answered, and the update told meanwhile.
+        type Behind = Vec<(Option<IndexProgress>, IndexProgress)>;
+        let behind: Arc<Mutex<Behind>> = Arc::default();
         let (watched, seen) = (Arc::clone(&service), Arc::clone(&behind));
+        // The status is read on another thread: when the sink is told with the status
+        // lock held, the read waits and the test fails instead of holding, without
+        // waiting again once a read has not answered.
         sink.on_send(move |progress| {
-            let now = told(&watched);
-            if now != *progress {
+            if lock(&seen).iter().any(|(now, _)| now.is_none()) {
+                return;
+            }
+            let (answer, answered) = mpsc::channel();
+            let reader = Arc::clone(&watched);
+            thread::spawn(move || answer.send(told(&reader)).ok());
+            let now = answered.recv_timeout(AT_ONCE).ok();
+            if now != Some(*progress) {
                 lock(&seen).push((now, *progress));
             }
         });
@@ -981,7 +1016,7 @@ mod on_disk {
         let service = service();
         let clock = FakeClock::new(Duration::ZERO);
         let sink = Recorder::new(&clock);
-        service.cancel();
+        cancel(&service);
         run(&service, home.startup(), &sink, &clock);
         let status = service.status();
         assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
@@ -1027,7 +1062,7 @@ mod on_disk {
                 .ok();
         });
         let answer = answered
-            .recv_timeout(PATIENCE)
+            .recv_timeout(AT_ONCE)
             .expect("an answer while the indexer waits");
         assert_eq!(answer, (IndexPhase::Indexing, 2, 2));
         go.send(()).expect("the indexer waits");
