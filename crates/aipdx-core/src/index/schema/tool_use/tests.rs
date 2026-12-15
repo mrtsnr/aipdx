@@ -1737,4 +1737,5 @@ fn keys_come_in_the_order_of_their_utf8_bytes() {
 
 mod large_objects;
 mod long_keys;
+mod read_again_once;
 mod work_budget;
