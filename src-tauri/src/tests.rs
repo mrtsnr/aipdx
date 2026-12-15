@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +53,9 @@ struct TestApp {
     app: App<MockRuntime>,
     window: WebviewWindow<MockRuntime>,
     events: Receiver<String>,
+    /// Where the windows keep their web data, in place of the data directory of the
+    /// application in the home directory of the user.
+    web_data: TempDir,
 }
 
 impl TestApp {
@@ -60,7 +63,8 @@ impl TestApp {
         let app = configure(mock_builder())
             .build(tauri::generate_context!(test = true))
             .expect("the application builds");
-        let window = open_window(&app, MAIN_WINDOW_LABEL);
+        let web_data = tempfile::tempdir().expect("a temporary directory");
+        let window = open_window(&app, MAIN_WINDOW_LABEL, web_data.path());
         let (sent, events) = mpsc::channel();
         app.listen_any(progress_event_of_the_frontend(), move |event| {
             // The test may be over: nothing reads the channel then.
@@ -70,6 +74,7 @@ impl TestApp {
             app,
             window,
             events,
+            web_data,
         }
     }
 
@@ -291,15 +296,18 @@ fn a_launch_without_a_home_directory_fails_with_setup_failed() {
 #[test]
 fn the_status_command_is_refused_to_a_window_the_capabilities_do_not_name() {
     let app = TestApp::new();
-    let other = open_window(&app.app, OTHER_WINDOW_LABEL);
+    let other = open_window(&app.app, OTHER_WINDOW_LABEL, app.web_data.path());
     let refusal = invoke(&other, STATUS_COMMAND).expect_err("the call is refused");
     assert!(refusal.to_string().contains("not allowed"), "{refusal}");
     app.status();
 }
 
-/// Opens a window labelled `label` on the bundled frontend.
-fn open_window(app: &App<MockRuntime>, label: &str) -> WebviewWindow<MockRuntime> {
+/// Opens a window labelled `label` on the bundled frontend, with its web data in
+/// `web_data`: without one, Tauri creates the data directory of the application in
+/// the home directory of the user for it.
+fn open_window(app: &App<MockRuntime>, label: &str, web_data: &Path) -> WebviewWindow<MockRuntime> {
     WebviewWindowBuilder::new(app, label, WebviewUrl::default())
+        .data_directory(web_data.to_path_buf())
         .build()
         .expect("the window opens")
 }
