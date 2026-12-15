@@ -72,20 +72,25 @@ fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
     let _ = window.set_focus();
 }
 
+/// The handler of the commands of every build, followed by the debug-only commands
+/// given. The one list keeps a release build from missing a command that the tests of
+/// a debug build find.
+macro_rules! command_handler {
+    ($($debug_only:tt)*) => {
+        tauri::generate_handler![commands::status::index_status, $($debug_only)*]
+    };
+}
+
 /// Registers the command handlers. The smoke report is a debug build tool.
 #[cfg(debug_assertions)]
 fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![
-        commands::status::index_status,
-        commands::smoke::smoke_info,
-    ])
+    builder.invoke_handler(command_handler![commands::smoke::smoke_info])
 }
 
-/// Registers the command handlers of release builds: the list above without the smoke
-/// report, as the macro takes no conditional entries.
+/// Registers the command handlers of release builds: those of every build.
 #[cfg(not(debug_assertions))]
 fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![commands::status::index_status])
+    builder.invoke_handler(command_handler![])
 }
 
 #[cfg(all(test, target_os = "linux"))]
