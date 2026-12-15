@@ -24,10 +24,11 @@ refused. Every option of index may come in any order; --root may be repeated. A
 relative path is taken from the working directory; a root that holds '..' is
 counted invalid, a data directory that holds it is a setup failure.
 
-Exit status: 0 done, 1 the output could not be written (this wins over 3, 4 and 5,
-whose line still goes to stderr), 2 usage error, 3 the home directory, the data
-directory or the transcript roots could not be set up, 4 the index database failed,
-5 no root was accepted (the counts are printed), 101 an unexpected error.
+Exit status: 0 done, 1 the output could not be written (when there are counts to
+print, this wins over 3, 4 and 5, whose line still goes to stderr), 2 usage error,
+3 the home directory, the data directory or the transcript roots could not be set
+up, 4 the index database failed, 5 no root was accepted (the counts are printed),
+101 an unexpected error.
 ";
 
 /// What the command line asks for.

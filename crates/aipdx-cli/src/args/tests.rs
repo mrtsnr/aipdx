@@ -307,6 +307,20 @@ fn the_usage_names_every_option_and_exit_status() {
     assert!(USAGE.is_ascii());
 }
 
+/// A failure with no counts to print keeps its own status when stdout cannot be
+/// written, so the usage text gives exit 1 the lead only over counts.
+#[test]
+fn the_usage_puts_exit_1_first_only_when_there_are_counts_to_print() {
+    let words = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "1 the output could not be written (when there are counts to print, \
+             this wins over 3, 4 and 5, whose line still goes to stderr)"
+        ),
+        "{words}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_value_that_is_not_utf8_is_kept_and_an_option_that_is_not_utf8_is_refused() {
