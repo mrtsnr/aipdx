@@ -51,4 +51,11 @@ impl Throttle {
         self.last = Some(free);
         free.duration_since(now)
     }
+
+    /// Counts the last update let through from `at`, the instant it went out, when
+    /// that is later than the instant it was let through: an update that went out late,
+    /// after a wait that lasted longer than asked, holds back the next one from then.
+    pub fn sent(&mut self, at: Instant) {
+        self.last = self.last.max(Some(at));
+    }
 }

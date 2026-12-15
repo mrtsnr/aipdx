@@ -111,6 +111,24 @@ fn updates_that_must_go_out_keep_four_a_second_among_dropped_ones() {
 }
 
 #[test]
+fn an_update_that_went_out_late_counts_from_when_it_went_out() {
+    let start = Instant::now();
+    let late = Duration::from_millis(20);
+    let mut throttle = Throttle::new(INTERVAL);
+    assert!(throttle.admit(start));
+    assert_eq!(throttle.reserve(start), INTERVAL);
+    // The wait lasted longer than asked: the update went out after its instant.
+    let went_out = start + INTERVAL + late;
+    throttle.sent(went_out);
+    assert!(!throttle.admit(start + INTERVAL * 2));
+    assert!(!throttle.admit(went_out + INTERVAL - Duration::from_nanos(1)));
+    // An instant before the last one does not move the limiter back.
+    throttle.sent(start);
+    assert!(!throttle.admit(went_out + INTERVAL - Duration::from_nanos(1)));
+    assert!(throttle.admit(went_out + INTERVAL));
+}
+
+#[test]
 fn an_instant_going_back_lets_nothing_through_and_does_not_panic() {
     let start = Instant::now() + SECOND;
     let mut throttle = Throttle::new(INTERVAL);

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use super::gate::{HomeDirs, default_pass_gate};
-use super::{Clock, IndexService, ProgressSink, StartFailure, Startup};
+use super::{Clock, IndexService, ProgressSink, Reporter, StartFailure, Startup};
 use crate::dto::error::ErrorKind;
 use crate::dto::status::{IndexPhase, IndexProgress};
 use crate::index::db::IndexDb;
@@ -20,15 +20,21 @@ use crate::index::fsmode::{DATABASE_FILE, DataDir};
 use crate::index::lock::{LockAttempt, WriterLock};
 use crate::index::scan::RootState;
 use crate::index::schema::{META_SCHEMA_VERSION_KEY, SCHEMA_VERSION};
+use crate::index::write::PassProgress;
 
 /// How often a read-only index is opened again, a second apart, as documented.
 const RETRIES: usize = 30;
 const SECOND: Duration = Duration::from_secs(1);
 /// Longest a test waits for the indexer thread before it fails.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Least time between two updates: four a second, as documented.
+const INTERVAL: Duration = Duration::from_millis(250);
+/// Most updates that may go out in any second.
+const MOST_PER_SECOND: usize = 4;
 
 /// A clock that moves by `step` each time it is read and by the time of each wait,
-/// and runs a hook, if set, after each wait with the number of waits so far.
+/// and by `overrun` more after each wait, and runs a hook, if set, after each wait with
+/// the number of waits so far.
 struct FakeClock {
     start: Instant,
     ticks: Mutex<Ticks>,
@@ -41,6 +47,7 @@ type SendHook = Box<dyn FnMut(&IndexProgress) + Send>;
 struct Ticks {
     elapsed: Duration,
     step: Duration,
+    overrun: Duration,
     sleeps: Vec<Duration>,
 }
 
@@ -51,6 +58,7 @@ impl FakeClock {
             ticks: Mutex::new(Ticks {
                 elapsed: Duration::ZERO,
                 step,
+                overrun: Duration::ZERO,
                 sleeps: Vec::new(),
             }),
             on_sleep: Mutex::new(None),
@@ -59,6 +67,11 @@ impl FakeClock {
 
     fn on_sleep(&self, hook: impl FnMut(usize) + Send + 'static) {
         *lock(&self.on_sleep) = Some(Box::new(hook));
+    }
+
+    /// Makes each wait last `overrun` longer than asked, as a wait of the system may.
+    fn overrun(&self, overrun: Duration) {
+        lock(&self.ticks).overrun = overrun;
     }
 
     /// The time since the start, without moving the clock.
@@ -84,7 +97,8 @@ impl Clock for FakeClock {
         let count = {
             let mut ticks = lock(&self.ticks);
             ticks.sleeps.push(duration);
-            ticks.elapsed += duration;
+            let overrun = ticks.overrun;
+            ticks.elapsed += duration + overrun;
             ticks.sleeps.len()
         };
         if let Some(hook) = lock(&self.on_sleep).as_mut() {
@@ -139,6 +153,18 @@ impl ProgressSink for Recorder {
             ended.send(()).ok();
         }
     }
+}
+
+/// How many of `times` lie in each second that starts at one of them, the most of them.
+fn most_in_a_second(times: &[Duration]) -> usize {
+    times
+        .iter()
+        .map(|&start| {
+            let within = |at: &&Duration| **at >= start && **at - start < SECOND;
+            times.iter().filter(within).count()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The lock, also after a hook panicked while holding it.
@@ -199,6 +225,27 @@ fn the_service_may_be_shared_between_threads() {
     fn send_and_sync<T: Send + Sync>() {}
     send_and_sync::<IndexService>();
     send_and_sync::<Startup>();
+}
+
+#[test]
+fn updates_stay_the_interval_apart_when_the_waits_last_longer_than_asked() {
+    let clock = FakeClock::new(Duration::from_millis(1));
+    clock.overrun(Duration::from_millis(20));
+    let sink = Recorder::new(&clock);
+    let update = IndexProgress::new(IndexPhase::Indexing, &PassProgress::default());
+    let mut out = Reporter::new(&*sink, &*clock);
+    for step in 0..3_000 {
+        if step % 400 == 0 {
+            out.must_send(update);
+        } else {
+            out.may_send(update);
+        }
+    }
+    assert!(!clock.sleeps().is_empty());
+    let times: Vec<Duration> = sink.events().iter().map(|(at, _)| *at).collect();
+    let spaced = times.windows(2).all(|pair| pair[1] - pair[0] >= INTERVAL);
+    assert!(spaced, "{times:?}");
+    assert!(most_in_a_second(&times) <= MOST_PER_SECOND, "{times:?}");
 }
 
 #[test]
@@ -619,8 +666,9 @@ mod on_disk {
     use tempfile::TempDir;
 
     use super::{
-        Clock, FakeClock, IndexService, PATIENCE, ProgressSink, Recorder, SendHook, Startup, count,
-        data_dir, indexer_thread, lock, no_roots, run, service,
+        Clock, FakeClock, INTERVAL, IndexService, MOST_PER_SECOND, PATIENCE, ProgressSink,
+        Recorder, SendHook, Startup, count, data_dir, indexer_thread, lock, most_in_a_second,
+        no_roots, run, service,
     };
     use crate::dto::error::ErrorKind;
     use crate::dto::status::{IndexPhase, IndexProgress};
@@ -629,8 +677,6 @@ mod on_disk {
     use crate::index::scan::tests::PassHome;
     use crate::index::write::PassProgress;
 
-    /// Least time between two updates: four a second, as documented.
-    const INTERVAL: Duration = Duration::from_millis(250);
     /// A text that no update and no status may show.
     const CANARY: &str = "canary-3f9a-transcript";
     /// Transcripts that [`Home::new`] adds to the two of [`PassHome`].
@@ -779,19 +825,8 @@ mod on_disk {
             .windows(2)
             .all(|pair| pair[1].0 - pair[0].0 >= INTERVAL);
         assert!(gaps_ok, "{events:?}");
-        let most_in_a_second = events
-            .iter()
-            .map(|(start, _)| {
-                let within =
-                    |(at, _): &&(Duration, IndexProgress)| *at - *start < Duration::from_secs(1);
-                events
-                    .iter()
-                    .filter(|event| event.0 >= *start)
-                    .filter(within)
-                    .count()
-            })
-            .max();
-        assert!(most_in_a_second.is_some_and(|most| most <= 4), "{events:?}");
+        let times: Vec<Duration> = events.iter().map(|(at, _)| *at).collect();
+        assert!(most_in_a_second(&times) <= MOST_PER_SECOND, "{events:?}");
         assert_eq!(
             count(&service, FILES_OK),
             i64::try_from(FILES).expect("small")

@@ -299,7 +299,9 @@ impl Clock for SystemClock {
     }
 }
 
-/// Tells the sink, at most once per interval of the clock.
+/// Tells the sink at instants of the clock, each read just before the sink is told, at
+/// least the interval apart: at most four updates in any second, as long as a wait
+/// lasts at least as long as asked, as [`thread::sleep`] does.
 struct Reporter<'a> {
     sink: &'a dyn ProgressSink,
     clock: &'a dyn Clock,
@@ -315,11 +317,14 @@ impl<'a> Reporter<'a> {
         }
     }
 
-    /// Tells the sink once the limiter has a free instant, waiting for it.
+    /// Tells the sink once the limiter has a free instant, waiting for it. After a wait
+    /// the limiter counts from the time the clock reads then, so that a wait that
+    /// lasted longer than asked brings the next update no closer.
     fn must_send(&mut self, progress: IndexProgress) {
         let wait = self.throttle.reserve(self.clock.now());
         if !wait.is_zero() {
             self.clock.sleep(wait);
+            self.throttle.sent(self.clock.now());
         }
         self.sink.send(progress);
     }
