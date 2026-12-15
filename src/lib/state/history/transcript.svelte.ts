@@ -45,6 +45,11 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
    * to date after its last page set it back to 0.
    */
   emptyPagesInRow = $state(0)
+  /**
+   * The keys of the blocks shown open, a new set per change. The caller makes each key, the same
+   * for a block whatever page brings it; opening or closing a transcript empties the set.
+   */
+  expanded = $state.raw<ReadonlySet<string>>(new Set())
   /** The lines to show: every line while `showHidden`, else the lines not hidden. */
   readonly visible = $derived(this.showHidden ? this.items : this.items.filter((line) => line.hidden === null))
   /** How many loaded lines are hidden by default, whether or not they are shown. */
@@ -71,6 +76,7 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
     this.sessionId = id
     this.header = null
     this.emptyPagesInRow = 0
+    this.expanded = new Set()
     this.#settleCount = settleCount
     this.#headerDue = false
     this.begin((cursor) => this.#readPage(id, cursor), false)
@@ -81,6 +87,7 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
     this.sessionId = null
     this.header = null
     this.emptyPagesInRow = 0
+    this.expanded = new Set()
     this.#headerDue = false
     this.end()
   }
@@ -117,6 +124,13 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
     const asked = super.loadMore()
     if (asked && origin === 'user') this.emptyPagesInRow = 0
     return asked
+  }
+
+  /** Opens the block with `key` when it is shown closed, and closes it when shown open. */
+  toggleBlock(key: string): void {
+    const next = new Set(this.expanded)
+    if (!next.delete(key)) next.add(key)
+    this.expanded = next
   }
 
   /** Shows or hides the hidden lines from the loaded messages, with no new request. */

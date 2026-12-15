@@ -520,6 +520,51 @@ describe('TranscriptStore hidden lines', () => {
   })
 })
 
+describe('TranscriptStore open blocks', () => {
+  it('opens a closed block and closes an open one, in a new set each time and with no request', async () => {
+    const store = await opened()
+    const sets: Array<ReadonlySet<string>> = []
+    const stop = $effect.root(() => {
+      $effect(() => {
+        sets.push(store.expanded)
+      })
+    })
+    flushSync()
+    store.toggleBlock('1:0')
+    flushSync()
+    store.toggleBlock('3:1')
+    flushSync()
+    store.toggleBlock('1:0')
+    flushSync()
+    stop()
+    expect(sets.map((set) => [...set])).toEqual([[], ['1:0'], ['1:0', '3:1'], ['3:1']])
+    expect(calls).toHaveLength(1)
+  })
+
+  it('keeps the open blocks through pages, reloads, settles and the switch', async () => {
+    const store = await opened()
+    store.toggleBlock('2:0')
+    store.loadMore()
+    await answer(1, [message(4)], null)
+    store.reload()
+    await answer(2, [message(1)], null)
+    store.reloadIfOpenedDuring(1)
+    store.setShowHidden(true)
+    expect([...store.expanded]).toEqual(['2:0'])
+  })
+
+  it.each([
+    ['another session opens', (store: TranscriptStore) => store.open(SESSION_B)],
+    ['the same session opens again', (store: TranscriptStore) => store.open(SESSION_A)],
+    ['the transcript closes', (store: TranscriptStore) => store.clear()],
+  ])('closes every block when %s', async (_, change) => {
+    const store = await opened()
+    store.toggleBlock('2:0')
+    change(store)
+    expect(store.expanded.size).toBe(0)
+  })
+})
+
 /** Opens session A and answers `pages` pages with `size` lines hidden as meta, each with a cursor. */
 async function hiddenPages(pages: number, size = 1, origin: LoadOrigin = 'auto'): Promise<TranscriptStore> {
   const store = new TranscriptStore()
