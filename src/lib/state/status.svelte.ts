@@ -19,6 +19,9 @@ export interface StatusSource {
 
 const IPC_SOURCE: StatusSource = { indexStatus, onIndexProgress }
 
+/** Where an update comes from: a progress event, or an answer of the status command. */
+type UpdateOrigin = 'event' | 'read'
+
 // How far each phase is along; the indexing ends either ready or failed, so the two rank alike.
 // A phase left out, repeated or not an `IndexPhase` fails the type check.
 const PHASE_RANK = {
@@ -49,7 +52,9 @@ export class IndexStatusStore {
   status = $state.raw<IndexStatus | null>(null)
   /**
    * Goes up by one each time the indexing moves from another phase to `ready` or `failed`, so a
-   * list can load again; a status that is already ready or failed when first read does not count.
+   * list can load again. An event into `ready` or `failed` before anything else was seen counts
+   * too, as the move happened after the store started; a status that is already ready or failed
+   * when first read does not count, and neither does a move between `ready` and `failed`.
    */
   settleCount = $state(0)
   #subscriptionFailure = $state<AppErrorKind | null>(null)
@@ -106,14 +111,14 @@ export class IndexStatusStore {
 
   #takeProgress(progress: IndexProgress, live: () => boolean): void {
     const before = this.#progress?.phase
-    if (!this.#advance(progress)) return
+    if (!this.#advance(progress, 'event')) return
     this.#publish()
     if (progress.phase !== before && isSettled(progress.phase)) void this.#read(live)
   }
 
   #takeStatus(response: IndexStatus): void {
     // An answer behind the progress still gives the first roots and size.
-    if (this.#advance(progressOf(response)) || this.#details === null) this.#details = response
+    if (this.#advance(progressOf(response), 'read') || this.#details === null) this.#details = response
     this.#publish()
   }
 
@@ -129,12 +134,12 @@ export class IndexStatusStore {
     }
   }
 
-  // Takes `next` unless it is behind; counts a move into ready or failed from another phase.
-  #advance(next: IndexProgress): boolean {
+  // Takes `next` unless it is behind, and counts it when it settles the indexing.
+  #advance(next: IndexProgress, origin: UpdateOrigin): boolean {
     const previous = this.#progress
     if (previous !== null && isBehind(next, previous)) return false
     this.#progress = next
-    if (previous !== null && !isSettled(previous.phase) && isSettled(next.phase)) this.settleCount += 1
+    if (settles(previous, next, origin)) this.settleCount += 1
     return true
   }
 
@@ -182,6 +187,14 @@ export function progressRatio(progress: IndexProgress): number | null {
 
 function isSettled(phase: IndexPhase): boolean {
   return phase === 'ready' || phase === 'failed'
+}
+
+// A move into ready or failed after the store started: from a running phase, or from nothing
+// when an event brings it. Only the first read may find the indexing already at an end.
+function settles(previous: IndexProgress | null, next: IndexProgress, origin: UpdateOrigin): boolean {
+  if (!isSettled(next.phase)) return false
+  if (previous === null) return origin === 'event'
+  return !isSettled(previous.phase)
 }
 
 // Compares phase, then transcripts done, then bytes done.

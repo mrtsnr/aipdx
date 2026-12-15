@@ -4,7 +4,7 @@ import type { IndexPhase } from '../gen/IndexPhase'
 import type { IndexProgress } from '../gen/IndexProgress'
 import type { IndexStatus } from '../gen/IndexStatus'
 import { BACKEND_ERROR_KINDS, IpcError } from '../ipc'
-import { IndexStatusStore, phaseText, progressRatio, unavailableText } from './status.svelte'
+import { IndexStatusStore, phaseText, progressRatio, unavailableText, type StatusSource } from './status.svelte'
 
 // The IPC module as the store sees it: the real error type and kinds, mocked calls.
 const ipc = vi.hoisted(() => ({ indexStatus: vi.fn(), onIndexProgress: vi.fn() }))
@@ -293,6 +293,7 @@ describe('IndexStatusStore reading again at the end', () => {
     fake.answer(status('indexing', 9, 900, { db_bytes: 1 }), 0)
     await flush()
     expect(store.status).toEqual(status('ready', 10, 1000, { db_bytes: 2 }))
+    expect(store.settleCount).toBe(1)
   })
 
   it('does not read again for an event in the phase already shown', async () => {
@@ -377,7 +378,180 @@ describe('IndexStatusStore settleCount', () => {
       expect(store.settleCount).toBe(running(current) && !running(next) ? 1 : 0)
     },
   )
+
+  it.each([
+    ['event', 'starting', 0],
+    ['event', 'scanning', 0],
+    ['event', 'indexing', 0],
+    ['event', 'ready', 1],
+    ['event', 'failed', 1],
+    ['read', 'starting', 0],
+    ['read', 'scanning', 0],
+    ['read', 'indexing', 0],
+    ['read', 'ready', 0],
+    ['read', 'failed', 0],
+  ] as const)('a first %s update in %s counts %d', async (origin, phase, count) => {
+    const { store } = await started()
+    if (origin === 'event') fake.emit(progress(phase, 10, 1000))
+    else fake.answer(status(phase, 10, 1000))
+    await flush()
+    expect(store.settleCount).toBe(count)
+    for (let read = 0; read < fake.reads.length; read += 1) fake.answer(status(phase, 10, 1000), read)
+    await flush()
+    expect(store.settleCount).toBe(count)
+  })
+
+  it('counts an event into ready that comes before the first answer, though both answers say ready', async () => {
+    const { store } = await started()
+    fake.emit(progress('ready', 10, 1000))
+    await flush()
+    fake.answer(status('ready', 10, 1000), 0)
+    fake.answer(status('ready', 10, 1000), 1)
+    await flush()
+    expect(ipc.indexStatus).toHaveBeenCalledTimes(2)
+    expect(store.status?.phase).toBe('ready')
+    expect(store.settleCount).toBe(1)
+  })
+
+  it('agrees with a model of the rule over random runs of events, answers and failed reads', async () => {
+    const random = xorshift(MODEL_SEED)
+    for (let run = 0; run < MODEL_RUNS; run += 1) {
+      const source = new ScriptedSource()
+      const store = new IndexStatusStore(source)
+      const model = new SettleModel()
+      store.start()
+      const steps = MODEL_MIN_STEPS + Math.floor(random() * MODEL_EXTRA_STEPS)
+      for (let step = 0; step < steps; step += 1) {
+        await takeRandomStep(random, source, model)
+        expect(store.settleCount, `run ${run} step ${step}`).toBe(model.count)
+        expect(source.reads.length, `run ${run} step ${step}`).toBe(model.reads)
+        expect(countsOf(store.status)?.slice(0, 3) ?? null, `run ${run} step ${step}`).toEqual(model.shown())
+      }
+    }
+  })
 })
+
+const MODEL_SEED = 0x2f6b_1d3a
+const MODEL_RUNS = 2500
+const MODEL_MIN_STEPS = 4
+const MODEL_EXTRA_STEPS = 14
+const MODEL_COUNTER_VALUES = 3
+// A step is an event below the first share, else the subscription settling (once) below the
+// second, else a pending read answered below the third or failed above it.
+const MODEL_EVENT_SHARE = 0.4
+const MODEL_SUBSCRIBE_SHARE = 0.55
+const MODEL_ANSWER_SHARE = 0.9
+const ENDS: ReadonlySet<IndexPhase> = new Set(['ready', 'failed'])
+
+/** A xorshift32 generator: the same seed gives the same runs, so a failure can be replayed. */
+function xorshift(seed: number): () => number {
+  let state = seed
+  return () => {
+    state ^= state << 13
+    state ^= state >>> 17
+    state ^= state << 5
+    return (state >>> 0) / 2 ** 32
+  }
+}
+
+/** A status source driven by the model test: every subscription and read waits for it. */
+class ScriptedSource implements StatusSource {
+  readonly subscription = deferred<() => void>()
+  readonly reads: Array<Deferred<IndexStatus>> = []
+  readonly open: number[] = []
+  subscribed = false
+  #handler: ((update: IndexProgress) => void) | null = null
+
+  readonly indexStatus = (): Promise<IndexStatus> => {
+    const read = deferred<IndexStatus>()
+    this.open.push(this.reads.length)
+    this.reads.push(read)
+    return read.promise
+  }
+
+  readonly onIndexProgress = (handler: (update: IndexProgress) => void): Promise<() => void> => {
+    this.#handler = handler
+    return this.subscription.promise
+  }
+
+  emit(update: IndexProgress): void {
+    this.#handler?.(Object.freeze({ ...update }))
+  }
+
+  /** Takes a pending read out of the open ones; `null` when none is pending. */
+  take(random: () => number): Deferred<IndexStatus> | null {
+    if (this.open.length === 0) return null
+    const [index] = this.open.splice(Math.floor(random() * this.open.length), 1)
+    return this.reads[index]
+  }
+}
+
+/**
+ * The design's rule, kept apart from the store: an update applies unless its (rank, transcripts
+ * done, bytes done) key is lower; a move into an end counts when the update came after the start,
+ * that is from a running phase, or from nothing by an event; an event that changes the phase into
+ * an end asks for one more read, and so does the subscription once it settles.
+ */
+class SettleModel {
+  count = 0
+  reads = 0
+  #latest: IndexProgress | null = null
+  #answered = false
+
+  apply(update: IndexProgress, origin: 'event' | 'read'): void {
+    // Any answer, even one behind, gives the roots and size, so the status shows from then on.
+    if (origin === 'read') this.#answered = true
+    const before = this.#latest
+    if (before !== null && keyOf(update) < keyOf(before)) return
+    this.#latest = update
+    const cameAfterStart = before === null ? origin === 'event' : !ENDS.has(before.phase)
+    if (cameAfterStart && ENDS.has(update.phase)) this.count += 1
+    if (origin === 'event' && ENDS.has(update.phase) && update.phase !== before?.phase) this.reads += 1
+  }
+
+  shown(): readonly [IndexPhase, number, number] | null {
+    const latest = this.#latest
+    if (!this.#answered || latest === null) return null
+    return [latest.phase, latest.files_done, latest.bytes_done]
+  }
+}
+
+// The counts stay below MODEL_COUNTER_VALUES, so the key orders by rank, then transcripts, then bytes.
+function keyOf(update: IndexProgress): number {
+  return (RANK[update.phase] * MODEL_COUNTER_VALUES + update.files_done) * MODEL_COUNTER_VALUES + update.bytes_done
+}
+
+function randomProgress(random: () => number): IndexProgress {
+  const pick = (): number => Math.floor(random() * MODEL_COUNTER_VALUES)
+  return progress(PHASES[Math.floor(random() * PHASES.length)], pick(), pick(), { bad_lines: pick() })
+}
+
+async function takeRandomStep(random: () => number, source: ScriptedSource, model: SettleModel): Promise<void> {
+  const roll = random()
+  if (roll < MODEL_EVENT_SHARE) {
+    const update = randomProgress(random)
+    source.emit(update)
+    model.apply(update, 'event')
+    return
+  }
+  if (!source.subscribed && roll < MODEL_SUBSCRIBE_SHARE) {
+    source.subscribed = true
+    source.subscription.resolve(() => undefined)
+    model.reads += 1
+    await flush()
+    return
+  }
+  const read = source.take(random)
+  if (read === null) return
+  if (roll < MODEL_ANSWER_SHARE) {
+    const answer = randomProgress(random)
+    read.resolve(status(answer.phase, answer.files_done, answer.bytes_done, { bad_lines: answer.bad_lines }))
+    model.apply(answer, 'read')
+  } else {
+    read.reject(new IpcError('index_status', 'index.busy'))
+  }
+  await flush()
+}
 
 describe('IndexStatusStore stop', () => {
   it('ignores events and answers that come after it', async () => {
