@@ -1,0 +1,145 @@
+/**
+ * A list of the history view loaded page by page with cursors. Tauri cannot cancel a command, so
+ * every request carries the generation it was made in, and an answer from an earlier generation
+ * changes nothing.
+ */
+
+import type { Cursor } from '../../gen/Cursor'
+import type { Page } from '../../gen/Page'
+import { appErrorKind, type AppErrorKind } from '../../i18n/error-text'
+import { IDLE, LOADING, READY, failure, firstFailure, type LoadState } from './source'
+
+const STALE_CURSOR = 'query.invalid_cursor' satisfies AppErrorKind
+
+/** Asks for the page that starts at `cursor`; `null` asks for the first page. */
+export type PageFetcher<Fetched> = (cursor: Cursor | null) => Promise<Fetched>
+
+/**
+ * A list loaded page by page. `load` is the state of the first page and `more` that of the next
+ * one. A new first page replaces the items; a next page adds the items whose key is not in the
+ * list yet. Only one next page is asked for at a time, none after the last page, and none until
+ * the first page is in.
+ */
+export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
+  /** The items in list order; a new array per change. */
+  items = $state.raw<readonly Item[]>([])
+  /** Where the next page starts; `null` before the first page and after the last. */
+  cursor = $state.raw<Cursor | null>(null)
+  /** Whether the last page is in. */
+  done = $state(false)
+  load = $state.raw<LoadState>(IDLE)
+  more = $state.raw<LoadState>(IDLE)
+
+  #generation = 0
+  #fetch: PageFetcher<Fetched> | null = null
+  #keys = new Set<unknown>()
+  #pages = 0
+  #restartedOnCursor = false
+
+  /** How many pages the items come from. */
+  protected get pages(): number {
+    return this.#pages
+  }
+
+  /**
+   * Asks for the next page unless the first page is not in, the last page is, or a next page is
+   * already on its way; `true` when it asked. Called again after a failure, it asks again. When the
+   * backend refuses the cursor, the list loads again from its first page, once until the next
+   * choice or reload; a second refusal is a failure.
+   */
+  loadMore(): boolean {
+    const fetch = this.#fetch
+    if (fetch === null || this.load.kind !== 'ready' || this.done || this.more.kind === 'loading') return false
+    this.more = LOADING
+    void this.#request(fetch, this.cursor, this.#generation, false)
+    return true
+  }
+
+  /**
+   * Loads the first page again and keeps the items until it comes; answers to earlier requests
+   * are then dropped. Does nothing while nothing is chosen.
+   */
+  reload(): void {
+    if (this.#fetch !== null) this.begin(this.#fetch, true)
+  }
+
+  /** Starts a new list from its first page; the items stay until it comes when `keepItems`. */
+  protected begin(fetch: PageFetcher<Fetched>, keepItems: boolean): void {
+    this.#restartedOnCursor = false
+    this.#fetch = fetch
+    this.#restart(fetch, keepItems)
+  }
+
+  /** Forgets the list: nothing is chosen and no pending answer applies. */
+  protected end(): void {
+    this.#generation += 1
+    this.#fetch = null
+    this.#clear()
+    this.load = IDLE
+    this.more = IDLE
+  }
+
+  /** The key that tells two items apart. */
+  protected abstract keyOf(item: Item): unknown
+
+  /** Called after a page is taken in, with the items it added. */
+  protected abstract accepted(fetched: Fetched, added: readonly Item[], first: boolean): void
+
+  #restart(fetch: PageFetcher<Fetched>, keepItems: boolean): void {
+    this.#generation += 1
+    if (!keepItems) this.#clear()
+    this.load = LOADING
+    this.more = IDLE
+    void this.#request(fetch, null, this.#generation, true)
+  }
+
+  #clear(): void {
+    this.items = []
+    this.cursor = null
+    this.done = false
+    this.#keys = new Set()
+    this.#pages = 0
+  }
+
+  async #request(fetch: PageFetcher<Fetched>, cursor: Cursor | null, generation: number, first: boolean) {
+    let fetched: Fetched
+    try {
+      fetched = await fetch(cursor)
+    } catch (error) {
+      if (generation === this.#generation) this.#fail(fetch, appErrorKind(error), first)
+      return
+    }
+    if (generation === this.#generation) this.#take(fetched, first)
+  }
+
+  #take(fetched: Fetched, first: boolean): void {
+    const keys = first ? new Set<unknown>() : this.#keys
+    const added = fetched.items.filter((item) => {
+      const key = this.keyOf(item)
+      if (keys.has(key)) return false
+      keys.add(key)
+      return true
+    })
+    this.#keys = keys
+    this.items = first ? added : [...this.items, ...added]
+    this.cursor = fetched.next_cursor
+    this.done = fetched.next_cursor === null
+    this.#pages = first ? 1 : this.#pages + 1
+    if (first) this.load = READY
+    else this.more = READY
+    this.accepted(fetched, added, first)
+  }
+
+  #fail(fetch: PageFetcher<Fetched>, kind: AppErrorKind, first: boolean): void {
+    if (first) {
+      this.load = firstFailure(kind)
+      return
+    }
+    if (kind === STALE_CURSOR && !this.#restartedOnCursor) {
+      this.#restartedOnCursor = true
+      this.#restart(fetch, true)
+      return
+    }
+    this.more = failure(kind)
+  }
+}
