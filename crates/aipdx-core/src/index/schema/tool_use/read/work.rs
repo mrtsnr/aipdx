@@ -129,4 +129,17 @@ impl Work {
     pub(in crate::index::schema::tool_use) fn stopped(&self) -> bool {
         self.stop.get().is_some()
     }
+
+    /// The work counted so far.
+    #[cfg(test)]
+    pub(in crate::index::schema::tool_use) fn spent(&self) -> usize {
+        self.spent.get()
+    }
+
+    /// Where the reading stopped: the byte of `input`, the input that was read, at which
+    /// the first key or item left unread starts.
+    #[cfg(test)]
+    pub(in crate::index::schema::tool_use) fn stop_in(&self, input: &str) -> Option<usize> {
+        self.stop.get().map(|at| at - input.as_ptr().addr())
+    }
 }
