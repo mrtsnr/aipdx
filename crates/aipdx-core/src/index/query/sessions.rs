@@ -21,9 +21,9 @@
 use rusqlite::types::ToSql;
 use rusqlite::{Connection, Row};
 
-use super::SESSION_PAGE_MAX;
 use super::cursor::{SessionFilter, SessionPosition, read_session_cursor, session_cursor};
-use super::error::{Argument, QueryError};
+use super::error::QueryError;
+use super::{SESSION_PAGE_MAX, page_limit};
 use crate::dto::page::Page;
 use crate::dto::session::{SessionListRequest, SessionSummary};
 use crate::dto::text::ShownText;
@@ -131,7 +131,7 @@ pub fn list_sessions(
     conn: &Connection,
     request: &SessionListRequest,
 ) -> Result<Page<SessionSummary>, QueryError> {
-    let limit = page_limit(request.limit)?;
+    let limit = page_limit(request.limit, SESSION_PAGE_MAX)?;
     let filter = SessionFilter {
         project: request.project_id,
         root: request.root_id,
@@ -155,15 +155,6 @@ impl SessionRow {
             None => SessionPosition::Untimed { id: self.id },
         }
     }
-}
-
-/// The page size asked for, when it is within 1 to [`SESSION_PAGE_MAX`].
-fn page_limit(limit: u32) -> Result<usize, QueryError> {
-    let refused = QueryError::InvalidArgument(Argument::Limit);
-    if !(1..=SESSION_PAGE_MAX).contains(&limit) {
-        return Err(refused);
-    }
-    usize::try_from(limit).map_err(|_| refused)
 }
 
 /// Up to `wanted` sessions after `start`: those with a time first, then those without.

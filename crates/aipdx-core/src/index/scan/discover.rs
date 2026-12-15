@@ -386,7 +386,7 @@ const fn project_dir_is_whole(listing: &Listing) -> bool {
 
 /// Tells whether bytes form a session identifier: hexadecimal digits in groups of 8,
 /// 4, 4, 4 and 12, joined by hyphens.
-fn is_session_id(bytes: &[u8]) -> bool {
+pub(crate) fn is_session_id(bytes: &[u8]) -> bool {
     bytes.len() == SESSION_ID_LEN
         && bytes.iter().enumerate().all(|(index, byte)| {
             if SESSION_ID_HYPHENS.contains(&index) {

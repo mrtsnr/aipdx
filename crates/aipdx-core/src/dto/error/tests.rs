@@ -197,6 +197,14 @@ fn query_errors() -> Vec<(QueryError, ErrorKind)> {
             QueryError::InvalidArgument(Argument::Limit),
             ErrorKind::InvalidArgument,
         ),
+        (
+            QueryError::InvalidArgument(Argument::SessionId),
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            QueryError::InvalidArgument(Argument::AgentId),
+            ErrorKind::InvalidArgument,
+        ),
         (QueryError::NotFound, ErrorKind::NotFound),
         (QueryError::Unexpected, ErrorKind::Internal),
     ]);
@@ -352,14 +360,16 @@ fn query_failures_are_listed_whole() {
         QueryError::Pool(_) => 1,
         QueryError::InvalidCursor => 2,
         QueryError::InvalidArgument(Argument::Limit) => 3,
-        QueryError::NotFound => 4,
-        QueryError::Unexpected => 5,
+        QueryError::InvalidArgument(Argument::SessionId) => 4,
+        QueryError::InvalidArgument(Argument::AgentId) => 5,
+        QueryError::NotFound => 6,
+        QueryError::Unexpected => 7,
     };
     let listed: BTreeSet<usize> = query_errors()
         .into_iter()
         .map(|(error, _)| position(error))
         .collect();
-    assert_eq!(listed, (0..=5).collect());
+    assert_eq!(listed, (0..=7).collect());
 }
 
 #[test]

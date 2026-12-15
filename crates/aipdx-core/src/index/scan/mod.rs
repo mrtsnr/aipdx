@@ -18,6 +18,7 @@ use std::fmt;
 use crate::index::migrate::DatabaseFailure;
 
 pub use classify::{FileJob, ScanCounts, ScanPlan, classify, plan};
+pub(crate) use discover::is_session_id;
 pub use discover::{
     DiscoveredFile, Discovery, DiscoveryCounts, ListingState, Observed, ScanRoot, SourceDiscovery,
     discover,
