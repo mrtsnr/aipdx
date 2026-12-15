@@ -74,13 +74,17 @@ fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
 /// Registers the command handlers. The smoke report is a debug build tool.
 #[cfg(debug_assertions)]
 fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
-    builder.invoke_handler(tauri::generate_handler![commands::smoke::smoke_info])
+    builder.invoke_handler(tauri::generate_handler![
+        commands::status::index_status,
+        commands::smoke::smoke_info,
+    ])
 }
 
-/// Release builds have no command yet: the default handler rejects every call as not found.
+/// Registers the command handlers of release builds: the list above without the smoke
+/// report, as the macro takes no conditional entries.
 #[cfg(not(debug_assertions))]
 fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
-    builder
+    builder.invoke_handler(tauri::generate_handler![commands::status::index_status])
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,6 +1,6 @@
-//! The indexing, its progress event and the exit as the window sees them, on the mock
-//! runtime of Tauri with the capabilities and the command manifest of the application.
-//! Every directory is a temporary one.
+//! The indexing, its progress event, the status command and the exit as the window
+//! sees them, on the mock runtime of Tauri with the capabilities and the command
+//! manifest of the application. Every directory is a temporary one.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -10,18 +10,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aipdx_core::dto::status::IndexStatus;
+use aipdx_core::index::service::StartFailure;
 use serde_json::{Map, Value};
-use tauri::test::{MockRuntime, mock_builder};
-use tauri::{App, AppHandle, Listener, Manager, RunEvent};
+use tauri::WebviewWindowBuilder;
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
+use tauri::webview::InvokeRequest;
+use tauri::{App, AppHandle, Listener, Manager, RunEvent, Url, WebviewUrl, WebviewWindow};
 use tempfile::TempDir;
 
 use crate::indexer::{self, BuildKind, LaunchInputs, PROGRESS_EVENT};
 use crate::state::AppState;
-use crate::{configure, on_run_event};
+use crate::{MAIN_WINDOW_LABEL, configure, on_run_event};
 
 /// The IPC module of the frontend, which names the progress event it listens to.
 const IPC_MODULE: &str = include_str!("../../src/lib/ipc.ts");
 /// The generated types that the frontend reads the answers and the events as.
+const STATUS_TYPE: &str = include_str!("../../src/lib/gen/IndexStatus.ts");
 const PROGRESS_TYPE: &str = include_str!("../../src/lib/gen/IndexProgress.ts");
 const PHASE_TYPE: &str = include_str!("../../src/lib/gen/IndexPhase.ts");
 const ERROR_KIND_TYPE: &str = include_str!("../../src/lib/gen/ErrorKind.ts");
@@ -29,6 +34,12 @@ const ROOT_TYPE: &str = include_str!("../../src/lib/gen/RootRef.ts");
 /// Where the IPC module declares the name of the progress event.
 const EVENT_DECLARATION: &str = "const PROGRESS_EVENT = '";
 
+/// The command the status bar calls.
+const STATUS_COMMAND: &str = "index_status";
+/// The origin of the bundled frontend on Linux.
+const APP_ORIGIN: &str = "tauri://localhost";
+/// A window that the capabilities of the application do not name.
+const OTHER_WINDOW_LABEL: &str = "other";
 /// The largest count the frontend takes: `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// How long the indexing of a few transcripts may take before a test fails.
@@ -36,10 +47,11 @@ const INDEXING_LIMIT: Duration = Duration::from_secs(30);
 /// How long a call that must not wait for the indexer may take.
 const PROMPT_LIMIT: Duration = Duration::from_secs(3);
 
-/// An application on the mock runtime, with the progress events it has sent, as the
-/// JSON text of their payloads.
+/// An application on the mock runtime, with its main window and the progress events
+/// it has sent, as the JSON text of their payloads.
 struct TestApp {
     app: App<MockRuntime>,
+    window: WebviewWindow<MockRuntime>,
     events: Receiver<String>,
 }
 
@@ -48,16 +60,31 @@ impl TestApp {
         let app = configure(mock_builder())
             .build(tauri::generate_context!(test = true))
             .expect("the application builds");
+        let window = open_window(&app, MAIN_WINDOW_LABEL);
         let (sent, events) = mpsc::channel();
         app.listen_any(progress_event_of_the_frontend(), move |event| {
             // The test may be over: nothing reads the channel then.
             let _ = sent.send(event.payload().to_owned());
         });
-        Self { app, events }
+        Self {
+            app,
+            window,
+            events,
+        }
     }
 
     fn handle(&self) -> &AppHandle<MockRuntime> {
         self.app.handle()
+    }
+
+    /// The answer of the status command, checked against the generated type.
+    fn status(&self) -> Map<String, Value> {
+        let answer = invoke(&self.window, STATUS_COMMAND).expect("the status command answers");
+        let Value::Object(status) = answer else {
+            panic!("the status is an object: {answer}");
+        };
+        assert_shape(&status, STATUS_TYPE);
+        status
     }
 
     /// The payloads of the progress events up to the one that ends the indexing, each
@@ -203,6 +230,92 @@ fn the_exit_cancels_the_indexing_and_does_not_wait_for_it() {
     // The pass stopped before it planned the transcript that a launch indexes.
     assert_eq!(last["files_total"], 0);
     assert_eq!(state_status(app.handle()).files_done, 0);
+}
+
+#[test]
+fn the_status_command_answers_before_the_launch() {
+    let app = TestApp::new();
+    let status = app.status();
+    assert_eq!(status["phase"], "starting");
+    assert_eq!(status["failure"], Value::Null);
+    assert_eq!(status["readonly"], false);
+}
+
+#[test]
+fn the_status_command_answers_what_the_indexer_keeps() {
+    let app = TestApp::new();
+    let dirs = Dirs::new();
+    dirs.launch(&app, Some("1"));
+    app.events_to_the_end();
+
+    let status = app.status();
+    assert_eq!(status["phase"], "ready");
+    assert_eq!(status["files_done"], 1);
+    let kept = serde_json::to_value(state_status(app.handle())).expect("the status serializes");
+    assert_eq!(Value::Object(status), kept);
+}
+
+#[test]
+fn a_failure_to_start_gives_its_kind_and_no_message() {
+    let cases = [
+        (StartFailure::NoDataDir, "index.unusable"),
+        (StartFailure::NoHomeDir, "index.setup_failed"),
+    ];
+    for (failure, kind) in cases {
+        let app = TestApp::new();
+        indexer::start(app.handle(), Err(failure));
+        let status = app.status();
+        assert_eq!(status["phase"], "failed", "{failure:?}");
+        assert_eq!(status["failure"], kind, "{failure:?}");
+    }
+}
+
+#[test]
+fn a_launch_without_a_home_directory_fails_with_setup_failed() {
+    let app = TestApp::new();
+    let dirs = Dirs::new();
+    let inputs = LaunchInputs {
+        home: None,
+        ..dirs.inputs(Some("1"))
+    };
+    indexer::start(
+        app.handle(),
+        indexer::startup(inputs, BuildKind::Development),
+    );
+    let status = app.status();
+    assert_eq!(status["phase"], "failed");
+    assert_eq!(status["failure"], "index.setup_failed");
+    assert!(!dirs.data.exists());
+}
+
+#[test]
+fn the_status_command_is_refused_to_a_window_the_capabilities_do_not_name() {
+    let app = TestApp::new();
+    let other = open_window(&app.app, OTHER_WINDOW_LABEL);
+    let refusal = invoke(&other, STATUS_COMMAND).expect_err("the call is refused");
+    assert!(refusal.to_string().contains("not allowed"), "{refusal}");
+    app.status();
+}
+
+/// Opens a window labelled `label` on the bundled frontend.
+fn open_window(app: &App<MockRuntime>, label: &str) -> WebviewWindow<MockRuntime> {
+    WebviewWindowBuilder::new(app, label, WebviewUrl::default())
+        .build()
+        .expect("the window opens")
+}
+
+/// Calls `command` from `window`, as the frontend does from the bundled origin.
+fn invoke(window: &WebviewWindow<MockRuntime>, command: &str) -> Result<Value, Value> {
+    let request = InvokeRequest {
+        cmd: command.to_owned(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        url: Url::parse(APP_ORIGIN).expect("the origin is a URL"),
+        body: InvokeBody::default(),
+        headers: tauri::http::HeaderMap::default(),
+        invoke_key: INVOKE_KEY.to_owned(),
+    };
+    get_ipc_response(window, request).map(|body| body.deserialize().expect("a JSON answer"))
 }
 
 /// The status of the index, as the state of the application holds it.
