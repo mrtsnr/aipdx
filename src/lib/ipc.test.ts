@@ -628,6 +628,13 @@ describe('onIndexProgress', () => {
     expect(ipc.reportedErrors()).toEqual([])
   })
 
+  it('passes on a negative zero count as zero', async () => {
+    const { handler, send } = await subscribe()
+    send({ ...valid(), bad_lines: -0 })
+    const [[progress]] = handler.mock.calls as [[IndexProgress]]
+    expect(Object.is(progress.bad_lines, 0)).toBe(true)
+  })
+
   it('passes on counts from zero to the largest safe integer, and from JSON', async () => {
     const { handler, send } = await subscribe()
     const zero = { ...valid(), files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0, bad_lines: 0 }

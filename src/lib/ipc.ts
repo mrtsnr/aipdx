@@ -385,7 +385,8 @@ function readProgress(event: EventWithPayload): IndexProgress | null {
     for (const field of COUNT_FIELDS) {
       const count = ownValue(payload, field)
       if (!isCount(count)) return null
-      counts[field] = count
+      // Adding zero turns a -0, which no backend count is, into 0.
+      counts[field] = count + 0
     }
     // The copy's type must be exactly `IndexProgress`, so a field type changed in the generated
     // type, the phase made nullable or free text among them, fails the type check here.
