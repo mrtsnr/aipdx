@@ -248,7 +248,8 @@ export function backendErrorKind(error: unknown): ErrorKind | null {
 /**
  * Calls `handler` with each index progress update; resolves to the function that stops it.
  * A payload that is not exactly an `IndexProgress` is dropped and reported, and so is an error
- * the handler throws; neither ends the subscription. Rejects outside the app window, without
+ * the handler throws or a rejection of the promise an async handler returns; neither ends the
+ * subscription. Rejects outside the app window, without
  * the runtime's message. The stop function returns nothing and never throws: when the runtime
  * fails to end the subscription, that is reported without the runtime's message.
  */
@@ -349,11 +350,7 @@ function isErrorComponent(value: unknown): value is ErrorComponent {
 function deliverProgress(event: EventWithPayload, handler: (progress: IndexProgress) => void): void {
   const progress = readProgress(event)
   if (progress === null) return reportError({ code: PROGRESS_REJECTED, component: INDEX_COMPONENT })
-  try {
-    handler(progress)
-  } catch {
-    reportError({ code: PROGRESS_HANDLER_FAILED, component: INDEX_COMPONENT })
-  }
+  runReported(() => handler(progress), PROGRESS_HANDLER_FAILED)
 }
 
 // Runs `action` and reports `code`, never the error's text, when it throws or returns a promise or

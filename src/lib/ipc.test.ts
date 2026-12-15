@@ -812,6 +812,62 @@ describe('onIndexProgress', () => {
     expect(ipc.reportedErrors()).toEqual([HANDLER_FAILED])
   })
 
+  it.each<[string, () => unknown]>([
+    [
+      'an async handler that rejects',
+      async () => {
+        throw new Error(SECRET)
+      },
+    ],
+    [
+      'a thenable that is not a promise and rejects',
+      () => ({ then: (_ok: unknown, fail: (reason: unknown) => void) => fail(SECRET) }),
+    ],
+    [
+      'a function with a then method that rejects',
+      () => Object.assign(() => undefined, { then: (_ok: unknown, fail: (reason: unknown) => void) => fail(SECRET) }),
+    ],
+    [
+      'a value whose then getter throws',
+      () => ({
+        get then(): unknown {
+          throw new Error(SECRET)
+        },
+      }),
+    ],
+    [
+      'a value whose then method throws',
+      () => ({
+        then: () => {
+          throw new Error(SECRET)
+        },
+      }),
+    ],
+  ])('reports %s and keeps the subscription', async (_case, implementation) => {
+    const { handler, send, unlisten, ipc } = await subscribe()
+    handler.mockImplementationOnce(implementation)
+    expect(() => send(valid())).not.toThrow()
+    send(valid())
+    await settle()
+    expect(handler).toHaveBeenCalledTimes(2)
+    expect(unlisten).not.toHaveBeenCalled()
+    expect(ipc.reportedErrors()).toEqual([HANDLER_FAILED])
+    expect(JSON.stringify(ipc.reportedErrors())).not.toContain(SECRET)
+  })
+
+  it.each<[string, () => unknown]>([
+    ['an async handler that resolves', async () => undefined],
+    ['a thenable that resolves', () => ({ then: (ok: (value: unknown) => void) => ok(SECRET) })],
+    ['a value that is not a thenable', () => ({ then: SECRET })],
+  ])('reports nothing for %s', async (_case, implementation) => {
+    const { handler, send, ipc } = await subscribe()
+    handler.mockImplementation(implementation)
+    send(valid())
+    await settle()
+    expect(handler).toHaveBeenCalledTimes(1)
+    expect(ipc.reportedErrors()).toEqual([])
+  })
+
   it('hands out its own stop function, which ends the runtime subscription once', async () => {
     const { stop, unlisten, send, handler } = await subscribe()
     expect(stop).not.toBe(unlisten)
