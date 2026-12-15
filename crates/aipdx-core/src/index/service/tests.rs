@@ -819,8 +819,9 @@ mod on_disk {
 
     use super::{
         AT_ONCE, Clock, FakeClock, INTERVAL, IndexService, MOST_PER_SECOND, PATIENCE, ProgressSink,
-        Recorder, SendHook, Startup, cancel, count, data_dir, indexer_thread, lock,
-        most_in_a_second, no_roots, run, service,
+        Recorder, SendHook, Startup, assert_gate, assert_setup_failed_without_a_pass, cancel,
+        count, data_dir, gate_report, indexer_thread, lock, most_in_a_second, no_roots, run,
+        run_over_dirs, service, write_a_transcript,
     };
     use crate::dto::error::ErrorKind;
     use crate::dto::status::{IndexPhase, IndexProgress};
@@ -1203,5 +1204,158 @@ mod on_disk {
             .map(|root| serde_json::to_string(root).expect("json"))
             .collect();
         assert_eq!(roots, expected);
+    }
+
+    /// Permissions that grant nobody access, and ones that give the owner all of it back.
+    const NO_ACCESS: u32 = 0o000;
+    const OWNER_ONLY: u32 = 0o700;
+    /// The transcripts of the index, with the state of each.
+    const FILE_STATES: &str = "SELECT id || ' ' || status FROM files ORDER BY id";
+    /// The sources of the index, with when each was added and last scanned.
+    const SOURCE_STAMPS: &str = "SELECT id || ' ' || root_path || ' ' || enabled || ' ' || \
+                                 added_at || ' ' || ifnull(last_scan_at, 'none') \
+                                 FROM sources ORDER BY id";
+    /// The sessions whose source has gone.
+    const GONE_SESSIONS: &str = "sessions WHERE source_gone != 0";
+
+    /// A temporary home directory by its real path, as the gate resolves it.
+    fn real_home() -> (TempDir, PathBuf) {
+        let dir = data_dir();
+        let home = dir.path().canonicalize().expect("a canonical home");
+        (dir, home)
+    }
+
+    /// Moves the default transcript folder of `home` into a secret directory and
+    /// leaves a link to it in its place, which the gate refuses.
+    fn refuse_the_default_folder(home: &Path) {
+        let refused = home.join(".ssh").join("claude");
+        std::fs::create_dir_all(refused.parent().expect("a parent")).expect("a directory");
+        std::fs::rename(home.join(".claude"), &refused).expect("a move");
+        std::os::unix::fs::symlink(&refused, home.join(".claude")).expect("a link");
+    }
+
+    /// The rows that `sql`, of one text column, reads through the readers of `service`.
+    fn rows(service: &IndexService, sql: &str) -> Vec<String> {
+        let readers = service.readers().expect("readers");
+        let reader = readers.get().expect("a reader");
+        let mut statement = reader.connection().prepare(sql).expect("a statement");
+        let rows = statement.query_map([], |row| row.get(0)).expect("rows");
+        rows.collect::<Result<_, _>>().expect("the rows")
+    }
+
+    #[test]
+    fn a_home_whose_only_transcript_folder_cannot_be_reached_fails_setup() {
+        let (_dir, home) = real_home();
+        let looped = home.join(".claude");
+        std::os::unix::fs::symlink(&looped, &looped).expect("a link to itself");
+        let dirs = no_roots(&home);
+        let data = data_dir();
+        assert_gate(
+            dirs.as_ref(),
+            data.path(),
+            0,
+            &["Unavailable(SymlinkLoop)", "Missing"],
+        );
+        let (service, sink) = run_over_dirs(data.path(), dirs);
+        assert_setup_failed_without_a_pass(&service, &sink);
+    }
+
+    #[test]
+    fn a_transcript_folder_in_a_closed_directory_fails_setup_where_permissions_apply() {
+        let (_dir, home) = real_home();
+        let closed = home.join("closed");
+        write_a_transcript(&closed.join("claude"));
+        std::os::unix::fs::symlink(closed.join("claude"), home.join(".claude")).expect("a link");
+        let dirs = no_roots(&home);
+        let data = data_dir();
+        crate::testutil::set_mode(&closed, NO_ACCESS);
+        let applies = std::fs::read_dir(&closed).is_err();
+        let report = applies.then(|| gate_report(dirs.as_ref(), data.path()));
+        let ran = applies.then(|| run_over_dirs(data.path(), dirs));
+        crate::testutil::set_mode(&closed, OWNER_ONLY);
+        let (Some((roots, states)), Some((service, sink))) = (report, ran) else {
+            return;
+        };
+        assert_eq!(roots, 0);
+        assert_eq!(states, ["Unavailable(PermissionDenied)", "Missing"]);
+        assert_setup_failed_without_a_pass(&service, &sink);
+    }
+
+    #[test]
+    fn a_transcript_folder_that_is_a_link_to_nothing_counts_as_missing() {
+        let (_dir, home) = real_home();
+        std::os::unix::fs::symlink(home.join("nowhere"), home.join(".claude")).expect("a link");
+        let dirs = no_roots(&home);
+        let data = data_dir();
+        assert_gate(dirs.as_ref(), data.path(), 0, &["Missing", "Missing"]);
+        let (service, sink) = run_over_dirs(data.path(), dirs);
+        let status = service.status();
+        assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
+        let phases = [
+            IndexPhase::Scanning,
+            IndexPhase::Indexing,
+            IndexPhase::Ready,
+        ];
+        assert_eq!(sink.phases(), phases);
+    }
+
+    #[test]
+    fn a_pass_with_one_root_accepted_and_one_refused_reads_the_accepted_one() {
+        let (_dir, home) = real_home();
+        write_a_transcript(&home.join(".claude"));
+        let refused = home.join(".ssh").join("claude");
+        write_a_transcript(&refused);
+        let legacy = home.join(".config").join("claude");
+        std::fs::create_dir_all(legacy.parent().expect("a parent")).expect("a directory");
+        std::os::unix::fs::symlink(&refused, &legacy).expect("a link");
+        let dirs = no_roots(&home);
+        let data = data_dir();
+        assert_gate(dirs.as_ref(), data.path(), 1, &["Denied"]);
+        let (service, sink) = run_over_dirs(data.path(), dirs);
+        let status = service.status();
+        assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
+        let phases = [
+            IndexPhase::Scanning,
+            IndexPhase::Indexing,
+            IndexPhase::Ready,
+        ];
+        assert_eq!(sink.phases(), phases);
+        assert_eq!((status.roots.len(), status.files_total), (1, 1));
+        assert_eq!(count(&service, "sources"), 1);
+        assert_eq!(count(&service, FILES_OK), 1);
+        assert_eq!(count(&service, UNSTAMPED), 0);
+    }
+
+    #[test]
+    fn a_root_refused_after_an_earlier_pass_fails_setup_and_keeps_the_index_as_it_was() {
+        let (_dir, home) = real_home();
+        write_a_transcript(&home.join(".claude"));
+        let data = data_dir();
+        let (first, _) = run_over_dirs(data.path(), no_roots(&home));
+        assert_eq!(first.status().phase, IndexPhase::Ready);
+        assert_eq!(count(&first, FILES_OK), 1);
+        let (files, sources) = (rows(&first, FILE_STATES), rows(&first, SOURCE_STAMPS));
+        assert_eq!((files.len(), sources.len()), (1, 1));
+        assert!(!sources[0].ends_with("none"), "{sources:?}");
+        drop(first);
+        refuse_the_default_folder(&home);
+        assert_gate(
+            no_roots(&home).as_ref(),
+            data.path(),
+            0,
+            &["Denied", "Missing"],
+        );
+        // A copy of the lock of the first service, held a moment by a process that
+        // another test starts, would open the index read-only: run again then.
+        let (service, sink) = crate::testutil::retry_until_released(|| {
+            let (service, sink) = run_over_dirs(data.path(), no_roots(&home));
+            (!service.status().readonly).then_some((service, sink))
+        });
+        assert_setup_failed_without_a_pass(&service, &sink);
+        assert_eq!(service.status().roots.len(), 1);
+        assert_eq!(rows(&service, FILE_STATES), files);
+        assert_eq!(rows(&service, SOURCE_STAMPS), sources);
+        assert_eq!(count(&service, GONE_SESSIONS), 0);
+        assert_eq!(count(&service, FILES_OK), 1);
     }
 }
