@@ -1,7 +1,7 @@
 /**
  * The open transcript of the history view: its header and its messages, oldest first, loaded page
  * by page, with the lines hidden by default told apart. Nothing runs on its own; a component
- * calls `open()` to start.
+ * calls `open()` to start, and `reloadIfOpenedDuring()` when indexing settles.
  */
 
 import type { Cursor } from '../../gen/Cursor'
@@ -32,13 +32,17 @@ type TranscriptPage = Page<TranscriptLine> & { readonly header: SessionHeader }
 export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
   /** The id of the open session; `null` when none is open. */
   sessionId = $state<string | null>(null)
-  /** The header of the first page; `null` until it comes. Later pages do not change it. */
+  /**
+   * The header of the first page; `null` until it comes. Later pages do not change it, except
+   * the first page that comes after `reloadIfOpenedDuring()` asked for a newer header.
+   */
   header = $state.raw<SessionHeader | null>(null)
   /** Whether hidden lines are shown. Off at first; opening another session keeps it. */
   showHidden = $state(false)
   /**
    * Pages in a row, up to the last one, that added no line shown under the switch as it was when
-   * each came. Turning the switch on and asking for a page in person set it back to 0.
+   * each came. Turning the switch on, asking for a page in person and bringing the transcript up
+   * to date after its last page set it back to 0.
    */
   emptyPagesInRow = $state(0)
   /** The lines to show: every line while `showHidden`, else the lines not hidden. */
@@ -49,17 +53,26 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
   readonly autoPaused = $derived(!this.done && this.emptyPagesInRow >= MAX_AUTO_PAGES_WITHOUT_VISIBLE)
 
   readonly #source: HistorySource
+  // The settle count of the index status when the transcript was opened or last refreshed.
+  #settleCount = 0
+  #headerDue = false
 
   constructor(source: HistorySource = IPC_HISTORY) {
     super()
     this.#source = source
   }
 
-  /** Opens the main conversation of session `id` from its first page. */
-  open(id: string): void {
+  /**
+   * Opens the main conversation of session `id` from its first page. `settleCount` is the settle
+   * count of the index status at this moment; with none, the transcript counts as opened before
+   * any settle.
+   */
+  open(id: string, settleCount = 0): void {
     this.sessionId = id
     this.header = null
     this.emptyPagesInRow = 0
+    this.#settleCount = settleCount
+    this.#headerDue = false
     this.begin((cursor) => this.#readPage(id, cursor), false)
   }
 
@@ -68,7 +81,30 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
     this.sessionId = null
     this.header = null
     this.emptyPagesInRow = 0
+    this.#headerDue = false
     this.end()
+  }
+
+  /**
+   * Brings the open transcript up to date when indexing settles, given the new settle count of
+   * the index status. It acts once per settle, and only on a transcript opened before it, that
+   * is while that indexing went on. No loaded line is dropped and the lines keep their order:
+   * once the last page is in, that page is asked for again and the lines written since are added
+   * at the end; before it, nothing is asked, as the lines further on come as the list nears its
+   * end. Either way the header is taken from the next page that comes. A first page that failed
+   * or is still loading loads again. `true` when it asked.
+   */
+  reloadIfOpenedDuring(settleCount: number): boolean {
+    if (this.sessionId === null || settleCount <= this.#settleCount) return false
+    this.#settleCount = settleCount
+    this.#headerDue = true
+    if (this.load.kind !== 'ready') {
+      this.reload()
+      return true
+    }
+    if (!this.resumeAfterLastPage()) return false
+    this.emptyPagesInRow = 0
+    return true
   }
 
   /**
@@ -94,7 +130,10 @@ export class TranscriptStore extends PagedList<TranscriptLine, TranscriptPage> {
   }
 
   protected accepted(fetched: TranscriptPage, added: readonly TranscriptLine[], first: boolean): void {
-    if (first) this.header = fetched.header
+    if (first || this.#headerDue) {
+      this.header = fetched.header
+      this.#headerDue = false
+    }
     const shows = added.some((line) => this.showHidden || line.hidden === null)
     this.emptyPagesInRow = shows ? 0 : (first ? 0 : this.emptyPagesInRow) + 1
   }

@@ -318,6 +318,152 @@ describe('TranscriptStore races', () => {
   })
 })
 
+/** A store with session A opened at settle 0 and read to its end: lines 1 to 5 on two pages. */
+async function readToEnd(): Promise<TranscriptStore> {
+  const store = await opened()
+  store.loadMore()
+  await answer(1, [message(4), message(5, 'meta')], null, 'Second title')
+  return store
+}
+
+describe('TranscriptStore when indexing settles', () => {
+  it('asks for the last page again and adds the lines written since at the end, dropping none', async () => {
+    const store = await readToEnd()
+    const before = store.items
+    expect(store.reloadIfOpenedDuring(1)).toBe(true)
+    expect(calls[2].request).toEqual({ id: SESSION_A, agent_id: null, cursor: 'm1', limit: 200 })
+    expect(store.items).toBe(before)
+    expect([store.load, store.more, store.done]).toEqual([{ kind: 'ready' }, { kind: 'loading' }, false])
+    expect(store.loadMore()).toBe(false)
+    expect(store.loadMore('auto')).toBe(false)
+    await answer(2, [message(4), message(5, 'meta'), message(6), message(7)], null, 'Renamed')
+    expect(allIds(store)).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(store.items.slice(0, before.length)).toEqual(before)
+    expect(store.header?.title).toBe('Renamed')
+    expect([store.load, store.more, store.done, store.cursor]).toEqual([{ kind: 'ready' }, { kind: 'ready' }, true, null])
+  })
+
+  it('goes on page by page when more lines were written than one page holds', async () => {
+    const store = await readToEnd()
+    store.reloadIfOpenedDuring(1)
+    await answer(2, [message(4), message(5, 'meta'), message(6)], 'm6')
+    expect([store.done, store.cursor]).toEqual([false, 'm6'])
+    expect(store.loadMore('auto')).toBe(true)
+    expect(calls[3].request.cursor).toBe('m6')
+    await answer(3, [message(7)], null)
+    expect(allIds(store)).toEqual([1, 2, 3, 4, 5, 6, 7])
+  })
+
+  it('asks for the first page again, as a next page, when it was also the last', async () => {
+    const store = new TranscriptStore()
+    store.open(SESSION_A)
+    await answer(0, [message(1), message(2)], null, 'First title')
+    expect(store.reloadIfOpenedDuring(1)).toBe(true)
+    expect(calls[1].request.cursor).toBeNull()
+    expect(store.load).toEqual({ kind: 'ready' })
+    await answer(1, [message(1), message(2), message(3)], null, 'Renamed')
+    expect(allIds(store)).toEqual([1, 2, 3])
+    expect(store.header?.title).toBe('Renamed')
+  })
+
+  it('asks for nothing before the last page, and takes the header from the next page only', async () => {
+    const store = await opened()
+    expect(store.reloadIfOpenedDuring(1)).toBe(false)
+    expect(calls).toHaveLength(1)
+    expect(store.header?.title).toBe('First title')
+    expect(allIds(store)).toEqual([1, 2, 3])
+    store.loadMore()
+    await answer(1, [message(4)], 'm2', 'Renamed')
+    expect(store.header?.title).toBe('Renamed')
+    store.loadMore()
+    await answer(2, [message(5)], null, 'Later title')
+    expect(store.header?.title).toBe('Renamed')
+  })
+
+  it('acts once per settle, and not on a transcript opened after the settle', async () => {
+    const store = await readToEnd()
+    expect(store.reloadIfOpenedDuring(1)).toBe(true)
+    await answer(2, [message(4)], null)
+    expect(store.reloadIfOpenedDuring(1)).toBe(false)
+    expect(store.reloadIfOpenedDuring(0)).toBe(false)
+    expect(store.reloadIfOpenedDuring(2)).toBe(true)
+    expect(calls).toHaveLength(4)
+    store.open(SESSION_B, 2)
+    await answer(4, [message(9)], null)
+    expect(store.reloadIfOpenedDuring(2)).toBe(false)
+    expect(store.reloadIfOpenedDuring(3)).toBe(true)
+    expect(calls).toHaveLength(6)
+  })
+
+  it('asks for nothing while no transcript is open', async () => {
+    const store = await readToEnd()
+    store.clear()
+    expect(store.reloadIfOpenedDuring(1)).toBe(false)
+    expect(new TranscriptStore().reloadIfOpenedDuring(1)).toBe(false)
+    expect(calls).toHaveLength(2)
+  })
+
+  it('drops its answer when another session opens before it comes', async () => {
+    const store = await readToEnd()
+    store.reloadIfOpenedDuring(1)
+    store.open(SESSION_B, 1)
+    await answer(3, [message(9)], null, 'B')
+    const shown = snapshot(store)
+    await answer(2, [message(6)], null, 'stale A')
+    expect(snapshot(store)).toEqual(shown)
+    expect(allIds(store)).toEqual([9])
+  })
+
+  it('drops its answer when a reload begins before it comes', async () => {
+    const store = await readToEnd()
+    store.reloadIfOpenedDuring(1)
+    store.reload()
+    await answer(2, [message(6)], null, 'stale')
+    expect(allIds(store)).toEqual([1, 2, 3, 4, 5])
+    expect(store.load).toEqual({ kind: 'loading' })
+  })
+
+  it.each([
+    ['a session no longer in the index', 'query.not_found'],
+    ['a busy index', 'index.busy'],
+  ])('keeps every line when the session is refused for %s, and tries again on retry', async (_, kind) => {
+    const store = await readToEnd()
+    store.reloadIfOpenedDuring(1)
+    await fail(2, kind)
+    expect(allIds(store)).toEqual([1, 2, 3, 4, 5])
+    expect(store.header?.title).toBe('First title')
+    expect([store.load, store.more, store.done]).toEqual([{ kind: 'ready' }, { kind: 'error', error: kind }, false])
+    expect(store.loadMore('auto')).toBe(false)
+    expect(store.retry()).toBe(true)
+    expect(calls[3].request.cursor).toBe('m1')
+  })
+
+  it.each([
+    ['failed', () => fail(0, 'index.busy')],
+    ['waits for the index', () => fail(0, 'index.unavailable')],
+    ['is on its way', flush],
+  ])('loads the first page again when it %s', async (_, before) => {
+    const store = new TranscriptStore()
+    store.open(SESSION_A)
+    await before()
+    expect(store.reloadIfOpenedDuring(1)).toBe(true)
+    expect(calls.map((call) => call.request.cursor)).toEqual([null, null])
+    await answer(1, [message(1)], null, 'First title')
+    expect([allIds(store), store.header?.title, store.load]).toEqual([[1], 'First title', { kind: 'ready' }])
+  })
+
+  it('starts the count of pages without a shown line again when it asks', async () => {
+    const store = await hiddenPages(MAX_AUTO_PAGES_WITHOUT_VISIBLE - 1)
+    store.loadMore('auto')
+    await answer(MAX_AUTO_PAGES_WITHOUT_VISIBLE - 1, [message(100, 'meta')], null)
+    expect(store.emptyPagesInRow).toBe(MAX_AUTO_PAGES_WITHOUT_VISIBLE)
+    store.reloadIfOpenedDuring(1)
+    expect(store.emptyPagesInRow).toBe(0)
+    await answer(MAX_AUTO_PAGES_WITHOUT_VISIBLE, [message(100, 'meta'), message(101, 'meta')], 'mx')
+    expect([store.emptyPagesInRow, store.autoPaused]).toEqual([1, false])
+  })
+})
+
 describe('TranscriptStore hidden lines', () => {
   it('hides the hidden lines at first and counts them', async () => {
     const store = await opened()
@@ -562,9 +708,20 @@ const MODEL_SESSIONS = [SESSION_A, SESSION_B]
 const MODEL_REASONS: ReadonlyArray<HiddenReason | null> = [null, 'meta', 'compact', 'sidechain', 'empty']
 const MODEL_KINDS = ['index.busy', 'index.unavailable', 'query.invalid_cursor', 'query.not_found'] as const
 const MODEL_MESSAGE_IDS = 8
-// A step opens below the first share, then clears, reloads, asks for a page on its own or in
-// person, retries, flips the switch, then answers a pending call, and fails one above the last share.
-const SHARES = { open: 0.08, clear: 0.11, reload: 0.16, auto: 0.34, user: 0.4, retry: 0.44, flip: 0.5, answer: 0.86 } as const
+// A step opens below the first share, then clears, reloads, settles the index, asks for a page on
+// its own or in person, retries, flips the switch, then answers a pending call, and fails one
+// above the last share.
+const SHARES = {
+  open: 0.08,
+  clear: 0.11,
+  reload: 0.15,
+  settle: 0.19,
+  auto: 0.34,
+  user: 0.4,
+  retry: 0.44,
+  flip: 0.5,
+  answer: 0.86,
+} as const
 
 function xorshift(seed: number): () => number {
   let state = seed
@@ -579,6 +736,7 @@ function xorshift(seed: number): () => number {
 interface ModelCall {
   readonly run: number
   readonly first: boolean
+  readonly cursor: string | null
   settled: boolean
 }
 
@@ -588,6 +746,9 @@ interface ModelCall {
  * only calls of the latest run count. Each message is hidden by the flags in its id's reason; the
  * switch filters what is shown. The count of pages without a shown line is set by each page from
  * the switch as it is then; turning the switch on, opening, and asking in person set it to 0.
+ * A settle of the index, once per settle count and only for a transcript opened before it, asks
+ * for the last page again once it is in, or for the first page while that is not in, and takes
+ * the header from the next page.
  */
 class TranscriptModel {
   readonly requests: SessionRequest[] = []
@@ -604,9 +765,16 @@ class TranscriptModel {
   show = false
   empty = 0
   retried = false
+  settles = 0
+  openedAt = 0
+  headerDue = false
+  lastCursor: string | null = null
 
   open(id: string): void {
     this.session = id
+    this.openedAt = this.settles
+    this.headerDue = false
+    this.lastCursor = null
     this.title = null
     this.ids = []
     this.cursor = null
@@ -626,6 +794,25 @@ class TranscriptModel {
     this.load = { kind: 'idle' }
     this.more = { kind: 'idle' }
     this.empty = 0
+    this.headerDue = false
+  }
+
+  /** Whether the store asks when the index settles with the model's settle count. */
+  settle(): boolean {
+    if (this.session === null || this.settles <= this.openedAt) return false
+    this.openedAt = this.settles
+    this.headerDue = true
+    if (this.load.kind !== 'ready') {
+      this.reload()
+      return true
+    }
+    if (!this.done) return false
+    this.cursor = this.lastCursor
+    this.done = false
+    this.empty = 0
+    this.more = { kind: 'loading' }
+    this.#call(false, this.cursor)
+    return true
   }
 
   reload(): void {
@@ -684,7 +871,11 @@ class TranscriptModel {
     const before = call.first ? [] : this.ids
     const added = ids.filter((id, index) => !before.includes(id) && ids.indexOf(id) === index)
     this.ids = [...before, ...added]
-    if (call.first) this.title = title
+    if (call.first || this.headerDue) {
+      this.title = title
+      this.headerDue = false
+    }
+    this.lastCursor = call.cursor
     this.cursor = next
     this.done = next === null
     if (call.first) this.load = { kind: 'ready' }
@@ -714,7 +905,7 @@ class TranscriptModel {
 
   #call(first: boolean, cursor: string | null): void {
     this.requests.push({ id: this.session ?? '', agent_id: null, cursor, limit: 200 })
-    this.calls.push({ run: this.run, first, settled: false })
+    this.calls.push({ run: this.run, first, cursor, settled: false })
   }
 }
 
@@ -724,7 +915,7 @@ async function randomStep(random: () => number, store: TranscriptStore, model: T
   const pick = (count: number): number => Math.floor(random() * count)
   if (roll < SHARES.open) {
     const id = MODEL_SESSIONS[pick(MODEL_SESSIONS.length)]
-    store.open(id)
+    store.open(id, model.settles)
     model.open(id)
   } else if (roll < SHARES.clear) {
     store.clear()
@@ -732,6 +923,9 @@ async function randomStep(random: () => number, store: TranscriptStore, model: T
   } else if (roll < SHARES.reload) {
     store.reload()
     model.reload()
+  } else if (roll < SHARES.settle) {
+    if (random() < 0.7) model.settles += 1
+    expect(store.reloadIfOpenedDuring(model.settles)).toBe(model.settle())
   } else if (roll < SHARES.user) {
     const origin: LoadOrigin = roll < SHARES.auto ? 'auto' : 'user'
     const expected = model.asks(origin)

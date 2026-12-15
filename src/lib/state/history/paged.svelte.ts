@@ -34,9 +34,11 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   #fetch: PageFetcher<Fetched> | null = null
   #keys = new Set<unknown>()
   #pages = 0
+  // The cursor the latest page taken in was asked with; `null` for the first page.
+  #lastPageCursor: Cursor | null = null
   #restartedOnCursor = false
 
-  /** How many pages the items come from. */
+  /** How many pages were taken in since the latest first page. */
   protected get pages(): number {
     return this.#pages
   }
@@ -76,8 +78,9 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   }
 
   /**
-   * Loads the first page again and keeps the items until it comes; answers to earlier requests
-   * are then dropped. Does nothing while nothing is chosen. A first page refused while the index
+   * Loads the first page again and keeps the items until it comes, then shows that page alone:
+   * the pages loaded after it are dropped. Answers to earlier requests are dropped too. Does
+   * nothing while nothing is chosen. A first page refused while the index
    * is still opening stays loading, and the store never asks again on its own: the caller
    * reloads when the status of the index changes, so the list waits for good only while the
    * index never opens.
@@ -91,6 +94,20 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
     this.#restartedOnCursor = false
     this.#fetch = fetch
     this.#restart(fetch, keepItems)
+  }
+
+  /**
+   * Asks for the last page again, as a next page, to add the items written after it: only once
+   * the last page is in and nothing is on its way. The items stay, those already in the list are
+   * left out, and the list goes on from there as from any next page. `true` when it asked.
+   */
+  protected resumeAfterLastPage(): boolean {
+    const fetch = this.#fetch
+    if (fetch === null || this.load.kind !== 'ready' || !this.done) return false
+    this.cursor = this.#lastPageCursor
+    this.done = false
+    this.#askNext(fetch)
+    return true
   }
 
   /** Forgets the list: nothing is chosen and no pending answer applies. */
@@ -127,6 +144,7 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
     this.done = false
     this.#keys = new Set()
     this.#pages = 0
+    this.#lastPageCursor = null
   }
 
   async #request(fetch: PageFetcher<Fetched>, cursor: Cursor | null, generation: number, first: boolean) {
@@ -137,10 +155,10 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
       if (generation === this.#generation) this.#fail(fetch, appErrorKind(error), first)
       return
     }
-    if (generation === this.#generation) this.#take(fetched, first)
+    if (generation === this.#generation) this.#take(fetched, cursor, first)
   }
 
-  #take(fetched: Fetched, first: boolean): void {
+  #take(fetched: Fetched, cursor: Cursor | null, first: boolean): void {
     const keys = first ? new Set<unknown>() : this.#keys
     const added = fetched.items.filter((item) => {
       const key = this.keyOf(item)
@@ -153,6 +171,7 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
     this.cursor = fetched.next_cursor
     this.done = fetched.next_cursor === null
     this.#pages = first ? 1 : this.#pages + 1
+    this.#lastPageCursor = cursor
     if (first) this.load = READY
     else this.more = READY
     this.accepted(fetched, added, first)
