@@ -4,6 +4,7 @@
 //! directory or missing. On Unix: whole passes over synthetic transcripts in a
 //! temporary home directory.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -542,6 +543,29 @@ fn a_home_whose_only_transcript_folder_is_a_file_fails_setup_without_a_pass() {
 }
 
 #[test]
+fn a_configuration_directory_that_is_no_path_of_a_root_fails_setup_without_a_pass() {
+    let home = data_dir();
+    let up_and_back = home.path().join("x").join("..").join("claude");
+    for config_dir in [OsString::from("relative/dir"), up_and_back.into_os_string()] {
+        let data = data_dir();
+        let dirs = with_config_dir(home.path(), config_dir);
+        let states = ["Missing", "Invalid(InvalidPath)", "Missing"];
+        assert_gate(dirs.as_ref(), data.path(), 0, &states);
+        let (service, sink) = run_over_dirs(data.path(), dirs);
+        assert_setup_failed_without_a_pass(&service, &sink);
+        assert_eq!(count(&service, "sources"), 0);
+    }
+}
+
+/// Home directories that name `home` and the configuration directory `config_dir`.
+fn with_config_dir(home: &Path, config_dir: OsString) -> Option<HomeDirs> {
+    Some(HomeDirs {
+        claude_config_dir: Some(config_dir),
+        ..no_roots(home)?
+    })
+}
+
+#[test]
 fn a_home_without_any_transcript_folder_ends_ready_without_roots() {
     let (home, data) = (data_dir(), data_dir());
     let dirs = no_roots(home.path());
@@ -827,7 +851,7 @@ mod on_disk {
         AT_ONCE, Clock, FakeClock, INTERVAL, IndexService, MOST_PER_SECOND, PATIENCE, ProgressSink,
         Recorder, SendHook, Startup, assert_gate, assert_setup_failed_without_a_pass, cancel,
         count, data_dir, gate_report, indexer_thread, lock, most_in_a_second, no_roots, run,
-        run_over_dirs, service, write_a_transcript,
+        run_over_dirs, service, with_config_dir, write_a_transcript,
     };
     use crate::dto::error::ErrorKind;
     use crate::dto::status::{IndexPhase, IndexProgress};
@@ -1328,6 +1352,32 @@ mod on_disk {
         assert_eq!(sink.phases(), phases);
         assert_eq!((status.roots.len(), status.files_total), (1, 1));
         assert_eq!(count(&service, "sources"), 1);
+        assert_eq!(count(&service, FILES_OK), 1);
+        assert_eq!(count(&service, UNSTAMPED), 0);
+    }
+
+    #[test]
+    fn a_configuration_directory_that_is_no_path_of_a_root_beside_a_read_root_fails_nothing() {
+        let (_dir, home) = real_home();
+        write_a_transcript(&home.join(".claude"));
+        let dirs = with_config_dir(&home, "relative/dir".into());
+        let data = data_dir();
+        assert_gate(
+            dirs.as_ref(),
+            data.path(),
+            1,
+            &["Invalid(InvalidPath)", "Missing"],
+        );
+        let (service, sink) = run_over_dirs(data.path(), dirs);
+        let status = service.status();
+        assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
+        let phases = [
+            IndexPhase::Scanning,
+            IndexPhase::Indexing,
+            IndexPhase::Ready,
+        ];
+        assert_eq!(sink.phases(), phases);
+        assert_eq!((status.roots.len(), status.files_total), (1, 1));
         assert_eq!(count(&service, FILES_OK), 1);
         assert_eq!(count(&service, UNSTAMPED), 0);
     }
