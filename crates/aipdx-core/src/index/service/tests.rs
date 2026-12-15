@@ -453,16 +453,19 @@ fn a_cancel_stops_the_attempts_to_open() {
 }
 
 #[test]
-fn a_service_that_cannot_find_its_directories_fails_unusable() {
-    for failure in [StartFailure::NoDataDir, StartFailure::NoHomeDir] {
+fn a_service_that_cannot_find_its_directories_fails_with_the_kind_of_each() {
+    for (failure, kind) in [
+        (StartFailure::NoDataDir, ErrorKind::IndexUnusable),
+        (StartFailure::NoHomeDir, ErrorKind::IndexSetupFailed),
+    ] {
         let service = service();
         service.fail_to_start(failure);
         let status = service.status();
         assert_eq!(
             (status.phase, status.failure),
-            (IndexPhase::Failed, Some(ErrorKind::IndexUnusable))
+            (IndexPhase::Failed, Some(kind))
         );
-        assert_eq!(query_error(&service), Some(ErrorKind::IndexUnusable));
+        assert_eq!(query_error(&service), Some(kind));
     }
 }
 

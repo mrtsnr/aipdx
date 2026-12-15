@@ -50,9 +50,10 @@ pub struct Startup {
 /// Why the indexing could not be started at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartFailure {
-    /// The data directory of the application could not be found.
+    /// The data directory of the application could not be found: `index.unusable`.
     NoDataDir,
-    /// The home directory of the user could not be found.
+    /// The home directory of the user could not be found, so neither could the
+    /// transcript folders: `index.setup_failed`.
     NoHomeDir,
 }
 
@@ -111,14 +112,16 @@ impl IndexService {
         self.start_on(thread, startup, sink, Arc::new(SystemClock));
     }
 
-    /// Fails the status, in place of [`Self::start`], with `index.unusable`, the kind
-    /// that the queries get as well. Does nothing once the service has started.
+    /// Fails the status, in place of [`Self::start`], with the kind of `failure` (see
+    /// [`StartFailure`]), which the queries get as well; the index is not opened. Does
+    /// nothing once the service has started.
     pub fn fail_to_start(&self, failure: StartFailure) {
         if self.started.swap(true, Ordering::Relaxed) {
             return;
         }
         let kind = match failure {
-            StartFailure::NoDataDir | StartFailure::NoHomeDir => ErrorKind::IndexUnusable,
+            StartFailure::NoDataDir => ErrorKind::IndexUnusable,
+            StartFailure::NoHomeDir => ErrorKind::IndexSetupFailed,
         };
         self.status.enter(Stage::Failed(kind));
     }
