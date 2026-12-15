@@ -17,8 +17,8 @@ export type PageFetcher<Fetched> = (cursor: Cursor | null) => Promise<Fetched>
 /**
  * A list loaded page by page. `load` is the state of the first page and `more` that of the next
  * one. A new first page replaces the items; a next page adds the items whose key is not in the
- * list yet. Only one next page is asked for at a time, none after the last page, and none until
- * the first page is in.
+ * list yet. Only one next page is asked for at a time, none after the last page, none until the
+ * first page is in, and none after a failure until the person asks to try again.
  */
 export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   /** The items in list order; a new array per change. */
@@ -43,21 +43,44 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
 
   /**
    * Asks for the next page unless the first page is not in, the last page is, or a next page is
-   * already on its way; `true` when it asked. Called again after a failure, it asks again. When the
-   * backend refuses the cursor, the list loads again from its first page, once until the next
-   * choice or reload; a second refusal is a failure.
+   * on its way or has failed; `true` when it asked. The list calls it on its own as it nears its
+   * end, so after a failed page it asks for nothing, however often it is called: only `retry()`,
+   * `reload()` or a new choice ask again. When the backend refuses the cursor, the list loads
+   * again from its first page, once until the next choice or reload; a second refusal is a
+   * failure.
    */
   loadMore(): boolean {
     const fetch = this.#fetch
-    if (fetch === null || this.load.kind !== 'ready' || this.done || this.more.kind === 'loading') return false
-    this.more = LOADING
-    void this.#request(fetch, this.cursor, this.#generation, false)
+    if (fetch === null || this.load.kind !== 'ready' || this.done) return false
+    if (this.more.kind === 'loading' || this.more.kind === 'error') return false
+    this.#askNext(fetch)
+    return true
+  }
+
+  /**
+   * Tries a failed request again, when the person asks: a failed first page loads again as
+   * `reload()` does, and a failed next page is asked for again with the same cursor, without
+   * giving back a refusal of the cursor already spent. `true` when it asked; nothing to try again
+   * gives `false`.
+   */
+  retry(): boolean {
+    const fetch = this.#fetch
+    if (fetch === null) return false
+    if (this.load.kind === 'error') {
+      this.begin(fetch, true)
+      return true
+    }
+    if (this.more.kind !== 'error') return false
+    this.#askNext(fetch)
     return true
   }
 
   /**
    * Loads the first page again and keeps the items until it comes; answers to earlier requests
-   * are then dropped. Does nothing while nothing is chosen.
+   * are then dropped. Does nothing while nothing is chosen. A first page refused while the index
+   * is still opening stays loading, and the store never asks again on its own: the caller
+   * reloads when the status of the index changes, so the list waits for good only while the
+   * index never opens.
    */
   reload(): void {
     if (this.#fetch !== null) this.begin(this.#fetch, true)
@@ -84,6 +107,11 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
 
   /** Called after a page is taken in, with the items it added. */
   protected abstract accepted(fetched: Fetched, added: readonly Item[], first: boolean): void
+
+  #askNext(fetch: PageFetcher<Fetched>): void {
+    this.more = LOADING
+    void this.#request(fetch, this.cursor, this.#generation, false)
+  }
 
   #restart(fetch: PageFetcher<Fetched>, keepItems: boolean): void {
     this.#generation += 1

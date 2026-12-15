@@ -423,18 +423,88 @@ describe('SessionListStore failures', () => {
     expect(store.load).toEqual({ kind: 'ready' })
   })
 
-  it('keeps the list when a next page fails, and asks for it again with the same cursor', async () => {
+  it('keeps the list when a next page fails, and asks for it again with the same cursor on retry', async () => {
     const store = await firstPage()
     store.loadMore()
     await fail(1, new IpcError('list_sessions', 'index.busy'))
     expect(store.more).toEqual({ kind: 'error', error: 'index.busy' })
     expect(ids(store)).toEqual(['a', 'b'])
-    expect(store.loadMore()).toBe(true)
+    expect(store.loadMore()).toBe(false)
+    expect(store.retry()).toBe(true)
     expect(store.more).toEqual({ kind: 'loading' })
     expect(calls[2].request.cursor).toBe('c1')
     await answer(2, ['c'], null)
     expect(ids(store)).toEqual(['a', 'b', 'c'])
     expect(store.more).toEqual({ kind: 'ready' })
+  })
+
+  it.each(['index.busy', 'index.unavailable', 'internal'])(
+    'asks for nothing after a next page fails with %s, however often the list asks on its own',
+    async (kind) => {
+      const store = await firstPage()
+      store.loadMore()
+      await fail(1, new IpcError('list_sessions', kind))
+      for (let turn = 0; turn < AUTO_CALLS; turn += 1) {
+        expect(store.loadMore()).toBe(false)
+        await flush()
+      }
+      expect(calls).toHaveLength(2)
+      expect(store.more).toEqual({ kind: 'error', error: kind })
+    },
+  )
+
+  it('asks again after a failed next page on retry, a reload or a new choice', async () => {
+    for (const renew of [
+      (store: SessionListStore) => store.retry(),
+      (store: SessionListStore) => store.reload(),
+      (store: SessionListStore) => store.select(ROOT_2),
+    ]) {
+      calls = []
+      const store = await firstPage()
+      store.loadMore()
+      await fail(1, new IpcError('list_sessions', 'index.busy'))
+      renew(store)
+      expect(calls).toHaveLength(3)
+    }
+  })
+
+  it('tries a failed first page again on retry, keeping the items of a failed reload', async () => {
+    const store = await firstPage()
+    store.reload()
+    await fail(1, new IpcError('list_sessions', 'index.busy'))
+    expect(store.retry()).toBe(true)
+    expect(calls[2].request.cursor).toBeNull()
+    expect(store.load).toEqual({ kind: 'loading' })
+    expect(ids(store)).toEqual(['a', 'b'])
+    await answer(2, ['n'], null)
+    expect(ids(store)).toEqual(['n'])
+  })
+
+  it('has nothing to try again before a choice, while loading, when ready and while the index opens', async () => {
+    const store = new SessionListStore()
+    expect(store.retry()).toBe(false)
+    store.select(ALL)
+    expect(store.retry()).toBe(false)
+    await fail(0, new IpcError('list_sessions', 'index.unavailable'))
+    expect(store.retry()).toBe(false)
+    store.reload()
+    await answer(1, ['a'], 'c1')
+    expect(store.retry()).toBe(false)
+    store.loadMore()
+    expect(store.retry()).toBe(false)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('never asks on its own while the index is still opening, however often the list asks', async () => {
+    const store = new SessionListStore()
+    store.select(ALL)
+    await fail(0, new IpcError('list_sessions', 'index.unavailable'))
+    for (let turn = 0; turn < AUTO_CALLS; turn += 1) {
+      expect(store.loadMore()).toBe(false)
+      await flush()
+    }
+    expect(calls).toHaveLength(1)
+    expect(store.load).toEqual({ kind: 'loading' })
   })
 
   it('stays loading while the index is still opening and asks again on reload', async () => {
@@ -481,10 +551,15 @@ describe('SessionListStore refused cursor', () => {
     await fail(3, new IpcError('list_sessions', 'query.invalid_cursor'))
     expect(calls).toHaveLength(4)
     expect(store.more).toEqual({ kind: 'error', error: 'query.invalid_cursor' })
-    store.loadMore()
+    for (let turn = 0; turn < AUTO_CALLS; turn += 1) store.loadMore()
+    await flush()
+    expect(calls).toHaveLength(4)
+    expect(store.retry()).toBe(true)
+    expect(calls[4].request.cursor).toBe('cn')
     await fail(4, new IpcError('list_sessions', 'query.invalid_cursor'))
     expect(calls).toHaveLength(5)
     expect(store.more).toEqual({ kind: 'error', error: 'query.invalid_cursor' })
+    expect(store.load).toEqual({ kind: 'ready' })
   })
 
   it.each([
@@ -588,6 +663,8 @@ describe('SessionListStore against a model', () => {
   })
 })
 
+// How often a test lets the list ask for the next page on its own.
+const AUTO_CALLS = 1000
 const MODEL_SEED = 0x7e21_44c9
 const MODEL_RUNS = 2000
 const MODEL_MIN_STEPS = 4
@@ -595,9 +672,9 @@ const MODEL_EXTRA_STEPS = 16
 const MODEL_SCOPES: readonly ListScope[] = [ALL, ROOT_2, PROJECT_5]
 const MODEL_IDS = ['a', 'b', 'c', 'd', 'e', 'f']
 const MODEL_KINDS = ['index.busy', 'index.unavailable', 'query.invalid_cursor', 'internal'] as const
-// A step is a choice below the first share, then a reload, a refresh, a next page, a chosen
-// session, then a pending call answered, and failed above the last share.
-const SHARES = { choose: 0.1, reload: 0.17, refresh: 0.25, more: 0.45, pick: 0.5, answer: 0.85 } as const
+// A step is a choice below the first share, then a reload, a refresh, a next page, a retry, a
+// chosen session, then a pending call answered, and failed above the last share.
+const SHARES = { choose: 0.1, reload: 0.17, refresh: 0.25, more: 0.41, retry: 0.45, pick: 0.5, answer: 0.85 } as const
 
 function xorshift(seed: number): () => number {
   let state = seed
@@ -662,7 +739,20 @@ class ListModel {
 
   /** Whether the store should ask for the next page now. */
   asksMore(): boolean {
-    return this.load.kind === 'ready' && !this.done && this.more.kind !== 'loading'
+    return this.load.kind === 'ready' && !this.done && this.more.kind !== 'loading' && this.more.kind !== 'error'
+  }
+
+  /** Whether the store should try again on retry now: the first page again, or the next page. */
+  retries(): 'first' | 'next' | null {
+    if (!this.chosen) return null
+    if (this.load.kind === 'error') return 'first'
+    return this.more.kind === 'error' ? 'next' : null
+  }
+
+  retry(): void {
+    const what = this.retries()
+    if (what === 'first') this.reload()
+    else if (what === 'next') this.askMore()
   }
 
   askMore(): void {
@@ -732,6 +822,9 @@ async function randomStep(random: () => number, store: SessionListStore, model: 
     const expected = model.asksMore()
     expect(store.loadMore()).toBe(expected)
     if (expected) model.askMore()
+  } else if (roll < SHARES.retry) {
+    expect(store.retry()).toBe(model.retries() !== null)
+    model.retry()
   } else if (roll < SHARES.pick) {
     const id = random() < 0.2 ? null : MODEL_IDS[pick(MODEL_IDS.length)]
     store.setSelected(id)

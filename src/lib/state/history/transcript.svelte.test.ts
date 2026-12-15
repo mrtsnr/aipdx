@@ -206,6 +206,39 @@ describe('TranscriptStore open', () => {
     expect(store.load).toEqual({ kind: 'loading' })
   })
 
+  it.each<LoadOrigin>(['auto', 'user'])(
+    'asks for nothing after a next page fails, however often it is asked from %s, until retry',
+    async (origin) => {
+      const store = await opened()
+      store.loadMore(origin)
+      await fail(1, 'index.busy')
+      for (let turn = 0; turn < AUTO_CALLS; turn += 1) {
+        expect(store.loadMore(origin)).toBe(false)
+        await flush()
+      }
+      expect(calls).toHaveLength(2)
+      expect(store.retry()).toBe(true)
+      expect(calls[2].request.cursor).toBe('m1')
+      await answer(2, [message(4)], null)
+      expect(allIds(store)).toEqual([1, 2, 3, 4])
+    },
+  )
+
+  it('opens again a first page that failed on retry, and never asks on its own while the index opens', async () => {
+    const store = new TranscriptStore()
+    store.open(SESSION_A)
+    await fail(0, 'index.busy')
+    expect(store.retry()).toBe(true)
+    await fail(1, 'index.unavailable')
+    for (let turn = 0; turn < AUTO_CALLS; turn += 1) {
+      expect(store.loadMore('auto')).toBe(false)
+      expect(store.retry()).toBe(false)
+      await flush()
+    }
+    expect(calls.map((call) => call.request.cursor)).toEqual([null, null])
+    expect(store.load).toEqual({ kind: 'loading' })
+  })
+
   it('gives unknown for a page that fails with an Error whose message is a kind', async () => {
     const store = await opened()
     store.loadMore()
@@ -519,6 +552,8 @@ describe('TranscriptStore against a model', () => {
   })
 })
 
+// How often a test lets the list ask for the next page on its own.
+const AUTO_CALLS = 1000
 const MODEL_SEED = 0x3b8d_e015
 const MODEL_RUNS = 2000
 const MODEL_MIN_STEPS = 4
@@ -528,8 +563,8 @@ const MODEL_REASONS: ReadonlyArray<HiddenReason | null> = [null, 'meta', 'compac
 const MODEL_KINDS = ['index.busy', 'index.unavailable', 'query.invalid_cursor', 'query.not_found'] as const
 const MODEL_MESSAGE_IDS = 8
 // A step opens below the first share, then clears, reloads, asks for a page on its own or in
-// person, flips the switch, then answers a pending call, and fails one above the last share.
-const SHARES = { open: 0.08, clear: 0.11, reload: 0.16, auto: 0.34, user: 0.42, flip: 0.5, answer: 0.86 } as const
+// person, retries, flips the switch, then answers a pending call, and fails one above the last share.
+const SHARES = { open: 0.08, clear: 0.11, reload: 0.16, auto: 0.34, user: 0.4, retry: 0.44, flip: 0.5, answer: 0.86 } as const
 
 function xorshift(seed: number): () => number {
   let state = seed
@@ -606,7 +641,23 @@ class TranscriptModel {
   /** Whether the store should ask for the next page when `origin` asks. */
   asks(origin: LoadOrigin): boolean {
     if (origin === 'auto' && this.paused()) return false
-    return this.load.kind === 'ready' && !this.done && this.more.kind !== 'loading'
+    return this.load.kind === 'ready' && !this.done && this.more.kind !== 'loading' && this.more.kind !== 'error'
+  }
+
+  /** Whether a retry asks now, and for the first page or the next. */
+  retries(): 'first' | 'next' | null {
+    if (this.session === null) return null
+    if (this.load.kind === 'error') return 'first'
+    return this.more.kind === 'error' ? 'next' : null
+  }
+
+  retry(): void {
+    const what = this.retries()
+    if (what === 'first') this.reload()
+    if (what === 'next') {
+      this.more = { kind: 'loading' }
+      this.#call(false, this.cursor)
+    }
   }
 
   askMore(origin: LoadOrigin): void {
@@ -686,6 +737,9 @@ async function randomStep(random: () => number, store: TranscriptStore, model: T
     const expected = model.asks(origin)
     expect(store.loadMore(origin)).toBe(expected)
     if (expected) model.askMore(origin)
+  } else if (roll < SHARES.retry) {
+    expect(store.retry()).toBe(model.retries() !== null)
+    model.retry()
   } else if (roll < SHARES.flip) {
     const on = random() < 0.5
     store.setShowHidden(on)
