@@ -9,7 +9,7 @@ use serde_json::json;
 use super::{
     BARE_BLOCKS_SQL, BLOCK_ENVELOPE, BLOCKS_SQL, HEADER_SQL, HEADER_TEXT_MAX, MESSAGE_ENVELOPE,
     PAGE_BUDGET, TIMED_FIRST_SQL, TIMED_SQL, TOOL_NAME_MAX, UNTIMED_FIRST_SQL, UNTIMED_SQL,
-    get_session, read_view,
+    add_blocks, get_session, read_view,
 };
 use crate::dto::page::{Cursor, Page};
 use crate::dto::session::{
@@ -1599,6 +1599,34 @@ fn blocks_after_the_room_runs_out_are_read_without_their_text() {
     );
     let roomy = view_within(&index, &request(&session.uuid, None, 1), PAGE_BUDGET);
     assert_eq!(roomy, Err(QueryError::Unexpected));
+}
+
+#[test]
+fn a_message_counts_its_blocks_read_without_text_too() {
+    // The first message of a page with room for 10 bytes of text: it counts its
+    // envelope, the envelopes of its three blocks and the 10 bytes shown, though the
+    // last two blocks are read without their text.
+    let mut index = TestIndex::new();
+    let session = bare_session(&mut index);
+    let blocks = vec![text(&filler(20)), text("b"), text("c")];
+    let id = add_message(&mut index, &session, &message(None, blocks));
+    let reader = index.reader();
+    let conn = reader.connection();
+    let mut statement = conn.prepare_cached(BLOCKS_SQL).expect("prepare");
+    let mut read = MessageView {
+        id,
+        role: Role::User,
+        ts: None,
+        is_sidechain: false,
+        is_meta: false,
+        is_compact_summary: false,
+        blocks: Vec::new(),
+    };
+    let left = MESSAGE_ENVELOPE + BLOCK_ENVELOPE + 10;
+    let used = add_blocks(conn, &mut statement, &mut read, (left, true)).expect("the blocks");
+    assert_eq!(used, Some(149 + 3 * 106 + 10));
+    let shown_texts: Vec<Option<String>> = read.blocks.iter().map(shown).collect();
+    assert_eq!(shown_texts, [Some(filler(10)), None, None]);
 }
 
 #[test]
