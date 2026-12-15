@@ -1,5 +1,15 @@
-import { describe, expect, it } from 'vitest'
-import { createTranslator, en, LOCALE, t, type Dictionary } from './messages'
+import { describe, expect, expectTypeOf, it } from 'vitest'
+import {
+  createTranslator,
+  en,
+  LOCALE,
+  plural,
+  t,
+  type Dictionary,
+  type MessageKey,
+  type PluralForms,
+  type PluralMessageKey,
+} from './messages'
 
 const fixture = {
   greeting: 'Hello, {name}!',
@@ -80,10 +90,41 @@ describe('plural', () => {
   })
 })
 
+describe('en plural', () => {
+  it('picks the English form for the count and fills the other placeholders', () => {
+    expect(plural('status.progress.files', 1, { done: 0 })).toBe('0 of 1 transcript in this run')
+    expect(plural('status.progress.files', 1234, { done: 1000 })).toBe('1,000 of 1,234 transcripts in this run')
+    expect(plural('status.readFiles', 1)).toBe('Read 1 transcript in this run')
+    expect(plural('status.readFiles', 0)).toBe('Read 0 transcripts in this run')
+    expect(plural('status.badLines', 1)).toBe('1 line could not be read')
+    expect(plural('status.badLines', 2)).toBe('2 lines could not be read')
+  })
+
+  it('keeps plural keys apart from text keys', () => {
+    expectTypeOf<'status.badLines'>().toExtend<PluralMessageKey>()
+    expectTypeOf<'status.badLines'>().not.toExtend<MessageKey>()
+    expectTypeOf<'status.label'>().toExtend<MessageKey>()
+    expectTypeOf<'status.label'>().not.toExtend<PluralMessageKey>()
+  })
+})
+
 describe('en dictionary', () => {
-  it('only holds non-empty English text', () => {
-    for (const [key, value] of Object.entries(en)) {
-      expect(value, key).toMatch(/\S/)
+  const isPluralForms = (value: string | PluralForms): value is PluralForms => typeof value !== 'string'
+  const entries = Object.entries(en) as Array<[string, string | PluralForms]>
+
+  it('only holds non-empty English text, in every plural form', () => {
+    for (const [key, value] of entries) {
+      const forms = isPluralForms(value) ? Object.values(value) : [value]
+      for (const form of forms) expect(form, key).toMatch(/\S/)
+    }
+  })
+
+  it('gives every plural entry an other form and only English plural categories', () => {
+    const plurals = entries.filter((entry): entry is [string, PluralForms] => isPluralForms(entry[1]))
+    expect(plurals.length).toBeGreaterThan(0)
+    for (const [key, forms] of plurals) {
+      expect(Object.hasOwn(forms, 'other'), key).toBe(true)
+      expect(Object.keys(forms).sort(), key).toEqual(['one', 'other'])
     }
   })
 })

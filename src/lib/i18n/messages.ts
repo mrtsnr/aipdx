@@ -34,9 +34,50 @@ export const en = {
   'route.usage': 'Usage',
   'route.settings': 'Settings',
   'route.notFound': 'Page not found',
+  'status.label': 'Index status',
+  'status.phase.starting': 'Opening the index…',
+  'status.phase.scanning': 'Looking for transcripts…',
+  'status.phase.indexing': 'Indexing transcripts',
+  'status.phase.ready': 'Index ready',
+  'status.phase.failed': 'Indexing stopped: {reason}',
+  'status.phase.failedPlain': 'Indexing stopped',
+  'status.partial': 'Showing what was read so far.',
+  'status.progress.label': 'Indexing progress',
+  'status.progress.files': {
+    one: '{done} of {count} transcript in this run',
+    other: '{done} of {count} transcripts in this run',
+  },
+  'status.readFiles': { one: 'Read {count} transcript in this run', other: 'Read {count} transcripts in this run' },
+  'status.dbSize': 'Index size {size}',
+  'status.badLines': { one: '{count} line could not be read', other: '{count} lines could not be read' },
+  'status.readonly': 'Read-only',
+  'status.readonly.hint': 'Another AIPDX window is updating the index; this one only reads it.',
+  'status.devBuild': 'Development build',
+  'status.unavailable': 'Index status is not available: {reason}',
+  'error.kind.index_unavailable': 'the index is still opening',
+  'error.kind.index_missing': 'the index has not been created yet',
+  'error.kind.index_not_ready': 'another AIPDX window is still preparing the index',
+  'error.kind.index_newer_schema': 'the index was made by a newer AIPDX version',
+  'error.kind.index_unusable': 'the index cannot be opened',
+  'error.kind.index_busy': 'the index is busy; try again in a moment',
+  'error.kind.index_corrupt': 'the index file is damaged',
+  'error.kind.index_failed': 'reading or writing the index failed',
+  'error.kind.index_setup_failed': 'the transcript folders could not be prepared for reading',
+  'error.kind.index_crashed': 'indexing hit an unexpected error',
+  'error.kind.query_invalid_cursor': 'the list changed while loading; reload it',
+  'error.kind.query_invalid_argument': 'the request was not valid',
+  'error.kind.query_not_found': 'this session is no longer in the index',
+  'error.kind.internal': 'something unexpected went wrong',
+  'error.kind.ipc_command_not_found': 'this build does not have that feature yet',
+  'error.kind.ipc_not_allowed': 'the app did not allow this request',
+  'error.kind.unknown': 'something went wrong',
+  'format.noValue': 'unknown',
+  'format.underOneMinute': 'under 1 min',
 } as const satisfies Dictionary
 
 export type MessageKey = TextKey<typeof en>
+
+export type PluralMessageKey = PluralKey<typeof en>
 
 /**
  * Text of the debug smoke page. Only that page imports it, and the page exists only in debug
@@ -154,4 +195,4 @@ export function createTranslator<D extends Dictionary>(dictionary: D, locale: st
   }
 }
 
-export const { t } = createTranslator(en, LOCALE)
+export const { t, plural } = createTranslator(en, LOCALE)
