@@ -128,7 +128,9 @@ impl IndexService {
 
     /// Asks the indexing to stop and returns at once, waiting for nothing: the pass
     /// stops before its next transcript or after its next commit, and the attempts to
-    /// open the index stop. A pass so stopped is ready, keeping what it committed.
+    /// open the index stop once the wait of a second in progress is over. A wait for
+    /// the progress limit, of up to 250 ms, is not cut short either. A pass so stopped
+    /// is ready, keeping what it committed.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -138,7 +140,9 @@ impl IndexService {
         self.status.status()
     }
 
-    /// The readers of the index, for queries.
+    /// The readers of the index, for queries. The indexer thread takes one of them once
+    /// the index is open, on entering indexing and at the end of the pass, so callers
+    /// that hold every reader hold the indexing up until they let one go.
     ///
     /// # Errors
     /// While the index is not open: the reason of the failed status once the indexing
