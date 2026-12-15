@@ -34,6 +34,14 @@ fn errors_say_what_failed_without_values() {
             QueryError::InvalidArgument(Argument::Limit),
             "the page limit is not valid",
         ),
+        (
+            QueryError::InvalidArgument(Argument::SessionId),
+            "the session id is not valid",
+        ),
+        (
+            QueryError::InvalidArgument(Argument::AgentId),
+            "the subagent id is not valid",
+        ),
         (QueryError::NotFound, "the session was not found"),
         (QueryError::Unexpected, "the index held an unexpected value"),
     ];

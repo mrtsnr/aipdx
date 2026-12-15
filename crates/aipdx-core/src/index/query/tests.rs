@@ -9,10 +9,10 @@ use rusqlite::types::ToSql;
 use rusqlite::{Connection, OpenFlags, params};
 use tempfile::TempDir;
 
-use super::{QueryError, list_projects, list_sessions, stored_status};
+use super::{QueryError, get_session, list_projects, list_sessions, stored_status};
 use crate::dto::page::Cursor;
 use crate::dto::project::ProjectListRequest;
-use crate::dto::session::SessionListRequest;
+use crate::dto::session::{SessionListRequest, SessionRequest};
 use crate::index::db::{IndexDb, IndexWriter};
 use crate::index::fsmode::DATABASE_FILE;
 use crate::index::pool::{PooledReader, ReaderPool};
@@ -248,11 +248,21 @@ fn failed_queries_print_no_statement_path_or_text() {
             limit: 1,
         },
     );
+    let session = get_session(
+        &conn,
+        &SessionRequest {
+            id: "00000000-0000-4000-8000-00000000ca1a".to_owned(),
+            agent_id: Some("canary".to_owned()),
+            cursor: Some(Cursor::new("/home/canary/projects SELECT".to_owned())),
+            limit: 1,
+        },
+    );
     let errors = [
         projects.expect_err("no table"),
         sessions.expect_err("no table"),
         status.expect_err("no table"),
         refused_cursor.expect_err("a cursor that is not one"),
+        session.expect_err("no table"),
     ];
     assert!(
         matches!(errors[0], QueryError::Database(_)),
@@ -270,6 +280,11 @@ fn failed_queries_print_no_statement_path_or_text() {
         errors[2]
     );
     assert_eq!(errors[3], QueryError::InvalidCursor);
+    assert!(
+        matches!(errors[4], QueryError::Database(_)),
+        "{:?}",
+        errors[4]
+    );
     for error in errors {
         for output in [
             format!("{error:?}"),
@@ -277,7 +292,8 @@ fn failed_queries_print_no_statement_path_or_text() {
             error.to_string(),
         ] {
             for quoted in [
-                "canary", "/", "SELECT", "sessions", "projects", "sources", "no such",
+                "canary", "ca1a", "/", "SELECT", "sessions", "projects", "sources", "messages",
+                "no such",
             ] {
                 assert!(!output.contains(quoted), "{output}");
             }

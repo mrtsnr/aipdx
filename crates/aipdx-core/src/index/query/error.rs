@@ -31,6 +31,12 @@ pub enum QueryError {
 pub enum Argument {
     /// The most items of a page, which is outside the range the list allows.
     Limit,
+    /// The session id, which is not 36 hexadecimal digits and hyphens in the form of a
+    /// transcript name.
+    SessionId,
+    /// The subagent id, which is longer than 64 bytes or holds a character other than an
+    /// ASCII letter, a digit, `_` or `-`.
+    AgentId,
 }
 
 impl fmt::Display for QueryError {
@@ -50,6 +56,8 @@ impl fmt::Display for Argument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Limit => "page limit",
+            Self::SessionId => "session id",
+            Self::AgentId => "subagent id",
         })
     }
 }

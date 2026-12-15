@@ -1,5 +1,6 @@
 use super::{
-    CURSOR_MAX_LEN, SessionFilter, SessionPosition, parse, read_session_cursor, session_cursor,
+    CURSOR_MAX_LEN, MessagePosition, SessionFilter, SessionPosition, message_cursor, parse,
+    parse_message, read_message_cursor, read_session_cursor, session_cursor,
 };
 use crate::dto::page::Cursor;
 use crate::index::query::QueryError;
@@ -280,4 +281,159 @@ fn changed_parts(rng: &mut SplitMix64, text: &str) -> String {
         }
     }
     parts.join(".")
+}
+
+fn message_positions() -> Vec<MessagePosition> {
+    let mut positions = Vec::new();
+    for id in VALUES {
+        positions.push(MessagePosition::Untimed { id });
+        for ts in VALUES {
+            positions.push(MessagePosition::Timed { ts, id });
+        }
+    }
+    positions
+}
+
+#[test]
+fn message_cursors_round_trip_every_shape() {
+    for session in VALUES {
+        for position in message_positions() {
+            let written = message_cursor(session, position);
+            assert_eq!(
+                read_message_cursor(&written, session),
+                Ok(position),
+                "{written:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn message_cursors_are_written_as_documented() {
+    let timed = MessagePosition::Timed { ts: -5, id: 40 };
+    assert_eq!(message_cursor(7, timed).as_str(), "M1.7.T.-5.40");
+    let untimed = MessagePosition::Untimed { id: 9 };
+    assert_eq!(message_cursor(7, untimed).as_str(), "M1.7.N.9");
+}
+
+#[test]
+fn the_longest_message_cursor_fits_the_limit() {
+    let position = MessagePosition::Timed {
+        ts: i64::MIN,
+        id: i64::MIN,
+    };
+    let longest = message_cursor(i64::MIN, position);
+    assert_eq!(longest.as_str().len(), 67);
+    assert!(longest.as_str().len() <= CURSOR_MAX_LEN);
+    assert!(longest.as_str().bytes().all(|byte| byte.is_ascii_graphic()));
+}
+
+#[test]
+fn malformed_message_cursors_are_refused() {
+    let refused = [
+        "",
+        "M1",
+        "M1.7",
+        "M1.7.N",
+        "M1.7.T.5",
+        "M1.7.N.5.6",
+        "M1.7.T.5.6.7",
+        "M1.7.N.5.",
+        ".M1.7.N.5",
+        "M2.7.N.5",
+        "S1.7.N.5",
+        "S1._._.N.5",
+        "m1.7.N.5",
+        "M1.7.n.5",
+        "M1.7.X.5",
+        "M1._.N.5",
+        "M1..N.5",
+        "M1.07.N.5",
+        "M1.+7.N.5",
+        "M1.-0.N.5",
+        "M1.7.N.+1",
+        "M1.7.N.01",
+        "M1.7.N.-0",
+        "M1.7.N. 1",
+        "M1.7.N.1 ",
+        "M1.7.T.-0.5",
+        "M1.7.T.5.06",
+        "M1.7.N.9223372036854775808",
+        "M1.7.T.-9223372036854775809.1",
+        "M1.7.N.\u{663}",
+        "M1.7.N.5\u{e9}",
+        "M1,7,N,5",
+    ];
+    for text in refused {
+        assert_eq!(parse_message(text), None, "{text:?}");
+        assert_eq!(
+            read_message_cursor(&cursor(text), 7),
+            Err(QueryError::InvalidCursor),
+            "{text:?}"
+        );
+    }
+    let at_limit = format!("M1.7.N.{}", "1".repeat(CURSOR_MAX_LEN - "M1.7.N.".len()));
+    assert_eq!(at_limit.len(), CURSOR_MAX_LEN);
+    assert_eq!(parse_message(&at_limit), None, "a number past i64");
+    assert_eq!(parse_message(&format!("{at_limit}1")), None);
+}
+
+#[test]
+fn a_message_cursor_of_another_session_is_refused() {
+    let position = MessagePosition::Untimed { id: 5 };
+    for written_for in VALUES {
+        let written = message_cursor(written_for, position);
+        for asked in VALUES {
+            let expected = if asked == written_for {
+                Ok(position)
+            } else {
+                Err(QueryError::InvalidCursor)
+            };
+            assert_eq!(
+                read_message_cursor(&written, asked),
+                expected,
+                "{written:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cursor_of_one_list_is_refused_by_the_other() {
+    let session = session_cursor(NO_FILTER, SessionPosition::Untimed { id: 5 });
+    assert_eq!(
+        read_message_cursor(&session, 5),
+        Err(QueryError::InvalidCursor)
+    );
+    let message = message_cursor(5, MessagePosition::Untimed { id: 5 });
+    assert_eq!(
+        read_session_cursor(&message, NO_FILTER),
+        Err(QueryError::InvalidCursor)
+    );
+}
+
+#[test]
+fn random_strings_never_read_a_message_cursor_in_another_form() {
+    let positions = message_positions();
+    let mut read = 0;
+    for seed in 0..RANDOM_CASES {
+        let mut rng = SplitMix64::new(seed);
+        let text = if rng.chance(PIECES_PERCENT) {
+            random_pieces(&mut rng)
+        } else {
+            let written = message_cursor(*rng.pick(&VALUES), *rng.pick(&positions));
+            changed_parts(&mut rng, written.as_str())
+        };
+        if let Some((session, position)) = parse_message(&text) {
+            read += 1;
+            assert_eq!(
+                message_cursor(session, position).as_str(),
+                text,
+                "seed {seed}: a cursor read in a form that is not written"
+            );
+        }
+    }
+    // Both outcomes are tried often.
+    assert!(read > RANDOM_CASES / 50, "{read} read");
+    assert!(read < RANDOM_CASES / 2, "{read} read");
 }
