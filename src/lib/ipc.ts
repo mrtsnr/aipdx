@@ -387,7 +387,9 @@ function readProgress(event: EventWithPayload): IndexProgress | null {
       if (!isCount(count)) return null
       counts[field] = count
     }
-    return Object.freeze({ phase, ...counts })
+    // The copy's type must be exactly `IndexProgress`, so a field type changed in the generated
+    // type, the phase made nullable or free text among them, fails the type check here.
+    return Object.freeze(exactly<IndexProgress>()({ phase, ...counts }))
   } catch {
     return null
   }
@@ -412,11 +414,30 @@ function isCount(value: unknown): value is number {
 }
 
 /**
- * Takes a list that names every member of `Union` and nothing else, and returns it as written.
- * A left-out member makes the argument `never` and a foreign one is not a `Union`, so either
- * fails the type check.
+ * Takes a list that names every member of `Union` once and nothing else, and returns it as
+ * written. A left-out or repeated member makes the argument `never` and a foreign one is not a
+ * `Union`, so each fails the type check.
  */
 function everyMember<Union extends string>() {
-  return <const List extends readonly Union[]>(list: List & ([Union] extends [List[number]] ? unknown : never)): List =>
-    list
+  return <const List extends readonly Union[]>(
+    list: List & ([Union] extends [List[number]] ? (HasRepeat<List> extends true ? never : unknown) : never),
+  ): List => list
 }
+
+/**
+ * Takes a value whose type is exactly `Expected` and returns it. A type that differs in either
+ * direction, a field that is wider, narrower or nullable among them, makes the argument `never`.
+ */
+function exactly<Expected>() {
+  return <Actual>(value: Actual & (Equal<Actual, Expected> extends true ? unknown : never)): Actual => value
+}
+
+/** `true` when `A` and `B` are the same type; `T` and `T | null`, or `string` and a union of strings, are not. */
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+
+/** `true` when a member of the tuple `List` appears more than once. */
+type HasRepeat<List extends readonly unknown[]> = List extends readonly [infer Head, ...infer Rest]
+  ? [Head] extends [Rest[number]]
+    ? true
+    : HasRepeat<Rest>
+  : false

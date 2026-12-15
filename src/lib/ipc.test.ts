@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import type { IndexPhase } from './gen/IndexPhase'
 import type { IndexProgress } from './gen/IndexProgress'
 import type { ProjectListRequest } from './gen/ProjectListRequest'
 import type { SessionListRequest } from './gen/SessionListRequest'
@@ -595,6 +596,18 @@ describe('onIndexProgress', () => {
     const send = (payload: unknown): void => sendEvent({ event: EVENT, id: 1, payload })
     return { ipc, unlisten, handler, stop, name, send, sendEvent }
   }
+
+  it('expects exactly the field types the payload check copies', () => {
+    // Checked by the type check, not at run time: a field of another type needs a new payload check.
+    expectTypeOf<IndexProgress>().toEqualTypeOf<{
+      phase: IndexPhase
+      files_done: number
+      files_total: number
+      bytes_done: number
+      bytes_total: number
+      bad_lines: number
+    }>()
+  })
 
   it('listens to the progress event and passes a valid payload on as a frozen copy', async () => {
     const { handler, name, send } = await subscribe()
