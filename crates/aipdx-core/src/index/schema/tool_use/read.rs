@@ -34,19 +34,18 @@
 //! the limit, and as only objects of at most [`REREAD_LIMIT`] bytes are read again,
 //! at most 2^7 = 128 times in an input larger than that. Read again, an object takes
 //! heap for each of its keys that holds text, which can come to more than a JSON tree
-//! of the object takes: up to about 33 times [`REREAD_LIMIT`] at the peak, when each
-//! key is written with an escape and holds a list of one-byte strings whose lines take
-//! a little more than the stored text holds. A key that holds no escape is lent from
-//! the input. A key that holds one is decoded only up to one byte past the whole stored
-//! text: a longer key has a line that cannot show, whatever its name. Two keys that
-//! agree that far are compared, and told apart when they repeat, by reading the rest of
-//! both from the input side by side. Read again, an object keeps each key with its
-//! lines in the order read and sorts them once at its end. Each reading of an object
-//! compares its keys anew:
-//! like the reading of what lies inside them, comparing long keys inside nested objects
-//! that are each read again takes twice as long for each of them.
+//! of the object takes: up to about 25 times [`REREAD_LIMIT`] at the peak in the shapes
+//! measured, when each key holds a list of one-byte strings whose lines take a little
+//! more than the stored text holds. A key that holds no escape is lent from the input.
+//! A key that holds one is decoded only up to one byte past the whole stored text, once:
+//! the lines of its value share that text as their name. A longer key has a line that
+//! cannot show, whatever its name. Two keys that agree that far are compared, and told
+//! apart when they repeat, by reading the rest of both from the input side by side.
+//! Read again, an object keeps each key with its lines in the order read and sorts them
+//! once at its end. Each reading of an object compares its keys anew: like the reading
+//! of what lies inside them, comparing long keys inside nested objects that are each
+//! read again takes twice as long for each of them.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -59,7 +58,7 @@ use super::{
     TOOL_INPUT_FIELDS, TOOL_INPUT_LIMIT, TRUNCATION_MARKER, value_limit,
 };
 use crate::transcript::lossy_chunks;
-use key::Key;
+use key::{Key, Name};
 
 /// Opens and ends a JSON string, and starts an escape in one.
 const QUOTE: u8 = b'"';
@@ -84,7 +83,7 @@ const UNREADABLE_VALUE: &str = "a value that the parser fails on";
 
 /// One field to write: its name and as much of its value as decides its line.
 pub(super) struct Field<'a> {
-    pub(super) name: Cow<'a, str>,
+    pub(super) name: Name<'a>,
     pub(super) value: Value,
 }
 
@@ -137,7 +136,7 @@ impl<'a> Lines<'a> {
     /// Ends the lines with a field that leaves out what follows.
     fn leave_out_rest(&mut self) {
         self.push(Field {
-            name: Cow::Borrowed(""),
+            name: Name::Lent(""),
             value: Value::LeftOut,
         });
     }
@@ -194,7 +193,7 @@ fn object_fields(
         .zip(values)
         .filter_map(|(&name, value)| {
             value.map(|value| Field {
-                name: Cow::Borrowed(name),
+                name: Name::Lent(name),
                 value: Value::Text(value),
             })
         })
@@ -331,7 +330,7 @@ fn in_key_order<'a>(mut every: Vec<(Key<'a>, Lines<'a>)>) -> Lines<'a> {
 /// Where the lines of a value go: under `name`, the key of the nearest object around
 /// the value, which `depth` objects and arrays surround.
 struct Under<'l, 'a> {
-    name: &'l Cow<'a, str>,
+    name: &'l Name<'a>,
     depth: usize,
     lines: &'l mut Lines<'a>,
 }

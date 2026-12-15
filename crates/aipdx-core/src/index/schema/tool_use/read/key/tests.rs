@@ -68,7 +68,7 @@ fn kept(json: &str) -> (String, bool) {
 fn assert_kept(json: &str, case: &str) {
     let read = key(json);
     let (text, cut) = kept(json);
-    assert!(read.text == text, "{case}: text");
+    assert!(*read.text == *text, "{case}: text");
     assert_eq!(read.rest.is_some(), cut, "{case}: cut");
 }
 

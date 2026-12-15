@@ -1,7 +1,8 @@
 //! An object key of tool input, decoded only as far as its line can show.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ops::Deref;
+use std::rc::Rc;
 
 use serde_json::value::RawValue;
 
@@ -28,7 +29,7 @@ const MOST_KEY_START: usize = KEY_START - 1 + char::MAX_LEN_UTF8;
 /// Keys compare and are equal by their whole text, as strings do.
 pub(super) struct Key<'a> {
     /// The text of the key, or for a key that is cut, its start.
-    pub(super) text: Cow<'a, str>,
+    pub(super) text: Name<'a>,
     /// For a key that is cut, the characters after its start, read from the input.
     rest: Option<LossyChars<'a>>,
 }
@@ -42,7 +43,7 @@ impl<'a> Key<'a> {
         let body = chars.as_str();
         if !body.as_bytes().contains(&ESCAPE) {
             return Some(Self {
-                text: Cow::Borrowed(body),
+                text: Name::Lent(body),
                 rest: None,
             });
         }
@@ -67,14 +68,14 @@ impl<'a> Key<'a> {
             });
         }
         Some(Self {
-            text: Cow::Owned(text),
+            text: Name::Shared(Rc::from(text)),
             rest,
         })
     }
 
     /// Whether the key is `name`.
     pub(super) fn is(&self, name: &str) -> bool {
-        self.rest.is_none() && self.text == name
+        self.rest.is_none() && *self.text == *name
     }
 
     /// The bytes of the key from byte `at` of its text on.
@@ -110,6 +111,26 @@ impl PartialEq for Key<'_> {
 }
 
 impl Eq for Key<'_> {}
+
+/// The text of a key, which names the lines of its value: lent from the input, or
+/// decoded once and shared by each of those lines.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(in crate::index::schema::tool_use) enum Name<'a> {
+    Lent(&'a str),
+    Shared(Rc<str>),
+}
+
+impl Deref for Name<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Lent(text) => text,
+            Self::Shared(text) => text,
+        }
+    }
+}
 
 /// Compares the rest of two keys a piece at a time, as their UTF-8 bytes. Where both
 /// stand between pieces, the raw text that both go on with is passed over at once.
