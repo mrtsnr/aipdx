@@ -62,9 +62,9 @@ impl fmt::Display for GateError {
 impl std::error::Error for GateError {}
 
 impl PassGate {
-    /// Whether the gate accepted no root while at least one candidate was there but
-    /// could not be read: refused by the deny list, not a path of a root or not
-    /// reachable. A missing candidate does not count.
+    /// Whether the gate accepted no root while at least one candidate could not be
+    /// taken: refused by the deny list, not a usable path of a root, such as a relative
+    /// one, or not reachable. A missing candidate does not count.
     pub fn refused_only(&self) -> bool {
         self.roots.is_empty()
             && self
@@ -157,8 +157,9 @@ fn accepted(reports: Vec<RootReport>) -> (Vec<AcceptedRoot>, Vec<RootReport>) {
     (roots, others)
 }
 
-/// Whether a candidate in `state` was there but could not be read. A duplicate follows
-/// an accepted root, which is read, and a missing candidate is not there.
+/// Whether a candidate in `state` could not be taken: refused by the deny list, not a
+/// usable path of a root, or not reachable. A duplicate follows an accepted root, which
+/// is read, and a missing candidate does not count.
 // No wildcard arm: a new state fails to compile here until it is sorted.
 #[deny(
     clippy::wildcard_enum_match_arm,

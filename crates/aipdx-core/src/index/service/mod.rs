@@ -103,8 +103,9 @@ impl IndexService {
     /// message goes nowhere. A thread that cannot be started fails the status with
     /// `index.failed`.
     ///
-    /// When the gate accepts no root and at least one candidate was there but refused,
-    /// not a path of a root or out of reach, no pass runs: the status fails with
+    /// When the gate accepts no root and at least one candidate could not be taken,
+    /// being refused by the deny list, not a usable path of a root, such as a relative
+    /// one, or not reachable, no pass runs: the status fails with
     /// `index.setup_failed`, no source is stamped, and the readers still serve what
     /// earlier passes indexed. Missing candidates count for nothing, so a home without
     /// any transcript folder is ready with no roots. On Windows, where the gate has no
