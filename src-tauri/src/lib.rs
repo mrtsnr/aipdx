@@ -14,6 +14,7 @@ use crate::state::AppState;
 pub mod commands;
 pub mod identity;
 pub mod indexer;
+pub mod panics;
 #[cfg(target_os = "linux")]
 pub mod render;
 pub mod state;
