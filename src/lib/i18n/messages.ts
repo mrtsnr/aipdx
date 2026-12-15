@@ -34,6 +34,26 @@ export const en = {
   'route.usage': 'Usage',
   'route.settings': 'Settings',
   'route.notFound': 'Page not found',
+  'status.label': 'Index status',
+  'status.phase.starting': 'Opening the index…',
+  'status.phase.scanning': 'Looking for transcripts…',
+  'status.phase.indexing': 'Indexing transcripts',
+  'status.phase.ready': 'Index ready',
+  'status.phase.failed': 'Indexing stopped: {reason}',
+  'status.phase.failedPlain': 'Indexing stopped',
+  'status.partial': 'Showing what was read so far.',
+  'status.progress.label': 'Indexing progress',
+  'status.progress.files': {
+    one: '{done} of {count} transcript in this run',
+    other: '{done} of {count} transcripts in this run',
+  },
+  'status.readFiles': { one: 'Read {count} transcript in this run', other: 'Read {count} transcripts in this run' },
+  'status.dbSize': 'Index size {size}',
+  'status.badLines': { one: '{count} line could not be read', other: '{count} lines could not be read' },
+  'status.readonly': 'Read-only',
+  'status.readonly.hint': 'Another AIPDX window is updating the index; this one only reads it.',
+  'status.devBuild': 'Development build',
+  'status.unavailable': 'Index status is not available: {reason}',
   'error.kind.index_unavailable': 'the index is still opening',
   'error.kind.index_missing': 'the index has not been created yet',
   'error.kind.index_not_ready': 'another AIPDX window is still preparing the index',
@@ -57,6 +77,7 @@ export const en = {
 
 export type MessageKey = TextKey<typeof en>
 
+export type PluralMessageKey = PluralKey<typeof en>
 /**
  * Text of the debug smoke page. Only that page imports it, and the page exists only in debug
  * builds, so none of this text ships in a release build.
@@ -173,4 +194,4 @@ export function createTranslator<D extends Dictionary>(dictionary: D, locale: st
   }
 }
 
-export const { t } = createTranslator(en, LOCALE)
+export const { t, plural } = createTranslator(en, LOCALE)
