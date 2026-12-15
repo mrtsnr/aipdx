@@ -561,6 +561,7 @@ describe('onIndexProgress', () => {
   const EVENT = 'index://progress'
   const REJECTED = { code: 'index.progress_rejected', component: 'index' }
   const HANDLER_FAILED = { code: 'index.progress_handler_failed', component: 'index' }
+  const STOP_FAILED = { code: 'index.progress_stop_failed', component: 'index' }
   const valid = (): IndexProgress => ({
     phase: 'indexing',
     files_done: 3,
@@ -576,10 +577,16 @@ describe('onIndexProgress', () => {
     listenMock.mockReset()
   })
 
-  /** Subscribes against a stand-in for `listen`; `send` plays the backend sending an event. */
+  /** Lets every pending promise job run, rejections and their handlers included. */
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
+
+  /**
+   * Subscribes against a stand-in for `listen`; `send` plays the backend sending an event. Like
+   * Tauri's own, the stop function the stand-in resolves to is async.
+   */
   const subscribe = async () => {
     const ipc = await loadIpc()
-    const unlisten = vi.fn()
+    const unlisten = vi.fn(async (): Promise<void> => undefined)
     listenMock.mockResolvedValueOnce(unlisten)
     const handler = vi.fn()
     const stop = await ipc.onIndexProgress(handler)
@@ -811,6 +818,36 @@ describe('onIndexProgress', () => {
     stop()
     stop()
     expect(unlisten).toHaveBeenCalledTimes(1)
+    send(valid())
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('stops quietly when the runtime ends the subscription', async () => {
+    const { stop, unlisten, ipc } = await subscribe()
+    expect(stop()).toBeUndefined()
+    await settle()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+    expect(ipc.reportedErrors()).toEqual([])
+  })
+
+  it.each([
+    ['rejects', () => Promise.reject(new Error(SECRET, { cause: SECRET }))],
+    ['rejects with a runtime message', () => Promise.reject(`event.unlisten not allowed. ${SECRET}`)],
+    [
+      'throws',
+      () => {
+        throw new Error(SECRET)
+      },
+    ],
+  ])('reports once, without its message, when the runtime stop %s', async (_case, failure) => {
+    const { stop, unlisten, send, handler, ipc } = await subscribe()
+    unlisten.mockImplementation(failure as () => Promise<void>)
+    expect(() => stop()).not.toThrow()
+    expect(stop()).toBeUndefined()
+    await settle()
+    expect(unlisten).toHaveBeenCalledTimes(1)
+    expect(ipc.reportedErrors()).toEqual([STOP_FAILED])
+    expect(JSON.stringify(ipc.reportedErrors())).not.toContain(SECRET)
     send(valid())
     expect(handler).not.toHaveBeenCalled()
   })

@@ -100,6 +100,7 @@ const PROGRESS_EVENT = 'index://progress'
 const INDEX_COMPONENT = 'index' satisfies ErrorComponent
 const PROGRESS_REJECTED = 'index.progress_rejected' satisfies ErrorCode
 const PROGRESS_HANDLER_FAILED = 'index.progress_handler_failed' satisfies ErrorCode
+const PROGRESS_STOP_FAILED = 'index.progress_stop_failed' satisfies ErrorCode
 // The message of the error a failed subscription rejects with, in place of the runtime's own.
 const PROGRESS_UNAVAILABLE = 'index.progress_unavailable'
 
@@ -140,6 +141,7 @@ export const ERROR_CODES = [
   'markdown.output_too_large',
   'index.progress_rejected',
   'index.progress_handler_failed',
+  'index.progress_stop_failed',
 ] as const
 
 /** Every part of the UI that reports errors. A new reporting module adds its name here. */
@@ -247,7 +249,8 @@ export function backendErrorKind(error: unknown): ErrorKind | null {
  * Calls `handler` with each index progress update; resolves to the function that stops it.
  * A payload that is not exactly an `IndexProgress` is dropped and reported, and so is an error
  * the handler throws; neither ends the subscription. Rejects outside the app window, without
- * the runtime's message.
+ * the runtime's message. The stop function returns nothing and never throws: when the runtime
+ * fails to end the subscription, that is reported without the runtime's message.
  */
 export async function onIndexProgress(handler: (progress: IndexProgress) => void): Promise<() => void> {
   let stopped = false
@@ -262,7 +265,7 @@ export async function onIndexProgress(handler: (progress: IndexProgress) => void
   return () => {
     if (stopped) return
     stopped = true
-    unlisten()
+    runReported(unlisten, PROGRESS_STOP_FAILED)
   }
 }
 
@@ -351,6 +354,24 @@ function deliverProgress(event: EventWithPayload, handler: (progress: IndexProgr
   } catch {
     reportError({ code: PROGRESS_HANDLER_FAILED, component: INDEX_COMPONENT })
   }
+}
+
+// Runs `action` and reports `code`, never the error's text, when it throws or returns a promise or
+// another thenable that rejects. Only an object or a function can be a thenable; it is adopted the
+// way `await` adopts it, inside a promise of this module's own, so a `then` getter or method that
+// throws counts as a rejection and nothing escapes.
+function runReported(action: () => unknown, code: ErrorCode): void {
+  const report = (): void => reportError({ code, component: INDEX_COMPONENT })
+  let result: unknown
+  try {
+    result = action()
+  } catch {
+    return report()
+  }
+  if ((typeof result !== 'object' && typeof result !== 'function') || result === null) return
+  Promise.resolve()
+    .then(() => result)
+    .catch(report)
 }
 
 // The payload is a plain object with exactly the fields of `IndexProgress`, each an own data
