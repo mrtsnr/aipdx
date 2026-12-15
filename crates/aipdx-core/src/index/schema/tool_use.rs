@@ -63,6 +63,25 @@
 //! text then holds only the lines that come before those of the dropped keys, and ends
 //! with the marker on a line of its own.
 //!
+//! The flattening of one input counts its work as it reads, and stops before the next
+//! key of an object or item of a list once the work counted is past the budget of the
+//! input, [`WORK_PER_INPUT_BYTE`] units for each of its bytes and [`WORK_PER_INPUT`]
+//! units besides. An object read again that no other object read again holds is read
+//! to its end once its reading again has started; the reading stops after it. The text
+//! then holds the lines of the input read up to there, as if every object and list open
+//! there ended there, and ends with the marker on a line of its own. Those lines need
+//! not start the text that a whole reading gives: a key that comes later may sort
+//! before them, and a key that repeats later keeps the value read before the stop; an
+//! object that is read again inside another one read again and stops while it is read
+//! again keeps only what that second reading found. The same input always stops at the
+//! same place. Input that reads like that of ordinary tools takes a small part of its
+//! budget. An object read again once that no other object read again holds is read to
+//! its end whatever its work; in most shapes measured it takes less than the budget,
+//! but in some (many short keys in no order, lists of small objects) up to about a fifth
+//! more, so that a key after it, or a later one of many such objects side by side, can
+//! be where the reading stops. Objects read again inside objects that are each read
+//! again take more, and are cut.
+//!
 //! What stays ambiguous: a marker at the end of a value can follow the whole value
 //! when the line feed and the marker line no longer fit after it, and a key does not
 //! tell how deep its string lay.
@@ -72,7 +91,7 @@ mod read;
 use serde_json::value::RawValue;
 
 use crate::sensitive::Sensitive;
-use read::Value;
+use read::{Value, Work};
 
 /// Input fields that are kept, in the order they are written.
 pub const TOOL_INPUT_FIELDS: [&str; 9] = [
@@ -127,6 +146,17 @@ pub const NESTING_LIMIT: usize = 8;
 /// key repeats whose lines may then show again; a larger object is read only once.
 const REREAD_LIMIT: usize = 1024 * 1024;
 
+/// Units of work that the flattening of one input may take for each byte of the input,
+/// and besides; the unit and what counts are those of the reader's work. The first
+/// number bounds the time of the input: on the laptop measured, the costliest input
+/// found for its size took about 3.7 s at 64 MiB. An object of at most
+/// [`REREAD_LIMIT`] bytes read again once, inside no other object read again, takes
+/// less than this for each of its bytes in most shapes measured and at most about a
+/// fifth more. The second number gives a small input room for the work that each key
+/// and line take whatever their size.
+const WORK_PER_INPUT_BYTE: usize = 80;
+const WORK_PER_INPUT: usize = 1024;
+
 /// Objects and arrays around a top-level field of the input: the input object.
 const INPUT_DEPTH: usize = 1;
 
@@ -170,13 +200,22 @@ pub struct FlattenedToolInput {
 /// field, and such an escape in a kept string gives U+FFFD.
 pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> FlattenedToolInput {
     let input = input.expose().get();
-    let fields = if KNOWN_TOOLS.contains(&tool_name) {
-        read::known_fields(input)
-    } else {
-        read::input_fields(input)
-    };
+    flatten_within(tool_name, input, input_budget(input.len()))
+}
+
+/// The units of work that flattening an input of `bytes` bytes may take.
+const fn input_budget(bytes: usize) -> usize {
+    bytes
+        .saturating_mul(WORK_PER_INPUT_BYTE)
+        .saturating_add(WORK_PER_INPUT)
+}
+
+/// Flattens the raw JSON `input` like [`flatten_tool_input`], reading on only while
+/// the work done is within `budget` units.
+fn flatten_within(tool_name: &str, input: &str, budget: usize) -> FlattenedToolInput {
+    let work = Work::new(budget);
     let mut text = BoundedText::new(TOOL_INPUT_LIMIT);
-    for field in fields.unwrap_or_default() {
+    for field in fields_within(tool_name, input, &work) {
         if !push_field(&mut text, &field) {
             break;
         }
@@ -186,6 +225,22 @@ pub fn flatten_tool_input(tool_name: &str, input: &Sensitive<Box<RawValue>>) -> 
         text: Sensitive::new(text),
         truncated,
     }
+}
+
+/// The fields of the raw JSON `input` of the tool named `tool_name` in the order they
+/// are written, read while the work counted in `work` is within its budget. When the
+/// reading stopped early, the last field leaves out what follows.
+fn fields_within<'a>(tool_name: &str, input: &'a str, work: &'a Work) -> Vec<read::Field<'a>> {
+    let fields = if KNOWN_TOOLS.contains(&tool_name) {
+        read::known_fields(input, work)
+    } else {
+        read::input_fields(input, work)
+    };
+    let mut fields = fields.unwrap_or_default();
+    if work.stopped() {
+        fields.push(read::Field::left_out());
+    }
+    fields
 }
 
 /// Appends the line of one field; a field of [`EDIT_FIELDS`] is cut to

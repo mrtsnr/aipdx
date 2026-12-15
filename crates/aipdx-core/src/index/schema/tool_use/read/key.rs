@@ -8,7 +8,8 @@ use serde_json::value::RawValue;
 
 #[cfg(test)]
 use super::reached;
-use super::{ESCAPE, TOOL_INPUT_LIMIT};
+use super::work::{COMPARE_WORK, ESCAPED_KEY_WORK, REST_BYTE_WORK};
+use super::{ESCAPE, TOOL_INPUT_LIMIT, Work};
 use crate::transcript::{LossyChars, lossy_chars};
 
 /// Bytes of the text of a key that are decoded: one more than the whole stored text
@@ -26,18 +27,20 @@ const MOST_KEY_START: usize = KEY_START - 1 + char::MAX_LEN_UTF8;
 /// bytes, and is cut there when it goes on: the rest of it is read again from the
 /// input, side by side with the rest of another key, only to compare the two.
 ///
-/// Keys compare and are equal by their whole text, as strings do.
+/// Keys compare and are equal by their whole text, as strings do; each comparison
+/// counts its work.
 pub(super) struct Key<'a> {
     /// The text of the key, or for a key that is cut, its start.
     pub(super) text: Name<'a>,
     /// For a key that is cut, the characters after its start, read from the input.
     rest: Option<LossyChars<'a>>,
+    work: &'a Work,
 }
 
 impl<'a> Key<'a> {
     /// The key of the JSON string `json`; `None` when `json` is no string, which an
     /// object key that the parser checked never is.
-    pub(super) fn read(json: &'a str) -> Option<Self> {
+    pub(super) fn read(json: &'a str, work: &'a Work) -> Option<Self> {
         let raw: &'a RawValue = serde_json::from_str(json).ok()?;
         let mut chars = lossy_chars(raw)?;
         let body = chars.as_str();
@@ -45,8 +48,10 @@ impl<'a> Key<'a> {
             return Some(Self {
                 text: Name::Lent(body),
                 rest: None,
+                work,
             });
         }
+        work.spend(ESCAPED_KEY_WORK);
         let mut text = String::with_capacity(body.len().min(MOST_KEY_START));
         while text.len() < KEY_START {
             let lent = chars.take_text(KEY_START - text.len());
@@ -70,6 +75,7 @@ impl<'a> Key<'a> {
         Some(Self {
             text: Name::Shared(Rc::from(text)),
             rest,
+            work,
         })
     }
 
@@ -89,12 +95,18 @@ impl<'a> Key<'a> {
 
 impl Ord for Key<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
+        self.work.spend(COMPARE_WORK);
         let common = self.text.len().min(other.text.len());
         let start = self.text.as_bytes()[..common].cmp(&other.text.as_bytes()[..common]);
         if start.is_ne() || (self.rest.is_none() && other.rest.is_none()) {
             return start.then(self.text.len().cmp(&other.text.len()));
         }
-        compare_rest(self.after(common), other.after(common))
+        let (mut left, mut right) = (self.after(common), other.after(common));
+        let unread = left.rest.as_str().len() + right.rest.as_str().len();
+        let order = compare_rest(&mut left, &mut right);
+        let read = unread - left.rest.as_str().len() - right.rest.as_str().len();
+        self.work.spend(read.saturating_mul(REST_BYTE_WORK));
+        order
     }
 }
 
@@ -134,7 +146,7 @@ impl Deref for Name<'_> {
 
 /// Compares the rest of two keys a piece at a time, as their UTF-8 bytes. Where both
 /// stand between pieces, the raw text that both go on with is passed over at once.
-fn compare_rest(mut left: KeyBytes<'_>, mut right: KeyBytes<'_>) -> Ordering {
+fn compare_rest(left: &mut KeyBytes<'_>, right: &mut KeyBytes<'_>) -> Ordering {
     loop {
         if left.held().is_empty()
             && right.held().is_empty()
