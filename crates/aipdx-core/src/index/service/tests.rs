@@ -521,18 +521,24 @@ fn a_home_whose_only_transcript_folder_is_refused_fails_setup_without_a_pass() {
 
 #[test]
 fn a_home_whose_only_transcript_folder_is_a_file_fails_setup_without_a_pass() {
-    let (home, data) = (data_dir(), data_dir());
-    std::fs::write(home.path().join(".claude"), "").expect("a file");
-    let dirs = no_roots(home.path());
-    assert_gate(
-        dirs.as_ref(),
-        data.path(),
-        0,
-        &["Invalid(Io(NotADirectory))", "Missing"],
-    );
-    let (service, sink) = run_over_dirs(data.path(), dirs);
-    assert_setup_failed_without_a_pass(&service, &sink);
-    assert_eq!(count(&service, "sources"), 0);
+    const FILE: &str = "Invalid(Io(NotADirectory))";
+    // The default folder first, then the folder of older versions after a missing one.
+    for (folder, states) in [
+        (&[".claude"][..], [FILE, "Missing"]),
+        (&[".config", "claude"][..], ["Missing", FILE]),
+    ] {
+        let (home, data) = (data_dir(), data_dir());
+        let file = folder
+            .iter()
+            .fold(home.path().to_path_buf(), |path, name| path.join(name));
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("a directory");
+        std::fs::write(&file, "").expect("a file");
+        let dirs = no_roots(home.path());
+        assert_gate(dirs.as_ref(), data.path(), 0, &states);
+        let (service, sink) = run_over_dirs(data.path(), dirs);
+        assert_setup_failed_without_a_pass(&service, &sink);
+        assert_eq!(count(&service, "sources"), 0);
+    }
 }
 
 #[test]
