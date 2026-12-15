@@ -61,6 +61,19 @@ impl fmt::Display for GateError {
 
 impl std::error::Error for GateError {}
 
+impl PassGate {
+    /// Whether the gate accepted no root while at least one candidate was there but
+    /// could not be read: refused by the deny list, not a path of a root or not
+    /// reachable. A missing candidate does not count.
+    pub fn refused_only(&self) -> bool {
+        self.roots.is_empty()
+            && self
+                .not_accepted
+                .iter()
+                .any(|report| is_refused(&report.state))
+    }
+}
+
 impl fmt::Debug for PassGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PassGate")
@@ -142,4 +155,18 @@ fn accepted(reports: Vec<RootReport>) -> (Vec<AcceptedRoot>, Vec<RootReport>) {
         }
     }
     (roots, others)
+}
+
+/// Whether a candidate in `state` was there but could not be read. A duplicate follows
+/// an accepted root, which is read, and a missing candidate is not there.
+// No wildcard arm: a new state fails to compile here until it is sorted.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+const fn is_refused(state: &RootState) -> bool {
+    match state {
+        RootState::Denied | RootState::Invalid(_) | RootState::Unavailable(_) => true,
+        RootState::Accepted(_) | RootState::Duplicate { .. } | RootState::Missing => false,
+    }
 }

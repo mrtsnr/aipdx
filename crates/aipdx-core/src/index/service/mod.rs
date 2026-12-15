@@ -103,10 +103,13 @@ impl IndexService {
     /// message goes nowhere. A thread that cannot be started fails the status with
     /// `index.failed`.
     ///
-    /// The status keeps no candidate root that was not accepted: a pass with no root
-    /// accepted and at least one refused or out of reach shows as ready with no roots,
-    /// the same as no transcript folder at all. On Windows, where the gate has no file
-    /// identities, every root is out of reach, so every pass ends that way.
+    /// When the gate accepts no root and at least one candidate was there but refused,
+    /// not a path of a root or out of reach, no pass runs: the status fails with
+    /// `index.setup_failed`, no source is stamped, and the readers still serve what
+    /// earlier passes indexed. Missing candidates count for nothing, so a home without
+    /// any transcript folder is ready with no roots. On Windows, where the gate has no
+    /// file identities, every root found is out of reach, so every pass over a home
+    /// with a transcript folder fails that way.
     pub fn start(self: &Arc<Self>, startup: Startup, sink: Arc<dyn ProgressSink>) {
         let thread = thread::Builder::new().name(THREAD_NAME.to_owned());
         self.start_on(thread, startup, sink, Arc::new(SystemClock));
@@ -202,6 +205,7 @@ impl IndexService {
             out.must_send(progress);
         }
         let stage = match default_pass_gate(&dirs, db.data_dir()) {
+            Ok(gate) if gate.refused_only() => Stage::Failed(ErrorKind::IndexSetupFailed),
             Ok(gate) => self.index(writer, gate, readers, out),
             Err(_) => Stage::Failed(ErrorKind::IndexSetupFailed),
         };

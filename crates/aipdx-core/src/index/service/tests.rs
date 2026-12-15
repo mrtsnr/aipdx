@@ -494,7 +494,7 @@ fn a_service_that_cannot_find_its_directories_fails_with_the_kind_of_each() {
 }
 
 #[test]
-fn a_home_whose_only_transcript_folder_is_refused_ends_ready_without_roots() {
+fn a_home_whose_only_transcript_folder_is_refused_fails_setup_without_a_pass() {
     let (home, data) = (data_dir(), data_dir());
     let dirs = no_roots(&home_with_a_refused_folder(home.path()));
     let gate = default_pass_gate(dirs.as_ref().expect("home directories"), data.path());
@@ -502,26 +502,41 @@ fn a_home_whose_only_transcript_folder_is_refused_ends_ready_without_roots() {
     let reported = gate.not_accepted.iter().map(|report| &report.state);
     let refused = reported.filter(|state| !matches!(state, RootState::Missing));
     assert_eq!((gate.roots.len(), refused.count()), (0, 1));
+    let (service, sink) = run_over_dirs(data.path(), dirs);
+    assert_setup_failed_without_a_pass(&service, &sink);
+    let told: Vec<IndexProgress> = sink.events().iter().map(|(_, told)| *told).collect();
+    let none = PassProgress::default();
+    let expected = [
+        IndexProgress::new(IndexPhase::Scanning, &none),
+        IndexProgress::new(IndexPhase::Failed, &none),
+    ];
+    assert_eq!(told, expected);
+    let status = service.status();
+    assert!(status.roots.is_empty());
+    assert_eq!((status.files_total, status.bytes_total), (0, 0));
+    assert_eq!(count(&service, "sources"), 0);
+}
+
+/// Runs a new service over `dirs` with the index in `data`.
+fn run_over_dirs(data: &Path, dirs: Option<HomeDirs>) -> (Arc<IndexService>, Arc<Recorder>) {
     let service = service();
     let clock = FakeClock::new(Duration::ZERO);
     let sink = Recorder::new(&clock);
     let startup = Startup {
-        data_dir: data.path().to_path_buf(),
+        data_dir: data.to_path_buf(),
         dirs,
     };
     run(&service, startup, &sink, &clock);
-    // The same status as a home without any transcript folder.
+    (service, sink)
+}
+
+/// The indexing failed setting up its roots, ran no pass and left the readers open.
+fn assert_setup_failed_without_a_pass(service: &IndexService, sink: &Recorder) {
     let status = service.status();
-    assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
-    let phases = [
-        IndexPhase::Scanning,
-        IndexPhase::Indexing,
-        IndexPhase::Ready,
-    ];
-    assert_eq!(sink.phases(), phases);
-    assert!(status.roots.is_empty());
-    assert_eq!((status.files_total, status.bytes_total), (0, 0));
-    assert_eq!(count(&service, "sources"), 0);
+    let failed = (IndexPhase::Failed, Some(ErrorKind::IndexSetupFailed));
+    assert_eq!((status.phase, status.failure), failed);
+    assert_eq!(sink.phases(), [IndexPhase::Scanning, IndexPhase::Failed]);
+    assert_eq!(query_error(service), None);
 }
 
 /// Makes `dir` a home whose default transcript folder holds a transcript and is a
