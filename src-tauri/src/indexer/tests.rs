@@ -1,9 +1,11 @@
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use aipdx_core::index::service::{StartFailure, Startup};
 
-use super::{BuildKind, LaunchInputs, startup};
+use super::{BuildKind, LaunchInputs, launch_inputs, startup};
 
 const DATA_DIR: &str = "/data/io.example.app.dev";
 const HOME: &str = "/home/someone";
@@ -166,4 +168,127 @@ fn a_debug_build_is_a_development_build() {
     if cfg!(debug_assertions) {
         assert_eq!(BuildKind::current(), BuildKind::Development);
     }
+}
+
+/// An environment that holds `variables` and nothing else, and notes every name it is
+/// asked for in `asked`.
+fn environment<'a>(
+    variables: &'a [(&'a str, OsString)],
+    asked: &'a RefCell<BTreeSet<String>>,
+) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |name| {
+        asked.borrow_mut().insert(name.to_owned());
+        variables
+            .iter()
+            .find(|(set, _)| *set == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// The inputs of a launch that finds the data and home directories and `variables`.
+fn inputs_with(variables: &[(&str, OsString)]) -> LaunchInputs {
+    let asked = RefCell::new(BTreeSet::new());
+    launch_inputs(
+        Some(PathBuf::from(DATA_DIR)),
+        Some(PathBuf::from(HOME)),
+        environment(variables, &asked),
+    )
+}
+
+#[test]
+fn the_launch_reads_the_three_variables_by_name() {
+    let asked = RefCell::new(BTreeSet::new());
+    let inputs = launch_inputs(None, None, environment(&[], &asked));
+    assert_eq!(inputs, LaunchInputs::default());
+    let names: Vec<String> = asked.into_inner().into_iter().collect();
+    assert_eq!(
+        names,
+        [
+            "AIPDX_DEV_INDEX",
+            "ANTHROPIC_CONFIG_DIR",
+            "CLAUDE_CONFIG_DIR"
+        ]
+    );
+}
+
+#[test]
+fn each_variable_and_directory_goes_to_its_own_field() {
+    let inputs = inputs_with(&[
+        ("CLAUDE_CONFIG_DIR", OsString::from(CONFIG_DIR)),
+        ("ANTHROPIC_CONFIG_DIR", OsString::from(PROFILE_DIR)),
+        ("AIPDX_DEV_INDEX", OsString::from("1")),
+    ]);
+    assert_eq!(inputs, found(Some("1")));
+    let alone = [
+        ("CLAUDE_CONFIG_DIR", CONFIG_DIR),
+        ("ANTHROPIC_CONFIG_DIR", PROFILE_DIR),
+        ("AIPDX_DEV_INDEX", "1"),
+    ];
+    for (name, value) in alone {
+        let inputs = inputs_with(&[(name, OsString::from(value))]);
+        let set = [
+            ("CLAUDE_CONFIG_DIR", &inputs.claude_config_dir),
+            ("ANTHROPIC_CONFIG_DIR", &inputs.anthropic_config_dir),
+            ("AIPDX_DEV_INDEX", &inputs.dev_index),
+        ];
+        for (field, held) in set {
+            let expected = (field == name).then(|| OsString::from(value));
+            assert_eq!(held, &expected, "{name} set, field of {field}");
+        }
+        assert_eq!(inputs.data_dir, Some(PathBuf::from(DATA_DIR)), "{name}");
+        assert_eq!(inputs.home, Some(PathBuf::from(HOME)), "{name}");
+    }
+}
+
+#[test]
+fn variables_of_other_names_are_not_taken() {
+    let inputs = inputs_with(&[
+        ("aipdx_dev_index", OsString::from("1")),
+        ("AIPDX_DEV_INDEX ", OsString::from("1")),
+        ("CLAUDE_CONFIG", OsString::from(CONFIG_DIR)),
+        ("ANTHROPIC_CONFIG", OsString::from(PROFILE_DIR)),
+    ]);
+    assert_eq!(inputs.claude_config_dir, None);
+    assert_eq!(inputs.anthropic_config_dir, None);
+    assert_eq!(inputs.dev_index, None);
+}
+
+#[test]
+fn the_variable_from_the_environment_turns_the_indexing_on_only_when_it_is_one() {
+    let mut values = vec![
+        (Some(OsString::from("1")), true),
+        (Some(OsString::from(" 1")), false),
+        (Some(OsString::from("1\n")), false),
+        (Some(OsString::from("true")), false),
+        (Some(OsString::from("01")), false),
+        (Some(OsString::new()), false),
+        (None, false),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        values.push((Some(OsString::from_vec(vec![0xff])), false));
+        values.push((Some(OsString::from_vec(vec![b'1', 0xff])), false));
+    }
+    for (value, indexes) in values {
+        let variables: Vec<(&str, OsString)> = value
+            .iter()
+            .map(|value| ("AIPDX_DEV_INDEX", value.clone()))
+            .collect();
+        let startup = started(inputs_with(&variables), BuildKind::Development);
+        assert_eq!(startup.dirs.is_some(), indexes, "{value:?}");
+    }
+}
+
+#[test]
+fn empty_variables_from_the_environment_count_as_unset() {
+    let inputs = inputs_with(&[
+        ("CLAUDE_CONFIG_DIR", OsString::new()),
+        ("ANTHROPIC_CONFIG_DIR", OsString::new()),
+    ]);
+    let dirs = started(inputs, BuildKind::Release)
+        .dirs
+        .expect("the home is indexed");
+    assert_eq!(dirs.claude_config_dir, None);
+    assert_eq!(dirs.anthropic_config_dir, None);
 }
