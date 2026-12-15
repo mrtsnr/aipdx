@@ -232,6 +232,20 @@ fn open_up(dir: &Path) {
     }
 }
 
+/// A mode that the program would make owner-only.
+#[cfg(unix)]
+const OPEN_MODE: u32 = 0o755;
+/// The permission bits of a mode.
+#[cfg(unix)]
+const MODE_BITS: u32 = 0o777;
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("a mode");
+}
+
 /// Takes every permission from `dir`; false when that does not keep this process
 /// from listing it, as for a superuser.
 #[cfg(unix)]
@@ -611,6 +625,21 @@ fn a_data_dir_inside_a_root_is_not_read() {
 
 #[cfg(unix)]
 #[test]
+fn a_data_dir_reached_through_a_link_is_not_read() {
+    let fixture = Fixture::new();
+    let link = fixture.scratch.path("data");
+    let real = Fixture::project(&fixture.root_a, "p1");
+    std::os::unix::fs::symlink(&real, &link).expect("a link");
+    let ran = fixture.stats(&link, &[&fixture.root_a]);
+    assert_eq!((ran.code, ran.stderr.as_str()), (DONE, ""));
+    for (name, count) in [("scan_other_files", 4), ("messages_added", 3)] {
+        assert_eq!(ran.count(name), count, "{name}");
+    }
+    assert!(real.join("index.db").is_file());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_missing_data_dir_is_created_and_an_existing_one_keeps_its_files() {
     let fixture = Fixture::new();
     let created = fixture.scratch.path("new/deeper/data");
@@ -685,25 +714,70 @@ fn an_index_that_another_program_writes_fails_with_4() {
     );
 }
 
+/// Every way the home directory, the profile directory or the data directory cannot
+/// be set up exits 3 before the data directory is touched: a missing one is not
+/// created, an existing one keeps its files and its mode.
 #[cfg(unix)]
 #[test]
-fn without_a_usable_home_directory_it_fails_with_3() {
+fn a_setup_failure_exits_3_and_leaves_the_data_dir_untouched() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
     let fixture = Fixture::new();
-    let data = fixture.scratch.path("data");
-    let args = stats_args(&data, &[&fixture.root_a]);
-    let unset = run(fixture.program().env_remove("HOME").args(&args));
-    unset.expect_failure(SETUP_FAILED, "home.missing: the home directory is not set");
-    assert!(
-        !data.exists(),
-        "nothing is created without a home directory"
-    );
-    let empty = run(fixture.program().env("HOME", "").args(&args));
-    empty.expect_failure(SETUP_FAILED, "home.missing: the home directory is not set");
-    let relative = run(fixture.program().env("HOME", "home").args(&args));
-    relative.expect_failure(
-        SETUP_FAILED,
-        "index.setup_failed: the transcript folders could not be prepared for reading",
-    );
+    let existing = fixture.scratch.path("existing");
+    fs::create_dir_all(&existing).expect("a data directory");
+    fs::write(existing.join("keep.txt"), "kept").expect("a file");
+    set_mode(&existing, OPEN_MODE);
+    let unset = "home.missing: the home directory is not set";
+    let setup = "index.setup_failed: the transcript folders could not be prepared for reading";
+    let environments: [(&str, Option<&str>, &str); 5] = [
+        (HOME_VAR, None, unset),
+        (HOME_VAR, Some(""), unset),
+        (HOME_VAR, Some("home"), setup),
+        (HOME_VAR, Some("/"), setup),
+        ("ANTHROPIC_CONFIG_DIR", Some("profiles"), setup),
+    ];
+    for (name, value, line) in environments {
+        for data in [fixture.scratch.path("data"), existing.clone()] {
+            let mut program = fixture.program();
+            match value {
+                Some(value) => program.env(name, value),
+                None => program.env_remove(name),
+            };
+            let ran = run(program.args(stats_args(&data, &[&fixture.root_a])));
+            ran.expect_failure(SETUP_FAILED, line);
+        }
+        expect_untouched(&fixture.scratch.path("data"), &existing);
+    }
+    let dotted = fixture.scratch.path("existing/../data");
+    let not_utf8 = fixture.scratch.dir.join(OsStr::from_bytes(b"data-\xff"));
+    for data in [dotted, not_utf8] {
+        fixture
+            .stats(&data, &[&fixture.root_a])
+            .expect_failure(SETUP_FAILED, setup);
+        assert!(!data.exists());
+        expect_untouched(&fixture.scratch.path("data"), &existing);
+    }
+}
+
+/// Checks that `missing` was not created and that `existing` holds its one file and
+/// keeps its mode.
+#[cfg(unix)]
+fn expect_untouched(missing: &Path, existing: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(!missing.exists(), "no data directory is created");
+    let names: Vec<_> = fs::read_dir(existing)
+        .expect("the data directory")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(names, ["keep.txt"]);
+    let mode = fs::metadata(existing)
+        .expect("the data directory")
+        .permissions()
+        .mode();
+    assert_eq!(mode & MODE_BITS, OPEN_MODE);
 }
 
 /// The program with the arguments, in an empty scratch directory that is also its

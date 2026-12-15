@@ -109,38 +109,59 @@ pub fn index_stats(data_dir: &Path, roots: &[PathBuf], dirs: &HomeDirs) -> Outco
     Outcome { lines, failure }
 }
 
-/// Opens the index and runs the pass. The readers close before the writer, so that
-/// the writer, closing last, copies the write-ahead log into the database file and
-/// removes it.
+/// Builds the gate, opens the index and runs the pass.
+///
+/// The gate comes first, built for the data directory made absolute, so that a home
+/// directory, a profile directory or a data directory that the deny list does not take
+/// stops the command before the data directory is touched. When the data directory
+/// resolves to another path, as through a link, the gate is built again for the
+/// resolved one, which the deny list takes. The readers close before the writer, so
+/// that the writer, closing last, copies the write-ahead log into the database file
+/// and removes it.
 fn run(
     data_dir: &Path,
     roots: &[PathBuf],
     dirs: &HomeDirs,
     lines: &mut Vec<Line>,
 ) -> Result<(), Failure> {
+    let candidates: Vec<RootCandidate> =
+        roots.iter().map(PathBuf::as_path).map(candidate).collect();
+    let given = absolute(data_dir);
+    let gate = gate_of(&candidates, dirs, &given)?;
     let mut db = IndexDb::open(data_dir).map_err(index_failure)?;
     let mut writer = db.take_writer().ok_or(Failure::Locked)?;
-    let counted = index_and_count(&db, &mut writer, roots, dirs, lines);
+    let gate = if absolute(db.data_dir()) == given {
+        gate
+    } else {
+        gate_of(&candidates, dirs, db.data_dir())?
+    };
+    let counted = index_and_count(&db, &mut writer, candidates.len(), gate, lines);
     drop(db);
     counted
+}
+
+fn gate_of(
+    candidates: &[RootCandidate],
+    dirs: &HomeDirs,
+    data_dir: &Path,
+) -> Result<PassGate, Failure> {
+    pass_gate(candidates, dirs, data_dir).map_err(|_| Failure::Setup)
 }
 
 fn index_and_count(
     db: &IndexDb,
     writer: &mut IndexWriter,
-    roots: &[PathBuf],
-    dirs: &HomeDirs,
+    given: usize,
+    gate: PassGate,
     lines: &mut Vec<Line>,
 ) -> Result<(), Failure> {
-    let candidates: Vec<RootCandidate> =
-        roots.iter().map(PathBuf::as_path).map(candidate).collect();
     let PassGate {
         gate,
         roots,
         not_accepted,
-    } = pass_gate(&candidates, dirs, db.data_dir()).map_err(|_| Failure::Setup)?;
+    } = gate;
     let accepted = roots.len();
-    lines.extend(root_lines(candidates.len(), accepted, &not_accepted));
+    lines.extend(root_lines(given, accepted, &not_accepted));
     let mut last = PassProgress::default();
     let pass = Indexer::new(writer.connection(), &gate).run(
         roots,
@@ -163,9 +184,14 @@ fn index_and_count(
 /// A root given on the command line, made absolute when it can be.
 fn candidate(path: &Path) -> RootCandidate {
     RootCandidate {
-        path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+        path: absolute(path),
         origin: RootOrigin::Env,
     }
+}
+
+/// The path made absolute from the working directory when it can be, `..` kept.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The candidates given and what became of them.

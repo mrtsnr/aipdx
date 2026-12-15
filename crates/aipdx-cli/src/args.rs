@@ -20,11 +20,14 @@ usage: aipdx-cli index --stats --data-dir <dir> --root <root> [--root <root>]...
   (nothing)      Prints the name and version of the program.
 
 A value is the argument after its option; one that is empty or starts with '-' is
-refused. Every option of index may come in any order; --root may be repeated.
+refused. Every option of index may come in any order; --root may be repeated. A
+relative path is taken from the working directory; a root that holds '..' is
+counted invalid, a data directory that holds it is a setup failure.
 
-Exit status: 0 done, 1 the output could not be written, 2 usage error, 3 the home
-directory or the transcript roots could not be set up, 4 the index database failed,
-5 no root was accepted (the counts are printed), 101 an unexpected error.
+Exit status: 0 done, 1 the output could not be written, 2 usage error,
+3 the home directory, the data directory or the transcript roots could not be set
+up, 4 the index database failed, 5 no root was accepted (the counts are printed),
+101 an unexpected error.
 ";
 
 /// What the command line asks for.
