@@ -104,6 +104,24 @@ pub fn startup(inputs: LaunchInputs, build: BuildKind) -> Result<Startup, StartF
     })
 }
 
+/// What the launch finds: the data directory and the home directory that the path
+/// resolver gives, and the variables that `env` gives for their names, as
+/// [`std::env::var_os`] does.
+#[must_use]
+pub fn launch_inputs(
+    data_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> LaunchInputs {
+    LaunchInputs {
+        data_dir,
+        home,
+        claude_config_dir: env(CLAUDE_CONFIG_DIR_VAR),
+        anthropic_config_dir: env(ANTHROPIC_CONFIG_DIR_VAR),
+        dev_index: env(DEV_INDEX_VAR),
+    }
+}
+
 /// Reads the inputs of the launch and starts the indexing on a thread of its own,
 /// without waiting for it.
 ///
@@ -151,13 +169,9 @@ impl<R: Runtime> ProgressSink for EventSink<R> {
 /// The inputs of the launch, as the path resolver and the environment give them.
 fn read_inputs<R: Runtime>(app: &AppHandle<R>) -> LaunchInputs {
     let paths = app.path();
-    LaunchInputs {
-        data_dir: paths.app_data_dir().ok(),
-        home: paths.home_dir().ok(),
-        claude_config_dir: std::env::var_os(CLAUDE_CONFIG_DIR_VAR),
-        anthropic_config_dir: std::env::var_os(ANTHROPIC_CONFIG_DIR_VAR),
-        dev_index: std::env::var_os(DEV_INDEX_VAR),
-    }
+    launch_inputs(paths.app_data_dir().ok(), paths.home_dir().ok(), |name| {
+        std::env::var_os(name)
+    })
 }
 
 /// Whether a build of kind `build` indexes the transcript roots, given the value of
