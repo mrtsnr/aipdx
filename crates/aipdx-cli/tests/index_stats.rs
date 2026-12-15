@@ -718,6 +718,32 @@ fn an_index_that_another_program_writes_fails_with_4() {
     );
 }
 
+/// A writer lock held while the database does not exist yet, or is still empty, is
+/// what a run meets while another run creates the index in the same data directory:
+/// it exits 4 with `index.locked` and creates no database file.
+#[cfg(unix)]
+#[test]
+fn a_lock_held_before_the_database_is_set_up_fails_with_4() {
+    let fixture = Fixture::new();
+    for empty_database in [false, true] {
+        let data = fixture
+            .scratch
+            .path(if empty_database { "empty" } else { "none" });
+        fs::create_dir_all(&data).expect("a data directory");
+        if empty_database {
+            fs::write(data.join("index.db"), "").expect("an empty database");
+        }
+        let lock = fs::File::create(data.join("aipdx.lock")).expect("the lock file");
+        lock.try_lock().expect("the lock");
+        let ran = fixture.stats(&data, &[&fixture.root_a]);
+        ran.expect_failure(
+            INDEX_FAILED,
+            "index.locked: another program writes the index in this data directory",
+        );
+        assert_eq!(data.join("index.db").is_file(), empty_database);
+    }
+}
+
 /// Every way the home directory, the profile directory or the data directory cannot
 /// be set up exits 3 before the data directory is touched: a missing one is not
 /// created, an existing one keeps its files and its mode.

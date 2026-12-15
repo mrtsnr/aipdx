@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use aipdx_core::dto::error::{AppError, ErrorKind};
-use aipdx_core::index::db::{IndexDb, IndexWriter};
+use aipdx_core::index::db::{DbError, IndexDb, IndexWriter};
 use aipdx_core::index::query::{QueryError, stored_status};
 use aipdx_core::index::scan::{
     DiscoveryCounts, RootCandidate, RootOrigin, RootReport, RootState, ScanCounts,
@@ -128,7 +128,7 @@ fn run(
         roots.iter().map(PathBuf::as_path).map(candidate).collect();
     let given = absolute(data_dir);
     let gate = gate_of(&candidates, dirs, &given)?;
-    let mut db = IndexDb::open(data_dir).map_err(index_failure)?;
+    let mut db = IndexDb::open(data_dir).map_err(open_failure)?;
     let mut writer = db.take_writer().ok_or(Failure::Locked)?;
     let gate = if absolute(db.data_dir()) == given {
         gate
@@ -396,6 +396,16 @@ fn stored_lines(db: &IndexDb) -> Result<[Line; 4], Failure> {
         ("stored_truncated_blocks", unsigned(blocks)?),
         ("stored_truncated_tool_inputs", unsigned(tool_inputs)?),
     ])
+}
+
+/// Why the index could not be opened. A database that is missing or not ready yet
+/// fails an open only while another handle holds the writer lock, as when another run
+/// creates the index in the same data directory at the same time.
+fn open_failure(error: DbError) -> Failure {
+    match error {
+        DbError::Missing | DbError::NotReady { .. } => Failure::Locked,
+        error => index_failure(error),
+    }
 }
 
 fn index_failure(error: impl Into<AppError>) -> Failure {
