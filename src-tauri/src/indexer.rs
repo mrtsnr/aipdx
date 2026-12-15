@@ -34,19 +34,23 @@ const CLAUDE_CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 /// The variable that moves the identity profiles away from the home directory.
 const ANTHROPIC_CONFIG_DIR_VAR: &str = "ANTHROPIC_CONFIG_DIR";
 
-/// Which kind of build runs.
+/// Which kind of build runs, as the compilation of the binary decides; the
+/// configuration that the build was given plays no part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildKind {
-    /// A release build, which indexes the transcript roots at every launch.
+    /// A release build that bundles its frontend, which indexes the transcript roots
+    /// at every launch. Built with the development configuration, it uses the
+    /// development data directory and still indexes them at every launch.
     Release,
-    /// A build under the development identity (every debug build, and every build that
-    /// loads the development server), which indexes them only when asked.
+    /// A debug build, or a build that loads the development server, which indexes them
+    /// only when asked. These are the builds that the development identity is forced
+    /// on.
     Development,
 }
 
 impl BuildKind {
-    /// The kind of the running binary: development whenever it uses the development
-    /// identity and data directory.
+    /// The kind of the running binary: development when it has debug assertions or
+    /// loads the development server.
     #[must_use]
     pub const fn current() -> Self {
         Self::of(identity::binary_requires_dev_identity())
