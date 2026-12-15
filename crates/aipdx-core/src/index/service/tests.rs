@@ -591,6 +591,61 @@ fn the_service_starts_once_and_its_thread_is_not_waited_for() {
     assert!(!other_data.path().join(DATABASE_FILE).exists());
 }
 
+#[test]
+fn a_start_after_fail_to_start_starts_no_thread_and_keeps_the_failure() {
+    let data = data_dir();
+    // A thread, were one started, would wait to open the index again and hold the
+    // service until the test ends.
+    let _other = hold_the_lock(data.path());
+    let service = service();
+    service.fail_to_start(StartFailure::NoHomeDir);
+    let clock = FakeClock::new(Duration::ZERO);
+    let sink = Recorder::new(&clock);
+    let (_go, gone_on) = mpsc::channel::<()>();
+    let _waiting = pause_on_first_sleep(&clock, gone_on);
+    service.start_on(
+        indexer_thread(),
+        startup_without_roots(data.path()),
+        Arc::clone(&sink) as Arc<dyn ProgressSink>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    assert_eq!(Arc::strong_count(&service), 1, "a thread holds the service");
+    let status = service.status();
+    let failed = (IndexPhase::Failed, Some(ErrorKind::IndexSetupFailed));
+    assert_eq!((status.phase, status.failure), failed);
+    assert_eq!(query_error(&service), Some(ErrorKind::IndexSetupFailed));
+    assert!(sink.events().is_empty());
+    assert!(clock.sleeps().is_empty());
+    assert!(!data.path().join(DATABASE_FILE).exists());
+}
+
+#[test]
+fn a_fail_to_start_after_a_start_keeps_the_indexing() {
+    let data = data_dir();
+    let _other = hold_the_lock(data.path());
+    let service = service();
+    let clock = FakeClock::new(Duration::ZERO);
+    let sink = Recorder::new(&clock);
+    let ended = sink.ended();
+    let (go, gone_on) = mpsc::channel::<()>();
+    let waiting = pause_on_first_sleep(&clock, gone_on);
+    service.start_on(
+        indexer_thread(),
+        startup_without_roots(data.path()),
+        Arc::clone(&sink) as Arc<dyn ProgressSink>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    waiting.recv_timeout(PATIENCE).expect("the thread waits");
+    service.fail_to_start(StartFailure::NoHomeDir);
+    assert_eq!(service.status().phase, IndexPhase::Starting);
+    assert_eq!(query_error(&service), Some(ErrorKind::IndexMissing));
+    cancel(&service);
+    go.send(()).expect("the thread waits");
+    ended.recv_timeout(PATIENCE).expect("the indexing ends");
+    assert_eq!(sink.phases(), [IndexPhase::Failed]);
+    assert_eq!(service.status().failure, Some(ErrorKind::IndexMissing));
+}
+
 /// Makes the first wait of `clock` tell the returned channel and then wait for
 /// `gone_on`.
 fn pause_on_first_sleep(clock: &FakeClock, gone_on: Receiver<()>) -> Receiver<()> {
