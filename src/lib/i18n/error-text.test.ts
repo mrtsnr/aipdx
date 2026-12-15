@@ -1,6 +1,13 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import type { ErrorKind } from '../gen/ErrorKind'
-import { BACKEND_ERROR_KINDS, COMMAND_NOT_FOUND_KIND, IpcError, NOT_ALLOWED_KIND, UNKNOWN_ERROR_KIND } from '../ipc'
+import {
+  BACKEND_ERROR_KINDS,
+  COMMAND_NOT_FOUND_KIND,
+  IpcError,
+  NOT_ALLOWED_KIND,
+  UNKNOWN_ERROR_KIND,
+  backendErrorKind,
+} from '../ipc'
 import { appErrorKind, errorReason, type AppErrorKind } from './error-text'
 
 const REASONS: Readonly<Record<AppErrorKind, string>> = {
@@ -83,6 +90,16 @@ describe('appErrorKind', () => {
     'gives unknown for an IpcError with the unlisted kind %j',
     (kind) => {
       expect(appErrorKind(new IpcError('index_status', kind))).toBe(UNKNOWN_ERROR_KIND)
+    },
+  )
+
+  // Both read the kind on their own, so a filter added to one of them alone fails here.
+  it.each([...EVERY_KIND, 'not_found', 'index.progress_unavailable', '__proto__', ''])(
+    'agrees with backendErrorKind of the IPC module on an IpcError with the kind %j',
+    (kind) => {
+      const error = new IpcError('index_status', kind)
+      const ipcKind = IPC_KINDS.find((known) => known === kind)
+      expect(appErrorKind(error)).toBe(backendErrorKind(error) ?? ipcKind ?? UNKNOWN_ERROR_KIND)
     },
   )
 
