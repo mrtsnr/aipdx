@@ -410,3 +410,14 @@ fn members_of(ts: &str) -> BTreeSet<&str> {
         .expect("the type is declared");
     union.split('"').skip(1).step_by(2).collect()
 }
+
+#[test]
+fn both_kinds_of_build_register_their_commands_through_the_one_list() {
+    let source = include_str!("lib.rs");
+    assert_eq!(source.matches("generate_handler!").count(), 1, "one list");
+    assert_eq!(
+        source.matches(".invoke_handler(command_handler![").count(),
+        2,
+        "the debug and the release handler both take it"
+    );
+}
