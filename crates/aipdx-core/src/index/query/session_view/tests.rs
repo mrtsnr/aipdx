@@ -1398,6 +1398,51 @@ fn a_single_message_over_the_budget_comes_alone_with_later_blocks_withheld() {
 }
 
 #[test]
+fn a_block_that_fills_the_room_left_shows_whole() {
+    // The first message of a page: block A, then block B. The page has room for the
+    // envelopes of the message and of A, then `room` bytes. A shows its preview when
+    // it fits, and B its text when its envelope and its text fit in what A leaves.
+    let cut_a = format!("{}\u{20ac}b", filler(TEXT_PREVIEW - 1));
+    let whole_a = filler(TEXT_PREVIEW);
+    // A, room, B; then the bytes A shows and whether it is cut, and what B shows and
+    // whether it is cut.
+    let cases = [
+        (&cut_a, 8192, "z", 8191, true, None, true),
+        (&cut_a, 8191 + 106 - 1, "", 8191, true, None, false),
+        (&cut_a, 8191 + 106, "", 8191, true, None, false),
+        (&cut_a, 8191 + 106, "z", 8191, true, None, true),
+        (&cut_a, 8191 + 106 + 1, "z", 8191, true, Some("z"), false),
+        (&cut_a, 8191 + 106 + 2, "z", 8191, true, Some("z"), false),
+        (&cut_a, 8191 + 106 + 1, "zz", 8191, true, Some("z"), true),
+        (&cut_a, 8191 + 106 + 2, "zz", 8191, true, Some("zz"), false),
+        (&cut_a, 8191 + 106 + 3, "zz", 8191, true, Some("zz"), false),
+        (&cut_a, 8191, "z", 8191, true, None, true),
+        (&cut_a, 8190, "z", 8190, true, None, true),
+        (&whole_a, 8192, "z", 8192, false, None, true),
+        (&whole_a, 8192 + 106, "z", 8192, false, None, true),
+        (&whole_a, 8192 + 106 + 1, "z", 8192, false, Some("z"), false),
+        (&whole_a, 8191, "z", 8191, true, None, true),
+    ];
+    for (a, room, b, a_len, a_cut, b_shown, b_cut) in cases {
+        let mut index = TestIndex::new();
+        let session = bare_session(&mut index);
+        add_message(&mut index, &session, &message(None, vec![text(a), text(b)]));
+        let budget = MESSAGE_ENVELOPE + BLOCK_ENVELOPE + room;
+        let read = view_within(&index, &request(&session.uuid, None, 1), budget).expect("a page");
+        let blocks = &read.page.items[0].blocks;
+        let case = format!("A of {} bytes, room {room}, B {b:?}", a.len());
+        assert_eq!(
+            shown(&blocks[0]).map(|text| text.len()),
+            Some(a_len),
+            "{case}"
+        );
+        assert_eq!(blocks[0].truncated, a_cut, "{case}");
+        assert_eq!(shown(&blocks[1]).as_deref(), b_shown, "{case}");
+        assert_eq!(blocks[1].truncated, b_cut, "{case}");
+    }
+}
+
+#[test]
 fn every_page_moves_on() {
     // Each message counts more than the budget: each page holds one, cut. The message
     // and its first block count 255 bytes before its text.
