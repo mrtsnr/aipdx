@@ -37,10 +37,19 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   // The cursor the latest page taken in was asked with; `null` for the first page.
   #lastPageCursor: Cursor | null = null
   #restartedOnCursor = false
+  #waiting = false
 
   /** How many pages were taken in since the latest first page. */
   protected get pages(): number {
     return this.#pages
+  }
+
+  /**
+   * Whether the latest first page was refused while the index is still opening: `load` stays
+   * loading, but no request is on its way.
+   */
+  protected get waiting(): boolean {
+    return this.#waiting
   }
 
   /**
@@ -80,10 +89,10 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   /**
    * Loads the first page again and keeps the items until it comes, then shows that page alone:
    * the pages loaded after it are dropped. Answers to earlier requests are dropped too. Does
-   * nothing while nothing is chosen. A first page refused while the index
-   * is still opening stays loading, and the store never asks again on its own: the caller
-   * reloads when the status of the index changes, so the list waits for good only while the
-   * index never opens.
+   * nothing while nothing is chosen. A first page refused while the index is still opening stays
+   * loading, and the store never asks again on its own: the caller reloads when the status of the
+   * index changes, or refreshes while indexing, so the list waits for good only while the index
+   * never opens.
    */
   reload(): void {
     if (this.#fetch !== null) this.begin(this.#fetch, true)
@@ -114,6 +123,7 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   protected end(): void {
     this.#generation += 1
     this.#fetch = null
+    this.#waiting = false
     this.#clear()
     this.load = IDLE
     this.more = IDLE
@@ -133,6 +143,7 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   #restart(fetch: PageFetcher<Fetched>, keepItems: boolean): void {
     this.#generation += 1
     if (!keepItems) this.#clear()
+    this.#waiting = false
     this.load = LOADING
     this.more = IDLE
     void this.#request(fetch, null, this.#generation, true)
@@ -180,6 +191,7 @@ export abstract class PagedList<Item, Fetched extends Page<Item> = Page<Item>> {
   #fail(fetch: PageFetcher<Fetched>, kind: AppErrorKind, first: boolean): void {
     if (first) {
       this.load = firstFailure(kind)
+      this.#waiting = this.load.kind === 'loading'
       return
     }
     if (kind === STALE_CURSOR && !this.#restartedOnCursor) {

@@ -19,6 +19,8 @@ export class ProjectTreeStore {
 
   readonly #source: HistorySource
   #generation = 0
+  // Whether the latest load was refused while the index is still opening; none is on its way.
+  #waiting = false
 
   constructor(source: HistorySource = IPC_HISTORY) {
     this.#source = source
@@ -30,13 +32,18 @@ export class ProjectTreeStore {
    */
   reload(): void {
     this.#generation += 1
+    this.#waiting = false
     this.load = LOADING
     void this.#read(this.#generation)
   }
 
-  /** Loads the rows again unless a load is on its way; `true` when it did. For updates while indexing. */
+  /**
+   * Loads the rows again unless a load is on its way; `true` when it did. For updates while
+   * indexing. A load refused while the index is still opening is not on its way, so it is asked
+   * again.
+   */
   refresh(): boolean {
-    if (this.load.kind === 'loading') return false
+    if (this.load.kind === 'loading' && !this.#waiting) return false
     this.reload()
     return true
   }
@@ -58,7 +65,9 @@ export class ProjectTreeStore {
       this.rows = rows
       this.load = READY
     } catch (error) {
-      if (generation === this.#generation) this.load = firstFailure(appErrorKind(error))
+      if (generation !== this.#generation) return
+      this.load = firstFailure(appErrorKind(error))
+      this.#waiting = this.load.kind === 'loading'
     }
   }
 }

@@ -14,8 +14,8 @@ import type { ListScope } from './tree'
 export const SESSION_PAGE_LIMIT = 100
 
 const EVERY_SESSION: ListScope = Object.freeze({ kind: 'all' })
-// The guarded update while indexing reloads only a list of this many pages.
-const PAGES_FOR_REFRESH = 1
+// The guarded update while indexing reloads only a list of at most this many pages.
+const MAX_PAGES_FOR_REFRESH = 1
 
 export class SessionListStore extends PagedList<SessionSummary> {
   /** The scope of the list; every session until `select()` chooses another. */
@@ -42,11 +42,13 @@ export class SessionListStore extends PagedList<SessionSummary> {
   }
 
   /**
-   * Loads the first page again only when the list holds just that page and nothing is on its
-   * way; `true` when it did. For updates while indexing, so a list scrolled further stays put.
+   * Loads the first page again only when the list holds at most that page and nothing is on its
+   * way: the first page is in, or it waits for the index to open; `true` when it did. For updates
+   * while indexing, so a list scrolled further stays put.
    */
   refresh(): boolean {
-    if (this.load.kind !== 'ready' || this.more.kind === 'loading' || this.pages !== PAGES_FOR_REFRESH) return false
+    const settled = this.load.kind === 'ready' || this.waiting
+    if (!settled || this.more.kind === 'loading' || this.pages > MAX_PAGES_FOR_REFRESH) return false
     this.reload()
     return true
   }

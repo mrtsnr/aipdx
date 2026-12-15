@@ -512,7 +512,6 @@ describe('SessionListStore failures', () => {
     store.select(ALL)
     await fail(0, new IpcError('list_sessions', 'index.unavailable'))
     expect(store.load).toEqual({ kind: 'loading' })
-    expect(store.refresh()).toBe(false)
     expect(store.loadMore()).toBe(false)
     store.reload()
     await answer(1, ['a'], null)
@@ -627,6 +626,31 @@ describe('SessionListStore refresh', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('asks again while the index is still opening, one request at a time', async () => {
+    const store = new SessionListStore()
+    store.select(ALL)
+    await fail(0, new IpcError('list_sessions', 'index.unavailable'))
+    expect(store.refresh()).toBe(true)
+    expect(calls[1].request.cursor).toBeNull()
+    for (let turn = 0; turn < AUTO_CALLS; turn += 1) expect(store.refresh()).toBe(false)
+    await fail(1, new IpcError('list_sessions', 'index.unavailable'))
+    expect(store.refresh()).toBe(true)
+    await answer(2, ['a'], 'c1')
+    expect([ids(store), store.load]).toEqual([['a'], { kind: 'ready' }])
+    expect(calls).toHaveLength(3)
+  })
+
+  it('does nothing while a reload of a list scrolled further waits for the index', async () => {
+    const store = await firstPage()
+    store.loadMore()
+    await answer(1, ['c'], 'c2')
+    store.reload()
+    await fail(2, new IpcError('list_sessions', 'index.unavailable'))
+    expect(store.refresh()).toBe(false)
+    expect(ids(store)).toEqual(['a', 'b', 'c'])
+    expect(calls).toHaveLength(3)
+  })
+
   it('loads again when the second page failed and only the first is in', async () => {
     const store = await firstPage()
     store.loadMore()
@@ -697,7 +721,8 @@ interface ModelCall {
  * The design's rules, written from them and kept apart from the store. A list is one run from a
  * first page: a choice and a reload start a new one, and so does a refused cursor, once per choice
  * or reload. A call counts only while its list is the latest. A first page replaces the items, a
- * next page adds the ids not shown; the cursor is the latest page's; the last page has none.
+ * next page adds the ids not shown; the cursor is the latest page's; the last page has none. A
+ * refresh reloads a list of at most one page whose first page is in or waits for the index.
  */
 class ListModel {
   readonly requests: SessionListRequest[] = []
@@ -713,6 +738,7 @@ class ListModel {
   load: LoadState = { kind: 'idle' }
   more: LoadState = { kind: 'idle' }
   retried = false
+  waiting = false
 
   choose(scope: ListScope): void {
     this.scope = scope
@@ -734,7 +760,8 @@ class ListModel {
 
   /** Whether the store should load again on a refresh now. */
   refreshes(): boolean {
-    return this.load.kind === 'ready' && this.more.kind !== 'loading' && this.pages === 1
+    const settled = this.load.kind === 'ready' || this.waiting
+    return settled && this.more.kind !== 'loading' && this.pages <= 1
   }
 
   /** Whether the store should ask for the next page now. */
@@ -775,7 +802,8 @@ class ListModel {
   fail(call: ModelCall, kind: (typeof MODEL_KINDS)[number]): void {
     if (call.list !== this.list) return
     if (call.first) {
-      this.load = kind === 'index.unavailable' ? { kind: 'loading' } : { kind: 'error', error: kind }
+      this.waiting = kind === 'index.unavailable'
+      this.load = this.waiting ? { kind: 'loading' } : { kind: 'error', error: kind }
     } else if (kind === 'query.invalid_cursor' && !this.retried) {
       this.retried = true
       this.#first()
@@ -786,6 +814,7 @@ class ListModel {
 
   #first(): void {
     this.list += 1
+    this.waiting = false
     this.load = { kind: 'loading' }
     this.more = { kind: 'idle' }
     this.#call(true, null)

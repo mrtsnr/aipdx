@@ -171,14 +171,18 @@ describe('ProjectTreeStore refresh', () => {
     expect(calls).toHaveLength(2)
   })
 
-  it('does nothing while a load is on its way, the wait for the index included', async () => {
+  it('does nothing while a load is on its way, and asks again while the index is still opening', async () => {
     const store = new ProjectTreeStore()
     store.reload()
     expect(store.refresh()).toBe(false)
     calls[0].answer.reject(new IpcError('list_projects', 'index.unavailable'))
     await flush()
-    expect(store.refresh()).toBe(false)
-    expect(calls).toHaveLength(1)
+    expect(store.refresh()).toBe(true)
+    for (let turn = 0; turn < REFRESH_CALLS; turn += 1) expect(store.refresh()).toBe(false)
+    expect(calls).toHaveLength(2)
+    calls[1].answer.resolve([row(1)])
+    await flush()
+    expect(store.load).toEqual({ kind: 'ready' })
   })
 
   it('loads again after a failure and from the first state', async () => {
@@ -244,6 +248,8 @@ describe('ProjectTreeStore against a model', () => {
   })
 })
 
+// How often a test refreshes while a load is on its way.
+const REFRESH_CALLS = 1000
 const MODEL_SEED = 0x51c3_9a07
 const MODEL_RUNS = 2000
 const MODEL_MIN_STEPS = 3
@@ -262,8 +268,9 @@ function xorshift(seed: number): () => number {
 
 /**
  * The design's rules, kept apart from the store: only the answer to the latest call counts; a
- * refresh is a call unless the state is loading; the index still opening leaves the state loading;
- * a choice holds when the latest rows give a node that lists sessions under its key.
+ * refresh is a call unless a call is on its way; the index still opening leaves the state loading
+ * with no call on its way; a choice holds when the latest rows give a node that lists sessions
+ * under its key.
  */
 class TreeModel {
   requests = 0
@@ -271,10 +278,12 @@ class TreeModel {
   rows: number[] = []
   load: LoadState = { kind: 'idle' }
   selected = ALL_KEY
+  waiting = false
 
   call(): void {
     this.latest = this.requests
     this.requests += 1
+    this.waiting = false
     this.load = { kind: 'loading' }
   }
 
@@ -286,7 +295,8 @@ class TreeModel {
 
   fail(index: number, kind: (typeof MODEL_KINDS)[number]): void {
     if (index !== this.latest) return
-    this.load = kind === 'index.unavailable' ? { kind: 'loading' } : { kind: 'error', error: kind }
+    this.waiting = kind === 'index.unavailable'
+    this.load = this.waiting ? { kind: 'loading' } : { kind: 'error', error: kind }
   }
 
   choose(id: number): void {
@@ -307,7 +317,7 @@ async function randomStep(random: () => number, store: ProjectTreeStore, model: 
     store.reload()
     model.call()
   } else if (roll < 0.35) {
-    const expected = !isLoading(model.load)
+    const expected = !isLoading(model.load) || model.waiting
     expect(store.refresh()).toBe(expected)
     if (expected) model.call()
   } else if (roll < 0.45) {
