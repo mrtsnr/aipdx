@@ -40,7 +40,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deny::Patterns;
-pub use deny::{DenyContext, DenyList};
+pub use deny::{DenyContext, DenyList, fits_deny_context};
 pub(crate) use listing::{DirState, ResolvedRoot, refuses_root, resolve_root};
 pub use listing::{ListedFile, Listing, MAX_LIST_ENTRIES};
 pub use source::SourceKind;
