@@ -77,10 +77,10 @@
 //! same place. Input that reads like that of ordinary tools takes a small part of its
 //! budget. An object read again once that no other object read again holds is read to
 //! its end whatever its work; in most shapes measured it takes less than the budget,
-//! but in some (many short keys in no order, lists of small objects) up to about a fifth
-//! more, so that a key after it, or a later one of many such objects side by side, can
-//! be where the reading stops. Objects read again inside objects that are each read
-//! again take more, and are cut.
+//! but in some (many short keys in no order, lists of small objects, lists of many
+//! empty objects, lists six deep) up to about 22 percent more, so that a key after it,
+//! or a later one of many such objects side by side, can be where the reading stops.
+//! Objects read again inside objects that are each read again take more, and are cut.
 //!
 //! What stays ambiguous: a marker at the end of a value can follow the whole value
 //! when the line feed and the marker line no longer fit after it, and a key does not
@@ -151,8 +151,8 @@ const REREAD_LIMIT: usize = 1024 * 1024;
 /// number bounds the time of the input: on the laptop measured, the costliest input
 /// found for its size took about 3.7 s at 64 MiB. An object of at most
 /// [`REREAD_LIMIT`] bytes read again once, inside no other object read again, takes
-/// less than this for each of its bytes in most shapes measured and at most about a
-/// fifth more. The second number gives a small input room for the work that each key
+/// less than this for each of its bytes in most shapes measured and at most about 22
+/// percent more. The second number gives a small input room for the work that each key
 /// and line take whatever their size.
 const WORK_PER_INPUT_BYTE: usize = 80;
 const WORK_PER_INPUT: usize = 1024;
