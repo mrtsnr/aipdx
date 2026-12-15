@@ -1,7 +1,8 @@
 //! Tests of the index service, with a clock that only moves when told. On every
-//! platform: opening the index, read-only and while another instance sets it up, and
-//! starting once. On Unix: whole passes over synthetic transcripts in a temporary home
-//! directory.
+//! platform: opening the index, read-only and while another instance sets it up,
+//! starting once, and the status of a home whose transcript folder is refused, not a
+//! directory or missing. On Unix: whole passes over synthetic transcripts in a
+//! temporary home directory.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -311,9 +312,10 @@ fn a_second_handle_opens_read_only_and_does_not_index() {
     let service = service();
     let clock = FakeClock::new(Duration::ZERO);
     let sink = Recorder::new(&clock);
+    // A read-only index sets up no roots, so a refused one fails nothing.
     let startup = Startup {
         data_dir: data.path().to_path_buf(),
-        dirs: no_roots(home.path()),
+        dirs: no_roots(&home_with_a_refused_folder(home.path())),
     };
     run(&service, startup, &sink, &clock);
     let status = service.status();
@@ -515,6 +517,59 @@ fn a_home_whose_only_transcript_folder_is_refused_fails_setup_without_a_pass() {
     assert!(status.roots.is_empty());
     assert_eq!((status.files_total, status.bytes_total), (0, 0));
     assert_eq!(count(&service, "sources"), 0);
+}
+
+#[test]
+fn a_home_whose_only_transcript_folder_is_a_file_fails_setup_without_a_pass() {
+    let (home, data) = (data_dir(), data_dir());
+    std::fs::write(home.path().join(".claude"), "").expect("a file");
+    let dirs = no_roots(home.path());
+    assert_gate(
+        dirs.as_ref(),
+        data.path(),
+        0,
+        &["Invalid(Io(NotADirectory))", "Missing"],
+    );
+    let (service, sink) = run_over_dirs(data.path(), dirs);
+    assert_setup_failed_without_a_pass(&service, &sink);
+    assert_eq!(count(&service, "sources"), 0);
+}
+
+#[test]
+fn a_home_without_any_transcript_folder_ends_ready_without_roots() {
+    let (home, data) = (data_dir(), data_dir());
+    let dirs = no_roots(home.path());
+    assert_gate(dirs.as_ref(), data.path(), 0, &["Missing", "Missing"]);
+    let (service, sink) = run_over_dirs(data.path(), dirs);
+    let phases = [
+        IndexPhase::Scanning,
+        IndexPhase::Indexing,
+        IndexPhase::Ready,
+    ];
+    assert_eq!(sink.phases(), phases);
+    let status = service.status();
+    assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
+    assert_eq!((status.files_total, status.bytes_total), (0, 0));
+    assert!(status.roots.is_empty());
+    assert_eq!(count(&service, "sources"), 0);
+}
+
+/// Checks what the gate of a pass over `dirs` makes of their candidates: it accepts
+/// `roots` of them, and the others end in `states`, as their debug form shows them.
+fn assert_gate(dirs: Option<&HomeDirs>, data: &Path, roots: usize, states: &[&str]) {
+    let (accepted, reported) = gate_report(dirs, data);
+    assert_eq!(accepted, roots);
+    assert_eq!(reported, states);
+}
+
+/// How many roots the gate of a pass over `dirs` accepts, and the state of each other
+/// candidate as its debug form shows it.
+fn gate_report(dirs: Option<&HomeDirs>, data: &Path) -> (usize, Vec<String>) {
+    let gate = default_pass_gate(dirs.expect("home directories"), data);
+    let gate = gate.expect("the gate of the roots");
+    let reported = gate.not_accepted.iter();
+    let reported = reported.map(|report| format!("{:?}", report.state));
+    (gate.roots.len(), reported.collect())
 }
 
 /// Runs a new service over `dirs` with the index in `data`.
@@ -969,31 +1024,6 @@ mod on_disk {
         assert_eq!(clock.sleeps(), [INTERVAL; 2]);
         let times: Vec<Duration> = sink.events().iter().map(|(at, _)| *at).collect();
         assert_eq!(times, [Duration::ZERO, INTERVAL, INTERVAL * 2]);
-    }
-
-    #[test]
-    fn a_pass_without_roots_ends_ready_with_zero_counts() {
-        let empty_home = data_dir();
-        let data = data_dir();
-        let service = service();
-        let clock = FakeClock::new(Duration::ZERO);
-        let sink = Recorder::new(&clock);
-        let startup = Startup {
-            data_dir: data.path().to_path_buf(),
-            dirs: no_roots(empty_home.path()),
-        };
-        run(&service, startup, &sink, &clock);
-        let phases = [
-            IndexPhase::Scanning,
-            IndexPhase::Indexing,
-            IndexPhase::Ready,
-        ];
-        assert_eq!(sink.phases(), phases);
-        let status = service.status();
-        assert_eq!((status.phase, status.failure), (IndexPhase::Ready, None));
-        assert_eq!((status.files_total, status.bytes_total), (0, 0));
-        assert!(status.roots.is_empty());
-        assert_eq!(count(&service, "sources"), 0);
     }
 
     #[test]
