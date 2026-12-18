@@ -321,6 +321,43 @@ fn every_list_item_becomes_a_row_in_order() {
     }
 }
 
+/// Tool input whose flattening takes more work than its budget: objects that are each
+/// read again, nested, around falling keys that are read again.
+fn costly_tool_input() -> String {
+    let keys: Vec<String> = (0..2000)
+        .rev()
+        .map(|number| format!(r#""k{number:05}":"v""#))
+        .collect();
+    let mut json = format!(r#"{{{},"k00000":"y"}}"#, keys.join(","));
+    for _ in 0..6 {
+        json = format!(r#"{{"m":{json},"a":"{}","a":"y"}}"#, "x".repeat(5000));
+    }
+    json
+}
+
+#[test]
+fn each_tool_call_of_a_message_has_a_budget_of_its_own() {
+    let costly = costly_tool_input();
+    let call = |id: &str, name: &str, input: &str| {
+        format!(r#"{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}"#)
+    };
+    let content = format!(
+        "[{},{},{}]",
+        call("toolu-1", "mcp__notes__search", &costly),
+        call(
+            "toolu-2",
+            "Bash",
+            r#"{"command":"ls","description":"list"}"#
+        ),
+        call("toolu-3", "mcp__notes__search", r#"{"q":"x"}"#),
+    );
+    let rows = rows_of(&content);
+    assert!(rows[0].truncated);
+    assert!(text(&rows[0]).is_some_and(|text| text.ends_with(MARKER)));
+    assert_text(&rows[1], "command: ls\ndescription: list", 29, false);
+    assert_text(&rows[2], "q: x", 4, false);
+}
+
 /// A list of `count` text blocks whose texts are their places in the list.
 fn numbered_text_list(count: usize) -> String {
     let items: Vec<_> = (0..count)

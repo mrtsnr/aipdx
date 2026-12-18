@@ -34,17 +34,20 @@
 //! the limit, and as only objects of at most [`REREAD_LIMIT`] bytes are read again,
 //! at most 2^7 = 128 times in an input larger than that. Read again, an object takes
 //! heap for each of its keys that holds text, which can come to more than a JSON tree
-//! of the object takes: up to about 33 times [`REREAD_LIMIT`] at the peak, when each
-//! key is written with an escape and holds a list of one-byte strings whose lines take
-//! a little more than the stored text holds. A key that holds no escape is lent from
-//! the input. A key that holds one is decoded only up to one byte past the whole stored
-//! text: a longer key has a line that cannot show, whatever its name. Two keys that
-//! agree that far are compared, and told apart when they repeat, by reading the rest of
-//! both from the input side by side. Each reading of an object compares its keys anew:
+//! of the object takes: up to about 25 times [`REREAD_LIMIT`] at the peak in the shapes
+//! measured, when each key holds a list of one-byte strings whose lines take a little
+//! more than the stored text holds. A key that holds no escape is lent from the input.
+//! A key that holds one is decoded only up to one byte past the whole stored text, once:
+//! the lines of its value share that text as their name. A longer key has a line that
+//! cannot show, whatever its name. Two keys that agree that far are compared, and told
+//! apart when they repeat, by reading the rest of both from the input side by side.
+//! Read again, an object keeps each key with its lines in the order read and sorts them
+//! once at its end. Each reading of an object compares its keys anew:
 //! like the reading of what lies inside them, comparing long keys inside nested objects
-//! that are each read again takes twice as long for each of them.
+//! that are each read again takes twice as long for each of them. All of it is counted
+//! as the work of the input, see [`work`], and the reading stops before the next key or
+//! item once that is past the budget of the input.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -57,7 +60,11 @@ use super::{
     TOOL_INPUT_FIELDS, TOOL_INPUT_LIMIT, TRUNCATION_MARKER, value_limit,
 };
 use crate::transcript::lossy_chunks;
-use key::Key;
+use key::{Key, Name};
+pub(super) use work::Work;
+use work::{
+    ITEM_WORK, KEPT_LINE_WORK, KEY_WORK, LINE_WORK, LIST_WORK, OBJECT_WORK, SORT_WORK, STRING_WORK,
+};
 
 /// Opens and ends a JSON string, and starts an escape in one.
 const QUOTE: u8 = b'"';
@@ -81,12 +88,14 @@ const EXPECTED_LIST: &str = "a JSON array";
 const UNREADABLE_VALUE: &str = "a value that the parser fails on";
 
 /// One field to write: its name and as much of its value as decides its line.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Field<'a> {
-    pub(super) name: Cow<'a, str>,
+    pub(super) name: Name<'a>,
     pub(super) value: Value,
 }
 
 /// What follows the name of a field.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum Value {
     /// As much of the text of the value as decides the line.
     Text(String),
@@ -99,6 +108,14 @@ pub(super) enum Value {
 }
 
 impl Field<'_> {
+    /// A field that leaves out itself and every field after it.
+    pub(super) const fn left_out() -> Self {
+        Field {
+            name: Name::Lent(""),
+            value: Value::LeftOut,
+        }
+    }
+
     /// Fewest bytes that the line of this field takes in the stored text, as escaping
     /// never makes a character shorter.
     fn floor(&self) -> usize {
@@ -134,10 +151,7 @@ impl<'a> Lines<'a> {
 
     /// Ends the lines with a field that leaves out what follows.
     fn leave_out_rest(&mut self) {
-        self.push(Field {
-            name: Cow::Borrowed(""),
-            value: Value::LeftOut,
-        });
+        self.push(Field::left_out());
     }
 
     /// Whether the lines take more than the stored text holds: no later line can show
@@ -151,15 +165,15 @@ impl<'a> Lines<'a> {
 /// [`TOOL_INPUT_FIELDS`] that hold a non-empty string, then those of each edit of the
 /// list under [`EDIT_LIST_FIELD`]. `None` when the input is no JSON object, or when the
 /// parser fails on a value, which it never does on raw JSON that it took before.
-pub(super) fn known_fields(input: &str) -> Option<Vec<Field<'static>>> {
-    object_fields(input, &TOOL_INPUT_FIELDS, true)
+pub(super) fn known_fields(input: &str, work: &Work) -> Option<Vec<Field<'static>>> {
+    object_fields(input, &TOOL_INPUT_FIELDS, true, work)
 }
 
 /// The fields of the input of any other tool in the order they are written: the
 /// non-empty strings of the input, depth first, the keys of every object in order.
 /// `None` like [`known_fields`].
-pub(super) fn input_fields(input: &str) -> Option<Vec<Field<'_>>> {
-    object_lines(input, INPUT_DEPTH).map(|lines| lines.fields)
+pub(super) fn input_fields<'a>(input: &'a str, work: &'a Work) -> Option<Vec<Field<'a>>> {
+    object_lines(input, INPUT_DEPTH, work).map(|lines| lines.fields)
 }
 
 /// The fields of `names` in the JSON object `json`, which the parser checked: the last
@@ -169,21 +183,28 @@ fn object_fields(
     json: &str,
     names: &'static [&'static str],
     edits: bool,
+    work: &Work,
 ) -> Option<Vec<Field<'static>>> {
+    work.read(json.len(), OBJECT_WORK);
     let mut walk = Walk { json, at: 0 };
     let mut values: Vec<Option<String>> = vec![None; names.len()];
     let mut edit_list = Vec::new();
     walk.take(OBJECT_START).then_some(())?;
     let mut more = !walk.take(OBJECT_END);
-    while more {
-        let key = Key::read(walk.value()?)?;
+    while more && work.go_on(walk.rest()) {
+        work.spend(KEY_WORK);
+        let key = Key::read(walk.value()?, work)?;
         walk.take(KEY_END).then_some(())?;
         let value = walk.value()?;
         if let Some(slot) = names.iter().position(|name| key.is(name)) {
             let raw: &RawValue = serde_json::from_str(value).ok()?;
+            work.spend(STRING_WORK);
             values[slot] = string_prefix(raw, prefix_limit(names[slot]));
+            if values[slot].is_some() {
+                work.spend(LINE_WORK);
+            }
         } else if edits && key.is(EDIT_LIST_FIELD) {
-            edit_list = edit_fields(value)?;
+            edit_list = edit_fields(value, work)?;
         }
         more = walk.next_of(OBJECT_END)?;
     }
@@ -192,7 +213,7 @@ fn object_fields(
         .zip(values)
         .filter_map(|(&name, value)| {
             value.map(|value| Field {
-                name: Cow::Borrowed(name),
+                name: Name::Lent(name),
                 value: Value::Text(value),
             })
         })
@@ -230,24 +251,26 @@ fn string_prefix(raw: &RawValue, limit: usize) -> Option<String> {
 }
 
 /// The fields of the edits in the JSON value `json`; none when it is no list.
-fn edit_fields(json: &str) -> Option<Vec<Field<'static>>> {
+fn edit_fields(json: &str, work: &Work) -> Option<Vec<Field<'static>>> {
     if json.as_bytes().first() != Some(&ARRAY_START) {
         return Some(Vec::new());
     }
+    work.read(json.len(), LIST_WORK);
     serde_json::Deserializer::from_str(json)
-        .deserialize_seq(EditList)
+        .deserialize_seq(EditList(work))
         .ok()
 }
 
 /// The lines of the JSON object `json`, whose values `depth` objects and arrays
 /// surround, with the lines of its keys in key order.
-fn object_lines(json: &str, depth: usize) -> Option<Lines<'_>> {
-    match read_object(json, depth, true)? {
+fn object_lines<'a>(json: &'a str, depth: usize, work: &'a Work) -> Option<Lines<'a>> {
+    match read_object(json, depth, true, work)? {
         Some(lines) => Some(lines),
         None => {
             #[cfg(test)]
             reached::note(reached::Branch::ReadAgain);
-            read_object(json, depth, false).flatten()
+            work.again(|| read_object(json, depth, false, work))
+                .flatten()
         }
     }
 }
@@ -259,14 +282,22 @@ fn object_lines(json: &str, depth: usize) -> Option<Lines<'_>> {
 /// key. An object of more than [`REREAD_LIMIT`] bytes is not: the kept key takes its
 /// last value, and the lines after those of the kept keys are left out. `None` when
 /// `json` is no object.
-fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'_>>> {
+fn read_object<'a>(
+    json: &'a str,
+    depth: usize,
+    bounded: bool,
+    work: &'a Work,
+) -> Option<Option<Lines<'a>>> {
+    work.read(json.len(), OBJECT_WORK);
     let mut walk = Walk { json, at: 0 };
     let mut keys = KeyLines::default();
+    let mut every = Vec::new();
     let mut left_out = false;
     walk.take(OBJECT_START).then_some(())?;
     let mut more = !walk.take(OBJECT_END);
-    while more {
-        let key = Key::read(walk.value()?)?;
+    while more && work.go_on(walk.rest()) {
+        work.spend(KEY_WORK);
+        let key = Key::read(walk.value()?, work)?;
         walk.take(KEY_END).then_some(())?;
         let value = walk.value()?;
         if keys.hides(&key) {
@@ -283,28 +314,60 @@ fn read_object(json: &str, depth: usize, bounded: bool) -> Option<Option<Lines<'
                 name: &key.text,
                 depth,
                 lines: &mut lines,
+                work,
             }
             .add(value)?;
-            keys.set(key, lines);
             if bounded {
+                keys.set(key, lines);
                 keys.drop_hidden();
+            } else {
+                work.spend(lines.fields.len().saturating_mul(KEPT_LINE_WORK));
+                every.push((key, lines));
             }
         }
         more = walk.next_of(OBJECT_END)?;
     }
-    let mut lines = keys.into_lines();
+    let mut lines = if bounded {
+        keys.into_lines()
+    } else {
+        in_key_order(every, work)
+    };
     if left_out {
         lines.leave_out_rest();
     }
     Some(Some(lines))
 }
 
+/// The lines of the keys of an object, each key with the lines of its last value, in
+/// key order, up to those that take more than the stored text holds. `every` holds each
+/// key read with the lines of its value, in the order read. Sorting them once goes over
+/// the memory in order, where putting each key in its place in a tree goes all over it.
+fn in_key_order<'a>(mut every: Vec<(Key<'a>, Lines<'a>)>, work: &Work) -> Lines<'a> {
+    every.sort_by(|(left, _), (right, _)| {
+        work.spend(SORT_WORK);
+        left.cmp(right)
+    });
+    let mut all = Lines::default();
+    let mut keys = every.into_iter().peekable();
+    while let Some((key, lines)) = keys.next() {
+        if keys.peek().is_some_and(|(next, _)| *next == key) {
+            continue;
+        }
+        if all.is_full() {
+            break;
+        }
+        all.append(lines);
+    }
+    all
+}
+
 /// Where the lines of a value go: under `name`, the key of the nearest object around
 /// the value, which `depth` objects and arrays surround.
 struct Under<'l, 'a> {
-    name: &'l Cow<'a, str>,
+    name: &'l Name<'a>,
     depth: usize,
     lines: &'l mut Lines<'a>,
+    work: &'a Work,
 }
 
 impl<'a> Under<'_, 'a> {
@@ -315,6 +378,7 @@ impl<'a> Under<'_, 'a> {
         match json.bytes().next()? {
             QUOTE => {
                 let raw: &RawValue = serde_json::from_str(json).ok()?;
+                self.work.spend(STRING_WORK);
                 if let Some(value) = string_prefix(raw, prefix_limit(self.name)) {
                     self.push(Value::Text(value));
                 }
@@ -331,7 +395,9 @@ impl<'a> Under<'_, 'a> {
                     self.push(Value::Deep);
                 }
             }
-            OBJECT_START => self.lines.append(object_lines(json, self.depth + 1)?),
+            OBJECT_START => self
+                .lines
+                .append(object_lines(json, self.depth + 1, self.work)?),
             ARRAY_START => self.add_items(json)?,
             _ => {}
         }
@@ -341,12 +407,14 @@ impl<'a> Under<'_, 'a> {
     /// Adds the lines of the items of the JSON list `json` until they take more than
     /// the stored text holds; the items after them are passed over.
     fn add_items(&mut self, json: &'a str) -> Option<()> {
+        self.work.read(json.len(), LIST_WORK);
         let mut walk = Walk { json, at: 0 };
         walk.take(ARRAY_START).then_some(())?;
         let mut items = Under {
             name: self.name,
             depth: self.depth + 1,
             lines: self.lines,
+            work: self.work,
         };
         let mut more = !walk.take(ARRAY_END);
         while more {
@@ -355,6 +423,10 @@ impl<'a> Under<'_, 'a> {
                 reached::note(reached::Branch::RestOfList);
                 return Some(());
             }
+            if !items.work.go_on(walk.rest()) {
+                return Some(());
+            }
+            items.work.spend(ITEM_WORK);
             items.add(walk.value()?)?;
             more = walk.next_of(ARRAY_END)?;
         }
@@ -362,6 +434,7 @@ impl<'a> Under<'_, 'a> {
     }
 
     fn push(&mut self, value: Value) {
+        self.work.spend(LINE_WORK);
         self.lines.push(Field {
             name: self.name.clone(),
             value,
@@ -385,6 +458,11 @@ impl<'a> Walk<'a> {
             .take_while(|byte| WHITE_SPACE.contains(byte))
             .count();
         self.json.as_bytes().get(self.at).copied()
+    }
+
+    /// The text from where the walk stands on.
+    fn rest(&self) -> &'a str {
+        self.json.get(self.at..).unwrap_or_default()
     }
 
     /// Takes `byte` if it comes next.
@@ -483,9 +561,9 @@ fn has_text(json: &str) -> bool {
 /// Reads a list of edits for the fields of [`EDIT_FIELDS`] of each item that is an
 /// object, until the fields read take more than the stored text holds: no later
 /// field can show in it then.
-struct EditList;
+struct EditList<'w>(&'w Work);
 
-impl<'de> Visitor<'de> for EditList {
+impl<'de> Visitor<'de> for EditList<'_> {
     type Value = Vec<Field<'static>>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -493,15 +571,20 @@ impl<'de> Visitor<'de> for EditList {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+        let work = self.0;
         let mut lines = Lines::default();
         while !lines.is_full() {
             let Some(item) = items.next_element::<&'de RawValue>()? else {
                 return Ok(lines.fields);
             };
+            if !work.go_on(item.get()) {
+                break;
+            }
+            work.spend(ITEM_WORK);
             if first_byte(item) != Some(OBJECT_START) {
                 continue;
             }
-            let edit = object_fields(item.get(), &EDIT_FIELDS, false)
+            let edit = object_fields(item.get(), &EDIT_FIELDS, false, work)
                 .ok_or_else(|| A::Error::custom(UNREADABLE_VALUE))?;
             for field in edit {
                 lines.push(field);
@@ -576,3 +659,4 @@ impl<'a> KeyLines<'a> {
 mod key;
 #[cfg(test)]
 pub(super) mod reached;
+mod work;

@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use serde_json::value::RawValue;
 
 use super::{KEY_START, Key};
+use crate::index::schema::tool_use::read::Work;
 use crate::index::schema::tool_use::read::reached::{self, Branch};
 use crate::testutil::random::{SplitMix64, push_character};
 use crate::transcript::lossy_string;
@@ -43,9 +44,14 @@ const SPREAD: usize = 4;
 /// long ones.
 const OTHER_LENGTHS: [usize; 4] = [0, 1, 6000, 8192];
 
+thread_local! {
+    /// Work without a bound, for the keys of the tests of one thread.
+    static UNBOUNDED: &'static Work = Box::leak(Box::new(Work::new(usize::MAX)));
+}
+
 /// The key of the JSON string `json`.
 fn key(json: &str) -> Key<'_> {
-    Key::read(json).expect("a key")
+    Key::read(json, UNBOUNDED.with(|work| *work)).expect("a key")
 }
 
 /// The whole text of the JSON string `json`, read like the parser reads it lossily.
@@ -68,7 +74,7 @@ fn kept(json: &str) -> (String, bool) {
 fn assert_kept(json: &str, case: &str) {
     let read = key(json);
     let (text, cut) = kept(json);
-    assert!(read.text == text, "{case}: text");
+    assert!(*read.text == *text, "{case}: text");
     assert_eq!(read.rest.is_some(), cut, "{case}: cut");
 }
 
