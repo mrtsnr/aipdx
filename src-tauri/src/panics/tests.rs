@@ -3,10 +3,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{OWN_SOURCE_ROOTS, PANIC_LINE, PanicLine, install_report, is_own_source};
+use super::{OWN_SOURCE_ROOTS, PanicLine, install_report, is_own_source};
 
 /// The workspace manifest, which lists the members whose files are this repository's.
 const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
+/// The line that a panic writes, spelt out here so that a change of it shows.
+const EXPECTED_LINE: &str = "aipdx hit an internal error";
 /// Set for the copy of the test binary that panics; the test that sees it panics a
 /// thread under the hook instead of starting the copy.
 const CHILD_VAR: &str = "AIPDX_PANIC_HOOK_CHILD";
@@ -38,11 +40,11 @@ fn a_place_in_this_repository_is_written_with_its_line_and_no_column() {
     for (file, line) in own {
         assert_eq!(
             line_for(file, line),
-            format!("{PANIC_LINE} at {file}:{line}")
+            format!("{EXPECTED_LINE} at {file}:{line}")
         );
     }
     let long = format!("crates/aipdx-core/src/{}.rs", "a/".repeat(2000));
-    assert_eq!(line_for(&long, 3), format!("{PANIC_LINE} at {long}:3"));
+    assert_eq!(line_for(&long, 3), format!("{EXPECTED_LINE} at {long}:3"));
 }
 
 #[test]
@@ -62,6 +64,9 @@ fn any_other_place_is_left_out() {
         "vendor/src-tauri/src/lib.rs",
         "./src-tauri/src/lib.rs",
         "src-tauri\\src\\lib.rs",
+        "src-tauri/src\\x.rs",
+        "crates/aipdx-core/src\\..\\x.rs",
+        "src-tauri/x\\..\\..\\y.rs",
         "C:\\Users\\someone\\aipdx\\src-tauri\\src\\lib.rs",
         "C:/Users/someone/aipdx/src-tauri/src/lib.rs",
         "src-tauri/src/lib.rs\nsecond line",
@@ -70,12 +75,12 @@ fn any_other_place_is_left_out() {
     ];
     for file in foreign {
         for line in [0, 1, u32::MAX] {
-            assert_eq!(line_for(file, line), PANIC_LINE, "{file:?}");
+            assert_eq!(line_for(file, line), EXPECTED_LINE, "{file:?}");
         }
     }
     let long = format!("/home/someone/{}lib.rs", "a/".repeat(2000));
-    assert_eq!(line_for(&long, 1), PANIC_LINE);
-    assert_eq!(PanicLine::new(None).to_string(), PANIC_LINE);
+    assert_eq!(line_for(&long, 1), EXPECTED_LINE);
+    assert_eq!(PanicLine::new(None).to_string(), EXPECTED_LINE);
 }
 
 #[test]
@@ -151,7 +156,7 @@ fn a_panic_in_this_repository_writes_the_line_and_its_place() {
     }
     // One line, the place in this file and a line number: no column, no backtrace.
     let line = stderr
-        .strip_prefix(&format!("{PANIC_LINE} at {THIS_FILE}:"))
+        .strip_prefix(&format!("{EXPECTED_LINE} at {THIS_FILE}:"))
         .and_then(|rest| rest.strip_suffix('\n'))
         .unwrap_or_else(|| panic!("the output is one line with the place: {stderr:?}"));
     assert!(

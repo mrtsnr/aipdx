@@ -5,8 +5,10 @@ use std::fmt;
 use std::io::Write;
 use std::panic::{self, PanicHookInfo};
 
-/// The line that every panic writes to standard error.
-pub const PANIC_LINE: &str = "aipdx stopped because of an internal error";
+/// The line that every panic writes to standard error, also one that is caught and
+/// after which the application goes on, such as a panic of the indexer or of a
+/// command: it reports the panic and says nothing of whether the process ends.
+pub const PANIC_LINE: &str = "aipdx hit an internal error";
 
 /// The source directories of the members of the workspace, as the compiler names the
 /// files of a member in a panic location: relative to the workspace root, in every
