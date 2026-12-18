@@ -175,7 +175,7 @@ fn a_debug_build_is_a_development_build() {
 fn environment<'a>(
     variables: &'a [(&'a str, OsString)],
     asked: &'a RefCell<BTreeSet<String>>,
-) -> impl Fn(&str) -> Option<OsString> + 'a {
+) -> impl Fn(&'static str) -> Option<OsString> + 'a {
     move |name| {
         asked.borrow_mut().insert(name.to_owned());
         variables

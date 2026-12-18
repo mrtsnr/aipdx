@@ -123,7 +123,7 @@ pub fn startup(inputs: LaunchInputs, build: BuildKind) -> Result<Startup, StartF
 pub fn launch_inputs(
     data_dir: Option<PathBuf>,
     home: Option<PathBuf>,
-    env: impl Fn(&str) -> Option<OsString>,
+    env: impl Fn(&'static str) -> Option<OsString>,
 ) -> LaunchInputs {
     LaunchInputs {
         data_dir,
@@ -178,12 +178,15 @@ impl<R: Runtime> ProgressSink for EventSink<R> {
     }
 }
 
-/// The inputs of the launch, as the path resolver and the environment give them.
-fn read_inputs<R: Runtime>(app: &AppHandle<R>) -> LaunchInputs {
+/// The inputs of the launch, as the path resolver and the environment of the process
+/// give them.
+pub(crate) fn read_inputs<R: Runtime>(app: &AppHandle<R>) -> LaunchInputs {
     let paths = app.path();
-    launch_inputs(paths.app_data_dir().ok(), paths.home_dir().ok(), |name| {
-        std::env::var_os(name)
-    })
+    launch_inputs(
+        paths.app_data_dir().ok(),
+        paths.home_dir().ok(),
+        std::env::var_os::<&'static str>,
+    )
 }
 
 /// Whether a build of kind `build` indexes the transcript roots, given the value of
