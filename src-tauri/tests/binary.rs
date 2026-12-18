@@ -9,6 +9,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aipdx_lib::panics::PANIC_LINE;
+
 /// The exit status of a Rust program whose main thread panicked.
 const PANIC_EXIT_CODE: i32 = 101;
 /// How long the binary may run.
@@ -22,7 +24,7 @@ const PANIC_TEXT: [&str; 4] = ["panicked", "BoolError", "initialize", "RUST_BACK
 const PATH_TEXT: [&str; 3] = ["/home/", ".cargo/registry", ".rs:"];
 
 #[test]
-fn a_start_that_panics_writes_neither_the_message_nor_a_path() {
+fn a_start_that_panics_in_a_dependency_writes_the_fixed_line_alone() {
     let home = tempfile::tempdir().expect("a temporary home");
     let mut child = start(home.path());
     let status = wait(&mut child);
@@ -43,6 +45,8 @@ fn a_start_that_panics_writes_neither_the_message_nor_a_path() {
     for text in forbidden {
         assert!(!output.contains(text), "the output holds {text:?}");
     }
+    // The panic is in the windowing library: no place, no backtrace, nothing more.
+    assert_eq!(output, format!("{PANIC_LINE}\n"));
 }
 
 /// Starts the binary in `home` with a clean environment: no `DISPLAY`,

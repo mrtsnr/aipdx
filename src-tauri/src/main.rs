@@ -7,9 +7,9 @@ fn main() -> ExitCode {
     // Before any thread starts: every file and directory the process creates from now
     // on is closed to the group and to others.
     aipdx_core::index::fsmode::restrict_umask();
-    // Before any thread starts as well: a panic message can hold a path or the text
-    // of a transcript, so none reaches the terminal.
-    aipdx_lib::panics::silence();
+    // Before any thread starts as well: a panic writes a fixed line, never its message,
+    // which can hold a path or the text of a transcript.
+    aipdx_lib::panics::install_report();
 
     #[cfg(target_os = "linux")]
     apply_render_overrides();
