@@ -23,6 +23,8 @@ use crate::indexer::{self, BuildKind, LaunchInputs, PROGRESS_EVENT};
 use crate::state::AppState;
 use crate::{MAIN_WINDOW_LABEL, configure, on_run_event};
 
+mod environment;
+
 /// The IPC module of the frontend, which names the progress event it listens to.
 const IPC_MODULE: &str = include_str!("../../src/lib/ipc.ts");
 /// The generated types that the frontend reads the answers and the events as.
