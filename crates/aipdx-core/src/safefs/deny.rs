@@ -527,6 +527,14 @@ pub(super) fn same_location(left: &Path, right: &Path) -> bool {
     fold(left).is_some_and(|left| Some(left) == fold(right))
 }
 
+/// Tells whether a [`DenyContext`] takes `path` as one of its locations: an absolute
+/// path, free of `..`, UTF-8, at most 4096 bytes long with no name over 255 bytes, and
+/// not the file system root. [`DenyList::new`] refuses a context with any other path,
+/// so a caller leaves such a candidate root out of the context.
+pub fn fits_deny_context(path: &Path) -> bool {
+    checked(path).is_ok()
+}
+
 /// Checks the form of a context path. The file system root is refused: every
 /// location below it would cover the whole system.
 fn checked(path: &Path) -> Result<PathBuf, SafeFsError> {
@@ -1119,6 +1127,42 @@ mod tests {
                 DenyList::new(context).err(),
                 Some(SafeFsError::InvalidContext)
             );
+        }
+    }
+
+    #[test]
+    fn a_path_fits_the_context_exactly_when_the_list_takes_it() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = Home::new();
+        let long_name = "n".repeat(256);
+        let longest_name = "n".repeat(255);
+        let deep = fixture.home.join("d/".repeat(MAX_PATH_BYTES / 2));
+        let paths = [
+            (fixture.root(), true),
+            (fixture.home.join(&longest_name), true),
+            (fixture.home.join(".").join("x"), true),
+            (PathBuf::new(), false),
+            (PathBuf::from("relative"), false),
+            (PathBuf::from("a/../b"), false),
+            (fixture.home.join("..").join("b"), false),
+            (PathBuf::from("/"), false),
+            (PathBuf::from("/."), false),
+            (fixture.home.join(long_name), false),
+            (deep, false),
+            (
+                Path::new(OsStr::from_bytes(b"/h/\xff")).to_path_buf(),
+                false,
+            ),
+        ];
+        for (path, fits) in paths {
+            assert_eq!(super::fits_deny_context(&path), fits, "{path:?}");
+            let context = DenyContext {
+                claude_config_dirs: vec![path.clone()],
+                ..fixture.context()
+            };
+            assert_eq!(DenyList::new(&context).is_ok(), fits, "{path:?}");
         }
     }
 
