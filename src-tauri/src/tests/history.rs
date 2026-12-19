@@ -21,7 +21,7 @@ use super::{
     INDEXING_LIMIT, IPC_MODULE, OTHER_WINDOW_LABEL, PAGE_TYPE, PROMPT_LIMIT, STATUS_COMMAND,
     TestApp, assert_generic_shape, assert_shape, invoke_with, open_window,
 };
-use crate::commands::history::run_query;
+use crate::commands::history::{read_index, run_query};
 use crate::indexer::{self, BuildKind, LaunchInputs, PROGRESS_EVENT};
 use crate::panics;
 use crate::state::AppState;
@@ -375,6 +375,27 @@ fn every_command_is_declared_allowed_and_registered_for_every_build() {
 }
 
 #[test]
+fn a_query_that_panics_on_the_command_path_is_internal_and_gives_its_reader_back() {
+    let (app, _home) = filled_app();
+    let state = app.handle().state::<AppState>();
+    let answer =
+        tauri::async_runtime::block_on(read_index::<()>(state.inner(), |_| panic!("{CANARY}")));
+    assert_eq!(answer, Err(AppError::new(ErrorKind::Internal)));
+    let text = serde_json::to_string(&answer).expect("the answer serializes");
+    assert!(!text.contains(CANARY), "{text}");
+    let readers = state.index().readers().expect("the readers");
+    let both = [readers.get(), readers.get()];
+    assert!(
+        both.iter().all(Result::is_ok),
+        "both readers are back in the pool"
+    );
+    drop(both);
+    for (command, request) in valid_requests() {
+        assert!(call(&app, command, request).is_ok(), "{command}");
+    }
+}
+
+#[test]
 fn before_the_index_opens_every_command_answers_unavailable() {
     let app = TestApp::new();
     for (command, request) in valid_requests() {
@@ -716,9 +737,10 @@ fn a_long_working_directory_is_whole_in_the_lists_and_cut_in_the_header() {
 }
 
 /// Calls each command down every path to an error, and to an answer, over transcripts
-/// that hold [`CANARY`], and panics a query, in a copy of the test binary that has the
-/// panic hook of the application and writes everything a test writes: the output holds
-/// the fixed line of the panic once, and neither the canary nor a panic message.
+/// that hold [`CANARY`], and panics a job on its own and a query on the path of the
+/// commands, in a copy of the test binary that has the panic hook of the application
+/// and writes everything a test writes: the output holds the fixed line of a panic
+/// twice, and neither the canary nor a panic message.
 #[test]
 fn the_output_of_the_process_holds_no_transcript_text_and_no_panic_message() {
     if std::env::var_os(COPY_VAR).is_some() {
@@ -741,7 +763,8 @@ fn the_output_of_the_process_holds_no_transcript_text_and_no_panic_message() {
     let output = output_of(&mut copy);
     assert!(status.success(), "{output}");
     assert!(output.contains("1 passed"), "{output}");
-    assert_eq!(output.matches(panics::PANIC_LINE).count(), 1, "{output}");
+    // One line for the panic of the job and one for that of the query of a command.
+    assert_eq!(output.matches(panics::PANIC_LINE).count(), 2, "{output}");
     for text in [CANARY, "panicked", "JoinError"] {
         assert!(
             !output.contains(text),
@@ -778,6 +801,10 @@ fn calls_in_the_copy() {
     extended["day"] = json!(CANARY);
     assert!(call(&app, LIST_PROJECTS, extended).is_err());
     let answer = tauri::async_runtime::block_on(run_query::<()>(|| panic!("{CANARY}")));
+    assert_eq!(answer, Err(AppError::new(ErrorKind::Internal)));
+    let state = app.handle().state::<AppState>();
+    let answer =
+        tauri::async_runtime::block_on(read_index::<()>(state.inner(), |_| panic!("{CANARY}")));
     assert_eq!(answer, Err(AppError::new(ErrorKind::Internal)));
     drop(home);
 }

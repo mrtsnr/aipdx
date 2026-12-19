@@ -79,8 +79,9 @@ pub(crate) async fn run_query<T: Send + 'static>(
 }
 
 /// Runs `query` with a reader of the index through [`run_query`], and gives the reader
-/// back once it returns.
-async fn read_index<T: Send + 'static>(
+/// back once it returns, also when it panics. Every command reads the index through
+/// this function; the crate's tests call it as well, with a query that panics.
+pub(crate) async fn read_index<T: Send + 'static>(
     state: &AppState,
     query: impl FnOnce(&PooledReader) -> Result<T, QueryError> + Send + 'static,
 ) -> Result<T, AppError> {
