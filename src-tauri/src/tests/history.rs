@@ -33,6 +33,12 @@ const VIEW_TYPE: &str = include_str!("../../../src/lib/gen/SessionView.ts");
 const BUILD_SCRIPT: &str = include_str!("../../build.rs");
 const CAPABILITY: &str = include_str!("../../capabilities/default.json");
 const LIB_SOURCE: &str = include_str!("../lib.rs");
+const HISTORY_SOURCE: &str = include_str!("../commands/history.rs");
+const STATUS_SOURCE: &str = include_str!("../commands/status.rs");
+/// The files of `src/commands` today: `mod.rs`, `history.rs`, `smoke.rs`, `status.rs`.
+const COMMAND_SOURCE_FILES: usize = 4;
+/// What runs a future to its end on the calling thread.
+const BLOCK_ON: &str = "block_on";
 
 const LIST_PROJECTS: &str = "list_projects";
 const LIST_SESSIONS: &str = "list_sessions";
@@ -372,6 +378,32 @@ fn every_command_is_declared_allowed_and_registered_for_every_build() {
         let handler = format!("commands::history::{command},");
         assert_eq!(LIB_SOURCE.matches(&handler).count(), 1, "{handler}");
     }
+}
+
+#[test]
+fn every_command_is_async_and_no_command_blocks_on_a_future() {
+    // A command that is not async runs on the main thread, where a call that waits for a
+    // reader freezes the window; the mock runtime runs both kinds alike.
+    for (source, command) in [
+        (HISTORY_SOURCE, LIST_PROJECTS),
+        (HISTORY_SOURCE, LIST_SESSIONS),
+        (HISTORY_SOURCE, GET_SESSION),
+        (STATUS_SOURCE, STATUS_COMMAND),
+    ] {
+        let declaration = format!("pub async fn {command}(");
+        assert_eq!(source.matches(&declaration).count(), 1, "{declaration}");
+    }
+    let commands = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("commands");
+    let mut files = 0;
+    for entry in std::fs::read_dir(&commands).expect("the command sources") {
+        let path = entry.expect("an entry").path();
+        let source = std::fs::read_to_string(&path).expect("a source file");
+        assert!(!source.contains(BLOCK_ON), "{}", path.display());
+        files += 1;
+    }
+    assert!(files >= COMMAND_SOURCE_FILES, "{files}");
 }
 
 #[test]
