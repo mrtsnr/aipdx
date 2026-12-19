@@ -77,7 +77,13 @@ fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
 /// a debug build find.
 macro_rules! command_handler {
     ($($debug_only:tt)*) => {
-        tauri::generate_handler![commands::status::index_status, $($debug_only)*]
+        tauri::generate_handler![
+            commands::history::get_session,
+            commands::history::list_projects,
+            commands::history::list_sessions,
+            commands::status::index_status,
+            $($debug_only)*
+        ]
     };
 }
 
