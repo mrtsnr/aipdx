@@ -436,15 +436,24 @@ fn a_query_that_panics_on_the_command_path_is_internal_and_gives_its_reader_back
     assert_eq!(answer, Err(AppError::new(ErrorKind::Internal)));
     let text = serde_json::to_string(&answer).expect("the answer serializes");
     assert!(!text.contains(CANARY), "{text}");
+    // Taken on a thread of its own: a reader that was not given back would make the
+    // second one wait for ever.
     let readers = state.index().readers().expect("the readers");
-    let both = [readers.get(), readers.get()];
-    assert!(
-        both.iter().all(Result::is_ok),
-        "both readers are back in the pool"
-    );
-    drop(both);
+    let (sent, taken) = mpsc::channel();
+    thread::spawn(move || {
+        let both = [readers.get(), readers.get()];
+        let _ = sent.send(both.iter().all(Result::is_ok));
+    });
+    let both_taken = taken
+        .recv_timeout(PROMPT_LIMIT)
+        .unwrap_or_else(|_| panic!("a reader was not given back to the pool after the panic"));
+    assert!(both_taken, "both readers are back in the pool");
     for (command, request) in valid_requests() {
-        assert!(call(&app, command, request).is_ok(), "{command}");
+        let body = InvokeBody::Json(json!({ REQUEST_ARGUMENT: request }));
+        assert!(
+            within_the_prompt_limit(&app, command, body).is_ok(),
+            "{command}"
+        );
     }
 }
 
