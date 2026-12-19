@@ -289,6 +289,27 @@ fn within_the_prompt_limit(app: &TestApp, command: &str, body: InvokeBody) -> Re
         .unwrap_or_else(|_| panic!("{command} waited"))
 }
 
+/// Walks the pages of one item that `page_after` gives for a cursor, from the first
+/// page, over a list of `items`, and returns the ids of the items in the order of the
+/// pages. Fails as soon as a page gives back the cursor it was asked with, or the walk
+/// takes more pages than the list has items and one, so that a cursor that does not
+/// move on fails the test instead of holding it.
+fn walk_pages(items: usize, mut page_after: impl FnMut(Option<&Value>) -> Value) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let mut cursor: Option<Value> = None;
+    for _ in 0..=items {
+        let page = page_after(cursor.as_ref());
+        seen.extend(ids_of(&page));
+        let next = &page["next_cursor"];
+        if next.is_null() {
+            return seen;
+        }
+        assert_ne!(Some(next), cursor.as_ref(), "the cursor does not move on");
+        cursor = Some(next.clone());
+    }
+    panic!("the walk over {items} items takes more pages than that and one");
+}
+
 /// Checks that `answer` is the error of `kind` with its fixed message, and nothing
 /// more.
 fn assert_error(answer: Result<Value, Value>, kind: ErrorKind) {
@@ -514,19 +535,13 @@ fn the_session_list_counts_the_sessions_of_every_project_and_of_one() {
 fn the_session_list_goes_page_by_page_with_its_cursor() {
     let (app, _home) = filled_app();
     let whole = Value::Object(sessions(&app, sessions_request(None, None, WHOLE_PAGE)));
-    let mut seen = Vec::new();
-    let mut cursor = None;
-    loop {
-        let request = sessions_request(None, cursor.as_ref(), 1);
+    let seen = walk_pages(ids_of(&whole).len(), |cursor| {
+        let request = sessions_request(None, cursor, 1);
         let page = Value::Object(sessions(&app, request.clone()));
         // The same cursor gives the same page again.
         assert_eq!(Value::Object(sessions(&app, request)), page);
-        seen.extend(ids_of(&page));
-        if page["next_cursor"].is_null() {
-            break;
-        }
-        cursor = Some(page["next_cursor"].clone());
-    }
+        page
+    });
     assert_eq!(seen, ids_of(&whole));
 }
 
@@ -547,16 +562,9 @@ fn a_session_gives_its_header_and_its_messages_page_by_page() {
         .map(|message| &message["role"])
         .collect();
     assert_eq!(roles, [&json!("user"), &json!("assistant"), &json!("user")]);
-    let mut seen = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = session(&app, session_request(&id, cursor.as_ref(), 1))["page"].clone();
-        seen.extend(ids_of(&page));
-        if page["next_cursor"].is_null() {
-            break;
-        }
-        cursor = Some(page["next_cursor"].clone());
-    }
+    let seen = walk_pages(ids_of(&whole).len(), |cursor| {
+        session(&app, session_request(&id, cursor, 1))["page"].clone()
+    });
     assert_eq!(seen, ids_of(&whole));
 }
 
