@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
 
 use aipdx_core::dto::error::{AppError, ErrorKind};
 use aipdx_core::index::query::{MESSAGE_PAGE_MAX, SESSION_PAGE_MAX};
@@ -20,7 +19,7 @@ use tempfile::TempDir;
 use super::environment::{output_of, wait};
 use super::{
     INDEXING_LIMIT, IPC_MODULE, OTHER_WINDOW_LABEL, PAGE_TYPE, PROMPT_LIMIT, STATUS_COMMAND,
-    TestApp, assert_generic_shape, assert_shape, invoke, invoke_with, open_window,
+    TestApp, assert_generic_shape, assert_shape, invoke_with, open_window,
 };
 use crate::commands::history::run_query;
 use crate::indexer::{self, BuildKind, LaunchInputs, PROGRESS_EVENT};
@@ -268,6 +267,20 @@ fn ids_of(page: &Value) -> Vec<Value> {
         .iter()
         .map(|item| item["id"].clone())
         .collect()
+}
+
+/// Calls `command` from the main window with `body` on a thread of its own, and fails
+/// when no answer comes within [`PROMPT_LIMIT`], so that a call that waits fails the
+/// test instead of holding it.
+fn within_the_prompt_limit(app: &TestApp, command: &str, body: InvokeBody) -> Result<Value, Value> {
+    let (window, name) = (app.window.clone(), command.to_owned());
+    let (sent, answer) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sent.send(invoke_with(&window, &name, body));
+    });
+    answer
+        .recv_timeout(PROMPT_LIMIT)
+        .unwrap_or_else(|_| panic!("{command} waited"))
 }
 
 /// Checks that `answer` is the error of `kind` with its fixed message, and nothing
@@ -628,9 +641,8 @@ fn the_commands_answer_while_the_indexer_writes() {
         .expect("the indexer enters the indexing phase");
     drop(held);
     for (command, request) in valid_requests() {
-        let started = Instant::now();
-        let answer = call(&app, command, request);
-        assert!(started.elapsed() < PROMPT_LIMIT, "{command} waited");
+        let body = InvokeBody::Json(json!({ REQUEST_ARGUMENT: request }));
+        let answer = within_the_prompt_limit(&app, command, body);
         // The pass has committed nothing yet: the session is not there.
         if command == GET_SESSION {
             assert_error(answer, ErrorKind::NotFound);
@@ -666,9 +678,8 @@ fn more_calls_than_readers_wait_for_one_and_hold_no_other_call_up() {
             let _ = done.send(invoke_with(&window, LIST_PROJECTS, body).is_ok());
         });
     }
-    let started = Instant::now();
-    assert!(invoke(&app.window, STATUS_COMMAND).is_ok());
-    assert!(started.elapsed() < PROMPT_LIMIT, "the status call waited");
+    let status = within_the_prompt_limit(&app, STATUS_COMMAND, InvokeBody::default());
+    assert!(status.is_ok());
     assert!(
         answers.try_recv().is_err(),
         "a call went past the held readers"
