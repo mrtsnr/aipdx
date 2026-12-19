@@ -93,7 +93,7 @@ fn start_copy(given: &str, home: &Path) -> Child {
 }
 
 /// Waits for `child` to end, and ends it when it runs past the limit.
-fn wait(child: &mut Child) -> ExitStatus {
+pub(super) fn wait(child: &mut Child) -> ExitStatus {
     let deadline = Instant::now() + COPY_LIMIT;
     loop {
         if let Some(status) = child.try_wait().expect("the copy can be waited for") {
@@ -109,7 +109,7 @@ fn wait(child: &mut Child) -> ExitStatus {
 }
 
 /// Everything `child` wrote, standard output and standard error.
-fn output_of(child: &mut Child) -> String {
+pub(super) fn output_of(child: &mut Child) -> String {
     let mut output = String::new();
     let pipes: [Option<Box<dyn Read>>; 2] = [
         child

@@ -24,6 +24,7 @@ use crate::state::AppState;
 use crate::{MAIN_WINDOW_LABEL, configure, on_run_event};
 
 mod environment;
+mod history;
 
 /// The IPC module of the frontend, which names the progress event it listens to.
 const IPC_MODULE: &str = include_str!("../../src/lib/ipc.ts");
@@ -33,6 +34,13 @@ const PROGRESS_TYPE: &str = include_str!("../../src/lib/gen/IndexProgress.ts");
 const PHASE_TYPE: &str = include_str!("../../src/lib/gen/IndexPhase.ts");
 const ERROR_KIND_TYPE: &str = include_str!("../../src/lib/gen/ErrorKind.ts");
 const ROOT_TYPE: &str = include_str!("../../src/lib/gen/RootRef.ts");
+const PAGE_TYPE: &str = include_str!("../../src/lib/gen/Page.ts");
+const SESSION_SUMMARY_TYPE: &str = include_str!("../../src/lib/gen/SessionSummary.ts");
+const HEADER_TYPE: &str = include_str!("../../src/lib/gen/SessionHeader.ts");
+const MESSAGE_TYPE: &str = include_str!("../../src/lib/gen/MessageView.ts");
+const BLOCK_TYPE: &str = include_str!("../../src/lib/gen/BlockView.ts");
+const ROLE_TYPE: &str = include_str!("../../src/lib/gen/Role.ts");
+const BLOCK_KIND_TYPE: &str = include_str!("../../src/lib/gen/BlockKind.ts");
 /// Where the IPC module declares the name of the progress event.
 const EVENT_DECLARATION: &str = "const PROGRESS_EVENT = '";
 
@@ -314,14 +322,25 @@ fn open_window(app: &App<MockRuntime>, label: &str, web_data: &Path) -> WebviewW
         .expect("the window opens")
 }
 
-/// Calls `command` from `window`, as the frontend does from the bundled origin.
+/// Calls `command` from `window` without arguments, as the frontend does from the
+/// bundled origin.
 fn invoke(window: &WebviewWindow<MockRuntime>, command: &str) -> Result<Value, Value> {
+    invoke_with(window, command, InvokeBody::default())
+}
+
+/// Calls `command` from `window` with the arguments `body`, as the frontend does from
+/// the bundled origin.
+fn invoke_with(
+    window: &WebviewWindow<MockRuntime>,
+    command: &str,
+    body: InvokeBody,
+) -> Result<Value, Value> {
     let request = InvokeRequest {
         cmd: command.to_owned(),
         callback: CallbackFn(0),
         error: CallbackFn(1),
         url: Url::parse(APP_ORIGIN).expect("the origin is a URL"),
-        body: InvokeBody::default(),
+        body,
         headers: tauri::http::HeaderMap::default(),
         invoke_key: INVOKE_KEY.to_owned(),
     };
@@ -346,46 +365,90 @@ fn progress_event_of_the_frontend() -> &'static str {
 /// Checks that `value` has exactly the fields of the generated type `ts`, each of the
 /// type the frontend reads it as.
 fn assert_shape(value: &Map<String, Value>, ts: &str) {
+    assert_generic_shape(value, ts, None);
+}
+
+/// Checks `value` as [`assert_shape`] does, the type parameter `T` of the generic type
+/// `ts` being `argument`.
+fn assert_generic_shape(value: &Map<String, Value>, ts: &str, argument: Option<&str>) {
     let fields = fields_of(ts);
     let names: BTreeSet<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
     let keys: BTreeSet<&str> = value.keys().map(String::as_str).collect();
     assert_eq!(keys, names, "{value:?}");
     for (name, ty) in &fields {
-        assert_of_type(&value[name], ty, name);
+        let ty = match argument {
+            Some(argument) => ty.replace("<T>", &format!("<{argument}>")),
+            None => ty.clone(),
+        };
+        assert_of_type(&value[name], &ty, name);
     }
 }
 
 /// Checks that `value` is of the generated field type `ty`.
 fn assert_of_type(value: &Value, ty: &str, name: &str) {
+    if ty == "Retention | null" {
+        // No value of the retention rule exists: the field is always null.
+        assert!(value.is_null(), "field {name} of type {ty}: {value}");
+        return;
+    }
+    if let Some(ty) = ty.strip_suffix(" | null") {
+        if !value.is_null() {
+            assert_of_type(value, ty, name);
+        }
+        return;
+    }
+    if let Some(item) = ty.strip_prefix("Array<").and_then(|t| t.strip_suffix('>')) {
+        let items = value.as_array();
+        assert!(items.is_some(), "field {name} of type {ty}: {value}");
+        for each in items.into_iter().flatten() {
+            assert_of_type(each, item, name);
+        }
+        return;
+    }
+    if let Some(item) = ty.strip_prefix("Page<").and_then(|t| t.strip_suffix('>')) {
+        assert_generic_shape(object_of(value, name), PAGE_TYPE, Some(item));
+        return;
+    }
+    let object = match ty {
+        "RootRef" => Some(ROOT_TYPE),
+        "SessionSummary" => Some(SESSION_SUMMARY_TYPE),
+        "SessionHeader" => Some(HEADER_TYPE),
+        "MessageView" => Some(MESSAGE_TYPE),
+        "BlockView" => Some(BLOCK_TYPE),
+        _ => None,
+    };
+    if let Some(ts) = object {
+        assert_shape(object_of(value, name), ts);
+        return;
+    }
     let fits = match ty {
         "number" => value
             .as_u64()
             .is_some_and(|count| count <= MAX_SAFE_INTEGER),
         "boolean" => value.is_boolean(),
-        "ShownText" => value.is_string(),
-        "IndexPhase" => value
-            .as_str()
-            .is_some_and(|phase| members_of(PHASE_TYPE).contains(phase)),
-        "ErrorKind | null" => {
-            value.is_null()
-                || value
-                    .as_str()
-                    .is_some_and(|kind| members_of(ERROR_KIND_TYPE).contains(kind))
-        }
-        // No value of the retention rule exists: the field is always null.
-        "Retention | null" => value.is_null(),
-        "Array<RootRef>" => value.as_array().is_some_and(|roots| {
-            roots.iter().all(|root| {
-                let Value::Object(root) = root else {
-                    return false;
-                };
-                assert_shape(root, ROOT_TYPE);
-                true
-            })
-        }),
+        "string" | "ShownText" | "Cursor" => value.is_string(),
+        "IndexPhase" => member_of(value, PHASE_TYPE),
+        "ErrorKind" => member_of(value, ERROR_KIND_TYPE),
+        "Role" => member_of(value, ROLE_TYPE),
+        "BlockKind" => member_of(value, BLOCK_KIND_TYPE),
         other => panic!("field {name} has a type the test does not know: {other}"),
     };
     assert!(fits, "field {name} of type {ty}: {value}");
+}
+
+/// `value` as an object, which the field `name` must be.
+fn object_of<'a>(value: &'a Value, name: &str) -> &'a Map<String, Value> {
+    let Value::Object(object) = value else {
+        panic!("field {name} is an object: {value}");
+    };
+    object
+}
+
+/// Whether `value` is a string member of the generated union type `ts`.
+fn member_of(value: &Value, ts: &str) -> bool {
+    value
+        .as_str()
+        .is_some_and(|member| members_of(ts).contains(member))
 }
 
 /// The fields of a generated object type, with their types, in order.
