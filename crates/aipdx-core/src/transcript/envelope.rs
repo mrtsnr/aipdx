@@ -445,11 +445,16 @@ macro_rules! lenient_struct {
                                 .next_value()
                                 .map_err(|_| unreadable_value::<A::Error>())?;
                             match key.as_str() {
-                                $($key => out.$field = read_field(
-                                    raw,
-                                    &mut out.tally,
-                                    crate::transcript::envelope::lenient_struct!(@reader $($reader)?),
-                                ),)*
+                                $($key => {
+                                    // The value of an earlier key of the same name goes
+                                    // first, so that only one is in memory at a time.
+                                    out.$field = None;
+                                    out.$field = read_field(
+                                        raw,
+                                        &mut out.tally,
+                                        crate::transcript::envelope::lenient_struct!(@reader $($reader)?),
+                                    );
+                                })*
                                 other if <$name>::IGNORED_KEYS.contains(&other) => {}
                                 _ => out.tally.unknown = out.tally.unknown.saturating_add(1),
                             }

@@ -9,7 +9,7 @@
 use serde_json::value::RawValue;
 
 use super::envelope::{Checked, envelope_record, lenient_struct, lossy_text};
-use super::usage::Usage;
+use super::usage::{Iterations, Usage};
 use crate::sensitive::Sensitive;
 
 envelope_record! {
@@ -45,6 +45,11 @@ envelope_record! {
 }
 
 impl AssistantLine {
+    /// The iteration list of the usage of this line.
+    pub(crate) fn iterations(&self) -> Option<&Iterations> {
+        self.message.as_ref()?.usage.as_ref()?.iterations.as_ref()
+    }
+
     /// Whether this line carries the final usage of its message: it has a stop
     /// reason, a non-empty iteration list or output token details. An empty
     /// iteration list does not make a line final, and neither does a value of another

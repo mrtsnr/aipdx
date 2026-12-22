@@ -1,25 +1,26 @@
-//! The iteration list of a usage, held to the reading that kept one raw value for
-//! each item. The fixtures are synthetic.
+//! The iteration list of a usage, held to a reading that keeps one raw value for each
+//! item, and the rule for a final line, held to the rule from before the items were
+//! read. The fixtures are synthetic.
 
 use std::collections::BTreeMap;
 
 use serde_json::value::RawValue;
 
-use super::Iterations;
+use super::{Iteration, Iterations, MAX_ITERATIONS, OutputTokensDetails};
 use crate::testutil::random::SplitMix64;
 use crate::transcript::envelope::{FieldTally, Lenient, from_raw_json, lenient_struct};
 use crate::transcript::{AssistantLine, Record, parse_line};
 
 /// Random values held to the old reading.
 const RANDOM_CASES: u64 = 2000;
-/// Most items of a long random list.
-const MOST_ITEMS: usize = 32;
+/// Most items of a long random list: more than are read.
+const MOST_ITEMS: usize = MAX_ITERATIONS + 16;
 /// Most items of a list or an object inside a list.
 const MOST_INNER_ITEMS: usize = 4;
 /// How far lists and objects inside a random list go down.
 const MOST_DEPTH: usize = 3;
 /// Most levels of a deeply nested item: more than the parser reads into a type, but
-/// an item is skipped, not read into one.
+/// what an item holds under an unknown key is skipped, not read into one.
 const MOST_LEVELS: usize = 160;
 /// Chance that a random value is a list.
 const LIST_PERCENT: u64 = 70;
@@ -54,10 +55,11 @@ const LITERALS: [&str; 3] = ["true", "false", "null"];
 const BOOLEANS: [&str; 2] = ["true", "false"];
 const KEYS: [&str; 4] = [r#""a""#, r#""type""#, r#""\u0074ype""#, r#""""#];
 /// Every kind of value and item that the random cases must make.
-const KINDS: [&str; 16] = [
+const KINDS: [&str; 17] = [
     "empty list",
     "list of one item",
     "list of many items",
+    "list of more items than are read",
     "list with white space",
     "number item",
     "string item",
@@ -73,7 +75,7 @@ const KINDS: [&str; 16] = [
     "true or false",
 ];
 
-/// The reading that this type replaced: one raw value for each item.
+/// The reference reading: one raw value for each item.
 pub struct OldIterations(Vec<Box<RawValue>>);
 
 impl Lenient for OldIterations {
@@ -83,15 +85,41 @@ impl Lenient for OldIterations {
 }
 
 lenient_struct! {
-    /// A usage that reads its iteration list the old way.
+    /// A usage that reads its iteration list the reference way.
     pub struct OldUsage ignoring [] {
         /// The iteration list.
         iterations: OldIterations = "iterations",
+        /// The output token details, which make a line final too.
+        output_tokens_details: OutputTokensDetails = "output_tokens_details",
     }
 }
 
-/// What the old reading gives for a usage that holds `value`: the number of items,
-/// the tally and whether a line with that usage alone is final.
+lenient_struct! {
+    /// A message with the fields that decide whether its line is final.
+    pub struct OldMessage ignoring [] {
+        /// Why the response stopped.
+        stop_reason: String = "stop_reason",
+        /// The usage.
+        usage: OldUsage = "usage",
+    }
+}
+
+impl OldMessage {
+    /// The rule for a final line from before the items of the list were read.
+    fn is_final(&self) -> bool {
+        self.stop_reason.is_some()
+            || self.usage.as_ref().is_some_and(|usage| {
+                usage.output_tokens_details.is_some()
+                    || usage
+                        .iterations
+                        .as_ref()
+                        .is_some_and(|list| !list.0.is_empty())
+            })
+    }
+}
+
+/// What the reference reading gives for a usage that holds `value`: the number of
+/// items, the tally of the usage and whether a line with that usage alone is final.
 fn old_reading(value: &str, space: &str) -> (Option<usize>, FieldTally, bool) {
     let usage: OldUsage =
         serde_json::from_str(&format!(r#"{{"iterations":{space}{value}{space}}}"#))
@@ -137,9 +165,32 @@ fn raw(json: &str) -> Box<RawValue> {
     RawValue::from_string(json.to_owned()).expect("JSON")
 }
 
+/// Holds the items read of a list to the raw values of the reference reading: each
+/// object among the first [`MAX_ITERATIONS`] is read and the rest is counted.
+fn assert_items(new: &Iterations, old: &OldIterations, case: &str) {
+    let first = &old.0[..old.0.len().min(MAX_ITERATIONS)];
+    let objects: Vec<Iteration> = first
+        .iter()
+        .filter_map(|item| serde_json::from_str(item.get()).ok())
+        .collect();
+    assert_eq!(new.items().len(), objects.len(), "items, {case}");
+    let mut tally = FieldTally {
+        unknown: 0,
+        mismatched: u32::try_from(first.len() - objects.len()).expect("few items"),
+    };
+    for (read, expected) in new.items().iter().zip(&objects) {
+        assert_eq!(read.kind, expected.kind, "type, {case}");
+        tally += expected.field_tally();
+    }
+    assert_eq!(Lenient::tally(new), tally, "tally, {case}");
+    let dropped = u64::try_from(old.0.len() - first.len()).expect("fits");
+    assert_eq!(new.dropped(), dropped, "dropped, {case}");
+}
+
 /// Holds both readings of `value` to each other: alone and in a line.
 fn assert_same_reading(value: &str, space: &str, case: &str) {
-    let old = OldIterations::from_raw(&raw(value)).map(|list| list.0.len());
+    let old_list = OldIterations::from_raw(&raw(value));
+    let old = old_list.as_ref().map(|list| list.0.len());
     let new = Iterations::from_raw(&raw(value));
     assert_eq!(new.as_ref().map(Iterations::len), old, "length, {case}");
     assert_eq!(
@@ -147,11 +198,16 @@ fn assert_same_reading(value: &str, space: &str, case: &str) {
         old.map(|len| len == 0),
         "emptiness, {case}"
     );
-    assert_eq!(
-        new_reading(value, space),
-        old_reading(value, space),
-        "line, {case}"
-    );
+    let (new_len, new_tally, new_final) = new_reading(value, space);
+    let (old_len, old_tally, old_final) = old_reading(value, space);
+    assert_eq!((new_len, new_final), (old_len, old_final), "line, {case}");
+    match (&new, &old_list) {
+        (Some(new), Some(old)) => {
+            assert_items(new, old, case);
+            assert_eq!(new_tally, Lenient::tally(new), "line tally, {case}");
+        }
+        _ => assert_eq!(new_tally, old_tally, "line tally, {case}"),
+    }
 }
 
 /// Random values for an iteration list, which count the kinds they make.
@@ -189,6 +245,9 @@ impl RandomValues {
             1 => "list of one item",
             _ => "list of many items",
         });
+        if count > MAX_ITERATIONS {
+            self.see("list of more items than are read");
+        }
         let list = self.list(count, MOST_DEPTH);
         if list.contains([' ', '\n', '\t', '\r']) {
             self.see("list with white space");
@@ -338,17 +397,13 @@ fn lists_count_their_items_at_the_top_level_only() {
     for (value, len) in cases {
         let list = Iterations::from_raw(&raw(value)).expect("a list");
         assert_eq!((list.len(), list.is_empty()), (len, len == 0), "{value}");
-        let tally = FieldTally::default();
-        assert_eq!(
-            new_reading(value, ""),
-            (Some(len), tally, len > 0),
-            "{value}"
-        );
+        let (read_len, _, is_final) = new_reading(value, "");
+        assert_eq!((read_len, is_final), (Some(len), len > 0), "{value}");
         assert_same_reading(value, "", value);
     }
     let deep = format!("[{}{},0]", "[".repeat(MOST_LEVELS), "]".repeat(MOST_LEVELS));
-    let tally = FieldTally::default();
-    assert_eq!(new_reading(&deep, ""), (Some(2), tally, true));
+    let (len, _, is_final) = new_reading(&deep, "");
+    assert_eq!((len, is_final), (Some(2), true));
     assert_same_reading(&deep, "", "deeply nested item");
 }
 
@@ -389,24 +444,91 @@ fn white_space_around_a_value_never_reaches_the_reading() {
     for space in WHITE_SPACE {
         assert_eq!(raw(&format!("{space}[1, 2]{space}")).get(), "[1, 2]");
         let tally = FieldTally::default();
-        assert_eq!(new_reading("[1, 2]", space), (Some(2), tally, true));
+        assert_eq!(new_reading("[{}, {}]", space), (Some(2), tally, true));
         assert_eq!(new_reading("[]", space), (Some(0), tally, false));
         assert_eq!(new_reading("null", space), (None, tally, false));
         assert_eq!(new_reading(r#""[1]""#, space), (None, mismatched, false));
     }
 }
 
-#[test]
-fn a_list_keeps_nothing_but_the_number_of_its_items() {
-    let value = "[ \"\\u00e9\" ,\n\t{\"a\" : [ 1 , 2 ] }\r\n, \"\\ud800\" ]";
-    let list = iterations_of(value, " \n ");
-    assert_eq!(list.len(), 3);
-    assert_eq!(size_of::<Iterations>(), size_of::<usize>());
+/// A line with `message` as its message.
+fn line_with(message: &str) -> AssistantLine {
+    let text = format!(r#"{{"type":"assistant","message":{message}}}"#);
+    match parse_line(text.as_bytes(), 1) {
+        Ok(Some(Record::Assistant(line))) => *line,
+        _ => panic!("an assistant line"),
+    }
 }
 
 #[test]
-fn debug_prints_the_number_of_items_only() {
-    let list = iterations_of(r#"[{"note":"secret canary"},{}]"#, "");
-    assert_eq!(format!("{list:?}"), "Iterations { len: 2 }");
-    assert_eq!(format!("{list:#?}"), "Iterations {\n    len: 2,\n}");
+fn a_line_is_final_by_the_same_rule_as_before_its_items_were_read() {
+    const STOP_REASONS: [&str; 5] = [
+        "",
+        r#""stop_reason":null,"#,
+        r#""stop_reason":null,"#,
+        r#""stop_reason":"refusal","#,
+        r#""stop_reason":5,"#,
+    ];
+    const STOP_DETAILS: [&str; 4] = [
+        "",
+        r#""stop_details":null,"#,
+        r#""stop_details":{"type":"refusal","category":"bio"},"#,
+        r#""stop_details":{},"#,
+    ];
+    const TOKEN_DETAILS: [&str; 5] = [
+        "",
+        r#""output_tokens_details":null,"#,
+        r#""output_tokens_details":null,"#,
+        r#""output_tokens_details":{"thinking_tokens":0},"#,
+        r#""output_tokens_details":[],"#,
+    ];
+    const OTHER_FIELDS: [&str; 3] = [
+        "",
+        r#""speed":"fast","service_tier":"standard","#,
+        r#""server_tool_use":{},"cache_creation":{},"#,
+    ];
+    let mut values = RandomValues {
+        rng: SplitMix64::new(0),
+        seen: BTreeMap::new(),
+    };
+    let mut finals = [0, 0];
+    for seed in 0..RANDOM_CASES {
+        values.rng = SplitMix64::new(seed);
+        let iterations = values.value();
+        let message = format!(
+            r#"{{{}{}"usage":{{{}{}"iterations":{iterations}}}}}"#,
+            values.rng.pick(&STOP_REASONS),
+            values.rng.pick(&STOP_DETAILS),
+            values.rng.pick(&TOKEN_DETAILS),
+            values.rng.pick(&OTHER_FIELDS),
+        );
+        let old: OldMessage = serde_json::from_str(&message).expect("a message");
+        let is_final = line_with(&message).is_final();
+        assert_eq!(is_final, old.is_final(), "seed {seed}");
+        finals[usize::from(is_final)] += 1;
+    }
+    assert!(finals.iter().all(|count| *count > 100), "{finals:?}");
+}
+
+#[test]
+fn a_list_keeps_a_fixed_number_of_items_of_a_fixed_size() {
+    // What the memory bound of a line counts on, next to the names of the items.
+    assert!(size_of::<Iteration>() <= 160, "{}", size_of::<Iteration>());
+    let value = format!("[{}{{}}]", "{},".repeat(2 * MAX_ITERATIONS));
+    let list = iterations_of(&value, " \n ");
+    assert_eq!(list.len(), 2 * MAX_ITERATIONS + 1);
+    assert_eq!(list.items().len(), MAX_ITERATIONS);
+}
+
+#[test]
+fn debug_prints_the_counts_only() {
+    let list = iterations_of(r#"[{"type":"secret canary","note":0},{},7]"#, "");
+    assert_eq!(
+        format!("{list:?}"),
+        "Iterations { len: 3, dropped: 0, tally: FieldTally { unknown: 0, mismatched: 1 }, .. }"
+    );
+    assert_eq!(
+        format!("{:?}", list.items()[0]),
+        "Iteration { tally: FieldTally { unknown: 1, mismatched: 0 }, .. }"
+    );
 }

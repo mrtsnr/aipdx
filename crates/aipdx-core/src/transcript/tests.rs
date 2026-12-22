@@ -16,6 +16,8 @@ const FIRST: ParseCounters = ParseCounters {
     invalid_blocks: 23,
     dropped_blocks: 29,
     dropped_result_items: 31,
+    unknown_iteration_types: 83,
+    dropped_usage_entries: 89,
 };
 /// Other primes, none of them in [`FIRST`].
 const SECOND: ParseCounters = ParseCounters {
@@ -30,6 +32,8 @@ const SECOND: ParseCounters = ParseCounters {
     invalid_blocks: 71,
     dropped_blocks: 73,
     dropped_result_items: 79,
+    unknown_iteration_types: 97,
+    dropped_usage_entries: 101,
 };
 
 #[test]
@@ -50,6 +54,8 @@ fn parser_counters_add_up_field_by_field() {
         invalid_blocks: 94,
         dropped_blocks: 102,
         dropped_result_items: 110,
+        unknown_iteration_types: 180,
+        dropped_usage_entries: 190,
     };
     assert_eq!(sum, expected);
 }
