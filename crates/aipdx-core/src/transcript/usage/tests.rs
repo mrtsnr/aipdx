@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 use serde_json::value::RawValue;
 
-use super::{AssistantLine, Iterations};
+use super::Iterations;
 use crate::testutil::random::SplitMix64;
 use crate::transcript::envelope::{FieldTally, Lenient, from_raw_json, lenient_struct};
-use crate::transcript::{Record, parse_line};
+use crate::transcript::{AssistantLine, Record, parse_line};
 
 /// Random values held to the old reading.
 const RANDOM_CASES: u64 = 2000;

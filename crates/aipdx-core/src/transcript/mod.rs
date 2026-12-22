@@ -15,6 +15,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 mod text_chunks;
+mod usage;
 
 use std::fmt;
 
@@ -31,10 +32,11 @@ pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
-    AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
-    TitleKind, TitleLine, Usage, UserLine, UserMessage,
+    AssistantLine, AssistantMessage, LastPromptLine, Origin, TitleKind, TitleLine, UserLine,
+    UserMessage,
 };
 pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
+pub use usage::{Iterations, OutputTokensDetails, Usage};
 
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;
