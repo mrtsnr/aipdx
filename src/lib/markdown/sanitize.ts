@@ -48,7 +48,7 @@ const FORBID_TAGS = [
 ]
 const FORBID_ATTR = ['style', 'background', 'srcset', 'poster', 'action', 'ping']
 
-// Whole class names of Shiki, the task list and alert plugins and the table rules; anything else is dropped.
+// Whole class names of Shiki, the task list and alert plugins and the table and heading rules; anything else is dropped.
 const ALLOWED_CLASSES = [
   /^shiki$/u,
   /^shiki-themes$/u,
@@ -59,6 +59,7 @@ const ALLOWED_CLASSES = [
   /^markdown-alert(?:-(?:note|tip|important|warning|caution|title))?$/u,
   /^markdown-align-(?:left|center|right)$/u,
   /^markdown-table$/u,
+  /^markdown-heading-[1-6]$/u,
 ]
 
 const LIST_START = /^\d{1,9}$/u

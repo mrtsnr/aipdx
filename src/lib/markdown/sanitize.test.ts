@@ -342,6 +342,7 @@ describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
     'task-list', 'task-list-', 'task-list-item-', 'xtask-list-item', 'task-list-container-x',
     'markdown-alert-', 'markdown-alert-danger', 'markdown-alertx', 'xmarkdown-alert', 'markdown-alert-note-x',
     'markdown-align-', 'markdown-align-justify', 'markdown-align-leftx', 'markdown-tables', 'xmarkdown-table',
+    'markdown-heading-', 'markdown-heading-0', 'markdown-heading-7', 'markdown-heading-12', 'xmarkdown-heading-1',
     'markdown-image', 'markdown-target',
   ])('drops the class "%s"', (name) => {
     expect(clean(`<span class="${name}">x</span>`)).toBe('<span>x</span>')

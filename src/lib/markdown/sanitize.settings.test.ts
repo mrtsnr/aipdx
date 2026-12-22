@@ -91,6 +91,7 @@ describe('sanitizer settings', () => {
         '/^markdown-alert(?:-(?:note|tip|important|warning|caution|title))?$/u',
         '/^markdown-align-(?:left|center|right)$/u',
         '/^markdown-table$/u',
+        '/^markdown-heading-[1-6]$/u',
       ],
       linkProtocols: ['https:'],
       attributeElements: {

@@ -187,9 +187,48 @@ describe('alerts', () => {
   })
 })
 
+describe('headings', () => {
+  it.each([
+    ['#', 'h3', 1],
+    ['##', 'h4', 2],
+    ['###', 'h5', 3],
+    ['####', 'h6', 4],
+    ['#####', 'h6', 5],
+    ['######', 'h6', 6],
+  ])('shows %s as %s and keeps the written level in the class', (marks, tag, level) => {
+    expect(show(`${marks} a *b*\n`)).toBe(`<${tag} class="markdown-heading-${level}">a <em>b</em></${tag}>\n`)
+  })
+
+  // A parser would repair a closing tag of another level, so the worker's own output is checked too.
+  it('closes a heading with the tag that opened it', () => {
+    expect(render('# a').html).toBe('<h3 class="markdown-heading-1">a</h3>\n')
+  })
+
+  it('shifts underlined headings and those in quotes, lists and alerts too', () => {
+    const html = show('a\n===\n\nb\n---\n\n> # c\n\n- ## d\n\n> [!NOTE]\n> # e\n')
+    expect(html.match(/<h\d class="markdown-heading-\d">\w/gu)).toEqual([
+      '<h3 class="markdown-heading-1">a',
+      '<h4 class="markdown-heading-2">b',
+      '<h3 class="markdown-heading-1">c',
+      '<h4 class="markdown-heading-2">d',
+      '<h3 class="markdown-heading-1">e',
+    ])
+    expect(html).not.toMatch(/<h[12]/u)
+  })
+
+  it('leaves seven marks and marks in code as text', () => {
+    expect(show('####### a\n\n`# b`\n')).toBe('<p>####### a</p>\n<p><code># b</code></p>\n')
+  })
+
+  it('keeps the heading order of the page', async () => {
+    const page = '<h1>History</h1><h2>Session</h2>'
+    expect(await brokenRules(`${page}${show('# a\n\n## b\n\n### c\n\n#### d\n\n##### e\n')}`)).toEqual([])
+  })
+})
+
 it('writes only class names that the sanitizer knows', () => {
   const kinds = ['NOTE', 'TIP', 'IMPORTANT', 'WARNING', 'CAUTION'].map((kind) => `> [!${kind}]\n> a\n`).join('\n')
-  const names = new Set(classNames(render(`${kinds}\n- [ ] a\n- [x] b\n\n|l|c|r|\n|:-|:-:|-:|\n|1|2|3|\n`).html))
+  const names = new Set(classNames(render(`${kinds}\n- [ ] a\n- [x] b\n\n|l|c|r|\n|:-|:-:|-:|\n|1|2|3|\n\n# h\n\n###### i\n`).html))
   const patterns = sanitizerRules().classPatterns.map((text) => new RegExp(text.slice(1, -2), 'u'))
   expect(names.size).toBeGreaterThan(10)
   for (const name of names) expect(patterns.some((pattern) => pattern.test(name)), name).toBe(true)

@@ -239,7 +239,7 @@ describe('worker output through the sanitizer', () => {
   it('keeps highlighted code intact', async () => {
     const { html } = await render(`# Title\n\n${fence('rust', 'fn main() {}')}\n[docs](https://example.com) [jump](#title)`)
     const output = sanitizeMarkdownHtml(html)
-    expect(output).toContain('<h1>Title</h1>')
+    expect(output).toContain('<h3 class="markdown-heading-1">Title</h3>')
     expect(output).toMatch(/<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+" tabindex="0"><code>/u)
     expect(output).toContain('<a href="https://example.com/">docs</a>')
     expect(output).toContain('<a href="#title">jump</a>')
