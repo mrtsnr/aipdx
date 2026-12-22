@@ -33,6 +33,9 @@ ashpd.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# The mock runtime, for tests that call the commands and receive the events of the
+# application with its own capabilities. Adds no crate.
+tauri = { workspace = true, features = ["test"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Fake sysfs trees for the GPU detection tests.

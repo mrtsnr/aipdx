@@ -20,6 +20,8 @@ tokio v1.54.1
 │           ├── tauri feature "common-controls-v6"
 │           │   └── tauri feature "default"
 │           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           │       [dev-dependencies]
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "compression"
 │           │   └── tauri feature "default" (*)
 │           ├── tauri feature "dbus"
@@ -30,6 +32,9 @@ tokio v1.54.1
 │           ├── tauri feature "tauri-runtime-wry"
 │           │   └── tauri feature "wry"
 │           │       └── tauri feature "default" (*)
+│           ├── tauri feature "test"
+│           │   [dev-dependencies]
+│           │   └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "webkit2gtk"
 │           │   └── tauri feature "wry" (*)
 │           ├── tauri feature "webview2-com"
@@ -81,6 +86,8 @@ tokio v1.54.1
 │           ├── tauri feature "common-controls-v6"
 │           │   └── tauri feature "default"
 │           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           │       [dev-dependencies]
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "compression"
 │           │   └── tauri feature "default" (*)
 │           ├── tauri feature "dbus"
@@ -91,6 +98,9 @@ tokio v1.54.1
 │           ├── tauri feature "tauri-runtime-wry"
 │           │   └── tauri feature "wry"
 │           │       └── tauri feature "default" (*)
+│           ├── tauri feature "test"
+│           │   [dev-dependencies]
+│           │   └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "webkit2gtk"
 │           │   └── tauri feature "wry" (*)
 │           ├── tauri feature "webview2-com"
@@ -142,6 +152,8 @@ tokio v1.54.1
 │           ├── tauri feature "common-controls-v6"
 │           │   └── tauri feature "default"
 │           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           │       [dev-dependencies]
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "compression"
 │           │   └── tauri feature "default" (*)
 │           ├── tauri feature "dbus"
@@ -152,6 +164,9 @@ tokio v1.54.1
 │           ├── tauri feature "tauri-runtime-wry"
 │           │   └── tauri feature "wry"
 │           │       └── tauri feature "default" (*)
+│           ├── tauri feature "test"
+│           │   [dev-dependencies]
+│           │   └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "webkit2gtk"
 │           │   └── tauri feature "wry" (*)
 │           ├── tauri feature "webview2-com"
@@ -203,6 +218,8 @@ tokio v1.54.1
 │           ├── tauri feature "common-controls-v6"
 │           │   └── tauri feature "default"
 │           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           │       [dev-dependencies]
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "compression"
 │           │   └── tauri feature "default" (*)
 │           ├── tauri feature "dbus"
@@ -213,6 +230,9 @@ tokio v1.54.1
 │           ├── tauri feature "tauri-runtime-wry"
 │           │   └── tauri feature "wry"
 │           │       └── tauri feature "default" (*)
+│           ├── tauri feature "test"
+│           │   [dev-dependencies]
+│           │   └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "webkit2gtk"
 │           │   └── tauri feature "wry" (*)
 │           ├── tauri feature "webview2-com"
@@ -266,6 +286,8 @@ tokio v1.54.1
 │           ├── tauri feature "common-controls-v6"
 │           │   └── tauri feature "default"
 │           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
+│           │       [dev-dependencies]
+│           │       └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "compression"
 │           │   └── tauri feature "default" (*)
 │           ├── tauri feature "dbus"
@@ -276,6 +298,9 @@ tokio v1.54.1
 │           ├── tauri feature "tauri-runtime-wry"
 │           │   └── tauri feature "wry"
 │           │       └── tauri feature "default" (*)
+│           ├── tauri feature "test"
+│           │   [dev-dependencies]
+│           │   └── aipdx v0.1.0 (<workspace>/src-tauri) (*)
 │           ├── tauri feature "webkit2gtk"
 │           │   └── tauri feature "wry" (*)
 │           ├── tauri feature "webview2-com"

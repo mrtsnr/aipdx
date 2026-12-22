@@ -17,7 +17,15 @@ pub const fn requires_dev_identity(debug_assertions: bool, loads_dev_server: boo
 /// `cargo build --release` and `tauri dev --release` leave off.
 #[must_use]
 pub const fn binary_requires_dev_identity() -> bool {
-    requires_dev_identity(cfg!(debug_assertions), tauri::is_dev())
+    build_requires_dev_identity(tauri::is_dev())
+}
+
+/// [`requires_dev_identity`] for a binary compiled like this one, given whether it
+/// loads the development server. Test binaries always load it, so their tests reach
+/// the part that the debug assertions decide through this.
+#[must_use]
+pub const fn build_requires_dev_identity(loads_dev_server: bool) -> bool {
+    requires_dev_identity(cfg!(debug_assertions), loads_dev_server)
 }
 
 /// Raised when the identifier still lacks [`DEV_SUFFIX`] after it was applied.
@@ -78,6 +86,7 @@ pub fn check_dev_identifier(identifier: &str) -> Result<(), MissingDevSuffix> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::indexer::BuildKind;
 
     /// Identifier from `tauri.conf.json`: what a build without `-c` starts with.
     fn base_identifier() -> String {
@@ -126,6 +135,38 @@ mod tests {
         enforce_dev_identifier(&mut identifier).expect("guard accepts the result");
         assert_eq!(identifier, merged_dev_identifier());
         assert_eq!(identifier, format!("{}{DEV_SUFFIX}", base_identifier()));
+    }
+
+    /// The identifier that `main` starts with, for a binary compiled like this test
+    /// binary but bundling its frontend instead of loading the development server.
+    fn identifier_of_a_bundled_build() -> String {
+        let mut identifier = base_identifier();
+        if build_requires_dev_identity(false) {
+            enforce_dev_identifier(&mut identifier).expect("guard accepts the result");
+        }
+        identifier
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_binary_is_a_development_build_under_the_dev_identity() {
+        assert!(build_requires_dev_identity(false));
+        assert_eq!(
+            BuildKind::of(build_requires_dev_identity(false)),
+            BuildKind::Development
+        );
+        assert!(identifier_of_a_bundled_build().ends_with(DEV_SUFFIX));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_bundled_release_binary_is_a_release_build_under_its_own_identity() {
+        assert!(!build_requires_dev_identity(false));
+        assert_eq!(
+            BuildKind::of(build_requires_dev_identity(false)),
+            BuildKind::Release
+        );
+        assert_eq!(identifier_of_a_bundled_build(), base_identifier());
     }
 
     #[test]
