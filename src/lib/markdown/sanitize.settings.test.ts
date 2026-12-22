@@ -31,10 +31,11 @@ vi.mock('dompurify', async (importOriginal) => {
 
 const EXPECTED_CONFIG = {
   ALLOWED_TAGS: [
-    'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
-    'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
+    'a', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'input',
+    'label', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead',
+    'tr', 'ul',
   ],
-  ALLOWED_ATTR: ['class', 'href', 'start', 'tabindex'],
+  ALLOWED_ATTR: ['class', 'href', 'start', 'tabindex', 'type', 'checked', 'disabled'],
   FORBID_TAGS: [
     'style', 'link', 'meta', 'iframe', 'form', 'button', 'video', 'audio', 'source', 'track',
     'picture', 'svg', 'math', 'textarea', 'select', 'details', 'dialog', 'img', 'object', 'embed',
@@ -86,9 +87,21 @@ describe('sanitizer settings', () => {
         '/^github-(?:light|dark)$/u',
         '/^__shiki_[0-9a-z]+$/u',
         '/^line$/u',
+        '/^task-list-(?:container|item|item-checkbox|item-label)$/u',
+        '/^markdown-alert(?:-(?:note|tip|important|warning|caution|title))?$/u',
+        '/^markdown-align-(?:left|center|right)$/u',
+        '/^markdown-table$/u',
       ],
       linkProtocols: ['https:'],
-      attributeElements: { class: EXPECTED_CONFIG.ALLOWED_TAGS, href: ['a'], start: ['ol'], tabindex: ['pre'] },
+      attributeElements: {
+        class: EXPECTED_CONFIG.ALLOWED_TAGS,
+        href: ['a'],
+        start: ['ol'],
+        tabindex: ['pre', 'div'],
+        type: ['input'],
+        checked: ['input'],
+        disabled: ['input'],
+      },
     })
   })
 

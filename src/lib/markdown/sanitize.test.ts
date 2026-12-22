@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { sanitizeMarkdownHtml } from './sanitize'
 
 const ALLOWED_TAGS = new Set([
-  'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
-  'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
+  'a', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'input',
+  'label', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead',
+  'tr', 'ul',
 ])
-const ALLOWED_ATTRIBUTES = new Set(['class', 'href', 'start', 'tabindex'])
+const ALLOWED_ATTRIBUTES = new Set(['class', 'href', 'start', 'tabindex', 'type', 'checked', 'disabled'])
 
 function parse(html: string): DocumentFragment {
   const template = document.createElement('template')
@@ -214,6 +215,7 @@ describe('sanitizeMarkdownHtml: each attribute on its own element', () => {
     ['start', 'ol', ' 007 ', '7'],
     ['start', 'ol', '999999999', '999999999'],
     ['tabindex', 'pre', '0', '0'],
+    ['class', 'label', 'task-list-item-label x', 'task-list-item-label'],
   ]
 
   it.each(kept)('keeps %s on %s: "%s" is written as "%s"', (name, tag, raw, written) => {
@@ -224,6 +226,9 @@ describe('sanitizeMarkdownHtml: each attribute on its own element', () => {
     ['href', 'https://example.com/', ['a']],
     ['start', '3', ['ol']],
     ['tabindex', '0', ['pre']],
+    ['type', 'checkbox', ['input']],
+    ['checked', 'checked', ['input']],
+    ['disabled', 'disabled', ['input']],
   ]
   // Table parts lose their tags outside a table, so they are tried inside one.
   const inTable = (part: string) => `<table>${part}</table>`
@@ -231,7 +236,8 @@ describe('sanitizeMarkdownHtml: each attribute on its own element', () => {
   it.each(owners)('drops %s from every other element', (name, value, elements) => {
     for (const tag of ALLOWED_TAGS) {
       if (elements.includes(tag)) continue
-      const element = `<${tag} ${name}="${value}"></${tag}>`
+      const type = tag === 'input' ? ' type="checkbox"' : ''
+      const element = `<${tag}${type} ${name}="${value}"></${tag}>`
       const output = clean(['tbody', 'td', 'th', 'thead', 'tr'].includes(tag) ? inTable(element) : element)
       expect(parse(output).querySelector(tag), tag).not.toBeNull()
       expect(parse(output).querySelector(`[${name}]:not(pre)`), tag).toBeNull()
@@ -269,6 +275,39 @@ describe('sanitizeMarkdownHtml: each attribute on its own element', () => {
   )
 })
 
+describe('sanitizeMarkdownHtml: check boxes', () => {
+  const CLOSED = '<input type="checkbox" disabled="">'
+
+  it('closes a check box that the worker left open', () => {
+    expect(clean('<input type="checkbox">')).toBe(CLOSED)
+    expect(clean('<input type="checkbox" onchange="alert(1)" name="a" value="b" form="c" autofocus required>')).toBe(CLOSED)
+  })
+
+  it('writes checked and disabled without the value they came with', () => {
+    expect(clean('<input type="checkbox" checked="evil" disabled="false">')).toBe('<input type="checkbox" checked="" disabled="">')
+  })
+
+  it.each([
+    '', ' type=""', ' type="text"', ' type="image" src="https://evil.example/x"', ' type="submit" formaction="x"',
+    ' type="password"', ' type="file"', ' type="hidden"', ' type="radio"', ' type="CHECKBOX"', ' type=" checkbox"',
+    ' type="checkbox&#0;"', ' type="text" type="checkbox"',
+  ])('removes <input%s> and still cleans what follows', (attributes) => {
+    expect(clean(`a<input${attributes}><img src="x" onerror="alert(1)"><b onclick="alert(1)">b</b>`)).toBe('ab')
+  })
+})
+
+describe('sanitizeMarkdownHtml: elements that scroll', () => {
+  it('makes only the element around a table a tab stop', () => {
+    expect(clean('<div class="markdown-table"><table></table></div>')).toBe(
+      '<div class="markdown-table" tabindex="0"><table></table></div>',
+    )
+    expect(clean('<div tabindex="0">a</div><div class="markdown-alert" tabindex="0">b</div>')).toBe(
+      '<div>a</div><div class="markdown-alert">b</div>',
+    )
+    expect(clean('<p class="markdown-table" tabindex="0">a</p>')).toBe('<p class="markdown-table">a</p>')
+  })
+})
+
 describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
   it('keeps the Markdown structure', () => {
     const html =
@@ -300,6 +339,10 @@ describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
     'x__shiki_a1', '__shiki_a1-app', '__shiki_A1', '__shiki_',
     'xline', 'linex', 'app-line',
     'app-language-x', 'xlanguage-ts', 'language-ts/app', 'language-', 'language-ts!', 'language-ts',
+    'task-list', 'task-list-', 'task-list-item-', 'xtask-list-item', 'task-list-container-x',
+    'markdown-alert-', 'markdown-alert-danger', 'markdown-alertx', 'xmarkdown-alert', 'markdown-alert-note-x',
+    'markdown-align-', 'markdown-align-justify', 'markdown-align-leftx', 'markdown-tables', 'xmarkdown-table',
+    'markdown-image', 'markdown-target',
   ])('drops the class "%s"', (name) => {
     expect(clean(`<span class="${name}">x</span>`)).toBe('<span>x</span>')
     expect(clean(`<code class="${name} line">x</code>`)).toBe('<code class="line">x</code>')

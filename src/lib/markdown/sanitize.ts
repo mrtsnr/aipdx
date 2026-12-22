@@ -2,13 +2,13 @@
  * The only way Markdown HTML reaches the page: worker output is cleaned here,
  * on the main thread, right before it is inserted with `{@html}`.
  *
- * Tags are an allow list of what markdown-it and Shiki emit. An attribute stays only on the
+ * Tags are an allow list of what markdown-it, its plugins and Shiki emit. An attribute stays only on the
  * elements its rule names, and only with the value the rule gives back, never the value it was
  * checked from. The exception is `is`, which DOMPurify empties instead of removing it.
  * Links keep a `#fragment` (in-page jump) or a normalized `https:` URL; anything else
  * loses its `href`, app addresses (`#/...`) among them. The only attribute that carries free text of
- * the source is `href`. Images are not allowed yet, so nothing in the output can make the page load
- * a resource.
+ * the source is `href`. The only form control is the closed check box of a task list. Images are not
+ * allowed yet, so nothing in the output can make the page load a resource.
  */
 import DOMPurify, { type Config } from 'dompurify'
 
@@ -35,8 +35,9 @@ const ROUTE_PREFIX = '#/'
 const IGNORED_IN_URLS = /[\t\n\r]/gu
 
 const ALLOWED_TAGS = [
-  'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
-  'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
+  'a', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'input',
+  'label', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead',
+  'tr', 'ul',
 ]
 
 // Extra insurance: refused even if the allow list ever grows.
@@ -47,13 +48,17 @@ const FORBID_TAGS = [
 ]
 const FORBID_ATTR = ['style', 'background', 'srcset', 'poster', 'action', 'ping']
 
-// Classes that Shiki puts on code blocks; anything else is dropped.
+// Whole class names of Shiki, the task list and alert plugins and the table rules; anything else is dropped.
 const ALLOWED_CLASSES = [
   /^shiki$/u,
   /^shiki-themes$/u,
   /^github-(?:light|dark)$/u,
   /^__shiki_[0-9a-z]+$/u,
   /^line$/u,
+  /^task-list-(?:container|item|item-checkbox|item-label)$/u,
+  /^markdown-alert(?:-(?:note|tip|important|warning|caution|title))?$/u,
+  /^markdown-align-(?:left|center|right)$/u,
+  /^markdown-table$/u,
 ]
 
 const LIST_START = /^\d{1,9}$/u
@@ -61,7 +66,11 @@ const TAB_INDEX = 'tabindex'
 /** In the tab order at its place in the page. */
 const TAB_STOP = '0'
 /** Elements that may scroll sideways, so the keyboard has to reach them. */
-const SCROLLABLE_SELECTOR = 'pre'
+const SCROLLABLE_SELECTOR = 'pre, div.markdown-table'
+const INPUT = 'input'
+const TYPE = 'type'
+const CHECKBOX = 'checkbox'
+const DISABLED = 'disabled'
 
 interface AttributeRule {
   /** The elements that may carry the attribute. */
@@ -75,7 +84,10 @@ const ATTRIBUTE_RULES: ReadonlyMap<string, AttributeRule> = new Map([
   ['class', { elements: ALLOWED_TAGS, clean: allowedClasses }],
   ['href', { elements: ['a'], clean: safeHref }],
   ['start', { elements: ['ol'], clean: listStart }],
-  [TAB_INDEX, { elements: ['pre'], clean: (raw) => (raw === TAB_STOP ? TAB_STOP : null) }],
+  [TAB_INDEX, { elements: ['pre', 'div'], clean: (raw) => (raw === TAB_STOP ? TAB_STOP : null) }],
+  [TYPE, { elements: [INPUT], clean: (raw) => (raw === CHECKBOX ? CHECKBOX : null) }],
+  ['checked', { elements: [INPUT], clean: () => '' }],
+  [DISABLED, { elements: [INPUT], clean: () => '' }],
 ])
 
 // Settings that match a DOMPurify default are written out, so a changed default cannot loosen them.
@@ -103,8 +115,19 @@ purifier.addHook('uponSanitizeAttribute', (element, event) => {
   }
 })
 
+// An input without exactly this type is a text field or a button to the engine.
+purifier.addHook('uponSanitizeElement', (node, { tagName }) => {
+  if (tagName === INPUT && (node as Element).getAttribute(TYPE) !== CHECKBOX) (node as Element).remove()
+})
+
+// What the page relies on is written here, whatever the worker sent.
 purifier.addHook('afterSanitizeAttributes', (element) => {
-  if (element.matches(SCROLLABLE_SELECTOR)) element.setAttribute(TAB_INDEX, TAB_STOP)
+  if (element.matches(SCROLLABLE_SELECTOR)) {
+    element.setAttribute(TAB_INDEX, TAB_STOP)
+  } else {
+    element.removeAttribute(TAB_INDEX)
+  }
+  if (element.localName === INPUT) element.setAttribute(DISABLED, '')
 })
 
 /** Cleans untrusted Markdown HTML for `{@html}`. */

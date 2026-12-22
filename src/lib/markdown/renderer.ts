@@ -18,6 +18,7 @@ import {
   type HighlightLimit,
   type WorkerErrorCode,
 } from './protocol'
+import { addMarkdownRules } from './rules'
 
 export interface RenderOutput {
   html: string
@@ -51,6 +52,7 @@ const LINE_BREAK = '\n'
 export function createMarkdownRenderer(highlighter: CodeHighlighter | null): MarkdownRenderer {
   const md = new MarkdownIt({ html: false, linkify: true })
   md.linkify.set({ fuzzyEmail: false })
+  addMarkdownRules(md)
 
   return (markdown, limit = NO_HIGHLIGHT_LIMIT) => {
     const env = {}

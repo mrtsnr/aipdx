@@ -64,7 +64,7 @@ const mutations: Case[] = [
   ['math annotation', '<math><annotation-xml encoding="text/html"><p onclick="hostile()">x</p></annotation-xml></math>', ''],
   ['an allowed name in the svg namespace', '<svg><a href="https://evil.example/"><span>x</span></a></svg>', '<span>x</span>'],
   ['an allowed name in the math namespace', '<math><span class="line">x</span></math>', '<span class="line">x</span>'],
-  ['nested forms', '<form><div></form><form><p>x</p></form>', '<p>x</p>'],
+  ['nested forms', '<form><div></form><form><p>x</p></form>', '<div><p>x</p></div>'],
   ['template', '<template><script>hostile()</script><p>x</p></template>y', 'y'],
   ['template inside a table', '<table><template><tr onclick="hostile()"></tr></template><tr><td>x</td></tr></table>', '<table><tbody><tr><td>x</td></tr></tbody></table>'],
   ['comment closed early', 'a<!--><img src=x onerror=hostile()>-->b', 'a--&gt;b'],

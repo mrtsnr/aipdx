@@ -33,6 +33,7 @@ import {
 } from './protocol'
 import { sanitizeMarkdownHtml, type SanitizedHtml } from './sanitize'
 import { ShikiStyleSheet } from './styles'
+import './markdown.css'
 
 export { NO_HIGHLIGHT_LIMIT, type HighlightLimit } from './protocol'
 
