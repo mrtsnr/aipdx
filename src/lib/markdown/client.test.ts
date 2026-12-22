@@ -27,6 +27,20 @@ vi.mock('../ipc', async (importOriginal) => ({
 
 const CANARY = 'canary-transcript-text-7f3a'
 
+/** Worker HTML the sanitizer throws on, as DOMPurify can when a node cannot be removed; other HTML is cleaned. */
+const UNCLEANABLE = vi.hoisted(() => '<p>uncleanable</p>')
+
+vi.mock('./sanitize', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./sanitize')>()
+  return {
+    ...actual,
+    sanitizeMarkdownHtml: (html: string) => {
+      if (html === UNCLEANABLE) throw new Error(CANARY)
+      return actual.sanitizeMarkdownHtml(html)
+    },
+  }
+})
+
 type Listener = (event: Event) => void
 
 class FakeWorker implements MarkdownWorker {
@@ -199,6 +213,67 @@ describe('MarkdownClient: queue', () => {
     workers[0].prepared()
     await expect(result).resolves.toEqual({ kind: 'text', text: '# a' })
     expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.unexpectedMessage])
+  })
+})
+
+describe('MarkdownClient: a block whose HTML cannot be cleaned', () => {
+  const PENDING = 'pending' as const
+
+  /** The result once every settled promise has run, or `PENDING`; a promise left hanging fails at once. */
+  async function resultNow(result: Promise<RenderedMarkdown>): Promise<RenderedMarkdown | typeof PENDING> {
+    await vi.advanceTimersByTimeAsync(0)
+    return Promise.race([result, Promise.resolve(PENDING)])
+  }
+
+  it('shows the block as text and goes on with the next one', async () => {
+    const client = createClient()
+    const failing = client.render('# a')
+    const next = client.render('b')
+    const [worker] = workers
+    worker.ready()
+    expect.soft(() => worker.answer(UNCLEANABLE)).not.toThrow()
+    expect.soft(await resultNow(failing)).toEqual({ kind: 'text', text: '# a' })
+    expect.soft(requests(worker)).toEqual(['render # a', 'render b'])
+    worker.answer('<p>b</p>')
+    expect(await resultNow(next)).toEqual({ kind: 'html', html: '<p>b</p>' })
+    expect(workers).toHaveLength(1)
+  })
+
+  it('reports a code and nothing of the error', async () => {
+    const consoleError = vi.spyOn(console, 'error')
+    const client = createClient()
+    const result = client.render(CANARY)
+    workers[0].ready()
+    workers[0].answer(UNCLEANABLE)
+    expect(await resultNow(result)).toEqual({ kind: 'text', text: CANARY })
+    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.renderFailed, component: 'markdown' }]])
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('prepares no language for the block', async () => {
+    const client = createClient()
+    const result = client.render('code', { onUpdate: vi.fn() })
+    workers[0].ready()
+    workers[0].answer(UNCLEANABLE, '', [], ['zig'])
+    expect(await resultNow(result)).toEqual({ kind: 'text', text: 'code' })
+    expect(requests(workers[0])).toEqual(['render code'])
+  })
+
+  it('keeps the first version when only the render again cannot be cleaned, and goes on', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    const result = client.render('code', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>code</p>', '', [], ['zig'])
+    worker.prepared()
+    const next = client.render('b')
+    worker.answer(UNCLEANABLE)
+    expect(requests(worker)).toEqual(['render code', 'prepare zig', 'render code', 'render b'])
+    worker.answer('<p>b</p>')
+    expect(await resultNow(result)).toEqual({ kind: 'html', html: '<p>code</p>' })
+    expect(await resultNow(next)).toEqual({ kind: 'html', html: '<p>b</p>' })
+    expect(onUpdate).not.toHaveBeenCalled()
   })
 })
 
