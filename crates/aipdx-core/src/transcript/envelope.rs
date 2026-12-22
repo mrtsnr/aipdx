@@ -17,7 +17,9 @@
 //! A field of text that a person, a model or a tool wrote is read with
 //! [`lossy_text`]: an escape of an unpaired UTF-16 surrogate, which no Rust string
 //! holds, becomes U+FFFD there instead of costing the whole text. Ids, names, times
-//! and other fields that are not such text are read as they are or not at all.
+//! and other fields that are not such text are read as they are or not at all. A field
+//! read with [`short_value`] is read up to a fixed length only, and one read with
+//! [`object_with_short_keys`] only when its keys keep to that length.
 //!
 //! The visitor borrows the raw value of each field from the input, so these types can
 //! only be read from a complete line in memory (`serde_json::from_slice`), not from a
@@ -27,7 +29,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::{AddAssign, RangeInclusive};
 
-use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, Unexpected, Visitor};
+use serde::de::{
+    Deserialize, DeserializeOwned, Deserializer, Error, IgnoredAny, MapAccess, Unexpected, Visitor,
+};
 use serde_json::value::RawValue;
 
 use crate::sensitive::Sensitive;
@@ -35,11 +39,19 @@ use crate::sensitive::Sensitive;
 /// The JSON text of `null`, as a raw value holds it.
 const NULL: &str = "null";
 
+/// The first byte of a JSON object.
+const OBJECT_START: u8 = b'{';
+
 /// What a record type expects to read, as its errors say.
 const EXPECTED_OBJECT: &str = "a JSON object";
 
 /// The message for a value that could not be read in place.
 const UNREADABLE_VALUE: &str = "a field value could not be read";
+
+/// Most bytes of the JSON text of a name, a count or an object key that is read
+/// through [`short_value`] or [`object_with_short_keys`], its quotes and escapes
+/// included.
+pub(crate) const MAX_SHORT_JSON_BYTES: usize = 1024;
 
 /// The bytes that go on a UTF-8 sequence after its lead byte.
 const CONTINUATION_BYTES: RangeInclusive<u8> = 0x80..=0xBF;
@@ -95,6 +107,63 @@ pub(crate) fn lossy_string(raw: &RawValue) -> Option<String> {
 /// [`lossy_string`] for a field of text that a person, a model or a tool wrote.
 pub(crate) fn lossy_text(raw: &RawValue) -> Option<Sensitive<String>> {
     lossy_string(raw).map(Sensitive::new)
+}
+
+/// Reads a count, or a name of a few words that Claude Code or the API wrote, such as
+/// that of a model. `None` when the JSON has another type or is longer than
+/// [`MAX_SHORT_JSON_BYTES`]; a longer value is not parsed, since the parser copies a
+/// string to decode it, and also to quote it in the error of a count.
+pub(crate) fn short_value<T: DeserializeOwned>(raw: &RawValue) -> Option<T> {
+    if raw.get().len() > MAX_SHORT_JSON_BYTES {
+        return None;
+    }
+    from_raw_json(raw)
+}
+
+/// Reads an object whose keys are all short: `None` when the JSON is no object or when
+/// one of its keys takes more than [`MAX_SHORT_JSON_BYTES`]. The struct readers decode a
+/// key with escapes to compare it, so a long one would be copied; it is found here
+/// without being decoded.
+pub(crate) fn object_with_short_keys<T: DeserializeOwned>(raw: &RawValue) -> Option<T> {
+    let json = raw.get();
+    if json.as_bytes().first() != Some(&OBJECT_START) {
+        return None;
+    }
+    // An object that short has no longer key.
+    if json.len() > MAX_SHORT_JSON_BYTES {
+        serde_json::from_str::<ShortKeys>(json).ok()?;
+    }
+    from_raw_json(raw)
+}
+
+/// An object whose keys all take at most [`MAX_SHORT_JSON_BYTES`]; reading another one
+/// fails. Nothing of the object is kept.
+struct ShortKeys;
+
+impl<'de> Deserialize<'de> for ShortKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeysVisitor;
+
+        impl<'de> Visitor<'de> for KeysVisitor {
+            type Value = ShortKeys;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with short keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<&'de RawValue>()? {
+                    if key.get().len() > MAX_SHORT_JSON_BYTES {
+                        return Err(unreadable_value());
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(ShortKeys)
+            }
+        }
+
+        deserializer.deserialize_map(KeysVisitor)
+    }
 }
 
 /// Implements [`Lenient`] through `Deserialize` for types that need nothing else.

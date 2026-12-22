@@ -37,6 +37,10 @@ fn three_lines_of_one_message_share_the_id_and_only_the_last_is_final() {
         let usage = message.usage.as_ref().expect("usage");
         assert_eq!(usage.input_tokens, Some(3));
         assert_eq!(usage.cache_read_input_tokens, Some(2000));
+        let written = usage.cache_creation.as_ref().expect("cache creation");
+        assert_eq!(written.ephemeral_5m_input_tokens, Some(0));
+        assert_eq!(written.ephemeral_1h_input_tokens, Some(100));
+        assert_eq!(usage.service_tier.as_deref(), Some("standard"));
         assert_eq!(line.field_tally(), FieldTally::default());
     }
     let finals: Vec<_> = lines.iter().map(AssistantLine::is_final).collect();

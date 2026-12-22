@@ -36,7 +36,7 @@ pub use records::{
     UserMessage,
 };
 pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
-pub use usage::{Iterations, OutputTokensDetails, Usage};
+pub use usage::{CacheCreation, Iterations, OutputTokensDetails, ServerToolUse, Usage};
 
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;

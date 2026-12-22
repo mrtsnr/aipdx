@@ -24,7 +24,7 @@ const MAX_COUNTERS_DEBUG_LEN: usize = 1024;
 fn lines() -> Vec<String> {
     [
         r#"{"type":"user","cwd":"/home/user/@","gitBranch":"@","message":{"role":"user","content":"@"},"toolUseResult":{"stdout":"@"},"uuid":"@","futureField":"@","isMeta":"@"}"#,
-        r#"{"type":"assistant","message":{"id":"@","model":"@","content":[{"type":"thinking","thinking":"@"},{"type":"tool_use","id":"t","name":"@","input":{"command":"@"}}],"stop_reason":"@","usage":{"output_tokens":"@","iterations":["@"]}},"effort":"@"}"#,
+        r#"{"type":"assistant","message":{"id":"@","model":"@","content":[{"type":"thinking","thinking":"@"},{"type":"tool_use","id":"t","name":"@","input":{"command":"@"}}],"stop_reason":"@","usage":{"output_tokens":"@","iterations":["@"],"cache_creation":{"@":"@","ephemeral_5m_input_tokens":"@"},"server_tool_use":{"web_search_requests":"@"},"service_tier":"@","speed":"@","inference_geo":"@","fallback_credit":{"status":"@"}}},"effort":"@"}"#,
         r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"@"}]}}"#,
         r#"{"type":"custom-title","sessionId":"@","customTitle":"@"}"#,
         r#"{"type":"last-prompt","leafUuid":"@","lastPrompt":"@"}"#,
