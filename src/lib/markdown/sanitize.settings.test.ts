@@ -34,14 +34,20 @@ const EXPECTED_CONFIG = {
     'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
     'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
   ],
-  ALLOWED_ATTR: ['class', 'href', 'start', 'title'],
+  ALLOWED_ATTR: ['class', 'href', 'start', 'tabindex'],
   FORBID_TAGS: [
     'style', 'link', 'meta', 'iframe', 'form', 'button', 'video', 'audio', 'source', 'track',
-    'picture', 'svg', 'math', 'textarea', 'select', 'details', 'dialog',
+    'picture', 'svg', 'math', 'textarea', 'select', 'details', 'dialog', 'img', 'object', 'embed',
+    'base', 'script', 'template', 'noscript',
   ],
   FORBID_ATTR: ['style', 'background', 'srcset', 'poster', 'action', 'ping'],
+  ALLOWED_NAMESPACES: ['http://www.w3.org/1999/xhtml'],
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
+  ALLOW_UNKNOWN_PROTOCOLS: false,
+  SANITIZE_DOM: true,
+  SAFE_FOR_XML: true,
+  KEEP_CONTENT: true,
 }
 
 function parse(html: string): DocumentFragment {
@@ -72,7 +78,7 @@ describe('sanitizer settings', () => {
     expect(sanitizerConfig()).toEqual(EXPECTED_CONFIG)
   })
 
-  it('keeps exactly these class patterns and link schemes', () => {
+  it('keeps exactly these class patterns, link schemes and elements of each attribute', () => {
     expect(sanitizerRules()).toEqual({
       classPatterns: [
         '/^shiki$/u',
@@ -80,17 +86,19 @@ describe('sanitizer settings', () => {
         '/^github-(?:light|dark)$/u',
         '/^__shiki_[0-9a-z]+$/u',
         '/^line$/u',
-        '/^language-[\\w#+.-]+$/u',
       ],
       linkProtocols: ['https:'],
+      attributeElements: { class: EXPECTED_CONFIG.ALLOWED_TAGS, href: ['a'], start: ['ol'], tabindex: ['pre'] },
     })
   })
 
   it('hands out copies, so the settings in use cannot be changed from outside', () => {
     sanitizerConfig().ALLOWED_TAGS?.push('iframe')
     sanitizerRules().linkProtocols.push('tauri:')
+    sanitizerRules().attributeElements.href.push('p')
     expect(sanitizerConfig().ALLOWED_TAGS).not.toContain('iframe')
     expect(sanitizerRules().linkProtocols).toEqual(['https:'])
+    expect(sanitizerRules().attributeElements.href).toEqual(['a'])
     expect(sanitizeMarkdownHtml('<iframe src="https://evil.example/"></iframe><p>a</p>')).toBe('<p>a</p>')
   })
 
@@ -131,12 +139,19 @@ describe('the link rule on its own', () => {
     '//evil.example/x',
     '/assets/index.js',
     'docs/readme.md',
+    '#/settings',
+    '#/',
+    '#\t/settings',
+    '\n#\r\n/settings',
+    'https://user@example.com/',
+    'https://user:pass@example.com/',
+    'https://:pass@example.com/',
   ])('drops %s', (href) => {
     expect(hrefKeptByHook(href)).toBeNull()
   })
 
-  it('keeps a raw #fragment and the normalized form of an https URL', () => {
-    expect(hrefKeptByHook('#/session/1')).toBe('#/session/1')
+  it('keeps a #fragment and the normalized form of an https URL', () => {
+    expect(hrefKeptByHook('#Section 2')).toBe('#Section 2')
     expect(hrefKeptByHook('https://EXAMPLE.com/a b')).toBe('https://example.com/a%20b')
   })
 })

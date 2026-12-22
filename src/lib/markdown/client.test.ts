@@ -156,7 +156,7 @@ describe('MarkdownClient: queue', () => {
     const client = createClient()
     const result = client.render('x')
     workers[0].ready()
-    workers[0].answer('<pre class="shiki"></pre>', '.__shiki_a{--shiki-light:#000;--shiki-dark:#fff}')
+    workers[0].answer('<pre class="shiki" tabindex="0"></pre>', '.__shiki_a{--shiki-light:#000;--shiki-dark:#fff}')
     await result
     expect(host.adoptedStyleSheets).toHaveLength(1)
   })
@@ -315,10 +315,10 @@ describe('MarkdownClient: output size', () => {
     const result = client.render('code', { onUpdate })
     const [worker] = workers
     worker.ready()
-    worker.answer('<pre><code>x</code></pre>', '', [], ['zig'])
+    worker.answer('<pre tabindex="0"><code>x</code></pre>', '', [], ['zig'])
     worker.prepared()
     worker.answer(`<p>${'a'.repeat(MAX_WORKER_HTML_LENGTH)}</p>`)
-    await expect(result).resolves.toEqual({ kind: 'html', html: '<pre><code>x</code></pre>' })
+    await expect(result).resolves.toEqual({ kind: 'html', html: '<pre tabindex="0"><code>x</code></pre>' })
     expect(requests(worker)).toEqual(['render code', 'prepare zig', 'render code'])
     expect(onUpdate).not.toHaveBeenCalled()
     expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.outputTooLarge])
@@ -405,8 +405,8 @@ describe('MarkdownClient: budget', () => {
 describe('MarkdownClient: grammars prepared before a block uses them', () => {
   const CPP = '```cpp\nint main() { return 0; }\n```'
   const SHORT_CPP = '```cpp\nint a;\n```'
-  const PLAIN = '<pre><code class="language-cpp">int main() { return 0; }\n</code></pre>'
-  const HIGHLIGHTED = '<pre class="shiki"><code><span class="__shiki_a">int</span></code></pre>'
+  const PLAIN = '<pre tabindex="0"><code>int main() { return 0; }\n</code></pre>'
+  const HIGHLIGHTED = '<pre class="shiki" tabindex="0"><code><span class="__shiki_a">int</span></code></pre>'
   // Compiling a large grammar on first use took 0.8 to 1 s in V8 (C++, TypeScript): longer than a block may.
   const FIRST_USE_MS = 1_000
 
@@ -628,7 +628,7 @@ describe('MarkdownClient: overruns', () => {
   /** A TypeScript block whose highlighted render takes longer than the budget; shorter for a larger `shorter`. */
   const long = (shorter = 0) => `\`\`\`typescript\n${'let a = 1\n'.repeat(200 - shorter)}\`\`\``
   const SHORT = '```typescript\nlet a = 1\n```'
-  const HIGHLIGHTED = '<pre class="shiki"><code>let a = 1</code></pre>'
+  const HIGHLIGHTED = '<pre class="shiki" tabindex="0"><code>let a = 1</code></pre>'
 
   /** Answers the last request at once, unless it asks to highlight a long block: then it runs past the budget. */
   function answerOrOverrun(worker: FakeWorker): void {
@@ -688,7 +688,7 @@ describe('MarkdownClient: overruns', () => {
       void client.render(`\`\`\`lazy${overrun}\nx\n\`\`\``)
       const worker = workers.at(-1) as FakeWorker
       worker.ready()
-      worker.answer('<pre><code>x</code></pre>', '', [], [`lazy${overrun}`])
+      worker.answer('<pre tabindex="0"><code>x</code></pre>', '', [], [`lazy${overrun}`])
       vi.advanceTimersByTime(LANGUAGE_BUDGET_MS)
     }
     expect(workers).toHaveLength(MAX_SESSION_OVERRUNS)
@@ -702,14 +702,14 @@ describe('MarkdownClient: overruns', () => {
       void client.render(long(overrun), { onUpdate: vi.fn() })
       const worker = workers.at(-1) as FakeWorker
       worker.ready()
-      worker.answer('<pre><code>plain</code></pre>', '', [], ['typescript'])
+      worker.answer('<pre tabindex="0"><code>plain</code></pre>', '', [], ['typescript'])
       worker.prepared()
       answerOrOverrun(worker)
     }
     const worker = workers.at(-1) as FakeWorker
     worker.ready()
     void client.render(SHORT, { onUpdate: (update) => updates.push(update) })
-    worker.answer('<pre><code>let a = 1</code></pre>', '', [], ['typescript'])
+    worker.answer('<pre tabindex="0"><code>let a = 1</code></pre>', '', [], ['typescript'])
     worker.prepared()
     worker.answer(HIGHLIGHTED)
     expect(requests(worker)).toEqual([`render ${SHORT}`, 'prepare typescript', `render ${SHORT}`])
@@ -726,7 +726,7 @@ describe('MarkdownClient: overruns', () => {
     worker.ready()
     void client.render(long(), { highlightLimit: NO_HIGHLIGHT_LIMIT, onUpdate: vi.fn() })
     void client.render(long(2), { onUpdate: vi.fn() })
-    worker.answer('<pre><code>plain</code></pre>', '', [], ['typescript'])
+    worker.answer('<pre tabindex="0"><code>plain</code></pre>', '', [], ['typescript'])
     expect(worker.posted.map((request) => request.type === 'render' && request.highlightLimit)).toEqual([
       PLAIN_LIMIT,
       DEFAULT_HIGHLIGHT_LIMIT,
@@ -740,7 +740,7 @@ describe('MarkdownClient: overruns', () => {
     void client.render(long(1))
     const [worker] = workers
     worker.ready()
-    worker.answer('<pre><code>plain</code></pre>', '', [], ['typescript'])
+    worker.answer('<pre tabindex="0"><code>plain</code></pre>', '', [], ['typescript'])
     answerOrOverrun(worker)
     workers[1].ready()
     expect(requests(workers[1])).toEqual(['prepare typescript'])
@@ -752,7 +752,7 @@ describe('MarkdownClient: overruns', () => {
 
 describe('MarkdownClient: highlight limit', () => {
   const LONG = '```cpp\nlong\n```'
-  const PLAIN_LONG = '<pre><code class="language-cpp">long\n</code></pre>'
+  const PLAIN_LONG = '<pre tabindex="0"><code>long\n</code></pre>'
 
   it('tells the caller which blocks were left plain for their size', async () => {
     const client = createClient()
@@ -853,7 +853,7 @@ describe('MarkdownClient: cancelling a render', () => {
     const [worker] = workers
     worker.ready()
     controller.abort()
-    worker.answer('<pre><code>old</code></pre>', '', [], ['elixir'])
+    worker.answer('<pre tabindex="0"><code>old</code></pre>', '', [], ['elixir'])
     await expect(result).rejects.toMatchObject({ name: 'AbortError' })
     worker.prepared()
     expect(requests(worker)).toEqual([`render ${ELIXIR}`, 'prepare elixir'])
@@ -867,8 +867,8 @@ describe('MarkdownClient: cancelling a render', () => {
     const result = client.render(ELIXIR, { onUpdate, signal: controller.signal })
     const [worker] = workers
     worker.ready()
-    worker.answer('<pre><code>old</code></pre>', '', [], ['elixir'])
-    await expect(result).resolves.toEqual({ kind: 'html', html: '<pre><code>old</code></pre>' })
+    worker.answer('<pre tabindex="0"><code>old</code></pre>', '', [], ['elixir'])
+    await expect(result).resolves.toEqual({ kind: 'html', html: '<pre tabindex="0"><code>old</code></pre>' })
     controller.abort()
     worker.prepared()
     expect(requests(worker)).toEqual([`render ${ELIXIR}`, 'prepare elixir'])
@@ -882,10 +882,10 @@ describe('MarkdownClient: cancelling a render', () => {
     void client.render(ELIXIR, { onUpdate, signal: controller.signal })
     const [worker] = workers
     worker.ready()
-    worker.answer('<pre><code>old</code></pre>', '', [], ['elixir'])
+    worker.answer('<pre tabindex="0"><code>old</code></pre>', '', [], ['elixir'])
     worker.prepared()
     controller.abort()
-    worker.answer('<pre class="shiki">old</pre>')
+    worker.answer('<pre class="shiki" tabindex="0">old</pre>')
     expect(onUpdate).not.toHaveBeenCalled()
   })
 
@@ -1053,10 +1053,10 @@ describe('MarkdownClient with the real renderer', () => {
     const highlighter = await createShikiHighlighter()
     const client = new MarkdownClient({ createWorker: () => realWorker(highlighter), styles: new ShikiStyleSheet(host) })
     const [first, update] = await renderWithUpdate(client, '```python\nprint("<b>")\n```\n<script>alert(1)</script>')
-    expect(first).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre><code class="language-python">/u) })
+    expect(first).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre tabindex="0"><code>/u) })
     expect(update.kind).toBe('html')
     const html = update.kind === 'html' ? update.html : ''
-    expect(html).toMatch(/^<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+"><code>/u)
+    expect(html).toMatch(/^<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+" tabindex="0"><code>/u)
     expect(html).toContain('<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>')
     expect(html).not.toContain('style=')
     expect(host.adoptedStyleSheets).toHaveLength(1)
@@ -1071,7 +1071,7 @@ describe('MarkdownClient with the real renderer', () => {
     const code = Array.from({ length: Math.ceil(DEFAULT_HIGHLIGHT_LIMIT.length / line.length) }, () => line).join('\n')
     const onUpdate = vi.fn()
     const result = await client.render(`\`\`\`typescript\n${code}\n\`\`\``, { onUpdate })
-    expect(result).toMatchObject({ kind: 'html', oversizedCode: 1, html: expect.stringMatching(/^<pre><code class="language-typescript">/u) })
+    expect(result).toMatchObject({ kind: 'html', oversizedCode: 1, html: expect.stringMatching(/^<pre tabindex="0"><code>/u) })
     await client.render('flush')
     expect(requests(workers[0]).filter((request) => request.startsWith('prepare'))).toEqual([])
     expect(onUpdate).not.toHaveBeenCalled()
@@ -1086,7 +1086,7 @@ describe('MarkdownClient with the real renderer', () => {
     const client = new MarkdownClient({ createWorker: () => realWorker(highlighter), styles: new ShikiStyleSheet(host) })
     const code = Array.from({ length: 5 }, (_, index) => `${line} // ${index}`).join('\n')
     const [first, update] = await renderWithUpdate(client, `\`\`\`${lang}\n${code}\n\`\`\``)
-    expect(first).toMatchObject({ kind: 'html', html: expect.stringMatching(new RegExp(`^<pre><code class="language-${lang}">`, 'u')) })
+    expect(first).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre tabindex="0"><code>/u) })
     expect(update).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre class="shiki /u) })
     const next = await client.render(`\`\`\`${lang}\n${line}\n\`\`\``)
     expect(next).toMatchObject({ kind: 'html', html: expect.stringMatching(/^<pre class="shiki /u) })
