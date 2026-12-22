@@ -32,8 +32,8 @@ pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
-    AssistantLine, AssistantMessage, LastPromptLine, Origin, TitleKind, TitleLine, UserLine,
-    UserMessage,
+    AssistantLine, AssistantMessage, LastPromptLine, Origin, StopDetails, TitleKind, TitleLine,
+    UserLine, UserMessage,
 };
 pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
 pub use usage::{

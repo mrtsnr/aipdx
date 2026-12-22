@@ -4,7 +4,7 @@ use std::fmt::Debug;
 
 use aipdx_core::transcript::{
     AssistantLine, AssistantMessage, CacheCreation, Iteration, LastPromptLine, Origin,
-    OutputTokensDetails, ServerToolUse, TitleLine, Usage, UserLine, UserMessage,
+    OutputTokensDetails, ServerToolUse, StopDetails, TitleLine, Usage, UserLine, UserMessage,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -61,6 +61,7 @@ fn assert_errors_hold_no_text<T: DeserializeOwned + Debug>(name: &str) {
 fn reading_a_value_that_is_not_an_object_names_its_kind_only() {
     assert_errors_hold_no_text::<AssistantLine>("AssistantLine");
     assert_errors_hold_no_text::<AssistantMessage>("AssistantMessage");
+    assert_errors_hold_no_text::<StopDetails>("StopDetails");
     assert_errors_hold_no_text::<Usage>("Usage");
     assert_errors_hold_no_text::<OutputTokensDetails>("OutputTokensDetails");
     assert_errors_hold_no_text::<CacheCreation>("CacheCreation");

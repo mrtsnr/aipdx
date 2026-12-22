@@ -1,8 +1,9 @@
 //! The heap that reading one transcript line takes when the iterations of its usage
 //! take nearly the whole line: a list of very many small items, of items as large as
 //! they are kept or of a few long ones, or a long value that is no list; and when a
-//! long name takes the line. This binary has one test, since its allocator counts the
-//! allocations of the whole process.
+//! long value or key of an item or of another part of the usage or the refusal does.
+//! This binary has one test, since its allocator counts the allocations of the whole
+//! process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,9 +63,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// A value of the iterations, with the keys that follow it if any, its name in a
-/// report and the number of items that reading it gives; `None` for a value that is no
-/// list.
+/// A value of the iterations, with what follows it in the message if anything, its name
+/// in a report and the number of items that reading it gives; `None` for a value that is
+/// no list.
 struct Case {
     name: String,
     value: String,
@@ -199,6 +200,8 @@ fn long_values() -> Vec<Case> {
         ("service tier", r#"[],"service_tier":@"#, 0),
         ("speed", r#"[],"speed":@"#, 0),
         ("region", r#"[],"inference_geo":@"#, 0),
+        ("stop details", r#"[]},"stop_details":{"later_key":@"#, 0),
+        ("refusal category", r#"[]},"stop_details":{"category":@"#, 0),
     ];
     [
         ("string", long_string(LONG_BYTES)),
@@ -221,6 +224,7 @@ fn long_keys() -> Vec<Case> {
         ),
         ("cache creation", r#"[],"cache_creation":{@:0}"#, 0),
         ("server tool use", r#"[],"server_tool_use":{@:0}"#, 0),
+        ("stop details", r#"[]},"stop_details":{@:0"#, 0),
     ];
     [
         ("key", long_string(LONG_BYTES)),

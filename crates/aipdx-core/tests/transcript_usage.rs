@@ -1,10 +1,11 @@
-//! Reading every field of the usage of a response from synthetic JSON.
+//! Reading every field of the usage of a response, and the details of a refusal, from
+//! synthetic JSON.
 
 mod common;
 
 use aipdx_core::transcript::{
-    FIRST_LINE, FieldTally, Iteration, IterationKind, Iterations, MAX_ITERATIONS, ParseCounters,
-    Record, Usage, parse_line,
+    AssistantMessage, FIRST_LINE, FieldTally, Iteration, IterationKind, Iterations, MAX_ITERATIONS,
+    ParseCounters, Record, StopDetails, Usage, parse_line,
 };
 
 use common::parse_buffer;
@@ -638,4 +639,100 @@ fn an_item_that_is_no_object_or_has_a_long_key_is_left_out_and_counted() {
         };
         assert_eq!(counters, expected, "{item}");
     }
+}
+
+/// A message with `value` as its stop details.
+fn message_with(value: &str) -> AssistantMessage {
+    let json = format!(r#"{{"stop_reason":"refusal","stop_details":{value}}}"#);
+    serde_json::from_str(&json).expect("an object")
+}
+
+#[test]
+fn the_category_of_a_refusal_is_read_and_a_new_one_is_kept() {
+    let longest = string_of(NAME_JSON_BYTES);
+    for (value, category) in [
+        (r#""cyber""#, "cyber"),
+        (r#""a later category""#, "a later category"),
+        (longest.as_str(), longest.trim_matches('"')),
+    ] {
+        let message = message_with(&format!(
+            r#"{{"type":"refusal","category":{value},"explanation":null}}"#
+        ));
+        let details = message.stop_details.as_ref().expect("stop details");
+        assert_eq!(details.category.as_deref(), Some(category));
+        assert_eq!(message.field_tally(), NO_TALLY);
+    }
+    let too_long = format!(r#"{{"category":{}}}"#, string_of(NAME_JSON_BYTES + 1));
+    for (details, tally) in [
+        ("{}", NO_TALLY),
+        (r#"{"category":null}"#, NO_TALLY),
+        (r#"{"category":5}"#, ONE_MISMATCHED),
+        (r#"{"category":["cyber"]}"#, ONE_MISMATCHED),
+        (too_long.as_str(), ONE_MISMATCHED),
+        (r#"{"later_key":"cyber"}"#, ONE_UNKNOWN),
+    ] {
+        let message = message_with(details);
+        let read = message.stop_details.as_ref().expect("stop details");
+        assert_eq!(read.category, None);
+        assert_eq!(message.field_tally(), tally);
+    }
+}
+
+#[test]
+fn stop_details_are_missing_null_or_of_another_type() {
+    let missing: AssistantMessage = serde_json::from_str("{}").expect("an object");
+    assert!(missing.stop_details.is_none());
+    let long_key = format!("{{{}:1}}", string_of(NAME_JSON_BYTES + 1));
+    for (value, tally) in [
+        ("null", NO_TALLY),
+        (r#""refusal""#, ONE_MISMATCHED),
+        (long_key.as_str(), ONE_MISMATCHED),
+        ("5", ONE_MISMATCHED),
+        ("[]", ONE_MISMATCHED),
+    ] {
+        let message = message_with(value);
+        assert!(message.stop_details.is_none(), "{value}");
+        assert_eq!(message.field_tally(), tally, "{value}");
+    }
+}
+
+#[test]
+fn stop_details_do_not_make_a_line_final() {
+    let line = r#"{"type":"assistant","message":{"stop_details":{"category":"cyber"}}}"#;
+    let Ok(Some(Record::Assistant(line))) = parse_line(line.as_bytes(), FIRST_LINE) else {
+        panic!("expected an assistant line");
+    };
+    assert!(!line.is_final());
+}
+
+#[test]
+fn a_refusal_as_transcripts_have_it_has_no_unknown_key() {
+    let line = r#"{"type":"assistant","message":{"stop_reason":"refusal","stop_details":{
+        "type":"refusal","category":"cyber","explanation":"text",
+        "cyber_verification":{"later_key":"text"}}}}"#;
+    let outcome = parse_line(line.as_bytes(), FIRST_LINE);
+    let mut counters = ParseCounters::default();
+    counters.add(&outcome);
+    assert_eq!(counters, one_line());
+    let Ok(Some(Record::Assistant(line))) = outcome else {
+        panic!("expected an assistant line, got {outcome:?}");
+    };
+    let details = line.message.and_then(|message| message.stop_details);
+    let category = details.expect("stop details").category;
+    assert_eq!(category.as_deref(), Some("cyber"));
+}
+
+#[test]
+fn the_fallback_credit_token_is_known_but_kept_nowhere() {
+    let message = message_with(
+        r#"{"type":"refusal","category":"bio","explanation":"canary","recommended_model":"canary",
+            "fallback_credit_token":"canary","fallback_has_prefill_claim":true}"#,
+    );
+    assert_eq!(message.field_tally(), NO_TALLY);
+    assert!(!format!("{message:?}").contains("canary"));
+    let details = message.stop_details.expect("stop details");
+    assert!(!format!("{details:?}").contains("canary"));
+    // Every field by name: a new one does not compile here until it is looked at.
+    let StopDetails { category, tally } = details;
+    assert_eq!((category.as_deref(), tally), (Some("bio"), NO_TALLY));
 }

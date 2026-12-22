@@ -8,7 +8,9 @@
 
 use serde_json::value::RawValue;
 
-use super::envelope::{Checked, envelope_record, lenient_struct, lossy_text};
+use super::envelope::{
+    Checked, envelope_record, lenient_struct, lossy_text, object_with_short_keys, short_value,
+};
 use super::usage::{Iterations, Usage};
 use crate::sensitive::Sensitive;
 
@@ -72,8 +74,8 @@ impl AssistantLine {
 lenient_struct! {
     /// The `message` object of an assistant line.
     pub struct AssistantMessage ignoring [
-        "type", "role", "stop_sequence", "stop_details", "container",
-        "context_management", "diagnostics", "input_transformations", "safeguard_results",
+        "type", "role", "stop_sequence", "container", "context_management",
+        "diagnostics", "input_transformations", "safeguard_results",
     ] {
         /// Id of the model response, shared by all its lines.
         id: String = "id",
@@ -81,10 +83,25 @@ lenient_struct! {
         model: String = "model",
         /// Why the response stopped; set on final lines only.
         stop_reason: String = "stop_reason",
+        /// Why the model refused, when it did.
+        stop_details: StopDetails = "stop_details" via object_with_short_keys,
         /// Token usage reported with this line.
         usage: Usage = "usage",
         /// Content blocks, kept as raw JSON.
         content: Sensitive<Box<RawValue>> = "content",
+    }
+}
+
+lenient_struct! {
+    /// The `stop_details` object of a refused response. The fallback credit token in it
+    /// can be redeemed for a discount, so it is never read; nor is the explanation.
+    pub struct StopDetails ignoring [
+        "type", "explanation", "recommended_model", "fallback_credit_token",
+        "fallback_has_prefill_claim", "cyber_verification",
+    ] {
+        /// Policy category of the refusal, such as `cyber` or `bio`; missing when the
+        /// refusal has no named one.
+        category: String = "category" via short_value,
     }
 }
 
