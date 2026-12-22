@@ -39,6 +39,15 @@ pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;
 
+/// Version of what the index gets out of a transcript. Each transcript is stored with
+/// the version of the parser that read the first bytes of the file.
+///
+/// It goes up when the same bytes give other index rows than before, whether the
+/// change is in the parser or in how the index stores what it gives. It stays when
+/// only counters, memory or speed change. It starts at 1: a stored 0 means that the
+/// transcript was indexed before versions were stored.
+pub const PARSER_VERSION: u32 = 1;
+
 /// One parsed transcript line.
 pub enum Record {
     /// An `assistant` line.

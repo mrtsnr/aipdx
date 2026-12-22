@@ -32,7 +32,7 @@ const STATUSES: [(i64, &str); 6] = [
 /// What every file row of the fixture holds besides its status.
 const FILE_DATA_SQL: &str = "UPDATE files SET size = 300, mtime_ns = 1700000000123456789, \
      file_key = '7:42', head_hash = 13, indexed_offset = 200, indexed_lines = 5, \
-     anchor_hash = -11, bad_lines = 2, last_indexed_at = 1767369600000";
+     anchor_hash = -11, bad_lines = 2, parser_version = 3, last_indexed_at = 1767369600000";
 /// Every column of the file rows but the status.
 const FILE_ROWS_SQL: &str = "SELECT id, source_id, rel_path, kind, generation, size, mtime_ns, \
      file_key, head_hash, indexed_offset, indexed_lines, anchor_hash, bad_lines, \

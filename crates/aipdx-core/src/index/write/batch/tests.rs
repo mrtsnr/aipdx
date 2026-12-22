@@ -22,7 +22,7 @@ use crate::index::write::tests::{
     refuse_commits_from, table,
 };
 use crate::safefs::FileKey;
-use crate::transcript::{FIRST_LINE, ParseCounters};
+use crate::transcript::{FIRST_LINE, PARSER_VERSION, ParseCounters};
 
 const SESSION_ID: &str = "0b0c2c8e-1d2a-4f00-9a3b-5c6d7e8f9a0b";
 const PATH: &str = "projects/p/0b0c2c8e-1d2a-4f00-9a3b-5c6d7e8f9a0b.jsonl";
@@ -1217,6 +1217,151 @@ fn a_progress_update_writes_only_its_row_with_the_new_file_state_and_time() {
         "1 '{PATH}' 'main' 'partial' NULL NULL '7:43' {head} {offset} 5 {anchor} 1 {LATER}"
     );
     assert_eq!(table(&conn, FILE_ROWS_SQL), [first_row, other_row]);
+}
+
+/// The parser version of a row indexed before versions were stored.
+const NO_VERSION: u32 = 0;
+/// A parser version other than the one that runs and than [`NO_VERSION`].
+const OTHER_VERSION: u32 = PARSER_VERSION + 1;
+const PARSER_VERSIONS_SQL: &str = "SELECT parser_version FROM files ORDER BY id";
+
+/// Stores `version` for every file row, as if another version had opened them.
+fn set_parser_version(conn: &Connection, version: u32) {
+    conn.execute("UPDATE files SET parser_version = ?1", [version])
+        .expect("version");
+}
+
+#[test]
+fn a_new_file_row_gets_the_version_of_the_running_parser() {
+    assert_ne!(PARSER_VERSION, NO_VERSION);
+    let text = text_of(&transcript(), "");
+    // Already in the first of several commits.
+    let mut conn = indexed_db(&[]);
+    let mut each_piece = pass_in(BatchLimits {
+        lines: 1,
+        ..ONE_BATCH
+    });
+    let (report, _) = write_stopping(&mut conn, &mut FakeSource::new(&text), &mut each_piece, 1);
+    assert_eq!((report.end, report.commits), (FileEnd::Stopped, 1));
+    let running = [PARSER_VERSION.to_string()];
+    assert_eq!(table(&conn, PARSER_VERSIONS_SQL), running);
+    // And once the rest is read, in the same pass or in one go.
+    let mut rest = FakeSource::resumed(&text, &conn, 1);
+    write_at(&mut conn, &mut rest, PATH, &mut each_piece).expect("rest");
+    assert_eq!(table(&conn, PARSER_VERSIONS_SQL), running);
+    let mut conn = indexed_db(&[]);
+    write(&mut conn, &mut FakeSource::new(&text));
+    assert_eq!(table(&conn, PARSER_VERSIONS_SQL), running);
+}
+
+#[test]
+fn reading_on_keeps_the_version_that_read_the_first_bytes() {
+    let lines = transcript();
+    let text = text_of(&lines, "");
+    for version in [NO_VERSION, PARSER_VERSION, OTHER_VERSION] {
+        let mut conn = indexed_db(&[]);
+        write(&mut conn, &mut FakeSource::new(&text_of(&lines[..2], "")));
+        set_parser_version(&conn, version);
+        let mut rest = FakeSource::resumed(&text, &conn, 1);
+        let report = write(&mut conn, &mut rest);
+        assert_eq!((report.file_id, report.lines_read), (Some(1), 3));
+        let kept = [version.to_string()];
+        assert_eq!(table(&conn, PARSER_VERSIONS_SQL), kept);
+        // Read again from its start, it keeps its stored rows, and so their version.
+        let messages = count(&conn, "messages");
+        write(&mut conn, &mut FakeSource::new(&text));
+        assert_eq!(count(&conn, "messages"), messages);
+        assert_eq!(table(&conn, PARSER_VERSIONS_SQL), kept);
+    }
+}
+
+#[test]
+fn a_very_short_first_line_already_fixes_the_version() {
+    let rest = text_of(&transcript(), "");
+    // Bytes of the first line without its line feed: a line that is not JSON, an
+    // object without a type and a user line filled up with spaces.
+    for (line, width) in [("x", 1), ("{}", 2), (r#"{"type":"user"}"#, 63)] {
+        let first = format!("{line:<width$}\n");
+        for version in [NO_VERSION, OTHER_VERSION] {
+            let mut conn = indexed_db(&[]);
+            write(&mut conn, &mut FakeSource::new(&first));
+            let offset = "SELECT indexed_offset FROM files";
+            assert_eq!(table(&conn, offset), [(width + 1).to_string()]);
+            set_parser_version(&conn, version);
+            let grown = format!("{first}{rest}");
+            let mut more = FakeSource::resumed(&grown, &conn, 1);
+            let report = write(&mut conn, &mut more);
+            assert_eq!((report.file_id, report.lines_read), (Some(1), 5));
+            assert_eq!(
+                table(&conn, PARSER_VERSIONS_SQL),
+                [version.to_string()],
+                "{width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_generation_of_a_file_row_stays_0() {
+    let lines = transcript();
+    let text = text_of(&lines, "");
+    let generations = "SELECT generation FROM files";
+    // The first write reads nothing, or the first two lines; the second one the rest.
+    for before in [String::new(), text_of(&lines[..2], "")] {
+        let mut conn = indexed_db(&[]);
+        write(&mut conn, &mut FakeSource::new(&before));
+        assert_eq!(table(&conn, generations), ["0"]);
+        let mut rest = FakeSource::resumed(&text, &conn, 1);
+        assert_eq!(write(&mut conn, &mut rest).file_id, Some(1));
+        assert_eq!(table(&conn, generations), ["0"]);
+    }
+}
+
+#[test]
+fn a_row_of_which_nothing_was_read_takes_the_version_that_starts_to_read_it() {
+    let text = text_of(&transcript(), "");
+    // The row was opened while the transcript was empty or its first line unfinished,
+    // before versions were stored or by another version: neither read any of its bytes.
+    let (empty, unfinished) = ("", &text[..9]);
+    for (before, version) in [
+        (empty, NO_VERSION),
+        (empty, OTHER_VERSION),
+        (unfinished, NO_VERSION),
+        (unfinished, OTHER_VERSION),
+    ] {
+        let mut conn = indexed_db(&[]);
+        write(&mut conn, &mut FakeSource::new(before));
+        assert_eq!(table(&conn, "SELECT indexed_offset FROM files"), ["0"]);
+        set_parser_version(&conn, version);
+        // A write that is taken back leaves the version too.
+        count_commits(&mut conn, true);
+        let refused = write_at(&mut conn, &mut FakeSource::new(&text), PATH, &mut pass());
+        assert!(matches!(refused, Err(WriteError::Database(_))));
+        assert_eq!(table(&conn, PARSER_VERSIONS_SQL), [version.to_string()]);
+        conn.commit_hook(None::<fn() -> bool>).expect("no hook");
+        let report = write(&mut conn, &mut FakeSource::new(&text));
+        assert_eq!((report.file_id, report.lines_read), (Some(1), 5));
+        assert_eq!(
+            table(&conn, PARSER_VERSIONS_SQL),
+            [PARSER_VERSION.to_string()]
+        );
+    }
+}
+
+#[test]
+fn a_new_row_for_a_superseded_transcript_gets_the_running_version_and_the_old_one_keeps_its_own() {
+    let text = text_of(&transcript(), "");
+    let mut conn = indexed_db(&[]);
+    write(&mut conn, &mut FakeSource::new(&text));
+    set_parser_version(&conn, NO_VERSION);
+    conn.execute("UPDATE files SET status = 'superseded'", [])
+        .expect("superseded");
+    let report = write(&mut conn, &mut FakeSource::new(&text));
+    assert_eq!(report.file_id, Some(2));
+    assert_eq!(
+        table(&conn, PARSER_VERSIONS_SQL),
+        [NO_VERSION.to_string(), PARSER_VERSION.to_string()]
+    );
 }
 
 /// A write into an index database on disk, whose write lock another connection can
