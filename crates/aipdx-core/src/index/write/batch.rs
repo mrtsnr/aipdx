@@ -9,8 +9,16 @@
 //! commits before it stay, and the model ids that the pass looked up are forgotten,
 //! so no id of a row that the rollback removed is used again.
 //!
-//! The `generation` and `parser_version` of a file row are not written yet and keep
-//! their default of 0.
+//! The `parser_version` of a file row is the version of the parser that read the first
+//! bytes of the file, its [`PARSER_VERSION`]. Reading on leaves it alone, whatever
+//! version reads on: the rows of the earlier lines are still those of the first one. So
+//! a 0, from before versions were stored, stays 0. Only a row of which nothing was read
+//! yet takes the version that starts to read it, whatever version it held. That holds
+//! as long as a stored offset of 0 means that the row has no stored lines, which a
+//! caller of [`index_file`] that reads a file again from its start has to see to.
+//! Nothing reads a transcript again because its version is old.
+//!
+//! The `generation` of a file row is not written yet and keeps its default of 0.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,15 +31,18 @@ use super::rows::RowMapper;
 use super::session::session_uuid_of;
 use crate::index::scan::{AppendReader, FileState, Piece, ReadError, ResumePoint};
 use crate::index::schema::LIVE_FILE_CONFLICT_TARGET;
-use crate::transcript::ParseCounters;
+use crate::transcript::{PARSER_VERSION, ParseCounters};
 
-/// Opens the live row of a main transcript path, or finds it, and returns its id. The
-/// update on a conflict writes back the path the row has, so no value changes, though
-/// SQLite counts the row as changed; it is there so that the row is returned.
+/// Opens the live row of a main transcript path with the parser version `?3`, or finds
+/// it, and returns its id. The update on a conflict gives the version to a row of which
+/// nothing was read; any other row gets back the version it has, though SQLite counts
+/// it as changed, so that the row is returned.
 static FILE_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "INSERT INTO files (source_id, rel_path, kind) VALUES (?1, ?2, 'main') \
-         ON CONFLICT {LIVE_FILE_CONFLICT_TARGET} DO UPDATE SET rel_path = excluded.rel_path \
+        "INSERT INTO files (source_id, rel_path, kind, parser_version) \
+         VALUES (?1, ?2, 'main', ?3) \
+         ON CONFLICT {LIVE_FILE_CONFLICT_TARGET} DO UPDATE SET parser_version = \
+         iif(files.indexed_offset = 0, excluded.parser_version, files.parser_version) \
          RETURNING id"
     )
 });
@@ -254,6 +265,12 @@ pub(crate) enum Flow {
 /// [`FileEnd::OutOfRange`] and nothing of its transaction kept. Whatever ends a
 /// transaction without its commit forgets the model ids of `pass`.
 ///
+/// A caller that reads a file again from its start must first delete the stored rows of
+/// the file and set its stored offset to 0, both in the same transaction. Without that, a
+/// read that fails before its first piece stores the offset 0 beside the old rows, and
+/// the next read marks these with the version of the running parser, which did not read
+/// them. No caller reads a file again from its start today.
+///
 /// After each commit, with no transaction open, `on_commit` is told what the write
 /// has committed so far. [`Flow::Stop`] after a commit before the end of the file ends
 /// the write with [`FileEnd::Stopped`] before anything more is read; after the last
@@ -349,9 +366,10 @@ impl Writing {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let file_id = match self.report.file_id {
             Some(id) => id,
-            None => tx
-                .prepare_cached(&FILE_ROW_SQL)?
-                .query_row(params![file.source_id, file.rel_path], |row| row.get(0))?,
+            None => tx.prepare_cached(&FILE_ROW_SQL)?.query_row(
+                params![file.source_id, file.rel_path, PARSER_VERSION],
+                |row| row.get(0),
+            )?,
         };
         let mut writer =
             LineWriter::new(&tx, file_id, file.session_uuid).map_err(Halt::Database)?;

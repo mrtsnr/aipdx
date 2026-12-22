@@ -47,7 +47,7 @@ mod on_disk {
     use crate::index::write::{FileCounts, PassProgress, PassReport, RewriteCounts, WriteError};
     use crate::safefs::DEFAULT_MAX_FILE_BYTES;
     use crate::testutil::set_mode;
-    use crate::transcript::ParseCounters;
+    use crate::transcript::{PARSER_VERSION, ParseCounters};
 
     /// The time every test pass reads from its clock.
     const NOW: i64 = 1_767_369_600_000;
@@ -1104,6 +1104,106 @@ mod on_disk {
         assert_eq!(gone, (0, 0));
         let superseded = "SELECT count(*) FROM files WHERE status = 'superseded'";
         assert_eq!(table(conn, superseded), ["0"]);
+    }
+
+    /// Stores 0 as the parser version of every file row, the value of the rows indexed
+    /// before versions were stored.
+    fn clear_parser_versions(conn: &Connection) {
+        conn.execute("UPDATE files SET parser_version = 0", [])
+            .expect("versions");
+    }
+
+    fn parser_version_of(conn: &Connection, rel_path: &str) -> u32 {
+        conn.query_row(
+            "SELECT parser_version FROM files WHERE rel_path = ?1",
+            [rel_path],
+            |row| row.get(0),
+        )
+        .expect("a file row")
+    }
+
+    #[test]
+    fn only_transcripts_first_read_by_a_pass_get_its_parser_version() {
+        let tree = Tree::new();
+        let (grown, left_alone, new) = (1, 2, 3);
+        for session in [grown, left_alone] {
+            let text = conversation(ALPHA_CWD, session, "Old");
+            tree.put(&tree.default_file(ALPHA, session), &text, 10);
+        }
+        let mut conn = empty_db();
+        run_whole(&tree, &mut conn);
+        for session in [grown, left_alone] {
+            let stored = parser_version_of(&conn, &rel_path(ALPHA, session));
+            assert_eq!(stored, PARSER_VERSION, "{session}");
+        }
+        clear_parser_versions(&conn);
+        let more = text_of(&[ai_title("Later")]);
+        append(&tree.default_file(ALPHA, grown), &more, 20);
+        let text = conversation(ALPHA_CWD, new, "New");
+        tree.put(&tree.default_file(ALPHA, new), &text, 30);
+        let report = run_whole(&tree, &mut conn);
+        assert_eq!((report.files.read_to_end, report.plan.unchanged), (2, 1));
+        assert_eq!(messages_of(&conn, &rel_path(ALPHA, grown)), 4);
+        let versions = [grown, left_alone, new]
+            .map(|session| parser_version_of(&conn, &rel_path(ALPHA, session)));
+        assert_eq!(versions, [0, 0, PARSER_VERSION]);
+    }
+
+    #[test]
+    fn a_rewritten_transcript_keeps_the_parser_version_of_its_kept_rows() {
+        let two = conversation(ALPHA_CWD, 2, "Two");
+        let shrunk = RewriteCounts {
+            shrunk: 1,
+            ..RewriteCounts::default()
+        };
+        let changed_in_place = RewriteCounts {
+            anchor_mismatch: 1,
+            ..RewriteCounts::default()
+        };
+        for (cut, rewritten) in [(true, shrunk), (false, changed_in_place)] {
+            let tree = Tree::new();
+            let (mut conn, path) = grown_after_a_pass(&tree, &two);
+            clear_parser_versions(&conn);
+            if cut {
+                truncate(&path, bytes(&two) - 1);
+            } else {
+                overwrite_first_byte(&path, b' ');
+            }
+            let report = run_whole(&tree, &mut conn);
+            assert_eq!(report.files.rewritten, rewritten);
+            kept_as_it_was(&conn, &report);
+            assert_eq!(parser_version_of(&conn, &rel_path(ALPHA, 2)), 0);
+        }
+    }
+
+    #[test]
+    fn a_revived_transcript_keeps_its_parser_version_unless_nothing_of_it_was_read() {
+        let tree = Tree::new();
+        let (mut conn, path, stashed, file_id) = gone_transcript(&tree);
+        clear_parser_versions(&conn);
+        fs::rename(&stashed, &path).expect("moved back");
+        append(&path, &text_of(&[ai_title("Later")]), 30);
+        let report = run_whole(&tree, &mut conn);
+        assert_eq!((report.files.revived, report.files.read_to_end), (1, 1));
+        let rel = rel_path(ALPHA, 2);
+        assert_eq!(row_and_flag(&conn, &rel), (file_id, 0));
+        assert_eq!(messages_of(&conn, &rel), 4);
+        assert_eq!(parser_version_of(&conn, &rel), 0);
+        // Empty until it went away, so that no row of it came from another version.
+        let empty = tree.default_file(BETA, 3);
+        tree.put(&empty, "", 40);
+        run_whole(&tree, &mut conn);
+        let away = tree.stashed("three.jsonl");
+        fs::rename(&empty, &away).expect("moved away");
+        run_whole(&tree, &mut conn);
+        clear_parser_versions(&conn);
+        fs::rename(&away, &empty).expect("moved back");
+        append(&empty, &conversation(BETA_CWD, 3, "Three"), 50);
+        let report = run_whole(&tree, &mut conn);
+        assert_eq!((report.files.revived, report.files.read_to_end), (1, 1));
+        let rel = rel_path(BETA, 3);
+        assert_eq!((rows_of(&conn, &rel), messages_of(&conn, &rel)), (1, 3));
+        assert_eq!(parser_version_of(&conn, &rel), PARSER_VERSION);
     }
 
     #[test]
