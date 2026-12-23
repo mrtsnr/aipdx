@@ -1,9 +1,16 @@
 import axe from 'axe-core'
 import MarkdownIt from 'markdown-it'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { embeddedImage } from './images'
 import { createMarkdownRenderer } from './renderer'
 import { addMarkdownRules } from './rules'
 import { sanitizeMarkdownHtml, sanitizerRules } from './sanitize'
+
+// Counts how often a payload is read; the function itself stays as it is.
+vi.mock('./images', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./images')>()
+  return { ...actual, embeddedImage: vi.fn(actual.embeddedImage) }
+})
 
 const render = createMarkdownRenderer(null)
 
@@ -223,6 +230,17 @@ describe('headings', () => {
   it('keeps the heading order of the page', async () => {
     const page = '<h1>History</h1><h2>Session</h2>'
     expect(await brokenRules(`${page}${show('# a\n\n## b\n\n### c\n\n#### d\n\n##### e\n')}`)).toEqual([])
+  })
+})
+
+describe('images', () => {
+  // Reading takes time with the length of the payload, and a short source can name one payload thousands of times.
+  it('reads a payload that many images share only once', () => {
+    vi.mocked(embeddedImage).mockClear()
+    const { html } = render(`${'![a] '.repeat(100)}![b]\n\n[a]: data:image/png;base64,AAAA!\n[b]: data:image/png;base64,AAAA\n`)
+    expect(html.match(/<img src="data:" alt="a">/gu)).toHaveLength(100)
+    expect(html).toContain('<img src="data:image/png;base64,AAAA" alt="b">')
+    expect(embeddedImage).toHaveBeenCalledTimes(2)
   })
 })
 

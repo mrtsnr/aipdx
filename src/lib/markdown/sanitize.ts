@@ -7,10 +7,15 @@
  * checked from. The exception is `is`, which DOMPurify empties instead of removing it.
  * Links keep a `#fragment` (in-page jump) or a normalized `https:` URL; anything else
  * loses its `href`, app addresses (`#/...`) among them. The only attribute that carries free text of
- * the source is `href`. The only form control is the closed check box of a task list. Images are not
- * allowed yet, so nothing in the output can make the page load a resource.
+ * the source is `href`. The only form control is the closed check box of a task list.
+ *
+ * No image gets through: each becomes text that says what stood there, and the bytes of one that
+ * may be shown are handed out next to the HTML. So nothing in the output can make the page load a
+ * resource, and an image the hook missed would be missing, not requested.
  */
 import DOMPurify, { type Config } from 'dompurify'
+import { t } from '../i18n/messages'
+import { classifyImage, type EmbeddedImage, type ImageVerdict } from './images'
 
 const purifier = DOMPurify()
 
@@ -21,8 +26,14 @@ if (!purifier.isSupported) {
 
 declare const sanitized: unique symbol
 
-/** HTML that went through {@link sanitizeMarkdownHtml}. */
+/** HTML that went through {@link sanitizeMarkdown}. */
 export type SanitizedHtml = string & { readonly [sanitized]: true }
+
+export interface SanitizedMarkdown {
+  readonly html: SanitizedHtml
+  /** The images that may be shown: the nth belongs to the nth `.markdown-image-embedded` in `html`. */
+  readonly images: readonly EmbeddedImage[]
+}
 
 // Base for resolving link targets; relative ones resolve to the app scheme and are dropped.
 const APP_BASE_URL = 'tauri://localhost'
@@ -62,12 +73,18 @@ const ALLOWED_CLASSES = [
   /^markdown-heading-[1-6]$/u,
 ]
 
+const IMAGE_CLASS = 'markdown-image'
+const EMBEDDED_IMAGE_CLASS = 'markdown-image-embedded'
+/** Only on elements made here: in the worker's HTML these names would pass for a placeholder of ours. */
+const PLACEHOLDER_CLASSES = [/^markdown-image(?:-embedded)?$/u]
+
 const LIST_START = /^\d{1,9}$/u
 const TAB_INDEX = 'tabindex'
 /** In the tab order at its place in the page. */
 const TAB_STOP = '0'
 /** Elements that may scroll sideways, so the keyboard has to reach them. */
 const SCROLLABLE_SELECTOR = 'pre, div.markdown-table'
+const IMAGE = 'img'
 const INPUT = 'input'
 const TYPE = 'type'
 const CHECKBOX = 'checkbox'
@@ -77,7 +94,7 @@ interface AttributeRule {
   /** The elements that may carry the attribute. */
   readonly elements: readonly string[]
   /** The value to write for a raw one, or null to drop the attribute. */
-  readonly clean: (raw: string) => string | null
+  readonly clean: (raw: string, element: Element) => string | null
 }
 
 // Every attribute the output may have. One without a rule here is dropped, except `is`: DOMPurify leaves it, emptied.
@@ -106,9 +123,13 @@ const CONFIG: Config = {
   KEEP_CONTENT: true,
 }
 
+const placeholders = new WeakSet<Element>()
+/** The images that may be shown, of the HTML being cleaned. */
+let embeddedImages: EmbeddedImage[] = []
+
 purifier.addHook('uponSanitizeAttribute', (element, event) => {
   const rule = ATTRIBUTE_RULES.get(event.attrName)
-  const value = rule?.elements.includes(element.localName) === true ? rule.clean(event.attrValue) : null
+  const value = rule?.elements.includes(element.localName) === true ? rule.clean(event.attrValue, element) : null
   if (value === null) {
     event.keepAttr = false
   } else {
@@ -116,9 +137,12 @@ purifier.addHook('uponSanitizeAttribute', (element, event) => {
   }
 })
 
-// An input without exactly this type is a text field or a button to the engine.
 purifier.addHook('uponSanitizeElement', (node, { tagName }) => {
-  if (tagName === INPUT && (node as Element).getAttribute(TYPE) !== CHECKBOX) (node as Element).remove()
+  const element = node as Element
+  // An input without exactly this type is a text field or a button to the engine.
+  if (tagName === INPUT && element.getAttribute(TYPE) !== CHECKBOX) element.remove()
+  // This runs before the tag is checked against the lists; the walk goes on with the placeholder.
+  if (tagName === IMAGE) element.replaceWith(imagePlaceholder(element))
 })
 
 // What the page relies on is written here, whatever the worker sent.
@@ -131,9 +155,16 @@ purifier.addHook('afterSanitizeAttributes', (element) => {
   if (element.localName === INPUT) element.setAttribute(DISABLED, '')
 })
 
-/** Cleans untrusted Markdown HTML for `{@html}`. */
+/** Cleans untrusted Markdown HTML for `{@html}` and collects the images that may be shown. */
+export function sanitizeMarkdown(html: string): SanitizedMarkdown {
+  embeddedImages = []
+  const cleaned = purifier.sanitize(html, CONFIG) as SanitizedHtml
+  return { html: cleaned, images: embeddedImages }
+}
+
+/** Only the HTML of {@link sanitizeMarkdown}. */
 export function sanitizeMarkdownHtml(html: string): SanitizedHtml {
-  return purifier.sanitize(html, CONFIG) as SanitizedHtml
+  return sanitizeMarkdown(html).html
 }
 
 /** A copy of the settings passed to DOMPurify, so tests can pin every list in them. */
@@ -144,11 +175,13 @@ export function sanitizerConfig(): Config {
 /** What the attribute hook keeps, as text, so tests can pin it too. */
 export function sanitizerRules(): {
   classPatterns: string[]
+  placeholderClassPatterns: string[]
   linkProtocols: string[]
   attributeElements: Record<string, string[]>
 } {
   return {
     classPatterns: ALLOWED_CLASSES.map(String),
+    placeholderClassPatterns: PLACEHOLDER_CLASSES.map(String),
     linkProtocols: [...LINK_PROTOCOLS],
     attributeElements: Object.fromEntries([...ATTRIBUTE_RULES].map(([name, { elements }]) => [name, [...elements]])),
   }
@@ -170,11 +203,46 @@ function safeHref(raw: string): string | null {
   return LINK_PROTOCOLS.includes(url.protocol) && !hasUserInfo ? url.href : null
 }
 
-function allowedClasses(raw: string): string | null {
-  const kept = raw.split(/\s+/u).filter((name) => ALLOWED_CLASSES.some((pattern) => pattern.test(name)))
+function allowedClasses(raw: string, element: Element): string | null {
+  const patterns = placeholders.has(element) ? PLACEHOLDER_CLASSES : ALLOWED_CLASSES
+  const kept = raw.split(/\s+/u).filter((name) => patterns.some((pattern) => pattern.test(name)))
   return kept.length > 0 ? kept.join(' ') : null
 }
 
 function listStart(raw: string): string | null {
   return LIST_START.test(raw) ? String(Number(raw)) : null
+}
+
+/** The text that stands for an image; nothing of its address but the host is in it. */
+function imagePlaceholder(image: Element): Element {
+  const verdict = classifyImage(image.getAttribute('src') ?? '')
+  const placeholder = image.ownerDocument.createElement('span')
+  placeholder.className = IMAGE_CLASS
+  if (verdict.kind === 'embedded') {
+    placeholder.classList.add(EMBEDDED_IMAGE_CLASS)
+    if (!isInTemplate(image)) embeddedImages.push(verdict.image)
+  }
+  const status = imageStatus(verdict)
+  const description = image.getAttribute('alt')?.trim() ?? ''
+  placeholder.textContent = description === '' ? status : t('markdown.image.described', { status, description })
+  placeholders.add(placeholder)
+  return placeholder
+}
+
+/** DOMPurify also walks the content of a template it has removed; what stands there is not in the output. */
+function isInTemplate(element: Element): boolean {
+  return element.getRootNode().nodeType === Node.DOCUMENT_FRAGMENT_NODE
+}
+
+function imageStatus(verdict: ImageVerdict): string {
+  switch (verdict.kind) {
+    case 'embedded':
+      return t('markdown.image.embedded')
+    case 'remote':
+      return t('markdown.image.remote', { host: verdict.host })
+    case 'unsupported':
+      return t('markdown.image.unsupported')
+    case 'outside':
+      return t('markdown.image.outside')
+  }
 }

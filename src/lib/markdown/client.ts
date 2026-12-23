@@ -22,6 +22,7 @@
  * plain without being tokenized, and the caller can tell from the result.
  */
 import { reportError, type ErrorCode, type ErrorComponent } from '../ipc'
+import type { EmbeddedImage } from './images'
 import {
   parseWorkerMessage,
   type FailedMessage,
@@ -31,7 +32,7 @@ import {
   type WorkerErrorCode,
   type WorkerRequest,
 } from './protocol'
-import { sanitizeMarkdownHtml, type SanitizedHtml } from './sanitize'
+import { sanitizeMarkdown, type SanitizedHtml, type SanitizedMarkdown } from './sanitize'
 import { ShikiStyleSheet } from './styles'
 import './markdown.css'
 
@@ -93,9 +94,11 @@ const WORKER_ERRORS: Record<WorkerErrorCode, ErrorCode> = {
 /**
  * Sanitized HTML for `{@html}`, or the source to show as text (`textContent`). `oversizedCode`, set
  * only when above zero, counts the code blocks left plain because they were past the highlight limit.
+ * `images`, set only when there are any, holds the images that may be shown: the nth belongs to the
+ * nth `.markdown-image-embedded` in `html`.
  */
 export type RenderedMarkdown =
-  | { kind: 'html'; html: SanitizedHtml; oversizedCode?: number }
+  | { kind: 'html'; html: SanitizedHtml; images?: readonly EmbeddedImage[]; oversizedCode?: number }
   | { kind: 'text'; text: string }
 
 /** Receives a block rendered again once the grammars it lacked are prepared. */
@@ -387,12 +390,18 @@ export class MarkdownClient {
     if (message.css.length > MAX_WORKER_CSS_LENGTH || !this.#styles.add(message.css)) {
       report(MARKDOWN_ERRORS.styleRejected)
     }
-    const html = cleaned(message.html)
-    if (html === null) {
+    const clean = cleaned(message.html)
+    if (clean === null) {
       report(MARKDOWN_ERRORS.renderFailed)
       return null
     }
-    return message.oversizedCode > 0 ? { kind: 'html', html, oversizedCode: message.oversizedCode } : { kind: 'html', html }
+    const { html, images } = clean
+    return {
+      kind: 'html',
+      html,
+      ...(images.length > 0 && { images }),
+      ...(message.oversizedCode > 0 && { oversizedCode: message.oversizedCode }),
+    }
   }
 
   #onBudgetExceeded(): void {
@@ -481,10 +490,10 @@ function asText(markdown: string): RenderedMarkdown {
   return { kind: 'text', text: markdown }
 }
 
-/** The cleaned HTML, or null when the sanitizer throws; the error can quote the content, so it is not read. */
-function cleaned(html: string): SanitizedHtml | null {
+/** The cleaned HTML and its images, or null when the sanitizer throws; the error can quote the content, so it is not read. */
+function cleaned(html: string): SanitizedMarkdown | null {
   try {
-    return sanitizeMarkdownHtml(html)
+    return sanitizeMarkdown(html)
   } catch {
     return null
   }

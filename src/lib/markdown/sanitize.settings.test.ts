@@ -93,6 +93,7 @@ describe('sanitizer settings', () => {
         '/^markdown-table$/u',
         '/^markdown-heading-[1-6]$/u',
       ],
+      placeholderClassPatterns: ['/^markdown-image(?:-embedded)?$/u'],
       linkProtocols: ['https:'],
       attributeElements: {
         class: EXPECTED_CONFIG.ALLOWED_TAGS,
@@ -132,6 +133,14 @@ describe('sanitizer settings', () => {
     const fragment = parse(output)
     expect(fragment.querySelectorAll(forbiddenTags.join(','))).toHaveLength(0)
     for (const name of forbiddenAttributes) expect(fragment.querySelector(`[${name}]`)).toBeNull()
+  })
+})
+
+describe('the settings on their own', () => {
+  // Should the hook ever miss an image, it has to be gone, not requested.
+  it('let no image through without the hook that replaces it', () => {
+    const output = DOMPurify().sanitize('a<img src="https://evil.example/x" srcset="https://evil.example/y 2x" alt="b">c', sanitizerConfig())
+    expect(output).toBe('ac')
   })
 })
 
