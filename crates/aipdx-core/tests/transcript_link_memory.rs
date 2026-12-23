@@ -1,8 +1,9 @@
 //! The heap that reading a line takes for a value that is as long as the line: under
 //! each key of the records that only link others, such as a system line or an
 //! attachment, whether the key is read or not; under each key of the mark of a copied
-//! line, in every type that has one; and for the largest line that is kept whole. This
-//! binary has one test, since its allocator counts the allocations of the whole process.
+//! line, in every type that has one; under the keys of an origin that hold a message of
+//! another agent; and for the largest line that is kept whole. This binary has one test,
+//! since its allocator counts the allocations of the whole process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -158,6 +159,20 @@ fn marked_lines(kind: &str) -> Vec<(String, String)> {
     lines
 }
 
+/// User lines with a long message of another agent in their origin, which is not read.
+fn lines_from_an_agent() -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for (form, value) in long_values() {
+        for key in ["body", "handbackReportText"] {
+            lines.push((
+                format!("user: long {form} in {key} of the origin"),
+                format!(r#"{{"type":"user","origin":{{"kind":"peer","{key}":{value}}}}}"#),
+            ));
+        }
+    }
+    lines
+}
+
 /// Lines of `kind` with their names in a report: a long value under each key, and every
 /// text at its longest, once and with each key repeated.
 fn lines_of(kind: &Kind) -> Vec<(String, String)> {
@@ -207,7 +222,8 @@ fn peak_of_reading(line: &str, name: &str) -> usize {
 #[test]
 fn a_long_value_in_a_line_that_links_others_is_not_copied() {
     let mut too_large = Vec::new();
-    for (name, line) in kinds().iter().flat_map(lines_of) {
+    let lines: Vec<_> = kinds().iter().flat_map(lines_of).collect();
+    for (name, line) in lines.into_iter().chain(lines_from_an_agent()) {
         let peak = peak_of_reading(&line, &name);
         let report = format!(
             "{name}: {peak} bytes at the peak, {} in the line",

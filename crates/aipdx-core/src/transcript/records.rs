@@ -1,10 +1,12 @@
 //! The record types that carry the conversation and its names: assistant and user
 //! lines, the session title records and the last prompt.
 //!
-//! Keys that the format notes describe but this version does not use are listed as
-//! ignored, so only keys that are new to those notes count as unknown. Text that a
-//! person or a model wrote is held in [`Sensitive`]; content blocks and tool results
-//! stay raw JSON until they are shown.
+//! Keys that current transcripts carry but this version does not use are listed as
+//! ignored, so only new keys count as unknown. Four known keys are left out of the
+//! lists, since each could change what is counted or taken for a prompt; they count as
+//! unknown until they are read: `supersedesLimitRefusals`, `isUnmetered`, `textNotTyped`
+//! and `isVirtual`. Text that a person or a model wrote is held in [`Sensitive`];
+//! content blocks and tool results stay raw JSON until they are shown.
 
 use serde_json::value::RawValue;
 
@@ -22,6 +24,10 @@ envelope_record! {
         "serverClassifierRequest", "wireToolInputs", "wireIngestContext", "requestRef",
         "thinkingDisplay", "error", "apiErrorStatus", "apiError", "apiErrorParams",
         "quotaLimits", "isAbortedMidStream", "truncatedAfterOutput",
+        "promptCacheRequested", "madeBy", "toolInputStreamMs", "dataFlowOn", "toolLimits",
+        "sessionKind", "requestSessionId", "staysIfReplyIsCut",
+        "failedResponseHadNoToolCall", "apiErrorType", "streamCutCause", "apiErrorCode",
+        "refusedMessageId", "refusingModel",
     ] {
         /// The model response this line is part of.
         message: AssistantMessage = "message",
@@ -112,6 +118,18 @@ envelope_record! {
         "toolDenialKind", "isVisibleInTranscriptOnly", "turnPosition", "sandboxed",
         "toolEndsTurn", "imagePasteIds", "mcpMeta", "interruptedMessageId",
         "scheduledTaskId",
+        "dataFlowOn", "toolResultScreened", "toolLimits", "rowSource",
+        "queueSkipAttachments", "turnPromptId", "sentAtMs", "queueSkipSlashCommands",
+        "sessionKind", "brief", "turnCompanion", "queueTranscriptOnly",
+        "toolResultWriteKind", "joinedNoticeLengths", "joinedNoticeOwn",
+        "joinedNoticeRunIds", "textAuthors", "toolResultFileRefusal", "mcpCallNotReadOnly",
+        "resultEndsInWaitingNote", "sourceToolUseID", "toolResultRemedy",
+        "toolResultForClaude", "reportPointer", "queuePriority", "invokedSkill", "hookText",
+        "hookTextLead", "usageLimitNote", "toolRefusal", "scheduledFireId", "wakeupSource",
+        "acceptedSuggestion", "toolResultParts", "hookKinds", "queueOrigin",
+        "interruptedBySendNow", "toolDenialAskedLater", "consent", "hookFeedback",
+        "ownNote", "refusalRetry", "refusedMessageId", "summarizedTurnPromptUuids",
+        "toolCallEnded",
     ] {
         /// The message: text or a list of content blocks.
         message: UserMessage = "message",
@@ -141,9 +159,16 @@ lenient_struct! {
 }
 
 lenient_struct! {
-    /// The `origin` object of a user line.
-    pub struct Origin ignoring [] {
-        /// `human`, `task-notification`, `peer`, `auto-continuation` or `coordinator`.
+    /// The `origin` object of a user line. What a message of another agent says is in it
+    /// too (`body`, `handbackReportText`); like the other details, it is never read.
+    pub struct Origin ignoring [
+        "producer", "body", "from", "name", "senderTaskId", "handback",
+        "handbackReportText", "runId", "handbackToolUseId", "handbackNote", "fromMode",
+        "msg_id", "verifiedPeerPid", "verifiedPeerProcStart", "failure", "verifiedLocal",
+        "hopChain", "fullHopChain", "asUser",
+    ] {
+        /// `human`, `task-notification`, `peer`, `coordinator`, `auto-continuation` or
+        /// `plugin`.
         kind: String = "kind",
     }
 }

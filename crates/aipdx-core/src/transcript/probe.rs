@@ -13,15 +13,20 @@ use super::records::TitleKind;
 
 /// Known record types that this version does not read into a struct. A line of one
 /// of them is counted as known, not as unknown.
-pub const UNREAD_TYPES: [&str; 18] = [
+pub const UNREAD_TYPES: [&str; 24] = [
     "api-request",
     "api-request-blob",
+    "api-request-route",
     "api-request-shape",
     "artifact-autoreact-ledger",
     "artifact-comment-monitor",
     "atis-latch",
     "bridge-session",
+    "call-started",
     "cost-state",
+    "data-flow-incomplete",
+    "data-flow-records",
+    "derived-from",
     "file-history-delta",
     "file-history-snapshot",
     "frame-link",
@@ -31,6 +36,7 @@ pub const UNREAD_TYPES: [&str; 18] = [
     "permission-mode",
     "pr-link",
     "queue-operation",
+    "session-owner",
     "tools-used",
 ];
 
