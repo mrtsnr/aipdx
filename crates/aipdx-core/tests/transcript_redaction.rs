@@ -28,6 +28,10 @@ fn lines() -> Vec<String> {
         r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"@"}]}}"#,
         r#"{"type":"custom-title","sessionId":"@","customTitle":"@"}"#,
         r#"{"type":"last-prompt","leafUuid":"@","lastPrompt":"@"}"#,
+        r#"{"type":"system","subtype":"@","logicalParentUuid":"@","content":"@","level":"@","prompt":"@","url":"@","commandRun":{"@":"@"},"uuid":"@","parentUuid":"@","cwd":"@","gitBranch":"@","isSidechain":"@","timestamp":5,"forkedFrom":{"sessionId":"@","messageUuid":"@","@":"@"},"@":"@"}"#,
+        r#"{"type":"attachment","attachment":{"type":"@","@":"@"},"rendered":["@"],"renderedRole":"@","uuid":"@","sessionId":"@","agentId":"@","version":"@","timestamp":"@","cwd":["@"],"forkedFrom":["@"],"@":"@"}"#,
+        r#"{"type":"continued-in","sessionId":"@","continuedInSessionId":"@","timestamp":"@","@":"@"}"#,
+        r#"{"type":"fork-context-ref","agentId":"@","parentSessionId":["@"],"parentLastUuid":"@","contextLength":"@","@":"@"}"#,
         r#"{"type":"@","payload":"@"}"#,
         r#"{"type":"user","message":"@"#,
         r#"{"type":"user" "@"}"#,
@@ -86,6 +90,17 @@ fn sensitive_fields_print_the_placeholder_only() {
             }
             Record::Title(kind, line) => outputs.push(format!("{:?}", line.text(*kind))),
             Record::LastPrompt(line) => outputs.push(format!("{:?}", line.last_prompt)),
+            Record::System(line) => {
+                outputs.push(format!("{:?}", line.cwd));
+                outputs.push(format!("{:?}", line.git_branch));
+                outputs.push(format!("{:?}", line.is_sidechain));
+            }
+            Record::Attachment(line) => {
+                outputs.push(format!("{:?}", line.cwd));
+                outputs.push(format!("{:?}", line.git_branch));
+            }
+            // Neither has a sensitive field.
+            Record::ContinuedIn(_) | Record::ForkContext(_) => {}
             Record::Unread(_) | Record::Unknown => {}
         }
     }
