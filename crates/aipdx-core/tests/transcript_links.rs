@@ -1,11 +1,12 @@
-//! The records that tie the conversation tree together: system lines and attachments.
+//! The records that tie the conversation tree together, system lines and attachments,
+//! and the mark of a line that was copied from another session.
 
 mod common;
 
 use std::collections::HashMap;
 
 use aipdx_core::transcript::{
-    AttachmentLine, Checked, FIRST_LINE, FieldTally, Record, SystemLine, parse_line,
+    AttachmentLine, Checked, FIRST_LINE, FieldTally, ForkedFrom, Record, SystemLine, parse_line,
 };
 use serde_json::{Value, json};
 
@@ -30,6 +31,9 @@ const ENVELOPE_TEXTS: [&str; 8] = [
 
 /// The keys that a line of any conversation record can have without a field for them.
 const ENVELOPE_IGNORED: [&str; 4] = ["userType", "entrypoint", "session_id", "slug"];
+
+/// The types of the lines that make up the conversation tree.
+const CONVERSATION_TYPES: [&str; 4] = ["assistant", "user", "system", "attachment"];
 
 /// Keys of a system line that are known but not read.
 const SYSTEM_IGNORED: [&str; 27] = [
@@ -290,6 +294,102 @@ fn the_known_keys_of_system_lines_and_attachments_are_not_unknown() {
     }
 }
 
+/// The mark of a copied line, of any type that can have one.
+fn forked_from(record: &Record) -> Option<&ForkedFrom> {
+    match record {
+        Record::Assistant(line) => line.forked_from.as_ref(),
+        Record::User(line) => line.forked_from.as_ref(),
+        Record::System(line) => line.forked_from.as_ref(),
+        Record::Attachment(line) => line.forked_from.as_ref(),
+        other => panic!("expected a conversation line, got {other:?}"),
+    }
+}
+
+/// The session and the record that the mark of a line names.
+fn origin_ids(record: &Record) -> Option<(Option<&str>, Option<&str>)> {
+    let mark = forked_from(record)?;
+    Some((mark.session_id.as_deref(), mark.message_uuid.as_deref()))
+}
+
+#[test]
+fn a_copied_line_of_each_type_names_the_record_it_was_copied_from() {
+    for kind in CONVERSATION_TYPES {
+        let line = format!(
+            r#"{{"type":"{kind}","uuid":"u-1","sessionId":"s-new","forkedFrom":{{"sessionId":"s-old","messageUuid":"u-0"}}}}"#
+        );
+        let record = parse_line(line.as_bytes(), FIRST_LINE)
+            .expect("an object")
+            .expect("a record");
+        let ids = (Some("s-old"), Some("u-0"));
+        assert_eq!(origin_ids(&record), Some(ids), "{kind}");
+        assert_eq!(record.field_tally(), tally(0, 0), "{kind}");
+        // The line keeps its own session and id.
+        let own = match &record {
+            Record::Assistant(line) => (&line.session_id, &line.uuid),
+            Record::User(line) => (&line.session_id, &line.uuid),
+            Record::System(line) => (&line.session_id, &line.uuid),
+            Record::Attachment(line) => (&line.session_id, &line.uuid),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            (own.0.as_deref(), own.1.as_deref()),
+            (Some("s-new"), Some("u-1")),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_that_names_no_session_stays_apart_from_a_missing_one() {
+    let longest = "x".repeat(LONGEST_NAME - 2);
+    let too_long = "x".repeat(LONGEST_NAME - 1);
+    let long_key = "k".repeat(LONGEST_NAME - 1);
+    let mark = |session: Value| json!({ "sessionId": session, "messageUuid": "u-0" });
+    let named = |session| Some((session, Some("u-0")));
+    let cases = [
+        (
+            mark(json!(longest)),
+            named(Some(longest.as_str())),
+            tally(0, 0),
+        ),
+        (mark(json!(too_long)), named(None), tally(0, 1)),
+        (mark(json!(5)), named(None), tally(0, 1)),
+        (mark(Value::Null), named(None), tally(0, 0)),
+        (
+            json!({ "messageUuid": too_long }),
+            Some((None, None)),
+            tally(0, 1),
+        ),
+        (
+            json!({ "messageUuid": ["u-0"] }),
+            Some((None, None)),
+            tally(0, 1),
+        ),
+        (json!({}), Some((None, None)), tally(0, 0)),
+        (
+            json!({ "sessionId": "s-old", "keyOfALaterVersion": 1 }),
+            Some((Some("s-old"), None)),
+            tally(1, 0),
+        ),
+        // No mark: `null`, or a value that cannot be read.
+        (Value::Null, None, tally(0, 0)),
+        (json!("s-old"), None, tally(0, 1)),
+        (json!(["s-old", "u-0"]), None, tally(0, 1)),
+        (
+            json!({ "sessionId": "s-old", long_key: 1 }),
+            None,
+            tally(0, 1),
+        ),
+    ];
+    for kind in CONVERSATION_TYPES {
+        for (value, ids, counts) in &cases {
+            let record = line_with(kind, "forkedFrom", value);
+            assert_eq!(origin_ids(&record), *ids, "{kind} {value:.80}");
+            assert_eq!(record.field_tally(), *counts, "{kind} {value:.80}");
+        }
+    }
+}
+
 /// Damages of a line: cut after each byte, and each byte after `start` replaced by a
 /// byte that means something to a JSON parser.
 fn damaged(line: &str, start: usize) -> Vec<Vec<u8>> {
@@ -307,7 +407,7 @@ fn damaged(line: &str, start: usize) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_line_of_a_type_that_is_read_fails_only_where_an_unknown_one_does() {
-    let fields = r#""uuid":"a","isSidechain":false,"\u0063wd":"\ud800","attachment":{"a":[1e999,"\ud800",{"\ud800":null}]},"agentId":{"\ud800":0},"continuedInSessionId":[]}"#;
+    let fields = r#""uuid":"a","isSidechain":false,"\u0063wd":"\ud800","attachment":{"a":[1e999,"\ud800",{"\ud800":null}]},"agentId":{"\ud800":0},"continuedInSessionId":[],"forkedFrom":{"sessionId":"s"}}"#;
     for kind in ["system", "attachment"] {
         let start = format!(r#"{{"type":"{kind}","#);
         let read = damaged(&format!("{start}{fields}"), start.len());

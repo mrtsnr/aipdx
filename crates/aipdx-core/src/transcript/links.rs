@@ -1,12 +1,13 @@
 //! The record types that hold the conversation tree together besides the user and
 //! assistant lines: system lines and attachments. A line names its parent whatever the
 //! type of that is, so a branch can only be followed when these lines are read too.
+//! [`ForkedFrom`] is the link of a copied line of any of these types to its original.
 //!
 //! Only links, times and names are read, each up to a fixed length. What such a line
 //! says or attaches is under a known key that is skipped, so its length does not matter
 //! for the memory that reading the line takes.
 
-use super::envelope::{envelope_record, short_value};
+use super::envelope::{envelope_record, lenient_struct, short_value};
 
 envelope_record! {
     /// A `system` line: a note of Claude Code itself, such as the result of a hook, the
@@ -33,4 +34,15 @@ envelope_record! {
         "attachment", "rendered", "renderedRole", "renderedInHumanTurn",
         "renderedBesideToolResult", "dataFlowOn", "toolLimits", "sessionKind",
     ] via short_value {}
+}
+
+lenient_struct! {
+    /// The `forkedFrom` object of a conversation line that was copied into the
+    /// transcript of a new session when its session was forked.
+    pub struct ForkedFrom ignoring [] {
+        /// Session that the line was copied from.
+        session_id: String = "sessionId" via short_value,
+        /// Id of the record that it is a copy of.
+        message_uuid: String = "messageUuid" via short_value,
+    }
 }

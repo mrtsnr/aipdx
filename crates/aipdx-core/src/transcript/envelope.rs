@@ -517,6 +517,10 @@ macro_rules! envelope_record {
                 version: String = "version" $(via $reader)?,
                 /// Git branch of the working directory.
                 git_branch: crate::sensitive::Sensitive<String> = "gitBranch" $(via $reader)?,
+                /// The record this one was copied from, when it came along with a fork
+                /// of its session; the session id of the record is then the new one.
+                forked_from: crate::transcript::links::ForkedFrom = "forkedFrom"
+                    via crate::transcript::envelope::object_with_short_keys,
                 $($fields)*
             }
         }

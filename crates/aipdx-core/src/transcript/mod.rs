@@ -31,7 +31,7 @@ pub(crate) use block::{read_list, text_block_text};
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
-pub use links::{AttachmentLine, SystemLine};
+pub use links::{AttachmentLine, ForkedFrom, SystemLine};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
     AssistantLine, AssistantMessage, LastPromptLine, Origin, StopDetails, TitleKind, TitleLine,

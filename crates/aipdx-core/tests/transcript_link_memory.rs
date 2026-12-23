@@ -1,8 +1,8 @@
 //! The heap that reading a line takes for a value that is as long as the line: under
 //! each key of the records that only link others, such as a system line or an
-//! attachment, whether the key is read or not; and for the largest line that is kept
-//! whole. This binary has one test, since its allocator counts the allocations of the
-//! whole process.
+//! attachment, whether the key is read or not; under each key of the mark of a copied
+//! line, in every type that has one; and for the largest line that is kept whole. This
+//! binary has one test, since its allocator counts the allocations of the whole process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,14 +64,30 @@ struct Kind {
     name: &'static str,
     texts: Vec<&'static str>,
     others: &'static [&'static str],
+    /// Whether a line of the type can be marked as a copy.
+    can_be_copied: bool,
 }
 
 fn kinds() -> Vec<Kind> {
     vec![
+        // The texts of these two have no fixed limit; only their mark is tried.
+        Kind {
+            name: "user",
+            texts: Vec::new(),
+            others: &["forkedFrom"],
+            can_be_copied: true,
+        },
+        Kind {
+            name: "assistant",
+            texts: Vec::new(),
+            others: &["forkedFrom"],
+            can_be_copied: true,
+        },
         Kind {
             name: "system",
             texts: [&ENVELOPE_TEXTS[..], &["subtype", "logicalParentUuid"]].concat(),
-            others: &["isSidechain", "content", "keyOfALaterVersion"],
+            others: &["isSidechain", "content", "forkedFrom", "keyOfALaterVersion"],
+            can_be_copied: true,
         },
         Kind {
             name: "attachment",
@@ -80,8 +96,10 @@ fn kinds() -> Vec<Kind> {
                 "isSidechain",
                 "attachment",
                 "rendered",
+                "forkedFrom",
                 "keyOfALaterVersion",
             ],
+            can_be_copied: true,
         },
     ]
 }
@@ -108,6 +126,26 @@ fn long_values() -> [(&'static str, String); 5] {
     ]
 }
 
+/// Lines of a type with a long value or key in the mark of a copied line.
+fn marked_lines(kind: &str) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for (form, value) in long_values() {
+        let mut add = |place: &str, mark: String| {
+            lines.push((
+                format!("{kind}: long {form} in {place} of the mark"),
+                format!(r#"{{"type":"{kind}","forkedFrom":{{{mark}}}}}"#),
+            ));
+        };
+        for key in ["sessionId", "messageUuid", "keyOfALaterVersion"] {
+            add(key, format!(r#""{key}":{value}"#));
+        }
+        if value.starts_with('"') {
+            add("a key", format!("{value}:0"));
+        }
+    }
+    lines
+}
+
 /// Lines of `kind` with their names in a report: a long value under each key, and every
 /// text at its longest, once and with each key repeated.
 fn lines_of(kind: &Kind) -> Vec<(String, String)> {
@@ -120,11 +158,16 @@ fn lines_of(kind: &Kind) -> Vec<(String, String)> {
             ));
         }
     }
-    let longest: String = kind
+    let mut longest: String = kind
         .texts
         .iter()
         .map(|key| format!(r#","{key}":{}"#, string_of(LONGEST_NAME)))
         .collect();
+    if kind.can_be_copied {
+        lines.extend(marked_lines(kind.name));
+        let name = string_of(LONGEST_NAME);
+        longest += &format!(r#","forkedFrom":{{"sessionId":{name},"messageUuid":{name}}}"#);
+    }
     for times in [1, 50] {
         lines.push((
             format!("{}: longest texts, {times} times", kind.name),
