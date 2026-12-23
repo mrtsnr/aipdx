@@ -1,12 +1,14 @@
 //! The records that tie the conversation tree together, system lines and attachments,
-//! and the mark of a line that was copied from another session.
+//! and the links between sessions: the mark of a line that was copied from another one
+//! and the records that name another one.
 
 mod common;
 
 use std::collections::HashMap;
 
 use aipdx_core::transcript::{
-    AttachmentLine, Checked, FIRST_LINE, FieldTally, ForkedFrom, Record, SystemLine, parse_line,
+    AttachmentLine, Checked, FIRST_LINE, FieldTally, ForkedFrom, ParseCounters, Record, SystemLine,
+    parse_line,
 };
 use serde_json::{Value, json};
 
@@ -390,6 +392,73 @@ fn a_mark_that_names_no_session_stays_apart_from_a_missing_one() {
     }
 }
 
+/// The value of a field and the counts of a line with that value under a key.
+fn field_and_tally(kind: &str, key: &str, value: &Value) -> (Option<String>, FieldTally) {
+    let record = line_with(kind, key, value);
+    let text = match (&record, key) {
+        (Record::ContinuedIn(line), "sessionId") => &line.session_id,
+        (Record::ContinuedIn(line), "continuedInSessionId") => &line.continued_in_session_id,
+        (Record::ContinuedIn(line), "timestamp") => &line.timestamp,
+        (Record::ForkContext(line), "agentId") => &line.agent_id,
+        (Record::ForkContext(line), "parentSessionId") => &line.parent_session_id,
+        (Record::ForkContext(line), "parentLastUuid") => &line.parent_last_uuid,
+        _ => panic!("{key} is not read from {record:?}"),
+    };
+    (text.clone(), record.field_tally())
+}
+
+#[test]
+fn the_records_that_link_sessions_are_read() {
+    let lines = [
+        r#"{"type":"continued-in","sessionId":"s-1","continuedInSessionId":"s-2","timestamp":"2026-01-02T18:00:00.000Z"}"#,
+        r#"{"type":"fork-context-ref","agentId":"a-1","parentSessionId":"s-1","parentLastUuid":"u-9","contextLength":12}"#,
+    ];
+    let pass = parse_buffer(format!("{}\n{}\n", lines[0], lines[1]).as_bytes());
+    let expected = ParseCounters {
+        read: 2,
+        ..ParseCounters::default()
+    };
+    assert_eq!(pass.counters, expected);
+    let [Record::ContinuedIn(next), Record::ForkContext(fork)] = pass.records()[..] else {
+        panic!("unexpected records: {:?}", pass.records());
+    };
+    assert_eq!(next.session_id.as_deref(), Some("s-1"));
+    assert_eq!(next.continued_in_session_id.as_deref(), Some("s-2"));
+    assert_eq!(next.timestamp.as_deref(), Some("2026-01-02T18:00:00.000Z"));
+    assert_eq!(fork.agent_id.as_deref(), Some("a-1"));
+    assert_eq!(fork.parent_session_id.as_deref(), Some("s-1"));
+    assert_eq!(fork.parent_last_uuid.as_deref(), Some("u-9"));
+}
+
+#[test]
+fn a_link_between_sessions_is_read_up_to_a_fixed_length() {
+    let longest = "x".repeat(LONGEST_NAME - 2);
+    let too_long = "x".repeat(LONGEST_NAME - 1);
+    let keys = [
+        (
+            "continued-in",
+            ["sessionId", "continuedInSessionId", "timestamp"],
+        ),
+        (
+            "fork-context-ref",
+            ["agentId", "parentSessionId", "parentLastUuid"],
+        ),
+    ];
+    for (kind, keys) in keys {
+        for key in keys {
+            let read = |value: Value| field_and_tally(kind, key, &value);
+            let kept = (Some(longest.clone()), tally(0, 0));
+            assert_eq!(read(json!(longest)), kept, "{kind} {key}");
+            assert_eq!(read(Value::Null), (None, tally(0, 0)), "{kind} {key}");
+            for other in [json!(too_long), json!(5), json!(["x"]), json!({ "x": 1 })] {
+                assert_eq!(read(other), (None, tally(0, 1)), "{kind} {key}");
+            }
+        }
+        let record = line_with(kind, "keyOfALaterVersion", &json!("x"));
+        assert_eq!(record.field_tally(), tally(1, 0), "{kind}");
+    }
+}
+
 /// Damages of a line: cut after each byte, and each byte after `start` replaced by a
 /// byte that means something to a JSON parser.
 fn damaged(line: &str, start: usize) -> Vec<Vec<u8>> {
@@ -408,7 +477,7 @@ fn damaged(line: &str, start: usize) -> Vec<Vec<u8>> {
 #[test]
 fn a_line_of_a_type_that_is_read_fails_only_where_an_unknown_one_does() {
     let fields = r#""uuid":"a","isSidechain":false,"\u0063wd":"\ud800","attachment":{"a":[1e999,"\ud800",{"\ud800":null}]},"agentId":{"\ud800":0},"continuedInSessionId":[],"forkedFrom":{"sessionId":"s"}}"#;
-    for kind in ["system", "attachment"] {
+    for kind in ["system", "attachment", "continued-in", "fork-context-ref"] {
         let start = format!(r#"{{"type":"{kind}","#);
         let read = damaged(&format!("{start}{fields}"), start.len());
         // A name of the same length, so that the columns are the same.

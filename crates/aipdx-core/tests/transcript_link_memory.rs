@@ -101,6 +101,18 @@ fn kinds() -> Vec<Kind> {
             ],
             can_be_copied: true,
         },
+        Kind {
+            name: "continued-in",
+            texts: vec!["sessionId", "continuedInSessionId", "timestamp"],
+            others: &["keyOfALaterVersion"],
+            can_be_copied: false,
+        },
+        Kind {
+            name: "fork-context-ref",
+            texts: vec!["agentId", "parentSessionId", "parentLastUuid"],
+            others: &["contextLength", "keyOfALaterVersion"],
+            can_be_copied: false,
+        },
     ]
 }
 

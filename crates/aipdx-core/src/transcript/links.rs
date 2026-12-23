@@ -2,6 +2,7 @@
 //! assistant lines: system lines and attachments. A line names its parent whatever the
 //! type of that is, so a branch can only be followed when these lines are read too.
 //! [`ForkedFrom`] is the link of a copied line of any of these types to its original.
+//! Two more records are outside the tree and link whole sessions.
 //!
 //! Only links, times and names are read, each up to a fixed length. What such a line
 //! says or attaches is under a known key that is skipped, so its length does not matter
@@ -44,5 +45,30 @@ lenient_struct! {
         session_id: String = "sessionId" via short_value,
         /// Id of the record that it is a copy of.
         message_uuid: String = "messageUuid" via short_value,
+    }
+}
+
+lenient_struct! {
+    /// A `continued-in` record: the conversation goes on in another session.
+    pub struct ContinuedInLine ignoring ["type"] {
+        /// Session that the record belongs to, which ends here.
+        session_id: String = "sessionId" via short_value,
+        /// Session that goes on with the conversation.
+        continued_in_session_id: String = "continuedInSessionId" via short_value,
+        /// When the record was written, as ISO-8601 text.
+        timestamp: String = "timestamp" via short_value,
+    }
+}
+
+lenient_struct! {
+    /// A `fork-context-ref` record: the conversation that a subagent started with is that
+    /// of its parent session up to a record.
+    pub struct ForkContextLine ignoring ["type", "contextLength"] {
+        /// Subagent whose transcript the record is in.
+        agent_id: String = "agentId" via short_value,
+        /// Session that the subagent was forked from.
+        parent_session_id: String = "parentSessionId" via short_value,
+        /// Last record of that session that the subagent knows.
+        parent_last_uuid: String = "parentLastUuid" via short_value,
     }
 }

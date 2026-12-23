@@ -802,6 +802,8 @@ fn lines_without_a_message_open_no_session() {
     let lines = [
         r#"{"type":"system","uuid":"u-1","sessionId":"s-other"}"#,
         r#"{"type":"attachment","uuid":"u-2","cwd":"/home/user/other"}"#,
+        r#"{"type":"continued-in","sessionId":"s-other","continuedInSessionId":"s-next"}"#,
+        r#"{"type":"fork-context-ref","agentId":"a-1","parentSessionId":"s-other"}"#,
         "not json",
         r#"{"type":"last-prompt"}"#,
     ];

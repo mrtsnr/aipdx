@@ -30,6 +30,8 @@ fn lines() -> Vec<String> {
         r#"{"type":"last-prompt","leafUuid":"@","lastPrompt":"@"}"#,
         r#"{"type":"system","subtype":"@","logicalParentUuid":"@","content":"@","level":"@","prompt":"@","url":"@","commandRun":{"@":"@"},"uuid":"@","parentUuid":"@","cwd":"@","gitBranch":"@","isSidechain":"@","timestamp":5,"forkedFrom":{"sessionId":"@","messageUuid":"@","@":"@"},"@":"@"}"#,
         r#"{"type":"attachment","attachment":{"type":"@","@":"@"},"rendered":["@"],"renderedRole":"@","uuid":"@","sessionId":"@","agentId":"@","version":"@","timestamp":"@","cwd":["@"],"forkedFrom":["@"],"@":"@"}"#,
+        r#"{"type":"continued-in","sessionId":"@","continuedInSessionId":"@","timestamp":"@","@":"@"}"#,
+        r#"{"type":"fork-context-ref","agentId":"@","parentSessionId":["@"],"parentLastUuid":"@","contextLength":"@","@":"@"}"#,
         r#"{"type":"@","payload":"@"}"#,
         r#"{"type":"user","message":"@"#,
         r#"{"type":"user" "@"}"#,
@@ -97,6 +99,8 @@ fn sensitive_fields_print_the_placeholder_only() {
                 outputs.push(format!("{:?}", line.cwd));
                 outputs.push(format!("{:?}", line.git_branch));
             }
+            // Neither has a sensitive field.
+            Record::ContinuedIn(_) | Record::ForkContext(_) => {}
             Record::Unread(_) | Record::Unknown => {}
         }
     }
