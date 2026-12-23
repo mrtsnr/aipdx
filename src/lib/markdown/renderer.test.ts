@@ -255,7 +255,9 @@ describe('worker output through the sanitizer', () => {
       fence('ts', '<img src="https://evil.example/x.png" onerror="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">x</a>'),
     )
     expect(html).toContain('onerror="alert(1)"')
-    expect(sanitizeMarkdownHtml(html)).toBe('<pre class="shiki" tabindex="0"><code><a>x</a>\n</code></pre>\n')
+    expect(sanitizeMarkdownHtml(html)).toBe(
+      '<pre class="shiki" tabindex="0"><code><span class="markdown-image">Remote image blocked: evil.example</span><a>x</a>\n</code></pre>\n',
+    )
   })
 })
 

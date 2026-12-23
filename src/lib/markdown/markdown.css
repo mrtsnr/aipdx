@@ -70,3 +70,10 @@ pre[tabindex] {
 .markdown-heading-6 {
   font-size: 1em;
 }
+
+/* Host and description come from the transcript: their direction must not turn the text around them. */
+.markdown-image {
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
