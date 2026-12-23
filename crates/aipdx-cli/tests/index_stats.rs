@@ -26,7 +26,7 @@ const CANARY: &str = "canary";
 const SECRET: &str = "secretcanary";
 
 /// Every name of a run that gets to the pass, in order.
-const NAMES: [&str; 65] = [
+const NAMES: [&str; 67] = [
     "roots_given",
     "roots_accepted",
     "roots_missing",
@@ -78,6 +78,8 @@ const NAMES: [&str; 65] = [
     "parsed_invalid_blocks",
     "parsed_dropped_blocks",
     "parsed_dropped_result_items",
+    "parsed_unknown_iteration_types",
+    "parsed_dropped_usage_entries",
     "messages_added",
     "blocks_added",
     "bad_lines",

@@ -758,6 +758,8 @@ fn every_line_outcome_is_counted() {
         invalid_blocks: 0,
         dropped_blocks: 0,
         dropped_result_items: 0,
+        unknown_iteration_types: 0,
+        dropped_usage_entries: 0,
     };
     assert_eq!(mapper.parsed, expected);
     assert_eq!((mapper.oversized_lines, mapper.unparsed_times), (0, 0));

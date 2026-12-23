@@ -37,6 +37,10 @@ fn three_lines_of_one_message_share_the_id_and_only_the_last_is_final() {
         let usage = message.usage.as_ref().expect("usage");
         assert_eq!(usage.input_tokens, Some(3));
         assert_eq!(usage.cache_read_input_tokens, Some(2000));
+        let written = usage.cache_creation.as_ref().expect("cache creation");
+        assert_eq!(written.ephemeral_5m_input_tokens, Some(0));
+        assert_eq!(written.ephemeral_1h_input_tokens, Some(100));
+        assert_eq!(usage.service_tier.as_deref(), Some("standard"));
         assert_eq!(line.field_tally(), FieldTally::default());
     }
     let finals: Vec<_> = lines.iter().map(AssistantLine::is_final).collect();
@@ -56,9 +60,9 @@ fn three_lines_of_one_message_share_the_id_and_only_the_last_is_final() {
 }
 
 #[test]
-fn the_iteration_list_of_a_usage_shows_its_length_only() {
+fn the_iteration_list_of_a_usage_shows_no_text() {
     let line = assistant_with(&format!(
-        r#""usage":{{"iterations":[{{"type":"message","note":"{CANARY}"}}]}}"#
+        r#""usage":{{"iterations":[{{"type":"{CANARY}","model":"{CANARY}","note":"{CANARY}"}}]}}"#
     ));
     let message = line.message.as_ref().expect("message");
     let usage = message.usage.as_ref().expect("usage");
@@ -72,6 +76,8 @@ fn the_iteration_list_of_a_usage_shows_its_length_only() {
         format!("{usage:#?}"),
         format!("{iterations:?}"),
         format!("{iterations:#?}"),
+        format!("{:?}", iterations.items()),
+        format!("{:#?}", iterations.items()),
     ];
     for output in &outputs {
         assert!(!output.contains(CANARY), "leaked: {output}");

@@ -15,6 +15,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 mod text_chunks;
+mod usage;
 
 use std::fmt;
 
@@ -31,10 +32,14 @@ pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
-    AssistantLine, AssistantMessage, Iterations, LastPromptLine, Origin, OutputTokensDetails,
-    TitleKind, TitleLine, Usage, UserLine, UserMessage,
+    AssistantLine, AssistantMessage, LastPromptLine, Origin, StopDetails, TitleKind, TitleLine,
+    UserLine, UserMessage,
 };
 pub(crate) use text_chunks::{LossyChars, lossy_chars, lossy_chunks};
+pub use usage::{
+    CacheCreation, Iteration, IterationKind, Iterations, MAX_ITERATIONS, OutputTokensDetails,
+    ServerToolUse, Usage,
+};
 
 use crate::issue::{IssueCategory, IssueCode, ParseIssue};
 use probe::TypeProbe;
@@ -142,7 +147,7 @@ pub struct ParseCounters {
     /// added blocks.
     pub unknown_fields: u64,
     /// Known keys with a value of an unexpected type, over all read records and
-    /// added blocks.
+    /// added blocks, and iterations of a usage that could not be read as an object.
     pub mismatched_fields: u64,
     /// Items read of the content list of a message that are blocks of a type this
     /// version does not know; the items of a tool result list are not counted.
@@ -156,6 +161,12 @@ pub struct ParseCounters {
     /// Items after the first [`MAX_CONTENT_BLOCKS`] of the content list of a tool
     /// result, which are skipped without being read and give no text.
     pub dropped_result_items: u64,
+    /// Items read of the iteration list of a usage whose type is missing, is no string
+    /// or is not known to this version.
+    pub unknown_iteration_types: u64,
+    /// Items after the first [`MAX_ITERATIONS`] of the iteration list of a usage, which
+    /// are skipped without being read.
+    pub dropped_usage_entries: u64,
 }
 
 impl ParseCounters {
@@ -169,6 +180,9 @@ impl ParseCounters {
             Ok(Some(record)) => {
                 self.read += 1;
                 self.add_tally(record.field_tally());
+                if let Record::Assistant(line) = record {
+                    self.add_iterations(line);
+                }
             }
         }
     }
@@ -201,6 +215,8 @@ impl ParseCounters {
             invalid_blocks,
             dropped_blocks,
             dropped_result_items,
+            unknown_iteration_types,
+            dropped_usage_entries,
         } = *other;
         self.read += read;
         self.unread += unread;
@@ -213,6 +229,16 @@ impl ParseCounters {
         self.invalid_blocks += invalid_blocks;
         self.dropped_blocks += dropped_blocks;
         self.dropped_result_items += dropped_result_items;
+        self.unknown_iteration_types += unknown_iteration_types;
+        self.dropped_usage_entries += dropped_usage_entries;
+    }
+
+    /// Adds the counts of the iteration list of one line.
+    fn add_iterations(&mut self, line: &AssistantLine) {
+        if let Some(list) = line.iterations() {
+            self.unknown_iteration_types += list.unknown_types();
+            self.dropped_usage_entries += list.dropped();
+        }
     }
 
     /// Adds the key counts of one object.

@@ -307,19 +307,33 @@ fn is_unset(flag: Option<&Checked<bool>>) -> bool {
     matches!(flag, None | Some(Checked::Valid(false)))
 }
 
-/// Reads a JSON list item by item: gives each of its first [`MAX_CONTENT_BLOCKS`]
-/// items to `read`, then skips the items after them, which the parser still checks,
-/// without keeping them. Returns the number of the skipped items; `None` when the
-/// value is not a list.
+/// Reads a content list with [`read_first_items`], up to [`MAX_CONTENT_BLOCKS`] items.
 pub(crate) fn read_list<'a>(raw: &'a RawValue, read: impl FnMut(&'a RawValue)) -> Option<u64> {
+    read_first_items(raw, MAX_CONTENT_BLOCKS, read)
+}
+
+/// Reads a JSON list item by item: gives each of its first `most` items to `read`,
+/// then skips the items after them, which the parser still checks, without keeping
+/// them. Returns the number of the skipped items; `None` when the value is not a list.
+pub(crate) fn read_first_items<'a>(
+    raw: &'a RawValue,
+    most: usize,
+    read: impl FnMut(&'a RawValue),
+) -> Option<u64> {
     let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    let dropped = deserializer.deserialize_seq(ListItems(read)).ok()?;
+    let dropped = deserializer
+        .deserialize_seq(ListItems { most, read })
+        .ok()?;
     deserializer.end().ok()?;
     Some(dropped)
 }
 
-/// The visitor of [`read_list`], with the function that reads an item.
-struct ListItems<F>(F);
+/// The visitor of [`read_first_items`]: how many items it reads and the function that
+/// reads one.
+struct ListItems<F> {
+    most: usize,
+    read: F,
+}
 
 impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ListItems<F> {
     type Value = u64;
@@ -329,11 +343,11 @@ impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ListItems<F> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<u64, A::Error> {
-        for _ in 0..MAX_CONTENT_BLOCKS {
+        for _ in 0..self.most {
             let Some(item) = items.next_element()? else {
                 return Ok(0);
             };
-            (self.0)(item);
+            (self.read)(item);
         }
         let mut dropped: u64 = 0;
         while items.next_element::<IgnoredAny>()?.is_some() {

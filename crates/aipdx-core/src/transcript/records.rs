@@ -6,21 +6,13 @@
 //! person or a model wrote is held in [`Sensitive`]; content blocks and tool results
 //! stay raw JSON until they are shown.
 
-#[cfg(test)]
-mod tests;
-
-use std::fmt;
-
-use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::envelope::{
-    Checked, Lenient, envelope_record, from_raw_json, lenient_struct, lossy_text,
+    Checked, envelope_record, lenient_struct, lossy_text, object_with_short_keys, short_value,
 };
+use super::usage::{Iterations, Usage};
 use crate::sensitive::Sensitive;
-
-/// The first byte of a JSON list.
-const LIST_START: u8 = b'[';
 
 envelope_record! {
     /// An `assistant` line. A model response is split over several lines that share
@@ -55,6 +47,11 @@ envelope_record! {
 }
 
 impl AssistantLine {
+    /// The iteration list of the usage of this line.
+    pub(crate) fn iterations(&self) -> Option<&Iterations> {
+        self.message.as_ref()?.usage.as_ref()?.iterations.as_ref()
+    }
+
     /// Whether this line carries the final usage of its message: it has a stop
     /// reason, a non-empty iteration list or output token details. An empty
     /// iteration list does not make a line final, and neither does a value of another
@@ -77,8 +74,8 @@ impl AssistantLine {
 lenient_struct! {
     /// The `message` object of an assistant line.
     pub struct AssistantMessage ignoring [
-        "type", "role", "stop_sequence", "stop_details", "container",
-        "context_management", "diagnostics", "input_transformations", "safeguard_results",
+        "type", "role", "stop_sequence", "container", "context_management",
+        "diagnostics", "input_transformations", "safeguard_results",
     ] {
         /// Id of the model response, shared by all its lines.
         id: String = "id",
@@ -86,6 +83,8 @@ lenient_struct! {
         model: String = "model",
         /// Why the response stopped; set on final lines only.
         stop_reason: String = "stop_reason",
+        /// Why the model refused, when it did.
+        stop_details: StopDetails = "stop_details" via object_with_short_keys,
         /// Token usage reported with this line.
         usage: Usage = "usage",
         /// Content blocks, kept as raw JSON.
@@ -94,99 +93,15 @@ lenient_struct! {
 }
 
 lenient_struct! {
-    /// The `usage` object of an assistant message.
-    pub struct Usage ignoring [
-        "cache_creation", "server_tool_use", "service_tier", "speed", "inference_geo",
-        "fallback_credit",
+    /// The `stop_details` object of a refused response. The fallback credit token in it
+    /// can be redeemed for a discount, so it is never read; nor is the explanation.
+    pub struct StopDetails ignoring [
+        "type", "explanation", "recommended_model", "fallback_credit_token",
+        "fallback_has_prefill_claim", "cyber_verification",
     ] {
-        /// Input tokens.
-        input_tokens: u64 = "input_tokens",
-        /// Output tokens; they grow over the lines of a message.
-        output_tokens: u64 = "output_tokens",
-        /// Input tokens written to the prompt cache.
-        cache_creation_input_tokens: u64 = "cache_creation_input_tokens",
-        /// Input tokens read from the prompt cache.
-        cache_read_input_tokens: u64 = "cache_read_input_tokens",
-        /// Output token details; present on final lines.
-        output_tokens_details: OutputTokensDetails = "output_tokens_details",
-        /// Usage of each model call of the response.
-        iterations: Iterations = "iterations",
-    }
-}
-
-/// The `iterations` list of a usage. Its items are counted while the list is read;
-/// neither they nor the text of the list are kept, only their number, which is also
-/// all that `Debug` prints.
-pub struct Iterations {
-    /// The number of items.
-    len: usize,
-}
-
-impl Iterations {
-    /// The number of items.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether the list has no item.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl fmt::Debug for Iterations {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Iterations")
-            .field("len", &self.len())
-            .finish()
-    }
-}
-
-impl Lenient for Iterations {
-    fn from_raw(raw: &RawValue) -> Option<Self> {
-        // A raw value starts with its first token. A value of another type is left
-        // out before it is parsed: the parser's error would decode a string to quote it.
-        if raw.get().as_bytes().first() != Some(&LIST_START) {
-            return None;
-        }
-        let ItemCount(len) = from_raw_json(raw)?;
-        Some(Self { len })
-    }
-}
-
-/// The number of items of a JSON list, counted without keeping any of them.
-struct ItemCount(usize);
-
-impl<'de> Deserialize<'de> for ItemCount {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(ItemCountVisitor)
-    }
-}
-
-/// Skips the items of a JSON list and counts them.
-struct ItemCountVisitor;
-
-impl<'de> Visitor<'de> for ItemCountVisitor {
-    type Value = ItemCount;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON list")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
-        let mut len = 0;
-        while items.next_element::<IgnoredAny>()?.is_some() {
-            len += 1;
-        }
-        Ok(ItemCount(len))
-    }
-}
-
-lenient_struct! {
-    /// The `output_tokens_details` object of a usage.
-    pub struct OutputTokensDetails ignoring [] {
-        /// Output tokens spent thinking; already part of the output tokens.
-        thinking_tokens: u64 = "thinking_tokens",
+        /// Policy category of the refusal, such as `cyber` or `bio`; missing when the
+        /// refusal has no named one.
+        category: String = "category" via short_value,
     }
 }
 

@@ -352,7 +352,7 @@ fn file_lines(files: &FileCounts) -> [Line; 17] {
     ]
 }
 
-fn parse_lines(lines: &ParseCounters) -> [Line; 11] {
+fn parse_lines(lines: &ParseCounters) -> [Line; 13] {
     let ParseCounters {
         read,
         unread,
@@ -365,6 +365,8 @@ fn parse_lines(lines: &ParseCounters) -> [Line; 11] {
         invalid_blocks,
         dropped_blocks,
         dropped_result_items,
+        unknown_iteration_types,
+        dropped_usage_entries,
     } = *lines;
     [
         ("parsed_read", read),
@@ -378,6 +380,8 @@ fn parse_lines(lines: &ParseCounters) -> [Line; 11] {
         ("parsed_invalid_blocks", invalid_blocks),
         ("parsed_dropped_blocks", dropped_blocks),
         ("parsed_dropped_result_items", dropped_result_items),
+        ("parsed_unknown_iteration_types", unknown_iteration_types),
+        ("parsed_dropped_usage_entries", dropped_usage_entries),
     ]
 }
 
