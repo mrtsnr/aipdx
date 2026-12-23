@@ -1,0 +1,72 @@
+/*
+ * Cleaned Markdown. The class names are the ones the sanitizer lets through; the renderer writes
+ * them in place of inline styles, which never reach the page.
+ */
+
+.markdown-table {
+  max-inline-size: 100%;
+  overflow-x: auto;
+}
+
+/*
+ * A long line of code scrolls inside its block. The sanitizer writes the attribute on every code
+ * block; a `pre` elsewhere in the app, without it, is left alone.
+ */
+pre[tabindex] {
+  overflow-x: auto;
+}
+
+.markdown-align-left {
+  text-align: left;
+}
+
+.markdown-align-center {
+  text-align: center;
+}
+
+.markdown-align-right {
+  text-align: right;
+}
+
+.task-list-item {
+  list-style: none;
+}
+
+/* The plugin takes away the space the source has after the box. */
+.task-list-item-checkbox {
+  margin-inline-end: 0.5em;
+}
+
+/* The kind of an alert is its title; the colour of the bar only repeats it. */
+.markdown-alert {
+  border-inline-start: 0.25em solid var(--color-border-control);
+  padding-inline-start: 1em;
+}
+
+.markdown-alert-warning,
+.markdown-alert-caution {
+  border-color: var(--color-danger);
+}
+
+.markdown-alert-title {
+  font-weight: 600;
+}
+
+/* A heading looks like the level written in the source, whatever its element. */
+.markdown-heading-1 {
+  font-size: 1.5em;
+}
+
+.markdown-heading-2 {
+  font-size: 1.3em;
+}
+
+.markdown-heading-3 {
+  font-size: 1.15em;
+}
+
+.markdown-heading-4,
+.markdown-heading-5,
+.markdown-heading-6 {
+  font-size: 1em;
+}

@@ -33,6 +33,7 @@ import {
 } from './protocol'
 import { sanitizeMarkdownHtml, type SanitizedHtml } from './sanitize'
 import { ShikiStyleSheet } from './styles'
+import './markdown.css'
 
 export { NO_HIGHLIGHT_LIMIT, type HighlightLimit } from './protocol'
 
@@ -376,7 +377,7 @@ export class MarkdownClient {
     this.#pump()
   }
 
-  /** The cleaned HTML of a result; null when it is too long to clean on this thread. */
+  /** The cleaned HTML of a result; null when it is too long to clean on this thread or cleaning it fails. */
   #accept(message: ResultMessage): RenderedMarkdown | null {
     for (const code of message.errors) report(WORKER_ERRORS[code])
     if (message.html.length > MAX_WORKER_HTML_LENGTH) {
@@ -386,7 +387,11 @@ export class MarkdownClient {
     if (message.css.length > MAX_WORKER_CSS_LENGTH || !this.#styles.add(message.css)) {
       report(MARKDOWN_ERRORS.styleRejected)
     }
-    const html = sanitizeMarkdownHtml(message.html)
+    const html = cleaned(message.html)
+    if (html === null) {
+      report(MARKDOWN_ERRORS.renderFailed)
+      return null
+    }
     return message.oversizedCode > 0 ? { kind: 'html', html, oversizedCode: message.oversizedCode } : { kind: 'html', html }
   }
 
@@ -474,6 +479,15 @@ function budgetOf(job: Job): number {
 
 function asText(markdown: string): RenderedMarkdown {
   return { kind: 'text', text: markdown }
+}
+
+/** The cleaned HTML, or null when the sanitizer throws; the error can quote the content, so it is not read. */
+function cleaned(html: string): SanitizedHtml | null {
+  try {
+    return sanitizeMarkdownHtml(html)
+  } catch {
+    return null
+  }
 }
 
 function report(code: ErrorCode): void {

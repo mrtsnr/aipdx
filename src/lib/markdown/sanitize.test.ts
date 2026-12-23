@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { sanitizeMarkdownHtml } from './sanitize'
 
 const ALLOWED_TAGS = new Set([
-  'a', 'blockquote', 'br', 'code', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'li',
-  'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul',
+  'a', 'blockquote', 'br', 'code', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'input',
+  'label', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead',
+  'tr', 'ul',
 ])
-const ALLOWED_ATTRIBUTES = new Set(['class', 'href', 'start', 'title'])
+const ALLOWED_ATTRIBUTES = new Set(['class', 'href', 'start', 'tabindex', 'type', 'checked', 'disabled'])
 
 function parse(html: string): DocumentFragment {
   const template = document.createElement('template')
@@ -160,8 +161,27 @@ describe('sanitizeMarkdownHtml: link targets', () => {
 describe('sanitizeMarkdownHtml: links', () => {
   it('keeps a #fragment exactly as written', () => {
     expect(clean('<a href="#Section 2">x</a>')).toBe('<a href="#Section 2">x</a>')
-    expect(clean('<a href="#/session/1">x</a>')).toBe('<a href="#/session/1">x</a>')
+    expect(clean('<a href="#a/b">x</a>')).toBe('<a href="#a/b">x</a>')
   })
+
+  // The router reads these as an address of the app; the engine drops tabs and line breaks from an address.
+  it.each(['#/session/1', '#/', ' #/settings', '#&Tab;/settings', '&#10;#&NewLine;/settings', '&num;&sol;settings'])(
+    'drops the app address "%s" but keeps the text',
+    (href) => {
+      expect(clean(`<a href="${href}">x</a>`)).toBe('<a>x</a>')
+    },
+  )
+
+  it('writes a #fragment without the tabs and line breaks the engine ignores', () => {
+    expect(clean('<a href="#a&Tab;b&NewLine;c">x</a>')).toBe('<a href="#abc">x</a>')
+  })
+
+  it.each(['https://user@example.com/', 'https://user:pass@example.com/', 'https://example.com:x@evil.example/'])(
+    'drops the href of an address with a user name: %s',
+    (href) => {
+      expect(clean(`<a href="${href}">x</a>`)).toBe('<a>x</a>')
+    },
+  )
 
   it('writes the normalized form of an https URL, not the raw value', () => {
     expect(clean('<a href="https://EXAMPLE.com/a b?q=1#f">x</a>')).toBe(
@@ -182,7 +202,109 @@ describe('sanitizeMarkdownHtml: links', () => {
     ['blob', 'blob:https://example.com/1'],
     ['unparsable', 'https://exa mple.com/'],
   ])('drops the href of a %s link but keeps the text', (_name, href) => {
-    expect(clean(`<a href="${href}" title="t">x</a>`)).toBe('<a title="t">x</a>')
+    expect(clean(`<a href="${href}" title="t">x</a>`)).toBe('<a>x</a>')
+  })
+})
+
+describe('sanitizeMarkdownHtml: each attribute on its own element', () => {
+  // [attribute, the element that may carry it, value given, value written]
+  const kept: [string, string, string, string][] = [
+    ['class', 'p', ' line \t app-shell shiki ', 'line shiki'],
+    ['href', 'a', 'https://EXAMPLE.com', 'https://example.com/'],
+    ['start', 'ol', '3', '3'],
+    ['start', 'ol', ' 007 ', '7'],
+    ['start', 'ol', '999999999', '999999999'],
+    ['tabindex', 'pre', '0', '0'],
+    ['class', 'label', 'task-list-item-label x', 'task-list-item-label'],
+  ]
+
+  it.each(kept)('keeps %s on %s: "%s" is written as "%s"', (name, tag, raw, written) => {
+    expect(clean(`<${tag} ${name}="${raw}">x</${tag}>`)).toBe(`<${tag} ${name}="${written}">x</${tag}>`)
+  })
+
+  const owners: [string, string, string[]][] = [
+    ['href', 'https://example.com/', ['a']],
+    ['start', '3', ['ol']],
+    ['tabindex', '0', ['pre']],
+    ['type', 'checkbox', ['input']],
+    ['checked', 'checked', ['input']],
+    ['disabled', 'disabled', ['input']],
+  ]
+  // Table parts lose their tags outside a table, so they are tried inside one.
+  const inTable = (part: string) => `<table>${part}</table>`
+
+  it.each(owners)('drops %s from every other element', (name, value, elements) => {
+    for (const tag of ALLOWED_TAGS) {
+      if (elements.includes(tag)) continue
+      const type = tag === 'input' ? ' type="checkbox"' : ''
+      const element = `<${tag}${type} ${name}="${value}"></${tag}>`
+      const output = clean(['tbody', 'td', 'th', 'thead', 'tr'].includes(tag) ? inTable(element) : element)
+      expect(parse(output).querySelector(tag), tag).not.toBeNull()
+      expect(parse(output).querySelector(`[${name}]:not(pre)`), tag).toBeNull()
+    }
+  })
+
+  it.each([
+    ['start', 'ol', ['', '-1', '1.5', '1e3', '0x10', '3 4', '1234567890', 'a', '&#x663;']],
+    ['class', 'p', ['', ' ', 'app-shell', 'SHIKI']],
+    ['href', 'a', ['', 'x', 'javascript:alert(1)']],
+  ])('drops %s on %s when its value is not valid', (name, tag, values) => {
+    for (const value of values) expect(clean(`<${tag} ${name}="${value}">x</${tag}>`), value).toBe(`<${tag}>x</${tag}>`)
+  })
+
+  // Free text belongs in text, not in a tooltip, a name or a hook for styles and scripts.
+  it.each([
+    'title', 'id', 'name', 'style', 'target', 'rel', 'download', 'role', 'for', 'type', 'src', 'srcset', 'alt',
+    'lang', 'dir', 'hidden', 'accesskey', 'contenteditable', 'draggable', 'slot', 'part', 'nonce', 'popover',
+    'data-x', 'aria-label', 'aria-hidden', 'onclick', 'ONCLICK', 'xlink:href', 'xml:base', 'xmlns',
+  ])('drops %s from every element', (name) => {
+    expect(clean(`<p ${name}="line">x</p><a ${name}="line">y</a><ol ${name}="line"></ol>`)).toBe(
+      '<p>x</p><a>y</a><ol></ol>',
+    )
+  })
+
+  it('empties "is", which DOMPurify keeps without a value so that serializing cannot bring the old one back', () => {
+    expect(sanitizeMarkdownHtml('<p is="x-app">x</p>')).toBe('<p is="">x</p>')
+  })
+
+  it.each(['', ' tabindex="5"', ' tabindex="-1"', ' tabindex="x"', ' tabindex="0"', ' TABINDEX=" 0 "'])(
+    'makes a code block a tab stop itself, given <pre%s>',
+    (attribute) => {
+      expect(clean(`<pre${attribute}>x</pre>`)).toBe('<pre tabindex="0">x</pre>')
+    },
+  )
+})
+
+describe('sanitizeMarkdownHtml: check boxes', () => {
+  const CLOSED = '<input type="checkbox" disabled="">'
+
+  it('closes a check box that the worker left open', () => {
+    expect(clean('<input type="checkbox">')).toBe(CLOSED)
+    expect(clean('<input type="checkbox" onchange="alert(1)" name="a" value="b" form="c" autofocus required>')).toBe(CLOSED)
+  })
+
+  it('writes checked and disabled without the value they came with', () => {
+    expect(clean('<input type="checkbox" checked="evil" disabled="false">')).toBe('<input type="checkbox" checked="" disabled="">')
+  })
+
+  it.each([
+    '', ' type=""', ' type="text"', ' type="image" src="https://evil.example/x"', ' type="submit" formaction="x"',
+    ' type="password"', ' type="file"', ' type="hidden"', ' type="radio"', ' type="CHECKBOX"', ' type=" checkbox"',
+    ' type="checkbox&#0;"', ' type="text" type="checkbox"',
+  ])('removes <input%s> and still cleans what follows', (attributes) => {
+    expect(clean(`a<input${attributes}><img src="x" onerror="alert(1)"><b onclick="alert(1)">b</b>`)).toBe('ab')
+  })
+})
+
+describe('sanitizeMarkdownHtml: elements that scroll', () => {
+  it('makes only the element around a table a tab stop', () => {
+    expect(clean('<div class="markdown-table"><table></table></div>')).toBe(
+      '<div class="markdown-table" tabindex="0"><table></table></div>',
+    )
+    expect(clean('<div tabindex="0">a</div><div class="markdown-alert" tabindex="0">b</div>')).toBe(
+      '<div>a</div><div class="markdown-alert">b</div>',
+    )
+    expect(clean('<p class="markdown-table" tabindex="0">a</p>')).toBe('<p class="markdown-table">a</p>')
   })
 })
 
@@ -195,13 +317,13 @@ describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
     expect(clean(html)).toBe(html)
   })
 
-  it('keeps Shiki and language classes but no other class or style', () => {
+  it('keeps Shiki classes but no other class or style', () => {
     const html =
       '<pre class="shiki shiki-themes github-light github-dark __shiki_18d7xz app-shell" tabindex="0" style="color:red">' +
       '<code class="language-c++ hidden"><span class="line"><span class="__shiki_2zefwf">int</span></span></code></pre>'
     expect(clean(html)).toBe(
-      '<pre class="shiki shiki-themes github-light github-dark __shiki_18d7xz">' +
-        '<code class="language-c++"><span class="line"><span class="__shiki_2zefwf">int</span></span></code></pre>',
+      '<pre class="shiki shiki-themes github-light github-dark __shiki_18d7xz" tabindex="0">' +
+        '<code><span class="line"><span class="__shiki_2zefwf">int</span></span></code></pre>',
     )
   })
 
@@ -216,7 +338,12 @@ describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
     'xgithub-light', 'github-lightx', 'app-github-dark', 'github-dark-x',
     'x__shiki_a1', '__shiki_a1-app', '__shiki_A1', '__shiki_',
     'xline', 'linex', 'app-line',
-    'app-language-x', 'xlanguage-ts', 'language-ts/app', 'language-', 'language-ts!',
+    'app-language-x', 'xlanguage-ts', 'language-ts/app', 'language-', 'language-ts!', 'language-ts',
+    'task-list', 'task-list-', 'task-list-item-', 'xtask-list-item', 'task-list-container-x',
+    'markdown-alert-', 'markdown-alert-danger', 'markdown-alertx', 'xmarkdown-alert', 'markdown-alert-note-x',
+    'markdown-align-', 'markdown-align-justify', 'markdown-align-leftx', 'markdown-tables', 'xmarkdown-table',
+    'markdown-heading-', 'markdown-heading-0', 'markdown-heading-7', 'markdown-heading-12', 'xmarkdown-heading-1',
+    'markdown-image', 'markdown-target',
   ])('drops the class "%s"', (name) => {
     expect(clean(`<span class="${name}">x</span>`)).toBe('<span>x</span>')
     expect(clean(`<code class="${name} line">x</code>`)).toBe('<code class="line">x</code>')

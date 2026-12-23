@@ -211,7 +211,7 @@ describe('highlight limit', () => {
     expect(html).not.toMatch(/<(?:img|script|a)\b/u)
     const clean = sanitizeMarkdownHtml(html)
     expect(clean).toBe(
-      '<pre><code class="language-ts">&lt;/code&gt;&lt;/pre&gt;&lt;img src=x onerror="alert(1)"&gt;&lt;script&gt;alert(2)&lt;/script&gt;&lt;a href="javascript:alert(3)"&gt;x&lt;/a&gt;\n</code></pre>\n',
+      '<pre tabindex="0"><code>&lt;/code&gt;&lt;/pre&gt;&lt;img src=x onerror="alert(1)"&gt;&lt;script&gt;alert(2)&lt;/script&gt;&lt;a href="javascript:alert(3)"&gt;x&lt;/a&gt;\n</code></pre>\n',
     )
   })
 })
@@ -239,8 +239,8 @@ describe('worker output through the sanitizer', () => {
   it('keeps highlighted code intact', async () => {
     const { html } = await render(`# Title\n\n${fence('rust', 'fn main() {}')}\n[docs](https://example.com) [jump](#title)`)
     const output = sanitizeMarkdownHtml(html)
-    expect(output).toContain('<h1>Title</h1>')
-    expect(output).toMatch(/<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+"><code>/u)
+    expect(output).toContain('<h3 class="markdown-heading-1">Title</h3>')
+    expect(output).toMatch(/<pre class="shiki shiki-themes github-light github-dark __shiki_[0-9a-z]+" tabindex="0"><code>/u)
     expect(output).toContain('<a href="https://example.com/">docs</a>')
     expect(output).toContain('<a href="#title">jump</a>')
   })
@@ -255,7 +255,7 @@ describe('worker output through the sanitizer', () => {
       fence('ts', '<img src="https://evil.example/x.png" onerror="alert(1)"><script>alert(2)</script><a href="javascript:alert(3)">x</a>'),
     )
     expect(html).toContain('onerror="alert(1)"')
-    expect(sanitizeMarkdownHtml(html)).toBe('<pre class="shiki"><code><a>x</a>\n</code></pre>\n')
+    expect(sanitizeMarkdownHtml(html)).toBe('<pre class="shiki" tabindex="0"><code><a>x</a>\n</code></pre>\n')
   })
 })
 
