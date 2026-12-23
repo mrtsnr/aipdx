@@ -249,7 +249,17 @@ impl RowMapper {
             Ok(Some(Record::User(line))) => Some(self.user_row(position, *line)),
             Ok(Some(Record::Assistant(line))) => Some(self.assistant_row(position, *line)),
             Ok(Some(Record::Title(kind, line))) => Some(title_row(position, kind, &line)),
-            Ok(None | Some(Record::LastPrompt(_) | Record::Unread(_) | Record::Unknown)) => None,
+            // System lines and attachments give no row, though they are part of the tree.
+            Ok(
+                None
+                | Some(
+                    Record::LastPrompt(_)
+                    | Record::System(_)
+                    | Record::Attachment(_)
+                    | Record::Unread(_)
+                    | Record::Unknown,
+                ),
+            ) => None,
             Err(issue) => Some(self.issue_row(position.byte_offset, issue)),
         }
     }

@@ -177,7 +177,19 @@ macro_rules! lenient_through_serde {
     };
 }
 
-lenient_through_serde!(String, bool, u32, u64);
+lenient_through_serde!(String, u32, u64);
+
+/// Compares the text: a failed parse would copy a string in the place of the flag into
+/// its error, however long it is.
+impl Lenient for bool {
+    fn from_raw(raw: &RawValue) -> Option<Self> {
+        match raw.get() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+}
 
 impl Lenient for Box<RawValue> {
     fn from_raw(raw: &RawValue) -> Option<Self> {
@@ -472,11 +484,12 @@ macro_rules! lenient_struct {
 }
 
 /// Declares a conversation record (`user`, `assistant`, …): a `lenient_struct!`
-/// with the envelope fields that every such record carries, followed by its own.
+/// with the envelope fields that every such record carries, followed by its own. When
+/// `via reader` follows the ignored keys, it reads the envelope fields that hold text.
 macro_rules! envelope_record {
     (
         $(#[$attr:meta])*
-        pub struct $name:ident ignoring [$($ignored:literal),* $(,)?] {
+        pub struct $name:ident ignoring [$($ignored:literal),* $(,)?] $(via $reader:path)? {
             $($fields:tt)*
         }
     ) => {
@@ -486,24 +499,24 @@ macro_rules! envelope_record {
                 "type", "userType", "entrypoint", "session_id", "slug", $($ignored),*
             ] {
                 /// Id of the record in the conversation tree.
-                uuid: String = "uuid",
+                uuid: String = "uuid" $(via $reader)?,
                 /// Id of the parent record; `None` for a root.
-                parent_uuid: String = "parentUuid",
+                parent_uuid: String = "parentUuid" $(via $reader)?,
                 /// Whether the record is part of a subagent's side chain.
                 is_sidechain: crate::transcript::envelope::Checked<bool> = "isSidechain",
                 /// Session the record belongs to.
-                session_id: String = "sessionId",
+                session_id: String = "sessionId" $(via $reader)?,
                 /// Subagent that wrote the record; set in subagent files only.
-                agent_id: String = "agentId",
+                agent_id: String = "agentId" $(via $reader)?,
                 /// When the record was written, as ISO-8601 text; file order does not
                 /// follow it.
-                timestamp: String = "timestamp",
+                timestamp: String = "timestamp" $(via $reader)?,
                 /// Working directory of the session.
-                cwd: crate::sensitive::Sensitive<String> = "cwd",
+                cwd: crate::sensitive::Sensitive<String> = "cwd" $(via $reader)?,
                 /// Version of Claude Code that wrote the record.
-                version: String = "version",
+                version: String = "version" $(via $reader)?,
                 /// Git branch of the working directory.
-                git_branch: crate::sensitive::Sensitive<String> = "gitBranch",
+                git_branch: crate::sensitive::Sensitive<String> = "gitBranch" $(via $reader)?,
                 $($fields)*
             }
         }

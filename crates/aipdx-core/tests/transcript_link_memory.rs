@@ -1,0 +1,167 @@
+//! The heap that reading a line takes for a value that is as long as the line: under
+//! each key of the records that only link others, such as a system line or an
+//! attachment, whether the key is read or not; and for the largest line that is kept
+//! whole. This binary has one test, since its allocator counts the allocations of the
+//! whole process.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use aipdx_core::transcript::{Record, parse_line};
+
+/// Bytes of a long value: 1 MiB.
+const LONG_BYTES: usize = 1 << 20;
+/// Most heap that reading a line may take: 64 KiB, the bound that the iterations of a
+/// usage have. It has no room for a copy of a long value.
+const PEAK_BOUND: usize = 64 << 10;
+/// Bytes of the JSON text of the longest name that is kept, its quotes included.
+const LONGEST_NAME: usize = 1024;
+/// The escape that a long escaped string repeats.
+const ESCAPE: &str = r"\n";
+/// The keys of the envelope of a conversation line that hold a text.
+const ENVELOPE_TEXTS: [&str; 8] = [
+    "uuid",
+    "parentUuid",
+    "sessionId",
+    "agentId",
+    "timestamp",
+    "cwd",
+    "version",
+    "gitBranch",
+];
+
+/// The system allocator, counting the bytes in use and their peak.
+struct Counting;
+
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: every call goes to the system allocator unchanged; only counters are added.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller keeps the contract of `GlobalAlloc::alloc`.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            let in_use = IN_USE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
+            PEAK.fetch_max(in_use, Ordering::SeqCst);
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller keeps the contract of `GlobalAlloc::dealloc`.
+        unsafe { System.dealloc(pointer, layout) };
+        IN_USE.fetch_sub(layout.size(), Ordering::SeqCst);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// A record type and its keys: those that hold a text and those that hold another
+/// value or are not read.
+struct Kind {
+    name: &'static str,
+    texts: Vec<&'static str>,
+    others: &'static [&'static str],
+}
+
+fn kinds() -> Vec<Kind> {
+    vec![
+        Kind {
+            name: "system",
+            texts: [&ENVELOPE_TEXTS[..], &["subtype", "logicalParentUuid"]].concat(),
+            others: &["isSidechain", "content", "keyOfALaterVersion"],
+        },
+        Kind {
+            name: "attachment",
+            texts: ENVELOPE_TEXTS.to_vec(),
+            others: &[
+                "isSidechain",
+                "attachment",
+                "rendered",
+                "keyOfALaterVersion",
+            ],
+        },
+    ]
+}
+
+/// A JSON string of `bytes` bytes, the quotes included.
+fn string_of(bytes: usize) -> String {
+    format!("\"{}\"", "x".repeat(bytes - 2))
+}
+
+/// Values as long as a line, each with its name in a report.
+fn long_values() -> [(&'static str, String); 5] {
+    [
+        ("string", string_of(LONG_BYTES)),
+        (
+            "escaped string",
+            format!("\"{}\"", ESCAPE.repeat(LONG_BYTES / ESCAPE.len())),
+        ),
+        ("number", "7".repeat(LONG_BYTES)),
+        ("list", format!("[0{}]", ",0".repeat(LONG_BYTES / 2))),
+        (
+            "object",
+            format!(r#"{{"a":0{}}}"#, r#","a":0"#.repeat(LONG_BYTES / 6)),
+        ),
+    ]
+}
+
+/// Lines of `kind` with their names in a report: a long value under each key, and every
+/// text at its longest, once and with each key repeated.
+fn lines_of(kind: &Kind) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for (form, value) in long_values() {
+        for key in kind.texts.iter().chain(kind.others) {
+            lines.push((
+                format!("{}: long {form} in {key}", kind.name),
+                format!(r#"{{"type":"{}","{key}":{value}}}"#, kind.name),
+            ));
+        }
+    }
+    let longest: String = kind
+        .texts
+        .iter()
+        .map(|key| format!(r#","{key}":{}"#, string_of(LONGEST_NAME)))
+        .collect();
+    for times in [1, 50] {
+        lines.push((
+            format!("{}: longest texts, {times} times", kind.name),
+            format!(r#"{{"type":"{}"{}}}"#, kind.name, longest.repeat(times)),
+        ));
+    }
+    lines
+}
+
+/// Reads `line` and returns the peak of the heap during the read over what was in use
+/// before it.
+fn peak_of_reading(line: &str, name: &str) -> usize {
+    let start = IN_USE.load(Ordering::SeqCst);
+    PEAK.store(start, Ordering::SeqCst);
+    let record = parse_line(line.as_bytes(), 1);
+    let peak = PEAK.load(Ordering::SeqCst) - start;
+    let read = !matches!(
+        record,
+        Err(_) | Ok(None | Some(Record::Unread(_) | Record::Unknown))
+    );
+    assert!(read, "{name}");
+    peak
+}
+
+#[test]
+fn a_long_value_in_a_line_that_links_others_is_not_copied() {
+    let mut too_large = Vec::new();
+    for (name, line) in kinds().iter().flat_map(lines_of) {
+        let peak = peak_of_reading(&line, &name);
+        let report = format!(
+            "{name}: {peak} bytes at the peak, {} in the line",
+            line.len()
+        );
+        println!("{report}");
+        if peak >= PEAK_BOUND {
+            too_large.push(report);
+        }
+    }
+    assert!(too_large.is_empty(), "{too_large:#?}");
+}

@@ -13,14 +13,13 @@ use super::records::TitleKind;
 
 /// Known record types that this version does not read into a struct. A line of one
 /// of them is counted as known, not as unknown.
-pub const UNREAD_TYPES: [&str; 22] = [
+pub const UNREAD_TYPES: [&str; 20] = [
     "api-request",
     "api-request-blob",
     "api-request-shape",
     "artifact-autoreact-ledger",
     "artifact-comment-monitor",
     "atis-latch",
-    "attachment",
     "bridge-session",
     "continued-in",
     "cost-state",
@@ -34,7 +33,6 @@ pub const UNREAD_TYPES: [&str; 22] = [
     "permission-mode",
     "pr-link",
     "queue-operation",
-    "system",
     "tools-used",
 ];
 
@@ -112,6 +110,10 @@ pub enum RecordKind {
     /// The last prompt of the session and the leaf of its active branch
     /// (`last-prompt`).
     LastPrompt,
+    /// A note of Claude Code itself (`system`).
+    System,
+    /// Context added next to a prompt or a tool result (`attachment`).
+    Attachment,
     /// A known type that this version does not read; the name is from
     /// [`UNREAD_TYPES`].
     Unread(&'static str),
@@ -130,6 +132,8 @@ impl RecordKind {
             "custom-title" => Self::Title(TitleKind::Custom),
             "agent-name" => Self::Title(TitleKind::AgentName),
             "last-prompt" => Self::LastPrompt,
+            "system" => Self::System,
+            "attachment" => Self::Attachment,
             other => UNREAD_TYPES
                 .iter()
                 .copied()

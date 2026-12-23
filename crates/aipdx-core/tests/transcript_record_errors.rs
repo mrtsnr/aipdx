@@ -3,8 +3,9 @@
 use std::fmt::Debug;
 
 use aipdx_core::transcript::{
-    AssistantLine, AssistantMessage, CacheCreation, Iteration, LastPromptLine, Origin,
-    OutputTokensDetails, ServerToolUse, StopDetails, TitleLine, Usage, UserLine, UserMessage,
+    AssistantLine, AssistantMessage, AttachmentLine, CacheCreation, Iteration, LastPromptLine,
+    Origin, OutputTokensDetails, ServerToolUse, StopDetails, SystemLine, TitleLine, Usage,
+    UserLine, UserMessage,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -72,6 +73,8 @@ fn reading_a_value_that_is_not_an_object_names_its_kind_only() {
     assert_errors_hold_no_text::<Origin>("Origin");
     assert_errors_hold_no_text::<TitleLine>("TitleLine");
     assert_errors_hold_no_text::<LastPromptLine>("LastPromptLine");
+    assert_errors_hold_no_text::<SystemLine>("SystemLine");
+    assert_errors_hold_no_text::<AttachmentLine>("AttachmentLine");
 }
 
 #[test]

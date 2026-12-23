@@ -800,7 +800,8 @@ fn a_session_whose_file_is_gone_goes_to_the_next_file() {
 fn lines_without_a_message_open_no_session() {
     let mut conn = indexed_db(&[FILE]);
     let lines = [
-        r#"{"type":"system"}"#,
+        r#"{"type":"system","uuid":"u-1","sessionId":"s-other"}"#,
+        r#"{"type":"attachment","uuid":"u-2","cwd":"/home/user/other"}"#,
         "not json",
         r#"{"type":"last-prompt"}"#,
     ];

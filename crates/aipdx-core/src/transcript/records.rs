@@ -1,5 +1,5 @@
-//! The record types that this version reads: assistant and user lines and the
-//! session title records.
+//! The record types that carry the conversation and its names: assistant and user
+//! lines, the session title records and the last prompt.
 //!
 //! Keys that the format notes describe but this version does not use are listed as
 //! ignored, so only keys that are new to those notes count as unknown. Text that a
