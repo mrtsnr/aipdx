@@ -55,6 +55,13 @@ describe('markdown-it settings', () => {
   })
 })
 
+describe('the length of the source', () => {
+  it('has no limit when the caller gives none', () => {
+    const source = 'word '.repeat(30_000).trimEnd()
+    expect(render(source)).toMatchObject({ html: `<p>${source}</p>\n`, restStart: null, restPrefix: '' })
+  })
+})
+
 describe('single line breaks', () => {
   const lineBreaks = true
 

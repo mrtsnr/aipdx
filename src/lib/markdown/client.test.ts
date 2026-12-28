@@ -426,6 +426,13 @@ describe('MarkdownClient: output size', () => {
   })
 })
 
+describe('MarkdownClient: limits', () => {
+  it('are 65,536 code units of source and 20,000 tags', () => {
+    // The other tests take the values from the client; a change here is a decision, not a refactoring.
+    expect({ MAX_RENDERED_SOURCE, MAX_WORKER_TAGS }).toEqual({ MAX_RENDERED_SOURCE: 65_536, MAX_WORKER_TAGS: 20_000 })
+  })
+})
+
 describe('MarkdownClient: a long source', () => {
   const LINE = 'one line of text\n'
   const LONG = LINE.repeat(2 * Math.ceil(MAX_RENDERED_SOURCE / LINE.length))

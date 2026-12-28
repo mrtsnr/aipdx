@@ -1,6 +1,6 @@
 import MarkdownIt from 'markdown-it'
 import { describe, expect, it } from 'vitest'
-import { isFencePrefix } from './protocol'
+import { isFencePrefix, MIN_SOURCE_LIMIT } from './protocol'
 import { createMarkdownRenderer } from './renderer'
 import { addMarkdownRules } from './rules'
 import { parsePiece, textPieceLength } from './split'
@@ -125,6 +125,8 @@ describe('one block longer than the limit', () => {
     expect(textPieceLength('aaa\u{1F600}b', 4)).toBe(3)
     // Three bytes in UTF-8, but one code unit: the limit does not count bytes.
     expect(cut('şşş€€€', 5)).toMatchObject({ shown: 'şşş€€' })
+    // The smallest limit a request may have still shows a whole one.
+    expect(cut('\u{1F600}\u{1F600}', MIN_SOURCE_LIMIT)).toMatchObject({ shown: '\u{1F600}' })
     // Halves that belong to no pair are cut like any character.
     expect(cut('aaa\uD83Dbb', 4)).toMatchObject({ shown: 'aaa\uD83D' })
     expect(cut('aaa\uDE00bb', 4)).toMatchObject({ shown: 'aaa\uDE00' })
@@ -194,6 +196,11 @@ describe('the payloads of embedded images', () => {
     expect(cut(`${IMAGE}one`, MARKUP + 2).rest).not.toBe('')
   })
 
+  it.each(['svg+xml', 'jp2', 'x-icon', 'vnd.microsoft.icon'])('do not count in an image of type %s either', (type) => {
+    const image = `![a](data:image/${type};base64,${PAYLOAD})\n\n`
+    expect(cut(`${image}one\n\ntwo`, image.length - PAYLOAD.length + 5)).toMatchObject({ shown: `${image}one\n\n`, rest: 'two' })
+  })
+
   it('count when they are not of an image or in a text', () => {
     const source = `[a](data:text/plain;base64,${PAYLOAD})`
     expect(cut(source, 100).shown).toHaveLength(100)
@@ -243,6 +250,14 @@ describe('the payloads of embedded images', () => {
     const payloadStart = before.length + IMAGE.indexOf(PAYLOAD)
     expect(cut(before + IMAGE, payloadStart)).toMatchObject({ shown: before, rest: IMAGE })
     expect(cut(before + IMAGE + before, payloadStart + 5)).toMatchObject({ shown: before + IMAGE })
+  })
+
+  it('that begin past the limit do not count when there is little text before them either', () => {
+    // Links without a text show nothing, so here a longer part would not have too much text.
+    const before = '[](x)'.repeat(60)
+    const payloadStart = before.length + IMAGE.indexOf(PAYLOAD)
+    for (const limit of [100, before.length + 5, payloadStart]) expect(cut(before + IMAGE, limit).shown).toHaveLength(limit)
+    expect(cut(before + IMAGE, payloadStart + 5)).toMatchObject({ rest: '' })
   })
 
   it('never make a part longer than 1,048,576', () => {
