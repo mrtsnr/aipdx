@@ -34,9 +34,9 @@ vi.mock('./sanitize', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./sanitize')>()
   return {
     ...actual,
-    sanitizeMarkdownHtml: (html: string) => {
+    sanitizeMarkdown: (html: string) => {
       if (html === UNCLEANABLE) throw new Error(CANARY)
-      return actual.sanitizeMarkdownHtml(html)
+      return actual.sanitizeMarkdown(html)
     },
   }
 })
@@ -149,7 +149,10 @@ describe('MarkdownClient: queue', () => {
     const result = client.render('x')
     workers[0].ready()
     workers[0].answer('<p onclick="alert(1)">x<img src="https://evil.example/x.png"><a href="javascript:alert(1)">l</a></p>')
-    await expect(result).resolves.toEqual({ kind: 'html', html: '<p>x<a>l</a></p>' })
+    await expect(result).resolves.toEqual({
+      kind: 'html',
+      html: '<p>x<span class="markdown-image">Remote image blocked: evil.example</span><a>l</a></p>',
+    })
   })
 
   it('adopts the class CSS of a result', async () => {
@@ -781,6 +784,44 @@ describe('MarkdownClient: highlight limit', () => {
       'cpp',
       NO_HIGHLIGHT_LIMIT,
     ])
+  })
+})
+
+describe('MarkdownClient: embedded images', () => {
+  const GIF = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+  const IMAGE = `<img src="data:image/gif;base64,${GIF}" alt="a">`
+  const PLACEHOLDER = '<span class="markdown-image markdown-image-embedded">Embedded image: a</span>'
+  const images = [{ mimeType: 'image/gif', base64: GIF }]
+
+  it('hands the images that may be shown to the caller, next to the HTML', async () => {
+    const client = createClient()
+    const result = client.render('image')
+    const next = client.render('next')
+    const [worker] = workers
+    worker.ready()
+    worker.answer(`<p>${IMAGE}<img src="https://example.com/a.png"></p>`)
+    worker.answer('<p><img src="a.png"></p>')
+    await expect(result).resolves.toStrictEqual({
+      kind: 'html',
+      html: `<p>${PLACEHOLDER}<span class="markdown-image">Remote image blocked: example.com</span></p>`,
+      images,
+    })
+    const rest = await next
+    expect(rest.kind).toBe('html')
+    expect(rest).not.toHaveProperty('images')
+  })
+
+  it('hands them out with the count of plain code and with a render again too', async () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    const result = client.render('image and code', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer(IMAGE, '', [], ['cpp'], 1)
+    await expect(result).resolves.toStrictEqual({ kind: 'html', html: PLACEHOLDER, images, oversizedCode: 1 })
+    worker.prepared()
+    worker.answer(`${IMAGE}<p>b</p>`)
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: `${PLACEHOLDER}<p>b</p>`, images })
   })
 })
 

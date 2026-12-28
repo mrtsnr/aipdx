@@ -6,6 +6,8 @@ const ALLOWED_TAGS = new Set([
   'label', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead',
   'tr', 'ul',
 ])
+const IMAGE_CLASS = 'markdown-image'
+const OUTSIDE_IMAGE = '<span class="markdown-image">Image not shown: it is not part of the transcript</span>'
 const ALLOWED_ATTRIBUTES = new Set(['class', 'href', 'start', 'tabindex', 'type', 'checked', 'disabled'])
 
 function parse(html: string): DocumentFragment {
@@ -26,11 +28,15 @@ function expectInert(html: string): void {
   }
 }
 
-/** Sanitizes, checks the result is inert and stable when cleaned again (no mutation on re-parse). */
+/** Sanitizes and checks that the result is inert and stays as it is when parsed or cleaned again. */
 function clean(html: string): string {
   const output = sanitizeMarkdownHtml(html)
   expectInert(output)
-  expect(sanitizeMarkdownHtml(output)).toBe(output)
+  const reparsed = document.createElement('div')
+  reparsed.innerHTML = output
+  expect(reparsed.innerHTML).toBe(output)
+  // The text in place of an image loses its class then: only an element made while cleaning may carry it.
+  if (!output.includes(IMAGE_CLASS)) expect(sanitizeMarkdownHtml(output)).toBe(output)
   return output
 }
 
@@ -98,9 +104,9 @@ describe('sanitizeMarkdownHtml: attack inputs', () => {
 })
 
 describe('sanitizeMarkdownHtml: remote images', () => {
-  it('removes a remote image so it cannot be fetched', () => {
+  it('puts text in place of a remote image so it cannot be fetched', () => {
     const output = clean('<p>before<img src="https://tracker.example/pixel.png" alt="pixel">after</p>')
-    expect(output).toBe('<p>beforeafter</p>')
+    expect(output).toBe('<p>before<span class="markdown-image">Remote image blocked: tracker.example: pixel</span>after</p>')
     const fragment = parse(output)
     expect(fragment.querySelectorAll('img, [src], [srcset]')).toHaveLength(0)
   })
@@ -111,7 +117,7 @@ describe('sanitizeMarkdownHtml: DOM clobbering', () => {
     const output = clean(
       '<a id="cookie" name="cookie">a</a><form name="getElementById"></form><img name="body"><p id="location">x</p>',
     )
-    expect(output).toBe('<a>a</a><p>x</p>')
+    expect(output).toBe(`<a>a</a>${OUTSIDE_IMAGE}<p>x</p>`)
     const host = document.createElement('div')
     host.innerHTML = output
     document.body.append(host)
@@ -292,7 +298,7 @@ describe('sanitizeMarkdownHtml: check boxes', () => {
     ' type="password"', ' type="file"', ' type="hidden"', ' type="radio"', ' type="CHECKBOX"', ' type=" checkbox"',
     ' type="checkbox&#0;"', ' type="text" type="checkbox"',
   ])('removes <input%s> and still cleans what follows', (attributes) => {
-    expect(clean(`a<input${attributes}><img src="x" onerror="alert(1)"><b onclick="alert(1)">b</b>`)).toBe('ab')
+    expect(clean(`a<input${attributes}><img src="x" onerror="alert(1)"><b onclick="alert(1)">b</b>`)).toBe(`a${OUTSIDE_IMAGE}b`)
   })
 })
 
@@ -343,7 +349,7 @@ describe('sanitizeMarkdownHtml: what markdown-it and Shiki emit', () => {
     'markdown-alert-', 'markdown-alert-danger', 'markdown-alertx', 'xmarkdown-alert', 'markdown-alert-note-x',
     'markdown-align-', 'markdown-align-justify', 'markdown-align-leftx', 'markdown-tables', 'xmarkdown-table',
     'markdown-heading-', 'markdown-heading-0', 'markdown-heading-7', 'markdown-heading-12', 'xmarkdown-heading-1',
-    'markdown-image', 'markdown-target',
+    'markdown-image', 'markdown-image-embedded', 'markdown-images', 'markdown-target',
   ])('drops the class "%s"', (name) => {
     expect(clean(`<span class="${name}">x</span>`)).toBe('<span>x</span>')
     expect(clean(`<code class="${name} line">x</code>`)).toBe('<code class="line">x</code>')

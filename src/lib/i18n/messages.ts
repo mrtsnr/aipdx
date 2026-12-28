@@ -71,6 +71,11 @@ export const en = {
   'error.kind.ipc_command_not_found': 'this build does not have that feature yet',
   'error.kind.ipc_not_allowed': 'the app did not allow this request',
   'error.kind.unknown': 'something went wrong',
+  'markdown.image.remote': 'Remote image blocked: {host}',
+  'markdown.image.embedded': 'Embedded image',
+  'markdown.image.unsupported': 'Embedded image not shown: unsupported type or too large',
+  'markdown.image.outside': 'Image not shown: it is not part of the transcript',
+  'markdown.image.described': '{status}: {description}',
   'format.noValue': 'unknown',
   'format.underOneMinute': 'under 1 min',
 } as const satisfies Dictionary
