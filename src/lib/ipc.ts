@@ -140,6 +140,7 @@ export const ERROR_CODES = [
   'markdown.language_load_failed',
   'markdown.output_too_large',
   'markdown.sanitize_failed',
+  'markdown.update_handler_failed',
   'index.progress_rejected',
   'index.progress_handler_failed',
   'index.progress_stop_failed',
