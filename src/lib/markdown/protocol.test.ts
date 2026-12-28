@@ -17,17 +17,18 @@ const WHOLE = { restStart: null, restPrefix: '' }
 describe('parseWorkerRequest', () => {
   it('accepts a render and a prepare request and copies only known fields', () => {
     expect(
-      parseWorkerRequest({ type: 'render', id: 1, markdown: '# a', languages: ['zig'], highlightLimit: { ...LIMIT, x: 1 }, sourceLimit: SOURCE_LIMIT }),
-    ).toEqual({ type: 'render', id: 1, markdown: '# a', highlightLimit: LIMIT, sourceLimit: SOURCE_LIMIT })
-    expect(parseWorkerRequest({ type: 'render', id: 3, markdown: '', highlightLimit: NO_HIGHLIGHT_LIMIT, sourceLimit: MIN_SOURCE_LIMIT })).toEqual({
+      parseWorkerRequest({ type: 'render', id: 1, markdown: '# a', languages: ['zig'], highlightLimit: { ...LIMIT, x: 1 }, sourceLimit: SOURCE_LIMIT, lineBreaks: false }),
+    ).toEqual({ type: 'render', id: 1, markdown: '# a', highlightLimit: LIMIT, sourceLimit: SOURCE_LIMIT, lineBreaks: false })
+    expect(parseWorkerRequest({ type: 'render', id: 3, markdown: '', highlightLimit: NO_HIGHLIGHT_LIMIT, sourceLimit: MIN_SOURCE_LIMIT, lineBreaks: false })).toEqual({
       type: 'render',
       id: 3,
       markdown: '',
       highlightLimit: NO_HIGHLIGHT_LIMIT,
       sourceLimit: MIN_SOURCE_LIMIT,
+      lineBreaks: false,
     })
     expect(
-      parseWorkerRequest({ type: 'render', id: 4, markdown: 'a', highlightLimit: { lines: 0, length: 0 }, sourceLimit: SOURCE_LIMIT }),
+      parseWorkerRequest({ type: 'render', id: 4, markdown: 'a', highlightLimit: { lines: 0, length: 0 }, sourceLimit: SOURCE_LIMIT, lineBreaks: false }),
     ).toMatchObject({ highlightLimit: { lines: 0, length: 0 } })
     expect(parseWorkerRequest({ type: 'prepare', id: 2, language: 'c++', extra: 1 })).toEqual({
       type: 'prepare',
@@ -36,7 +37,7 @@ describe('parseWorkerRequest', () => {
     })
   })
 
-  const render = { type: 'render', id: 1, markdown: 'a', highlightLimit: LIMIT, sourceLimit: SOURCE_LIMIT }
+  const render = { type: 'render', id: 1, markdown: 'a', highlightLimit: LIMIT, sourceLimit: SOURCE_LIMIT, lineBreaks: false }
   const prepare = { type: 'prepare', id: 2, language: 'zig' }
 
   it.each([
@@ -61,6 +62,8 @@ describe('parseWorkerRequest', () => {
     { ...render, sourceLimit: 2.5 },
     { ...render, sourceLimit: '65536' },
     { ...render, sourceLimit: Infinity },
+    { ...render, lineBreaks: undefined },
+    { ...render, lineBreaks: 1 },
     { ...prepare, id: undefined },
     { ...prepare, language: undefined },
     { ...prepare, language: ['zig'] },

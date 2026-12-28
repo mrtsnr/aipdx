@@ -47,6 +47,8 @@ export interface RenderRequest {
    * source is cut at a block, and the answer tells where the rest begins.
    */
   sourceLimit: number
+  /** Shows a single line break in a paragraph as one; standard Markdown shows it as a space. */
+  lineBreaks: boolean
 }
 
 /** Load one bundled grammar if needed and compile it, so no later render pays for that. */
@@ -105,9 +107,10 @@ export function parseWorkerRequest(data: unknown): WorkerRequest | null {
   const id = data.id as number
   if (data.type === 'render' && typeof data.markdown === 'string') {
     const highlightLimit = parseHighlightLimit(data.highlightLimit)
-    const { markdown, sourceLimit } = data
+    const { markdown, sourceLimit, lineBreaks } = data
     if (highlightLimit === null || !isCount(sourceLimit) || sourceLimit < MIN_SOURCE_LIMIT) return null
-    return { type: 'render', id, markdown, highlightLimit, sourceLimit }
+    if (typeof lineBreaks !== 'boolean') return null
+    return { type: 'render', id, markdown, highlightLimit, sourceLimit, lineBreaks }
   }
   if (data.type === 'prepare' && isLanguageName(data.language)) return { type: 'prepare', id, language: data.language }
   return null

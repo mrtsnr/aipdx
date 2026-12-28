@@ -146,7 +146,7 @@ describe('MarkdownClient: queue', () => {
     const [worker] = workers
     expect(worker.posted).toEqual([])
     worker.ready()
-    expect(worker.posted).toEqual([{ type: 'render', id: 1, markdown: '# one', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit }])
+    expect(worker.posted).toEqual([{ type: 'render', id: 1, markdown: '# one', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit, lineBreaks: false }])
     worker.answer('<h1>one</h1>')
     expect(worker.posted).toHaveLength(2)
     worker.answer('<p>two</p>')
@@ -550,7 +550,7 @@ describe('MarkdownClient: budget', () => {
 
     expect(workers).toHaveLength(2)
     workers[1].ready()
-    expect(workers[1].posted).toEqual([{ type: 'render', id: 2, markdown: 'ok', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit }])
+    expect(workers[1].posted).toEqual([{ type: 'render', id: 2, markdown: 'ok', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit, lineBreaks: false }])
     workers[1].answer('<p>ok</p>')
     await expect(next).resolves.toEqual({ kind: 'html', html: '<p>ok</p>' })
   })
@@ -620,7 +620,7 @@ describe('MarkdownClient: grammars prepared before a block uses them', () => {
     vi.advanceTimersByTime(FIRST_USE_MS)
     expect(worker.terminated).toBe(false)
     worker.prepared()
-    expect(worker.posted.at(-1)).toEqual({ type: 'render', id: 3, markdown: CPP, highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit })
+    expect(worker.posted.at(-1)).toEqual({ type: 'render', id: 3, markdown: CPP, highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit, lineBreaks: false })
     worker.answer(HIGHLIGHTED)
     expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: HIGHLIGHTED })
     expect(workers).toHaveLength(1)
@@ -979,6 +979,29 @@ describe('MarkdownClient: highlight limit', () => {
       'cpp',
       NO_HIGHLIGHT_LIMIT,
     ])
+  })
+})
+
+describe('MarkdownClient: line breaks', () => {
+  it('are asked for only for the block whose caller wants them, also in its render again', () => {
+    const client = createClient()
+    void client.render('a\nb', { lineBreaks: true, onUpdate: vi.fn() })
+    void client.render('c\nd')
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>a<br>\nb</p>', '', [], ['zig'])
+    worker.answer('<p>c\nd</p>')
+    worker.prepared()
+    const asked = worker.posted.flatMap((request) => (request.type === 'render' ? [[request.markdown, request.lineBreaks]] : []))
+    expect(asked).toEqual([['a\nb', true], ['c\nd', false], ['a\nb', true]])
+  })
+
+  it('reach the page as an element', async () => {
+    vi.useRealTimers()
+    const highlighter = await createShikiHighlighter()
+    const client = new MarkdownClient({ createWorker: () => realWorker(highlighter), styles: new ShikiStyleSheet(host) })
+    await expect(client.render('a\nb', { lineBreaks: true })).resolves.toEqual({ kind: 'html', html: '<p>a<br>\nb</p>\n' })
+    await expect(client.render('a\nb')).resolves.toEqual({ kind: 'html', html: '<p>a\nb</p>\n' })
   })
 })
 

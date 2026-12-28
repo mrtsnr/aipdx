@@ -41,6 +41,8 @@ export interface RenderOutput {
 export interface SourceOptions {
   /** Length of the source to render, in UTF-16 code units; the whole source when left out. */
   readonly sourceLimit?: number
+  /** Shows a single line break in a paragraph as one; as a space when left out. */
+  readonly lineBreaks?: boolean
 }
 
 /** Renders a block with the grammars prepared so far, highlighting at most `limit` of its code. */
@@ -66,7 +68,8 @@ export function createMarkdownRenderer(highlighter: CodeHighlighter | null): Mar
   md.linkify.set({ fuzzyEmail: false })
   addMarkdownRules(md)
 
-  return (markdown, limit = NO_HIGHLIGHT_LIMIT, { sourceLimit = markdown.length } = {}) => {
+  return (markdown, limit = NO_HIGHLIGHT_LIMIT, { sourceLimit = markdown.length, lineBreaks = false } = {}) => {
+    md.set({ breaks: lineBreaks })
     const env = {}
     const { tokens, restStart, restPrefix } = parsePiece(md, markdown, sourceLimit, env)
     const state: RenderState = { css: [], errors: new Set(), missing: new Set(), limit, lines: 0, length: 0, oversized: 0 }

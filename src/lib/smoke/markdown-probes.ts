@@ -125,7 +125,8 @@ class DirectWorker {
 
   /** Renders the whole of `markdown`, also when a client would cut it. */
   async render(markdown: string, highlightLimit: HighlightLimit = DEFAULT_HIGHLIGHT_LIMIT): Promise<Timed<ResultMessage>> {
-    const [answer, ms] = await this.#send((id) => ({ type: 'render', id, markdown, highlightLimit, sourceLimit: markdown.length }))
+    const source = { markdown, sourceLimit: markdown.length, lineBreaks: false }
+    const [answer, ms] = await this.#send((id) => ({ type: 'render', id, ...source, highlightLimit }))
     return [answer?.type === 'result' ? answer : null, ms]
   }
 

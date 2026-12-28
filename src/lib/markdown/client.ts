@@ -153,6 +153,11 @@ export interface RenderOptions {
    * a block at least as long as one that ran past it is not highlighted whatever the limit.
    */
   highlightLimit?: HighlightLimit
+  /**
+   * Shows a single line break in a paragraph as one, for text whose author did not write for
+   * standard Markdown, where it is a space.
+   */
+  lineBreaks?: boolean
 }
 
 /** The part of `Worker` the client uses. */
@@ -175,6 +180,7 @@ interface BlockJob {
   /** Empty for the first render; for a render again, the languages it waits for. */
   readonly languages: readonly string[]
   readonly highlightLimit: HighlightLimit
+  readonly lineBreaks: boolean
   readonly deliver: (result: RenderedMarkdown) => void
   readonly onUpdate?: RenderUpdate
   readonly signal?: AbortSignal
@@ -227,7 +233,7 @@ export class MarkdownClient {
    * delivers anything, and the block's queued work is dropped.
    */
   render(markdown: string, options: RenderOptions = {}): Promise<RenderedMarkdown> {
-    const { onUpdate, signal, highlightLimit = DEFAULT_HIGHLIGHT_LIMIT } = options
+    const { onUpdate, signal, highlightLimit = DEFAULT_HIGHLIGHT_LIMIT, lineBreaks = false } = options
     return new Promise((resolve, reject) => {
       if (signal?.aborted === true) {
         reject(signal.reason)
@@ -238,7 +244,7 @@ export class MarkdownClient {
         return
       }
       signal?.addEventListener('abort', () => this.#cancel(signal, reject), { once: true })
-      this.#blocks.push({ kind: 'block', markdown, languages: [], highlightLimit, deliver: resolve, onUpdate, signal })
+      this.#blocks.push({ kind: 'block', markdown, languages: [], highlightLimit, lineBreaks, deliver: resolve, onUpdate, signal })
       this.#pump()
     })
   }
@@ -289,7 +295,8 @@ export class MarkdownClient {
   #request(id: number, job: Job): WorkerRequest {
     if (job.kind === 'prepare') return { type: 'prepare', id, language: job.language }
     const highlightLimit = this.#mayHighlight(job) ? job.highlightLimit : PLAIN_CODE_LIMIT
-    return { type: 'render', id, markdown: job.markdown, highlightLimit, sourceLimit: MAX_RENDERED_SOURCE }
+    const { markdown, lineBreaks } = job
+    return { type: 'render', id, markdown, highlightLimit, sourceLimit: MAX_RENDERED_SOURCE, lineBreaks }
   }
 
   #mayHighlight(job: BlockJob): boolean {
@@ -384,8 +391,8 @@ export class MarkdownClient {
     for (const language of languages) this.#queuePreparation(language)
     // Without a listener the preparations still serve later blocks; the block is not rendered again.
     if (languages.length === 0 || block.onUpdate === undefined || block.signal?.aborted === true) return
-    const { markdown, highlightLimit, onUpdate: deliver, signal } = block
-    this.#catchUp.push({ kind: 'block', markdown, languages, highlightLimit, deliver, signal })
+    const { markdown, highlightLimit, lineBreaks, onUpdate: deliver, signal } = block
+    this.#catchUp.push({ kind: 'block', markdown, languages, highlightLimit, lineBreaks, deliver, signal })
   }
 
   #queuePreparation(language: string): void {
