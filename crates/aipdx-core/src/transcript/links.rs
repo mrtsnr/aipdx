@@ -6,7 +6,8 @@
 //!
 //! Only links, times and names are read, each up to a fixed length. What such a line
 //! says or attaches is under a known key that is skipped, so its length does not matter
-//! for the memory that reading the line takes.
+//! for the memory that reading the line takes, unless it is deeply nested: the JSON
+//! parser keeps one byte for each open bracket of a value that it skips.
 
 use super::envelope::{envelope_record, lenient_struct, short_value};
 
