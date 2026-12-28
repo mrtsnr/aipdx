@@ -249,7 +249,7 @@ describe('MarkdownClient: a block whose HTML cannot be cleaned', () => {
     workers[0].ready()
     workers[0].answer(UNCLEANABLE)
     expect(await resultNow(result)).toEqual({ kind: 'text', text: CANARY })
-    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.renderFailed, component: 'markdown' }]])
+    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.sanitizeFailed, component: 'markdown' }]])
     expect(consoleError).not.toHaveBeenCalled()
   })
 

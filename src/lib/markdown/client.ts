@@ -85,6 +85,7 @@ export const MARKDOWN_ERRORS = {
   highlightFailed: 'markdown.highlight_failed',
   languageLoadFailed: 'markdown.language_load_failed',
   outputTooLarge: 'markdown.output_too_large',
+  sanitizeFailed: 'markdown.sanitize_failed',
 } as const satisfies Record<string, ErrorCode>
 
 const WORKER_ERRORS: Record<WorkerErrorCode, ErrorCode> = {
@@ -392,7 +393,7 @@ export class MarkdownClient {
     }
     const clean = cleaned(message.html)
     if (clean === null) {
-      report(MARKDOWN_ERRORS.renderFailed)
+      report(MARKDOWN_ERRORS.sanitizeFailed)
       return null
     }
     const { html, images } = clean
