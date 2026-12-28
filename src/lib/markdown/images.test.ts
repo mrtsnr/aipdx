@@ -308,6 +308,27 @@ describe('the way to the first frame of a GIF', () => {
     expect(verdictOf({ between: extension(0xfe, [0], small) }, [65_535, 65_535])).toBe('unsupported')
   })
 
+  // WebKit reads four bytes there even if the length is smaller, and then finds another first frame.
+  // A longer one is refused as well: the format fixes the length.
+  it.each([0, 1, 3, 5])('gives up at a control extension of length %i', (length) => {
+    const between = [...text('!'), 0xf9, length, ...new Array<number>(length).fill(0), ...(length === 0 ? [] : [0])]
+    expect(verdictOf({ between }, [1, 1])).toBe('unsupported')
+  })
+
+  // WebKit reads at least three bytes of every part of these two, also of a later one.
+  it.each(['NETSCAPE2.0', 'ANIMEXTS1.0'])('gives up at a part of %s shorter than three bytes', (name) => {
+    const loop = (...parts: number[][]) => verdictOf({ between: extension(0xff, text(name), ...parts) }, [1, 1])
+    expect(loop([1, 0, 0])).toBe('embedded')
+    expect(loop([1, 0])).toBe('unsupported')
+    expect(loop([1])).toBe('unsupported')
+    expect(loop([1, 0, 0], [1])).toBe('unsupported')
+  })
+
+  it('leads over short parts of other extensions', () => {
+    const between = [...extension(0xff, text('EXAMPLE 1.0'), [1]), ...extension(0xfe, [1], [1, 2])]
+    expect(verdictOf({ between }, [1, 1])).toBe('embedded')
+  })
+
   it('has to end at a frame', () => {
     expect(kindOf(address('gif', gif({ screen: [1, 1] })))).toBe('unsupported')
     expect(verdictOf({ between: text(';') }, [1, 1])).toBe('unsupported')

@@ -70,6 +70,13 @@ const GIF_EXTENSION = '!'
 const GIF_FRAME = ','
 /** From the start of an extension to the length of its first part. */
 const GIF_EXTENSION_PARTS_AT = 2
+/** The extension with the timing of a frame; the format fixes the length of its first part. */
+const GIF_CONTROL = 0xf9
+const GIF_CONTROL_LENGTH = 4
+/** The start of an extension that says how often an animation repeats, and the shortest part it may have. */
+const GIF_LOOP = /^!\xff\x0b(?:NETSCAPE2\.0|ANIMEXTS1\.0)$/u
+const GIF_LOOP_START_LENGTH = 14
+const GIF_LOOP_PART_LENGTH = 3
 /** From the start of a frame to its width and height. */
 const GIF_FRAME_WIDTH_AT = 5
 const GIF_FRAME_HEIGHT_AT = 7
@@ -186,9 +193,18 @@ function gifColorsLength(flags: number): number {
   return (flags & 0x80) === 0 ? 0 : GIF_COLOR_BYTES * 2 ** ((flags & 0x07) + 1)
 }
 
-/** An extension is a row of parts, each after its length; a length of zero ends it. */
+/**
+ * An extension is a row of parts, each after its length; a length of zero ends it. NaN for a control or
+ * loop extension with a part of a wrong length: WebKit reads the usual length there even if the part is
+ * shorter, and so finds another first frame than this function would lead to.
+ */
 function gifExtensionEnd(bytes: string, start: number): number {
   let at = start + GIF_EXTENSION_PARTS_AT
-  for (let length = bytes.charCodeAt(at); length > 0; length = bytes.charCodeAt(at)) at += length + 1
+  if (bytes.charCodeAt(start + 1) === GIF_CONTROL && bytes.charCodeAt(at) !== GIF_CONTROL_LENGTH) return Number.NaN
+  const shortest = GIF_LOOP.test(bytes.slice(start, start + GIF_LOOP_START_LENGTH)) ? GIF_LOOP_PART_LENGTH : 1
+  for (let length = bytes.charCodeAt(at); length > 0; length = bytes.charCodeAt(at)) {
+    if (length < shortest) return Number.NaN
+    at += length + 1
+  }
   return at + 1
 }
