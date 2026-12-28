@@ -35,7 +35,10 @@ fn records_between_the_lines_of_a_message_keep_file_order() {
     assert_eq!(records.len(), 4);
     let first = assistant(records[0]);
     let result = user(records[1]);
-    assert!(matches!(records[2], Record::Unread("attachment")));
+    let Record::Attachment(between) = records[2] else {
+        panic!("expected an attachment, got {:?}", records[2]);
+    };
+    assert_eq!(between.parent_uuid, result.uuid);
     let last = assistant(records[3]);
     assert_eq!(message_id(first), message_id(last));
     assert_eq!(
@@ -47,8 +50,8 @@ fn records_between_the_lines_of_a_message_keep_file_order() {
     assert_eq!(result.source_tool_assistant_uuid, first.uuid);
     let tool_result = result.tool_use_result.as_ref().expect("tool result");
     assert!(tool_result.expose().get().starts_with('{'));
-    assert_eq!(pass.counters.read, 3);
-    assert_eq!(pass.counters.unread, 1);
+    assert_eq!(pass.counters.read, 4);
+    assert_eq!(pass.counters.unread, 0);
     assert_eq!(pass.counters.unknown_fields, 0);
     assert_eq!((pass.consumed, pass.unconsumed), (INTERLEAVED.len(), 0));
 }

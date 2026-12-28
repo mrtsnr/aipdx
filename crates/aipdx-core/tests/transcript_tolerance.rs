@@ -29,7 +29,7 @@ fn issue_kind(outcome: &Outcome) -> Option<(IssueCategory, IssueCode)> {
 fn unknown_types_and_keys_are_counted_without_failing() {
     let pass = parse_buffer(UNKNOWN);
     let expected = ParseCounters {
-        read: 2,
+        read: 3,
         unread: 1,
         unknown_types: 2,
         unknown_fields: 2,
@@ -59,6 +59,8 @@ fn unknown_types_and_keys_are_counted_without_failing() {
     );
     assert!(matches!(records[0], Record::Unknown));
     assert!(matches!(records[3], Record::Unknown));
+    assert!(matches!(records[4], Record::Attachment(_)));
+    assert!(matches!(records[5], Record::Unread("mode")));
 }
 
 #[test]

@@ -738,6 +738,10 @@ fn every_line_outcome_is_counted() {
         r#"{"type":"ai-title","aiTitle":"t"}"#,
         r#"{"type":"last-prompt","lastPrompt":"p"}"#,
         r#"{"type":"system","uuid":"x","timestamp":"2026-01-02T16:00:01Z"}"#,
+        r#"{"type":"attachment","uuid":"y","timestamp":"not a time"}"#,
+        r#"{"type":"continued-in","sessionId":"s","continuedInSessionId":"t"}"#,
+        r#"{"type":"fork-context-ref","agentId":"a","parentSessionId":"s"}"#,
+        r#"{"type":"mode","mode":"normal"}"#,
         r#"{"type":"no-such-type","timestamp":"not a time"}"#,
         "",
         " \t\r",
@@ -747,7 +751,7 @@ fn every_line_outcome_is_counted() {
     .join("\n");
     let (mapper, rows) = map_text(&format!("{text}\n"));
     let expected = ParseCounters {
-        read: 4,
+        read: 8,
         unread: 1,
         blank: 2,
         issues: 2,
@@ -882,6 +886,7 @@ fn issue_rows_carry_the_last_version_named() {
         "bad",
         r#"{"type":"ai-title","version":"7.7.7"}"#,
         r#"{"type":"system","version":"7.7.8"}"#,
+        r#"{"type":"attachment","version":"7.7.9"}"#,
         "bad",
         r#"{"type":"assistant","version":"2.1.301"}"#,
     ]
@@ -895,9 +900,9 @@ fn issue_rows_carry_the_last_version_named() {
             chunk(first.as_bytes(), 0, FIRST_LINE),
             Piece::Oversized {
                 offset: 900,
-                line: 10,
+                line: 11,
             },
-            chunk(last.as_bytes(), 2000, 11),
+            chunk(last.as_bytes(), 2000, 12),
         ],
     );
     let versions: Vec<_> = rows
@@ -912,7 +917,7 @@ fn issue_rows_carry_the_last_version_named() {
     assert_eq!(versions, [None, old, old, old, new, new]);
 
     let mut fresh = RowMapper::default();
-    let rows = map(&mut fresh, &[chunk(b"bad\n", 2100, 13)]);
+    let rows = map(&mut fresh, &[chunk(b"bad\n", 2100, 14)]);
     assert_eq!(issue(&rows[0]).version, None);
 }
 

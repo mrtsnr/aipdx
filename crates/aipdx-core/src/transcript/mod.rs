@@ -10,6 +10,7 @@
 mod block;
 mod envelope;
 mod lines;
+mod links;
 mod probe;
 mod records;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub(crate) use block::{read_list, text_block_text};
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
 pub use lines::{FIRST_LINE, Line, Lines};
+pub use links::{AttachmentLine, ContinuedInLine, ForkContextLine, ForkedFrom, SystemLine};
 pub use probe::{RecordKind, UNREAD_TYPES};
 pub use records::{
     AssistantLine, AssistantMessage, LastPromptLine, Origin, StopDetails, TitleKind, TitleLine,
@@ -63,6 +65,14 @@ pub enum Record {
     Title(TitleKind, Box<TitleLine>),
     /// A `last-prompt` record.
     LastPrompt(Box<LastPromptLine>),
+    /// A `system` line.
+    System(Box<SystemLine>),
+    /// An `attachment` line.
+    Attachment(Box<AttachmentLine>),
+    /// A `continued-in` record.
+    ContinuedIn(Box<ContinuedInLine>),
+    /// A `fork-context-ref` record.
+    ForkContext(Box<ForkContextLine>),
     /// A known record type that this version does not read.
     Unread(&'static str),
     /// A record type that this version does not know; its name is not kept.
@@ -77,6 +87,10 @@ impl Record {
             Self::User(line) => line.field_tally(),
             Self::Title(_, line) => line.field_tally(),
             Self::LastPrompt(line) => line.field_tally(),
+            Self::System(line) => line.field_tally(),
+            Self::Attachment(line) => line.field_tally(),
+            Self::ContinuedIn(line) => line.field_tally(),
+            Self::ForkContext(line) => line.field_tally(),
             Self::Unread(_) | Self::Unknown => FieldTally::default(),
         }
     }
@@ -90,6 +104,10 @@ impl fmt::Debug for Record {
             Self::User(line) => f.debug_tuple("User").field(line).finish(),
             Self::Title(kind, line) => f.debug_tuple("Title").field(kind).field(line).finish(),
             Self::LastPrompt(line) => f.debug_tuple("LastPrompt").field(line).finish(),
+            Self::System(line) => f.debug_tuple("System").field(line).finish(),
+            Self::Attachment(line) => f.debug_tuple("Attachment").field(line).finish(),
+            Self::ContinuedIn(line) => f.debug_tuple("ContinuedIn").field(line).finish(),
+            Self::ForkContext(line) => f.debug_tuple("ForkContext").field(line).finish(),
             Self::Unread(name) => f.debug_tuple("Unread").field(name).finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
@@ -121,6 +139,10 @@ pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, Parse
         RecordKind::User => Record::User(read(text).map_err(issue)?),
         RecordKind::Title(kind) => Record::Title(kind, read(text).map_err(issue)?),
         RecordKind::LastPrompt => Record::LastPrompt(read(text).map_err(issue)?),
+        RecordKind::System => Record::System(read(text).map_err(issue)?),
+        RecordKind::Attachment => Record::Attachment(read(text).map_err(issue)?),
+        RecordKind::ContinuedIn => Record::ContinuedIn(read(text).map_err(issue)?),
+        RecordKind::ForkContext => Record::ForkContext(read(text).map_err(issue)?),
         RecordKind::Unread(name) => Record::Unread(name),
         RecordKind::Unknown => Record::Unknown,
     };
