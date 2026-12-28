@@ -14,6 +14,12 @@ export const MAX_LANGUAGES_PER_MESSAGE = 32
 // Code block language names as the worker reads them: lower case, at most this long.
 const LANGUAGE_NAME = /^[0-9a-z_#+.-]{1,64}$/u
 
+/** Smallest limit on the source of a render: a character can take two code units, and every piece shows at least one. */
+export const MIN_SOURCE_LIMIT = 2
+
+// The opening line of a code block: indent, marker and a name of bounded length, nothing that ends the line early.
+const FENCE_PREFIX = /^ {0,3}(?:`{3,}|~{3,})[^\r\n`]{0,100}\n$/u
+
 /**
  * How much code one render may highlight, summed over the block's code blocks. A code block that
  * would go past either count stays plain, without being tokenized, and is counted as oversized.
@@ -36,6 +42,11 @@ export interface RenderRequest {
   id: number
   markdown: string
   highlightLimit: HighlightLimit
+  /**
+   * Length of the source to render, in UTF-16 code units, at least `MIN_SOURCE_LIMIT`. A longer
+   * source is cut at a block, and the answer tells where the rest begins.
+   */
+  sourceLimit: number
 }
 
 /** Load one bundled grammar if needed and compile it, so no later render pays for that. */
@@ -63,6 +74,10 @@ export interface ResultMessage {
   missingLanguages: string[]
   /** Code blocks in a known language left plain because they would go past the highlight limit. */
   oversizedCode: number
+  /** Where the part of the source not rendered begins, in UTF-16 code units; null when all of it was. */
+  restStart: number | null
+  /** What to put before that part to render it: the opening line of a code block cut in two, or nothing. */
+  restPrefix: string
 }
 
 /** Answer to a prepare request; false when the language has no bundled grammar or no highlighter. */
@@ -90,7 +105,9 @@ export function parseWorkerRequest(data: unknown): WorkerRequest | null {
   const id = data.id as number
   if (data.type === 'render' && typeof data.markdown === 'string') {
     const highlightLimit = parseHighlightLimit(data.highlightLimit)
-    return highlightLimit === null ? null : { type: 'render', id, markdown: data.markdown, highlightLimit }
+    const { markdown, sourceLimit } = data
+    if (highlightLimit === null || !isCount(sourceLimit) || sourceLimit < MIN_SOURCE_LIMIT) return null
+    return { type: 'render', id, markdown, highlightLimit, sourceLimit }
   }
   if (data.type === 'prepare' && isLanguageName(data.language)) return { type: 'prepare', id, language: data.language }
   return null
@@ -99,6 +116,11 @@ export function parseWorkerRequest(data: unknown): WorkerRequest | null {
 /** True for a name the worker could report as a code block language. */
 export function isLanguageName(value: unknown): value is string {
   return typeof value === 'string' && LANGUAGE_NAME.test(value)
+}
+
+/** True for a line that opens a code block and does nothing else. */
+export function isFencePrefix(value: string): boolean {
+  return FENCE_PREFIX.test(value)
 }
 
 /** Returns the message when it has exactly a known shape, otherwise null. */
@@ -123,9 +145,10 @@ export function parseWorkerMessage(data: unknown): WorkerMessage | null {
 }
 
 function parseResult(data: Record<string, unknown>): ResultMessage | null {
-  const { id, html, css, errors, missingLanguages, oversizedCode } = data
+  const { id, html, css, errors, missingLanguages, oversizedCode, restStart, restPrefix } = data
   if (!Number.isSafeInteger(id) || typeof html !== 'string' || typeof css !== 'string') return null
   if (!isErrorList(errors) || !isLanguageList(missingLanguages) || !isCount(oversizedCode)) return null
+  if (!isRestStart(restStart) || !isRestPrefix(restPrefix)) return null
   return {
     type: 'result',
     id: id as number,
@@ -134,6 +157,8 @@ function parseResult(data: Record<string, unknown>): ResultMessage | null {
     errors: [...errors],
     missingLanguages: [...missingLanguages],
     oversizedCode,
+    restStart,
+    restPrefix,
   }
 }
 
@@ -144,6 +169,15 @@ function parseHighlightLimit(value: unknown): HighlightLimit | null {
 
 function isCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0
+}
+
+// Whether it is inside the source too is for the client to check, which knows the source.
+function isRestStart(value: unknown): value is number | null {
+  return value === null || (isCount(value) && value > 0)
+}
+
+function isRestPrefix(value: unknown): value is string {
+  return typeof value === 'string' && (value === '' || isFencePrefix(value))
 }
 
 // Each code at most once, so one message cannot flood the error reports.

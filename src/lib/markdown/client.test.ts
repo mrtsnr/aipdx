@@ -6,6 +6,7 @@ import {
   LANGUAGE_BUDGET_MS,
   MARKDOWN_ERRORS,
   MAX_FAILED_STARTS,
+  MAX_RENDERED_SOURCE,
   MAX_SESSION_OVERRUNS,
   MAX_WORKER_CSS_LENGTH,
   MAX_WORKER_HTML_LENGTH,
@@ -26,6 +27,10 @@ vi.mock('../ipc', async (importOriginal) => ({
 }))
 
 const CANARY = 'canary-transcript-text-7f3a'
+/** The limit on the source every request carries. */
+const sourceLimit = MAX_RENDERED_SOURCE
+/** The fields of a result that covers its whole source. */
+const WHOLE = { restStart: null, restPrefix: '' }
 
 /** Worker HTML the sanitizer throws on, as DOMPurify can when a node cannot be removed; other HTML is cleaned. */
 const UNCLEANABLE = vi.hoisted(() => '<p>uncleanable</p>')
@@ -72,7 +77,12 @@ class FakeWorker implements MarkdownWorker {
 
   /** Answers the last request with a render result. */
   answer(html: string, css = '', errors: string[] = [], missingLanguages: string[] = [], oversizedCode = 0): void {
-    this.send({ type: 'result', id: this.posted.at(-1)?.id, html, css, errors, missingLanguages, oversizedCode })
+    this.send({ type: 'result', ...WHOLE, id: this.posted.at(-1)?.id, html, css, errors, missingLanguages, oversizedCode })
+  }
+
+  /** Answers the last request with the HTML of the source up to `restStart`. */
+  answerPart(html: string, restStart: number, restPrefix = '', missingLanguages: string[] = []): void {
+    this.send({ type: 'result', id: this.posted.at(-1)?.id, html, css: '', errors: [], missingLanguages, oversizedCode: 0, restStart, restPrefix })
   }
 
   /** Answers the last request as a preparation. */
@@ -135,7 +145,7 @@ describe('MarkdownClient: queue', () => {
     const [worker] = workers
     expect(worker.posted).toEqual([])
     worker.ready()
-    expect(worker.posted).toEqual([{ type: 'render', id: 1, markdown: '# one', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT }])
+    expect(worker.posted).toEqual([{ type: 'render', id: 1, markdown: '# one', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit }])
     worker.answer('<h1>one</h1>')
     expect(worker.posted).toHaveLength(2)
     worker.answer('<p>two</p>')
@@ -200,8 +210,8 @@ describe('MarkdownClient: queue', () => {
     const result = client.render('a')
     const [worker] = workers
     worker.ready()
-    worker.send({ type: 'result', id: 99, html: '<p>wrong</p>', css: '', errors: [], missingLanguages: [], oversizedCode: 0 })
-    worker.send({ type: 'result', id: 1, html: '<p>x</p>', css: '', errors: [CANARY], missingLanguages: [], oversizedCode: 0 })
+    worker.send({ type: 'result', ...WHOLE, id: 99, html: '<p>wrong</p>', css: '', errors: [], missingLanguages: [], oversizedCode: 0 })
+    worker.send({ type: 'result', ...WHOLE, id: 1, html: '<p>x</p>', css: '', errors: [CANARY], missingLanguages: [], oversizedCode: 0 })
     worker.send(CANARY)
     worker.ready()
     worker.answer('<p>right</p>')
@@ -387,6 +397,114 @@ describe('MarkdownClient: output size', () => {
   })
 })
 
+describe('MarkdownClient: a long source', () => {
+  const LINE = 'one line of text\n'
+  const LONG = LINE.repeat(2 * Math.ceil(MAX_RENDERED_SOURCE / LINE.length))
+  /** Where a source of such lines is cut when no worker says where. */
+  const TEXT_END = MAX_RENDERED_SOURCE - (MAX_RENDERED_SOURCE % LINE.length)
+
+  it('hands out the part of the source the result does not show', async () => {
+    const client = createClient()
+    const cut = client.render('one\n\ntwo')
+    const code = client.render('```ts\nlet a\nlet b\n```')
+    const whole = client.render('whole')
+    const [worker] = workers
+    worker.ready()
+    worker.answerPart('<p>one</p>', 5)
+    worker.answerPart('<pre><code>let a</code></pre>', 12, '```ts\n')
+    worker.answer('<p>whole</p>')
+    await expect(cut).resolves.toStrictEqual({ kind: 'html', html: '<p>one</p>', rest: { markdown: 'two', start: 5 } })
+    await expect(code).resolves.toMatchObject({ rest: { markdown: '```ts\nlet b\n```', start: 12 } })
+    expect(await whole).not.toHaveProperty('rest')
+    expect(reportedCodes()).toEqual([])
+  })
+
+  it('hands it out with the render again too', () => {
+    const client = createClient()
+    const onUpdate = vi.fn()
+    void client.render('one\n\ntwo', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answerPart('<p>one</p>', 5, '', ['zig'])
+    worker.prepared()
+    worker.answerPart('<p>ONE</p>', 5)
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: '<p>ONE</p>', rest: { markdown: 'two', start: 5 } })
+  })
+
+  it.each([
+    ['at the end of the source', 8, ''],
+    ['past the end', 9, ''],
+    ['behind a prefix as long as what is shown', 4, '```\n'],
+  ])('takes no rest %s', async (_name, restStart, restPrefix) => {
+    const client = createClient()
+    const result = client.render('12345678')
+    const next = client.render('b')
+    const [worker] = workers
+    worker.ready()
+    worker.answerPart('<p>1</p>', restStart, restPrefix)
+    worker.answer('<p>b</p>')
+    await expect(result).resolves.toStrictEqual({ kind: 'text', text: '12345678' })
+    await expect(next).resolves.toEqual({ kind: 'html', html: '<p>b</p>' })
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.unexpectedMessage])
+  })
+
+  it('takes a rest up to those bounds, and no prefix without one', async () => {
+    const client = createClient()
+    const last = client.render('12345678')
+    const prefixed = client.render('12345678')
+    const lone = client.render('12345678')
+    const [worker] = workers
+    worker.ready()
+    worker.answerPart('<p>1</p>', 7)
+    worker.answerPart('<p>1</p>', 5, '```\n')
+    worker.send({ type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: 0, restStart: null, restPrefix: '```\n' })
+    await expect(last).resolves.toMatchObject({ kind: 'html', rest: { markdown: '8', start: 7 } })
+    await expect(prefixed).resolves.toMatchObject({ kind: 'html', rest: { markdown: '```\n678', start: 5 } })
+    await expect(lone).resolves.toStrictEqual({ kind: 'text', text: '12345678' })
+  })
+
+  it('cuts a block shown as text at a line too, whatever the reason', async () => {
+    const shown = { kind: 'text', text: LONG.slice(0, TEXT_END), rest: { markdown: LONG.slice(TEXT_END), start: TEXT_END } }
+    const client = createClient()
+    const failed = client.render(LONG)
+    const tooLarge = client.render(LONG)
+    const slow = client.render(LONG)
+    const pending = client.render(LONG)
+    workers[0].ready()
+    workers[0].send({ type: 'failed', id: 1 })
+    workers[0].answerPart('a'.repeat(MAX_WORKER_HTML_LENGTH + 1), 17)
+    vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+    client.dispose()
+    const late = client.render(LONG)
+    for (const result of [failed, tooLarge, slow, pending, late]) await expect(result).resolves.toStrictEqual(shown)
+  })
+
+  it('shows text up to the limit whole', async () => {
+    const client = createClient()
+    client.dispose()
+    const text = 'a'.repeat(MAX_RENDERED_SOURCE)
+    await expect(client.render(text)).resolves.toStrictEqual({ kind: 'text', text })
+    await expect(client.render(`${text}b`)).resolves.toStrictEqual({ kind: 'text', text, rest: { markdown: 'b', start: MAX_RENDERED_SOURCE } })
+  })
+
+  it('leaves the code of every source past the limit plain once one of them ran past the budget', () => {
+    const client = createClient()
+    void client.render(LONG)
+    workers[0].ready()
+    vi.advanceTimersByTime(BLOCK_BUDGET_MS)
+    const [, worker] = workers
+    worker.ready()
+    // Shorter than the first one, but as much of it is rendered.
+    void client.render(LONG.slice(0, MAX_RENDERED_SOURCE))
+    void client.render(LONG.slice(0, MAX_RENDERED_SOURCE - 1))
+    worker.answer('<p>a</p>')
+    expect(worker.posted.map((request) => request.type === 'render' && request.highlightLimit)).toEqual([
+      { lines: 0, length: 0 },
+      DEFAULT_HIGHLIGHT_LIMIT,
+    ])
+  })
+})
+
 describe('MarkdownClient: budget', () => {
   it('terminates a worker that runs past the budget and continues with a new one', async () => {
     const client = createClient()
@@ -403,7 +521,7 @@ describe('MarkdownClient: budget', () => {
 
     expect(workers).toHaveLength(2)
     workers[1].ready()
-    expect(workers[1].posted).toEqual([{ type: 'render', id: 2, markdown: 'ok', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT }])
+    expect(workers[1].posted).toEqual([{ type: 'render', id: 2, markdown: 'ok', highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit }])
     workers[1].answer('<p>ok</p>')
     await expect(next).resolves.toEqual({ kind: 'html', html: '<p>ok</p>' })
   })
@@ -426,7 +544,7 @@ describe('MarkdownClient: budget', () => {
     vi.advanceTimersByTime(BLOCK_BUDGET_MS)
     const [old, fresh] = workers
     old.ready()
-    old.send({ type: 'result', id: 2, html: '<p>stale</p>', css: '', errors: [], missingLanguages: [], oversizedCode: 0 })
+    old.send({ type: 'result', ...WHOLE, id: 2, html: '<p>stale</p>', css: '', errors: [], missingLanguages: [], oversizedCode: 0 })
     old.send({ type: 'prepared', id: 2, ready: true })
     old.send({ type: 'crashed' })
     old.send('garbage')
@@ -473,7 +591,7 @@ describe('MarkdownClient: grammars prepared before a block uses them', () => {
     vi.advanceTimersByTime(FIRST_USE_MS)
     expect(worker.terminated).toBe(false)
     worker.prepared()
-    expect(worker.posted.at(-1)).toEqual({ type: 'render', id: 3, markdown: CPP, highlightLimit: DEFAULT_HIGHLIGHT_LIMIT })
+    expect(worker.posted.at(-1)).toEqual({ type: 'render', id: 3, markdown: CPP, highlightLimit: DEFAULT_HIGHLIGHT_LIMIT, sourceLimit })
     worker.answer(HIGHLIGHTED)
     expect(onUpdate).toHaveBeenCalledExactlyOnceWith({ kind: 'html', html: HIGHLIGHTED })
     expect(workers).toHaveLength(1)
@@ -1115,7 +1233,7 @@ function realWorker(highlighter: CodeHighlighter): MarkdownWorker {
   worker.postMessage = (request) => {
     post(request)
     if (request.type === 'render') {
-      queueMicrotask(() => worker.send({ type: 'result', id: request.id, ...render(request.markdown, request.highlightLimit) }))
+      queueMicrotask(() => worker.send({ type: 'result', id: request.id, ...render(request.markdown, request.highlightLimit, request) }))
     } else {
       void highlighter
         .prepareLanguage(request.language)
@@ -1165,6 +1283,26 @@ describe('MarkdownClient with the real renderer', () => {
     expect(requests(workers[0]).filter((request) => request.startsWith('prepare'))).toEqual([])
     expect(onUpdate).not.toHaveBeenCalled()
   })
+
+  it('shows a long source part by part, each no longer than one render, until nothing is left', async () => {
+    vi.useRealTimers()
+    const highlighter = await createShikiHighlighter()
+    const client = new MarkdownClient({ createWorker: () => realWorker(highlighter), styles: new ShikiStyleSheet(host) })
+    const PARAGRAPHS = 12_000
+    const source = Array.from({ length: PARAGRAPHS }, (_, index) => `line ${index}`).join('\n\n')
+    const shown: string[] = []
+    let starts = 0
+    for (let markdown: string | undefined = source; markdown !== undefined; ) {
+      const result = await client.render(markdown)
+      if (result.kind !== 'html') throw new Error('expected HTML')
+      shown.push(result.html)
+      starts += result.rest?.start ?? markdown.length
+      markdown = result.rest?.markdown
+    }
+    expect(shown.length).toBe(Math.ceil(source.length / MAX_RENDERED_SOURCE))
+    expect(starts).toBe(source.length)
+    expect(shown.join('').match(/line \d+/gu)).toEqual(source.split('\n\n'))
+  }, 30_000)
 
   it.each([
     ['a startup grammar slow on first use', 'cpp', 'int main() { std::vector<int> v{1, 2}; return v.size(); }'],

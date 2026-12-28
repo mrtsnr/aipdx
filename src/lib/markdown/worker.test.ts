@@ -38,6 +38,7 @@ afterEach(() => {
 })
 
 const highlightLimit = NO_HIGHLIGHT_LIMIT
+const sourceLimit = 65_536
 
 function send(data: unknown): void {
   if (onMessage === undefined) throw new Error('worker did not listen for messages')
@@ -50,7 +51,7 @@ it('announces readiness once Shiki has loaded', () => {
 
 it('renders a language plain until it is prepared, then highlighted', async () => {
   const markdown = '**a**\n\n```json\n{"a": 1}\n```'
-  send({ type: 'render', id: 7, markdown, highlightLimit })
+  send({ type: 'render', id: 7, markdown, highlightLimit, sourceLimit })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 7 }))
   expect(posted.at(-1)).toEqual({
     type: 'result',
@@ -60,10 +61,12 @@ it('renders a language plain until it is prepared, then highlighted', async () =
     errors: [],
     missingLanguages: ['json'],
     oversizedCode: 0,
+    restStart: null,
+    restPrefix: '',
   })
   send({ type: 'prepare', id: 8, language: 'json' })
   await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 8, ready: true }))
-  send({ type: 'render', id: 9, markdown, highlightLimit })
+  send({ type: 'render', id: 9, markdown, highlightLimit, sourceLimit })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 9 }))
   const answer = posted.at(-1)
   expect(answer).toMatchObject({ type: 'result', errors: [], missingLanguages: [] })
@@ -76,10 +79,10 @@ it('leaves code past the limit of the request plain, even in a prepared language
   const markdown = '```json\n{"a": 1}\n```'
   send({ type: 'prepare', id: 17, language: 'json' })
   await vi.waitFor(() => expect(posted.at(-1)).toEqual({ type: 'prepared', id: 17, ready: true }))
-  send({ type: 'render', id: 14, markdown, highlightLimit: { lines: 1, length: '{"a": 1}\n'.length } })
+  send({ type: 'render', id: 14, markdown, highlightLimit: { lines: 1, length: '{"a": 1}\n'.length }, sourceLimit })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 14 }))
   expect(posted.at(-1)).toMatchObject({ type: 'result', oversizedCode: 0, html: expect.stringMatching(/^<pre class="shiki /u) })
-  send({ type: 'render', id: 15, markdown, highlightLimit: { lines: 0, length: 0 } })
+  send({ type: 'render', id: 15, markdown, highlightLimit: { lines: 0, length: 0 }, sourceLimit })
   await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 15 }))
   expect(posted.at(-1)).toEqual({
     type: 'result',
@@ -89,7 +92,18 @@ it('leaves code past the limit of the request plain, even in a prepared language
     errors: [],
     missingLanguages: [],
     oversizedCode: 1,
+    restStart: null,
+    restPrefix: '',
   })
+})
+
+it('renders a source past the limit of the request in part and tells where the rest begins', async () => {
+  send({ type: 'render', id: 18, markdown: 'one\n\ntwo\n\nthree', highlightLimit, sourceLimit: 10 })
+  await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 18 }))
+  expect(posted.at(-1)).toMatchObject({ type: 'result', html: '<p>one</p>\n<p>two</p>\n', restStart: 10, restPrefix: '' })
+  send({ type: 'render', id: 19, markdown: '~~~ts\nlet a\nlet b\n~~~', highlightLimit, sourceLimit: 14 })
+  await vi.waitFor(() => expect(posted.at(-1)).toMatchObject({ id: 19 }))
+  expect(posted.at(-1)).toMatchObject({ type: 'result', restStart: 12, restPrefix: '~~~ts\n' })
 })
 
 it('prepares a lazily loaded grammar and refuses a name without one', async () => {
@@ -101,11 +115,11 @@ it('prepares a lazily loaded grammar and refuses a name without one', async () =
 
 it('ignores anything that is not a known request', async () => {
   const before = posted.length
-  send({ type: 'render', id: 'x', markdown: 'a', highlightLimit })
-  send({ type: 'render', id: 16, markdown: 'a' })
+  send({ type: 'render', id: 'x', markdown: 'a', highlightLimit, sourceLimit })
+  send({ type: 'render', id: 16, markdown: 'a', highlightLimit })
   send({ type: 'prepare', id: 12, language: 'Zig' })
   send('render')
-  send({ type: 'render', id: 13, markdown: 'b', highlightLimit })
+  send({ type: 'render', id: 13, markdown: 'b', highlightLimit, sourceLimit })
   await vi.waitFor(() => expect(posted).toHaveLength(before + 1))
   expect(posted.at(-1)).toMatchObject({ type: 'result', id: 13 })
 })
@@ -127,7 +141,7 @@ it('starts once even when the module is evaluated again', async () => {
   const before = posted.length
   vi.resetModules()
   await import('./worker')
-  send({ type: 'render', id: 20, markdown: 'again', highlightLimit })
+  send({ type: 'render', id: 20, markdown: 'again', highlightLimit, sourceLimit })
   await vi.waitFor(() => expect(posted).toHaveLength(before + 1))
   expect(posted.at(-1)).toMatchObject({ type: 'result', id: 20 })
   expect(posted.filter((message) => message.type === 'ready')).toHaveLength(1)

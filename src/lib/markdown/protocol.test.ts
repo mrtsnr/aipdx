@@ -1,28 +1,34 @@
 import { describe, expect, it } from 'vitest'
 import {
+  isFencePrefix,
   isLanguageName,
   MAX_LANGUAGES_PER_MESSAGE,
+  MIN_SOURCE_LIMIT,
   NO_HIGHLIGHT_LIMIT,
   parseWorkerMessage,
   parseWorkerRequest,
 } from './protocol'
 
 const LIMIT = { lines: 100, length: 1500 }
+const SOURCE_LIMIT = 65_536
+/** The fields of a result that covers its whole source. */
+const WHOLE = { restStart: null, restPrefix: '' }
 
 describe('parseWorkerRequest', () => {
   it('accepts a render and a prepare request and copies only known fields', () => {
     expect(
-      parseWorkerRequest({ type: 'render', id: 1, markdown: '# a', languages: ['zig'], highlightLimit: { ...LIMIT, x: 1 } }),
-    ).toEqual({ type: 'render', id: 1, markdown: '# a', highlightLimit: LIMIT })
-    expect(parseWorkerRequest({ type: 'render', id: 3, markdown: '', highlightLimit: NO_HIGHLIGHT_LIMIT })).toEqual({
+      parseWorkerRequest({ type: 'render', id: 1, markdown: '# a', languages: ['zig'], highlightLimit: { ...LIMIT, x: 1 }, sourceLimit: SOURCE_LIMIT }),
+    ).toEqual({ type: 'render', id: 1, markdown: '# a', highlightLimit: LIMIT, sourceLimit: SOURCE_LIMIT })
+    expect(parseWorkerRequest({ type: 'render', id: 3, markdown: '', highlightLimit: NO_HIGHLIGHT_LIMIT, sourceLimit: MIN_SOURCE_LIMIT })).toEqual({
       type: 'render',
       id: 3,
       markdown: '',
       highlightLimit: NO_HIGHLIGHT_LIMIT,
+      sourceLimit: MIN_SOURCE_LIMIT,
     })
-    expect(parseWorkerRequest({ type: 'render', id: 4, markdown: 'a', highlightLimit: { lines: 0, length: 0 } })).toMatchObject({
-      highlightLimit: { lines: 0, length: 0 },
-    })
+    expect(
+      parseWorkerRequest({ type: 'render', id: 4, markdown: 'a', highlightLimit: { lines: 0, length: 0 }, sourceLimit: SOURCE_LIMIT }),
+    ).toMatchObject({ highlightLimit: { lines: 0, length: 0 } })
     expect(parseWorkerRequest({ type: 'prepare', id: 2, language: 'c++', extra: 1 })).toEqual({
       type: 'prepare',
       id: 2,
@@ -30,7 +36,7 @@ describe('parseWorkerRequest', () => {
     })
   })
 
-  const render = { type: 'render', id: 1, markdown: 'a', highlightLimit: LIMIT }
+  const render = { type: 'render', id: 1, markdown: 'a', highlightLimit: LIMIT, sourceLimit: SOURCE_LIMIT }
   const prepare = { type: 'prepare', id: 2, language: 'zig' }
 
   it.each([
@@ -50,6 +56,11 @@ describe('parseWorkerRequest', () => {
     { ...render, highlightLimit: { ...LIMIT, length: 1.5 } },
     { ...render, highlightLimit: { ...LIMIT, length: '1500' } },
     { ...render, highlightLimit: { ...LIMIT, lines: Infinity } },
+    { ...render, sourceLimit: undefined },
+    { ...render, sourceLimit: MIN_SOURCE_LIMIT - 1 },
+    { ...render, sourceLimit: 2.5 },
+    { ...render, sourceLimit: '65536' },
+    { ...render, sourceLimit: Infinity },
     { ...prepare, id: undefined },
     { ...prepare, language: undefined },
     { ...prepare, language: ['zig'] },
@@ -75,6 +86,7 @@ describe('parseWorkerMessage', () => {
     expect(
       parseWorkerMessage({
         type: 'result',
+        ...WHOLE,
         id: 3,
         html: '<p>a</p>',
         css: '',
@@ -85,6 +97,7 @@ describe('parseWorkerMessage', () => {
       }),
     ).toEqual({
       type: 'result',
+      ...WHOLE,
       id: 3,
       html: '<p>a</p>',
       css: '',
@@ -103,18 +116,19 @@ describe('parseWorkerMessage', () => {
     { type: 'prepared', id: 4 },
     { type: 'prepared', id: 4, ready: 'yes' },
     { type: 'prepared', id: 1.5, ready: true },
-    { type: 'result', id: 3, html: '', css: '', errors: ['language_load_failed'], missingLanguages: [], oversizedCode: 0 },
-    { type: 'result', id: 3, html: 1, css: '', errors: [], missingLanguages: [], oversizedCode: 0 },
-    { type: 'result', id: 3, html: '', css: null, errors: [], missingLanguages: [], oversizedCode: 0 },
-    { type: 'result', id: 3, html: '', css: '', errors: 'highlight_failed', missingLanguages: [], oversizedCode: 0 },
-    { type: 'result', id: 3, html: '', css: '', errors: ['tokenizer failed on: secret'], missingLanguages: [], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: ['language_load_failed'], missingLanguages: [], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: 1, css: '', errors: [], missingLanguages: [], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: null, errors: [], missingLanguages: [], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: 'highlight_failed', missingLanguages: [], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: ['tokenizer failed on: secret'], missingLanguages: [], oversizedCode: 0 },
     { type: 'error', message: 'secret' },
-    { type: 'result', id: 3, html: '', css: '', errors: ['highlight_failed', 'highlight_failed'], missingLanguages: [], oversizedCode: 0 },
-    { type: 'result', id: 3, html: '', css: '', errors: [] },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: ['secret transcript text'], oversizedCode: 0 },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: ['x'.repeat(65)], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: ['highlight_failed', 'highlight_failed'], missingLanguages: [], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [] },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: ['secret transcript text'], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: ['x'.repeat(65)], oversizedCode: 0 },
     {
       type: 'result',
+      ...WHOLE,
       id: 3,
       html: '',
       css: '',
@@ -122,15 +136,64 @@ describe('parseWorkerMessage', () => {
       missingLanguages: Array.from({ length: MAX_LANGUAGES_PER_MESSAGE + 1 }, (_, index) => `l${index}`),
       oversizedCode: 0,
     },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [] },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: -1 },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: 0.5 },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: '1' },
-    { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: ['zig', 'zig'], oversizedCode: 0 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: [] },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: -1 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: 0.5 },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: '1' },
+    { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: ['zig', 'zig'], oversizedCode: 0 },
     Object.assign([], { type: 'ready', highlighting: true }),
-    Object.assign([], { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: 0 }),
+    Object.assign([], { type: 'result', ...WHOLE, id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: 0 }),
   ])('rejects %j', (data) => {
     expect(parseWorkerMessage(data)).toBeNull()
+  })
+})
+
+describe('the rest a result tells', () => {
+  const result = { type: 'result', id: 3, html: '', css: '', errors: [], missingLanguages: [], oversizedCode: 0 }
+
+  it.each([
+    { restStart: null, restPrefix: '' },
+    { restStart: 1, restPrefix: '' },
+    { restStart: 65_533, restPrefix: '```ts\n' },
+  ])('is accepted when it is %j', (rest) => {
+    expect(parseWorkerMessage({ ...result, ...rest })).toEqual({ ...result, ...rest })
+  })
+
+  it.each([
+    { restPrefix: '' },
+    { restStart: null },
+    { restStart: 0, restPrefix: '' },
+    { restStart: -1, restPrefix: '' },
+    { restStart: 1.5, restPrefix: '' },
+    { restStart: '9', restPrefix: '' },
+    { restStart: Number.MAX_SAFE_INTEGER + 1, restPrefix: '' },
+    { restStart: 9, restPrefix: null },
+    { restStart: 9, restPrefix: '# secret\n' },
+  ])('is refused when it is %j', (rest) => {
+    expect(parseWorkerMessage({ ...result, ...rest })).toBeNull()
+  })
+
+  it.each(['```\n', '~~~\n', '   ````ts\n', '~~~~ a b\n', `\`\`\`${'x'.repeat(100)}\n`])('may begin with the line %j', (line) => {
+    expect(isFencePrefix(line)).toBe(true)
+  })
+
+  it.each([
+    '',
+    '\n',
+    '```',
+    '``\n',
+    '~~\n',
+    '    ```\n',
+    '\t```\n',
+    'x```\n',
+    '```a`b\n',
+    '```\n\n',
+    '```a\nb\n',
+    '```a\rb\n',
+    '```\n# secret',
+    `\`\`\`${'x'.repeat(101)}\n`,
+  ])('may not begin with %j', (line) => {
+    expect(isFencePrefix(line)).toBe(false)
   })
 })
 

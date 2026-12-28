@@ -116,7 +116,7 @@ export const smokeEn = {
   'smoke.check.markdown-2000-lines': 'A 2,000-line code block renders highlighted within the block budget',
   'smoke.check.markdown-highlight-limit':
     'Code up to the highlight limit renders highlighted within half the block budget in TypeScript, C++, Rust, Python and JSON',
-  'smoke.check.markdown-large-block': 'A 2,000-line code block is shown at once, plain for its size, with no worker restart',
+  'smoke.check.markdown-large-block': 'The first part of a 2,000-line code block is shown at once, plain for its size, with no worker restart',
   'smoke.check.markdown-cancel': 'A cancelled render delivers nothing after the content changes',
   'smoke.check.markdown-reports': 'Markdown checks left no error reports',
   'smoke.check.markdown-long-block-fallback':

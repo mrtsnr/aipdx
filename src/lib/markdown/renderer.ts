@@ -7,7 +7,8 @@
  * the worker prepare each such language in a request of its own and asks for the block again.
  *
  * Highlighting time grows with the amount of code, so a render highlights at most the code its
- * limit allows; code blocks past it stay plain and are never tokenized.
+ * limit allows; code blocks past it stay plain and are never tokenized. A source longer than its
+ * own limit is cut, and only its first part is parsed and rendered.
  */
 import MarkdownIt from 'markdown-it'
 import type { CodeHighlighter } from './highlighter'
@@ -19,6 +20,7 @@ import {
   type WorkerErrorCode,
 } from './protocol'
 import { addMarkdownRules } from './rules'
+import { parsePiece } from './split'
 
 export interface RenderOutput {
   html: string
@@ -29,10 +31,20 @@ export interface RenderOutput {
   missingLanguages: string[]
   /** Code blocks in a known language left plain because they would go past the highlight limit. */
   oversizedCode: number
+  /** Where the part of the source not rendered begins; null when all of it was. */
+  restStart: number | null
+  /** What to put before that part to render it. */
+  restPrefix: string
+}
+
+/** How a render reads its source. */
+export interface SourceOptions {
+  /** Length of the source to render, in UTF-16 code units; the whole source when left out. */
+  readonly sourceLimit?: number
 }
 
 /** Renders a block with the grammars prepared so far, highlighting at most `limit` of its code. */
-export type MarkdownRenderer = (markdown: string, limit?: HighlightLimit) => RenderOutput
+export type MarkdownRenderer = (markdown: string, limit?: HighlightLimit, options?: SourceOptions) => RenderOutput
 
 /** What one render collects while markdown-it calls the highlighter. */
 interface RenderState {
@@ -54,9 +66,9 @@ export function createMarkdownRenderer(highlighter: CodeHighlighter | null): Mar
   md.linkify.set({ fuzzyEmail: false })
   addMarkdownRules(md)
 
-  return (markdown, limit = NO_HIGHLIGHT_LIMIT) => {
+  return (markdown, limit = NO_HIGHLIGHT_LIMIT, { sourceLimit = markdown.length } = {}) => {
     const env = {}
-    const tokens = md.parse(markdown, env)
+    const { tokens, restStart, restPrefix } = parsePiece(md, markdown, sourceLimit, env)
     const state: RenderState = { css: [], errors: new Set(), missing: new Set(), limit, lines: 0, length: 0, oversized: 0 }
     if (highlighter !== null) {
       md.set({ highlight: (code, info) => highlightBlock(highlighter, code, info, state) })
@@ -68,6 +80,8 @@ export function createMarkdownRenderer(highlighter: CodeHighlighter | null): Mar
       errors: [...state.errors],
       missingLanguages: [...state.missing],
       oversizedCode: state.oversized,
+      restStart,
+      restPrefix,
     }
   }
 }
