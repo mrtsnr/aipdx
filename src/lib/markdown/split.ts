@@ -29,9 +29,21 @@ const FENCE_INDENT = /^ {0,3}/u
 /** A cut inside a line is better than one that leaves more than this share of the piece out. */
 const LINE_BREAK_SHARE = 0.5
 
-/** Parses the first piece of `source`: about `limit` long, not counting the payloads of embedded images. */
+/**
+ * Parses the first piece of `source`: about `limit` long, not counting the payloads of embedded
+ * images. Only the parsed piece tells which payloads belong to an image; in code or in a text they
+ * are shown like any other text, so when that makes too much text those payloads count.
+ */
 export function parsePiece(md: MarkdownIt, source: string, limit: number, env: Env): SourcePiece {
-  const longest = pieceLength(source, limit)
+  const longest = pieceLength(source, limit, new Map())
+  const piece = parseUpTo(md, source, longest, env)
+  if (longest === limit || shownLength(piece.tokens) <= limit) return piece
+  const shorter = parseUpTo(md, source, pieceLength(source, limit, shownAddresses(piece.tokens, source)), env)
+  // A shorter piece can take in an address the first one had cut, and show that one too.
+  return shownLength(shorter.tokens) <= limit ? shorter : parseUpTo(md, source, limit, env)
+}
+
+function parseUpTo(md: MarkdownIt, source: string, longest: number, env: Env): SourcePiece {
   if (source.length <= longest) return { tokens: md.parse(source, env), restStart: null, restPrefix: '' }
   const end = cutBefore(source, longest)
   const piece = source.slice(0, end)
@@ -54,10 +66,34 @@ export function textPieceLength(source: string, limit: number): number {
   return source.length <= limit ? source.length : cutBefore(source, limit)
 }
 
-/** `limit` and the payloads of the embedded images that begin before it. */
-function pieceLength(source: string, limit: number): number {
+/** The code and text `tokens` show. */
+function shownTexts(tokens: readonly Token[]): string[] {
+  return tokens.flatMap(({ children, content }) => (children === null ? [content] : shownTexts(children)))
+}
+
+function shownLength(tokens: readonly Token[]): number {
+  return shownTexts(tokens).reduce((length, text) => length + text.length, 0)
+}
+
+/** The addresses of embedded images that are shown as text, and where the first block begins that shows each. */
+function shownAddresses(tokens: readonly Token[], source: string): Map<string, number> {
+  const starts = lineStarts(source)
+  const shown = new Map<string, number>()
+  let line = 0
+  for (const token of tokens) {
+    line = token.map?.[0] ?? line
+    for (const address of shownTexts([token]).flatMap((text) => text.match(EMBEDDED_IMAGE) ?? [])) {
+      if (!shown.has(address)) shown.set(address, starts[line])
+    }
+  }
+  return shown
+}
+
+/** `limit` and the payloads of the embedded images that begin before it, but for those `shown` as text from a place on. */
+function pieceLength(source: string, limit: number, shown: ReadonlyMap<string, number>): number {
   let length = limit
   for (const match of source.slice(0, LONGEST_PIECE).matchAll(EMBEDDED_IMAGE)) {
+    if (match.index >= (shown.get(match[0]) ?? source.length)) continue
     const payload = match[1].length
     const payloadStart = match.index + match[0].length - payload
     if (payloadStart >= length || length + payload > LONGEST_PIECE) break

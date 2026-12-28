@@ -184,6 +184,7 @@ describe('the payloads of embedded images', () => {
   const PAYLOAD = 'iVBORw0KGgo'.repeat(20)
   const IMAGE = `![a](data:image/png;base64,${PAYLOAD}==)\n\n`
   const MARKUP = IMAGE.length - PAYLOAD.length - 2
+  const ADDRESS = `data:image/png;base64,${PAYLOAD}==`
 
   it('do not count', () => {
     const source = `${IMAGE}one\n\ntwo\n\n${'x'.repeat(50)}`
@@ -197,6 +198,41 @@ describe('the payloads of embedded images', () => {
     const source = `[a](data:text/plain;base64,${PAYLOAD})`
     expect(cut(source, 100).shown).toHaveLength(100)
     expect(textPieceLength(`${IMAGE}one`, 100)).toBe(100)
+  })
+
+  it('count when they are shown, in code or in a text', () => {
+    for (const before of ['```html\n', '    ', '`', '', '<', '- ', '|a|\n|-|\n|', '![']) {
+      expect(cut(before + ADDRESS, 100).shown, before).toHaveLength(100)
+    }
+  })
+
+  it.each(['', '```\n', '|a|\n|-|\n|'])('that are shown after %j count from there on, not in an image before', (before) => {
+    // The same address three times: only the first one is an image.
+    const rest = `${before}${ADDRESS}\n\n${ADDRESS}`
+    expect(cut(IMAGE + rest, MARKUP + 60)).toEqual({ shown: IMAGE, rest, prefix: '' })
+  })
+
+  it('that are shown do not make the payload of a later image count', () => {
+    const shown = `${ADDRESS}\n\n![a](data:image/gif;base64,${PAYLOAD})\n\n`
+    const text = 'x'.repeat(100)
+    expect(cut(shown + text, 300)).toEqual({ shown, rest: text, prefix: '' })
+  })
+
+  it('that are shown count only when there is more text than the limit', () => {
+    const LIMIT = 300
+    const code = `\`\`\`\n${ADDRESS}\n\`\`\`\n\n`
+    // Shown are the name of the image, the code with its line break and the text.
+    const text = 'x'.repeat(LIMIT - 1 - ADDRESS.length - 1)
+    const source = `${IMAGE}${code}${text}`
+    expect(source.length).toBeGreaterThan(LIMIT + PAYLOAD.length + 2)
+    expect(cut(source, LIMIT)).toMatchObject({ rest: '' })
+    expect(cut(`${source}x`, LIMIT)).toMatchObject({ shown: IMAGE + code })
+  })
+
+  it('that only a shorter part has room for do not make it longer when they are shown', () => {
+    const address = (length: number) => `data:image/png;base64,${'A'.repeat(length)}`
+    const source = `\`\`\`\n${address(600)} ${address(1_048_576 - 1_300)}\n`
+    expect(cut(source, 1_000)).toMatchObject({ shown: source.slice(0, 1_000), prefix: '```\n' })
   })
 
   it('that begin past the limit do not make the part longer', () => {
@@ -225,7 +261,7 @@ describe('any source', () => {
   const PIECES = [
     'text', ' ', '\n', '\n\n', '\r\n', '\r', '\r\n\r\n', '- ', '  - ', '1. ', '> ', '> [!NOTE]\n> ', '```', '```ts\n', '~~~\n',
     '    ', '\t', '# ', '===\n', '---\n', '|a|b|\n|-|:-|\n', '|1|2|\n', '\u{1F600}', '\uD83D', '\uDE00', '\0', 'ğ', '[a]: x\n', '[a]',
-    '![i](data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP)', '- [ ] ', '**', '`', '<b>', '\u2028', '\u0085',
+    '![i](data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP)', 'data:image/png;base64,iVBORw0KGgo=', '- [ ] ', '**', '`', '<b>', '\u2028', '\u0085',
   ]
   const ROUNDS = 3_000
   const MOST_PIECES = 30

@@ -45,7 +45,7 @@ export { NO_HIGHLIGHT_LIMIT, type HighlightLimit } from './protocol'
 
 /**
  * Length of the source one render shows, in UTF-16 code units (string length, not bytes). Embedded
- * images in it do not count: their payloads are not laid out.
+ * images in it do not count: their payloads are not laid out. In code or in a text they are, and count.
  */
 export const MAX_RENDERED_SOURCE = 65_536
 /** Time one render of a block may take in the worker. */
