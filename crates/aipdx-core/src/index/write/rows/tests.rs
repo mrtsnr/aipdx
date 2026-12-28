@@ -741,6 +741,7 @@ fn every_line_outcome_is_counted() {
         r#"{"type":"attachment","uuid":"y","timestamp":"not a time"}"#,
         r#"{"type":"continued-in","sessionId":"s","continuedInSessionId":"t"}"#,
         r#"{"type":"fork-context-ref","agentId":"a","parentSessionId":"s"}"#,
+        r#"{"type":"cost-state","sessionId":"s","totalCostUSD":1.5,"modelUsage":{"m":{}}}"#,
         r#"{"type":"mode","mode":"normal"}"#,
         r#"{"type":"no-such-type","timestamp":"not a time"}"#,
         "",
@@ -751,7 +752,7 @@ fn every_line_outcome_is_counted() {
     .join("\n");
     let (mapper, rows) = map_text(&format!("{text}\n"));
     let expected = ParseCounters {
-        read: 8,
+        read: 9,
         unread: 1,
         blank: 2,
         issues: 2,

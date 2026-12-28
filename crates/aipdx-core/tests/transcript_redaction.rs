@@ -32,6 +32,7 @@ fn lines() -> Vec<String> {
         r#"{"type":"attachment","attachment":{"type":"@","@":"@"},"rendered":["@"],"renderedRole":"@","uuid":"@","sessionId":"@","agentId":"@","version":"@","timestamp":"@","cwd":["@"],"forkedFrom":["@"],"@":"@"}"#,
         r#"{"type":"continued-in","sessionId":"@","continuedInSessionId":"@","timestamp":"@","@":"@"}"#,
         r#"{"type":"fork-context-ref","agentId":"@","parentSessionId":["@"],"parentLastUuid":"@","contextLength":"@","@":"@"}"#,
+        r#"{"type":"cost-state","sessionId":"@","totalCostUSD":"@","hasUnknownModelCost":"@","modelUsage":{"@":{"inputTokens":"@","@":"@"},"m":"@"},"@":"@"}"#,
         r#"{"type":"@","payload":"@"}"#,
         r#"{"type":"user","message":"@"#,
         r#"{"type":"user" "@"}"#,
@@ -99,8 +100,8 @@ fn sensitive_fields_print_the_placeholder_only() {
                 outputs.push(format!("{:?}", line.cwd));
                 outputs.push(format!("{:?}", line.git_branch));
             }
-            // Neither has a sensitive field.
-            Record::ContinuedIn(_) | Record::ForkContext(_) => {}
+            // None of them has a sensitive field.
+            Record::ContinuedIn(_) | Record::ForkContext(_) | Record::CostState(_) => {}
             Record::Unread(_) | Record::Unknown => {}
         }
     }
