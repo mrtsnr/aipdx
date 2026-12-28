@@ -25,6 +25,7 @@
  * result holds the rest for the caller to render when it is asked for.
  */
 import { reportError, type ErrorCode, type ErrorComponent } from '../ipc'
+import { openFencePrefix } from './fences'
 import type { EmbeddedImage } from './images'
 import {
   parseWorkerMessage,
@@ -555,7 +556,10 @@ function budgetOf(job: Job): number {
 function asText(markdown: string): RenderedMarkdown {
   const length = textPieceLength(markdown, MAX_RENDERED_SOURCE)
   if (length === markdown.length) return { kind: 'text', text: markdown }
-  return { kind: 'text', text: markdown.slice(0, length), rest: restOf(markdown, length) }
+  const text = markdown.slice(0, length)
+  const prefix = openFencePrefix(text)
+  // As for a result of the worker: a rest as long as its source would never come to an end.
+  return { kind: 'text', text, rest: restOf(markdown, length, prefix.length < length ? prefix : '') }
 }
 
 function restOf(markdown: string, start: number, prefix = ''): MarkdownRest {

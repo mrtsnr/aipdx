@@ -508,6 +508,32 @@ describe('MarkdownClient: a long source', () => {
     for (const result of [failed, tooLarge, slow, pending, late]) await expect(result).resolves.toStrictEqual(shown)
   })
 
+  it('goes on with code as code after each part shown as text', async () => {
+    const client = createClient()
+    client.dispose()
+    const code = '# comment\n'.repeat(MAX_RENDERED_SOURCE / 4)
+    const source = `- a\n\n\`\`\`sh title="x"\n${code}\`\`\`\n\nafter`
+    const first = await client.render(source)
+    const start = first.rest?.start ?? 0
+    expect(first.rest).toEqual({ markdown: `\`\`\`sh\n${source.slice(start)}`, start })
+    const { rest } = await client.render(first.rest?.markdown ?? '')
+    expect(rest?.markdown).toMatch(/^```sh\n(?:# comment\n)+```\n\nafter$/u)
+    const { html } = createMarkdownRenderer(null)(rest?.markdown ?? '')
+    expect(html).toMatch(/^<pre><code[^>]*>(?:# comment\n)+<\/code><\/pre>\n<p>after<\/p>\n$/u)
+  })
+
+  it('puts no opening line as long as the text shown before the rest', async () => {
+    const client = createClient()
+    client.dispose()
+    const start = MAX_RENDERED_SOURCE
+    const rest = async (source: string) => (await client.render(source)).rest
+    await expect(rest(`${'~'.repeat(start)}a`)).resolves.toEqual({ markdown: 'a', start })
+    // As long as the text up to its line break, then one shorter.
+    await expect(rest(`${'~'.repeat(start - 1)}\na`)).resolves.toEqual({ markdown: 'a', start })
+    const opening = `${'~'.repeat(start - 2)}\n`
+    await expect(rest(`${opening}\na`)).resolves.toEqual({ markdown: `${opening}a`, start })
+  })
+
   it('shows text up to the limit whole', async () => {
     const client = createClient()
     client.dispose()

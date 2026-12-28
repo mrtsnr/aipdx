@@ -6,7 +6,7 @@
  * The limit bounds the work of a render, so it counts UTF-16 code units like the other limits.
  */
 import type { Env, MarkdownIt, Token } from 'markdown-it'
-import { isFencePrefix } from './protocol'
+import { LINE_BREAK, openingLine } from './fences'
 
 /** The part of a source that is rendered. */
 export interface SourcePiece {
@@ -21,8 +21,6 @@ export interface SourcePiece {
 const LONGEST_PIECE = 1_048_576
 // Without the `u` flag, or `i` would let a letter outside ASCII stand for one in the prefix.
 const EMBEDDED_IMAGE = /data:image\/[0-9a-z.+-]{1,64};base64,([0-9a-z+/]+={0,2})/gi
-/** What markdown-it takes for a line break. */
-const LINE_BREAK = /\r\n?|\n/gu
 /** The lines of a token's content, where every line break is one character; the last may lack it. */
 const CONTENT_LINE = /[^\n]*\n|[^\n]+$/gu
 /** Two code units that make one character or one line break; under the `u` flag a pair would be read as one. */
@@ -109,7 +107,5 @@ function fencePrefix(block: Token, source: string): string {
   const linesAfterOpening = block.map[1] - block.map[0] - 1
   const contentLines = block.content.match(CONTENT_LINE)?.length ?? 0
   if (linesAfterOpening > contentLines) return ''
-  const opening = (FENCE_INDENT.exec(source)?.[0] ?? '') + block.markup
-  const language = block.info.trim().split(/\s+/u)[0]
-  return [`${opening}${language}\n`, `${opening}\n`].find(isFencePrefix) ?? ''
+  return openingLine((FENCE_INDENT.exec(source)?.[0] ?? '') + block.markup, block.info)
 }
