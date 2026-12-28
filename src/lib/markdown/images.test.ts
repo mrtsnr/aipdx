@@ -163,6 +163,20 @@ describe('the bytes of an embedded image', () => {
     }
   })
 
+  // A size of one pixel can be read from both, so only their first bytes give them away.
+  it('have to begin like the declared type even where a size can be read', () => {
+    const webp = [...WEBP_START, 0, 0, 0, 1, 0, 0, 0, 1]
+    const bitmap = [...text('BM'), ...frame(0xc0, 1, 1)]
+    expect(kindOf(address('png', webp))).toBe('unsupported')
+    expect(kindOf(address('jpeg', bitmap))).toBe('unsupported')
+  })
+
+  it('have to name the chunk with the size first in a PNG', () => {
+    const [signature, size] = [PNG_START.slice(0, 12), png(1, 1).slice(16)]
+    expect(kindOf(address('png', [...signature, ...text('IHDR'), ...size]))).toBe('embedded')
+    expect(kindOf(address('png', [...signature, ...text('tEXt'), ...size]))).toBe('unsupported')
+  })
+
   // Every shorter length is tried: a reader that takes a missing number for a position may never end.
   it.each([
     ['png', png(1, 1), 24],
@@ -214,6 +228,8 @@ describe('the size of an embedded image', () => {
     expect(kindOf(address('png', png(65_536, 256)))).toBe('embedded')
     expect(kindOf(address('png', png(65_536, 257)))).toBe('unsupported')
     expect(kindOf(address('png', png(257, 65_536)))).toBe('unsupported')
+    // The lower halves alone would be 257 by 1.
+    expect(kindOf(address('png', png(257, 65_537)))).toBe('unsupported')
     expect(kindOf(address('png', png(0x7fff_ffff, 0x7fff_ffff)))).toBe('unsupported')
   })
 
@@ -285,6 +301,11 @@ describe('the way to the first frame of a GIF', () => {
     const between = [...extension(0xf9, [0, 0, 0, 0]), ...extension(0xfe, text(',,,,,'), text('!!')), ...extension(0xff)]
     expect(verdictOf({ between }, [1, 1])).toBe('embedded')
     expect(verdictOf({ between }, [65_535, 65_535])).toBe('unsupported')
+  })
+
+  it('does not take a frame inside a later part of an extension for the real one', () => {
+    const small = [...text(','), 0, 0, 0, 0, ...wordLittle(1), ...wordLittle(1), 0]
+    expect(verdictOf({ between: extension(0xfe, [0], small) }, [65_535, 65_535])).toBe('unsupported')
   })
 
   it('has to end at a frame', () => {
