@@ -10,6 +10,7 @@ import {
   MAX_SESSION_OVERRUNS,
   MAX_WORKER_CSS_LENGTH,
   MAX_WORKER_HTML_LENGTH,
+  MAX_WORKER_TAGS,
   MarkdownClient,
   NO_HIGHLIGHT_LIMIT,
   WORKER_START_BUDGET_MS,
@@ -368,6 +369,34 @@ describe('MarkdownClient: output size', () => {
     await expect(result).resolves.toEqual({ kind: 'text', text: '# long' })
     expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.outputTooLarge])
     expect(workers[0].posted).toHaveLength(1)
+  })
+
+  it('cleans HTML with as many tags as the limit, and shows a block with one more as text', async () => {
+    const client = createClient()
+    const atLimit = client.render('at the limit')
+    const past = client.render('past it')
+    const next = client.render('b')
+    const [worker] = workers
+    const html = '<p>a</p>'.repeat(MAX_WORKER_TAGS / 2)
+    worker.ready()
+    worker.answer(html)
+    worker.answer(`${html}<br>`)
+    worker.answer('<p>b</p>')
+    await expect(atLimit).resolves.toEqual({ kind: 'html', html })
+    await expect(past).resolves.toEqual({ kind: 'text', text: 'past it' })
+    await expect(next).resolves.toEqual({ kind: 'html', html: '<p>b</p>' })
+    expect(reportedCodes()).toEqual([MARKDOWN_ERRORS.outputTooLarge])
+    expect(workers).toHaveLength(1)
+  })
+
+  it.each([
+    ['table cells', `${'|'.repeat(200)}\n${'|-'.repeat(199)}|\n${`${'|'.repeat(200)}\n`.repeat(300)}`],
+    ['list items', '- a\n'.repeat(MAX_RENDERED_SOURCE / 4)],
+  ])('is reached by a source within its own limit that is made of %s', (_name, source) => {
+    const { html } = createMarkdownRenderer(null)(source, undefined, { sourceLimit: MAX_RENDERED_SOURCE })
+    expect(source.length).toBeLessThanOrEqual(MAX_RENDERED_SOURCE)
+    expect(html.length).toBeLessThan(MAX_WORKER_HTML_LENGTH)
+    expect(html.split('<').length - 1).toBeGreaterThan(MAX_WORKER_TAGS)
   })
 
   it('keeps the plain version when the highlighted render is too long', async () => {

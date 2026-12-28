@@ -264,7 +264,8 @@ export async function cancelCheck(): Promise<CheckResult> {
  * The 2 000-line block, asked to be highlighted whatever its size, and a short block of the same
  * language, in turn through one client. The part of the long block one render shows runs past the
  * budget once and stays plain text; later blocks as long are sent without highlighting, the short
- * block still ends highlighted every time, and the worker restarts at most once.
+ * block still ends highlighted every time, and the worker restarts at most once. An engine fast
+ * enough to stay within the budget gives more tags than a block may have, which is as good here.
  */
 export async function longBlockFallbackCheck(): Promise<CheckResult> {
   const reportsBefore = reportedErrors().length
@@ -285,17 +286,20 @@ export async function longBlockFallbackCheck(): Promise<CheckResult> {
   counted.client.dispose()
   const codes = reportedErrors().slice(reportsBefore).map((report) => report.code)
   const budgetReports = codes.filter((code) => code === MARKDOWN_ERRORS.budgetExceeded).length
+  const sizeReports = codes.filter((code) => code === MARKDOWN_ERRORS.outputTooLarge).length
+  const otherReports = codes.length - budgetReports - sizeReports
   const bounded = restartsBounded(startsAfterSettle, FALLBACK_RESTARTS) && startsAfterSettle === startsAfterBlocks
   return {
     id: 'markdown-long-block-fallback',
-    status: passIf(bounded && shortHighlighted === FALLBACK_ROUNDS && budgetReports === codes.length),
+    status: passIf(bounded && shortHighlighted === FALLBACK_ROUNDS && otherReports === 0),
     facts: {
       rounds: FALLBACK_ROUNDS,
       longShown: shown.join(LIST_SEPARATOR),
       shortHighlighted,
       workerStarts: startsAfterSettle,
       budgetReports,
-      otherReports: codes.length - budgetReports,
+      sizeReports,
+      otherReports,
     },
   }
 }

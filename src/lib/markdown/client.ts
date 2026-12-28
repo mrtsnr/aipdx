@@ -65,6 +65,15 @@ export const MAX_SESSION_OVERRUNS = 4
  */
 export const MAX_WORKER_HTML_LENGTH = 1_048_576
 /**
+ * Most tags, opening and closing, in the worker HTML cleaned on this thread; a block with more is
+ * shown as text. The block budget does not cover cleaning and layout, and a few characters of
+ * Markdown can make an element: 64 KB of short table cells or list items is over this limit.
+ * An estimate, not measured in WebKit yet.
+ */
+export const MAX_WORKER_TAGS = 20_000
+/** Text in worker HTML has this character escaped, so each one begins a tag. */
+const TAG_START = '<'
+/**
  * Code one block highlights by default, summed over its code blocks, in UTF-16 code units. In
  * WebKit, highlighting this much C++ (the slowest grammar measured) took under half the block
  * budget; TypeScript, Rust, Python and JSON took a small fraction of it.
@@ -415,14 +424,14 @@ export class MarkdownClient {
     this.#pump()
   }
 
-  /** The cleaned HTML of a result; null when it is too long to clean on this thread, cleaning it fails or its rest is not one. */
+  /** The cleaned HTML of a result; null when it is too much to clean on this thread, cleaning it fails or its rest is not one. */
   #accept(markdown: string, message: ResultMessage): RenderedMarkdown | null {
     for (const code of message.errors) report(WORKER_ERRORS[code])
     if (!isRestOf(markdown, message)) {
       report(MARKDOWN_ERRORS.unexpectedMessage)
       return null
     }
-    if (message.html.length > MAX_WORKER_HTML_LENGTH) {
+    if (message.html.length > MAX_WORKER_HTML_LENGTH || hasTooManyTags(message.html)) {
       report(MARKDOWN_ERRORS.outputTooLarge)
       return null
     }
@@ -550,6 +559,15 @@ function restOf(markdown: string, start: number, prefix = ''): MarkdownRest {
 function isRestOf(markdown: string, { restStart, restPrefix }: ResultMessage): boolean {
   if (restStart === null) return restPrefix === ''
   return restStart < markdown.length && restPrefix.length < restStart
+}
+
+function hasTooManyTags(html: string): boolean {
+  let tags = 0
+  for (let at = html.indexOf(TAG_START); at !== -1; at = html.indexOf(TAG_START, at + 1)) {
+    tags += 1
+    if (tags > MAX_WORKER_TAGS) return true
+  }
+  return false
 }
 
 /** The cleaned HTML and its images, or null when the sanitizer throws; the error can quote the content, so it is not read. */
