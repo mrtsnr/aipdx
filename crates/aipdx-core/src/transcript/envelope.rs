@@ -40,7 +40,7 @@ use crate::sensitive::Sensitive;
 const NULL: &str = "null";
 
 /// The first byte of a JSON object.
-const OBJECT_START: u8 = b'{';
+pub(crate) const OBJECT_START: u8 = b'{';
 
 /// What a record type expects to read, as its errors say.
 const EXPECTED_OBJECT: &str = "a JSON object";
@@ -177,7 +177,7 @@ macro_rules! lenient_through_serde {
     };
 }
 
-lenient_through_serde!(String, u32, u64);
+lenient_through_serde!(String, u32, u64, f64);
 
 /// Compares the text: a failed parse would copy a string in the place of the flag into
 /// its error, however long it is.

@@ -476,8 +476,15 @@ fn damaged(line: &str, start: usize) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_line_of_a_type_that_is_read_fails_only_where_an_unknown_one_does() {
-    let fields = r#""uuid":"a","isSidechain":false,"\u0063wd":"\ud800","attachment":{"a":[1e999,"\ud800",{"\ud800":null}]},"agentId":{"\ud800":0},"continuedInSessionId":[],"forkedFrom":{"sessionId":"s"}}"#;
-    for kind in ["system", "attachment", "continued-in", "fork-context-ref"] {
+    let links = r#""uuid":"a","isSidechain":false,"\u0063wd":"\ud800","attachment":{"a":[1e999,"\ud800",{"\ud800":null}]},"agentId":{"\ud800":0},"continuedInSessionId":[],"forkedFrom":{"sessionId":"s"}}"#;
+    let costs = r#""sessionId":"s","totalCostUSD":1e999,"startTime":-1,"hasUnknownModelCost":true,"modelUsage":{"\u0063":{"inputTokens":1,"costUSD":0.5},"\ud800":{"\ud800":0},"m":[1e999,"\ud800"],"c":null}}"#;
+    for (kind, fields) in [
+        ("system", links),
+        ("attachment", links),
+        ("continued-in", links),
+        ("fork-context-ref", links),
+        ("cost-state", costs),
+    ] {
         let start = format!(r#"{{"type":"{kind}","#);
         let read = damaged(&format!("{start}{fields}"), start.len());
         // A name of the same length, so that the columns are the same.

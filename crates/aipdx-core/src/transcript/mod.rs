@@ -8,6 +8,7 @@
 //! The parser opens no file: it works on bytes that the caller has read.
 
 mod block;
+mod cost_state;
 mod envelope;
 mod lines;
 mod links;
@@ -27,6 +28,7 @@ pub use block::{
     ToolUseBlock,
 };
 pub(crate) use block::{read_list, text_block_text};
+pub use cost_state::{CostStateLine, MAX_COST_STATE_MODELS, ModelUsage, ModelUsages};
 #[cfg(test)]
 pub(crate) use envelope::lossy_string;
 pub use envelope::{Checked, FieldTally};
@@ -73,6 +75,8 @@ pub enum Record {
     ContinuedIn(Box<ContinuedInLine>),
     /// A `fork-context-ref` record.
     ForkContext(Box<ForkContextLine>),
+    /// A `cost-state` record.
+    CostState(Box<CostStateLine>),
     /// A known record type that this version does not read.
     Unread(&'static str),
     /// A record type that this version does not know; its name is not kept.
@@ -91,6 +95,7 @@ impl Record {
             Self::Attachment(line) => line.field_tally(),
             Self::ContinuedIn(line) => line.field_tally(),
             Self::ForkContext(line) => line.field_tally(),
+            Self::CostState(line) => line.field_tally(),
             Self::Unread(_) | Self::Unknown => FieldTally::default(),
         }
     }
@@ -108,6 +113,7 @@ impl fmt::Debug for Record {
             Self::Attachment(line) => f.debug_tuple("Attachment").field(line).finish(),
             Self::ContinuedIn(line) => f.debug_tuple("ContinuedIn").field(line).finish(),
             Self::ForkContext(line) => f.debug_tuple("ForkContext").field(line).finish(),
+            Self::CostState(line) => f.debug_tuple("CostState").field(line).finish(),
             Self::Unread(name) => f.debug_tuple("Unread").field(name).finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
@@ -143,6 +149,7 @@ pub fn parse_line(text: &[u8], line_number: u64) -> Result<Option<Record>, Parse
         RecordKind::Attachment => Record::Attachment(read(text).map_err(issue)?),
         RecordKind::ContinuedIn => Record::ContinuedIn(read(text).map_err(issue)?),
         RecordKind::ForkContext => Record::ForkContext(read(text).map_err(issue)?),
+        RecordKind::CostState => Record::CostState(read(text).map_err(issue)?),
         RecordKind::Unread(name) => Record::Unread(name),
         RecordKind::Unknown => Record::Unknown,
     };
@@ -169,7 +176,8 @@ pub struct ParseCounters {
     /// added blocks.
     pub unknown_fields: u64,
     /// Known keys with a value of an unexpected type, over all read records and
-    /// added blocks, and iterations of a usage that could not be read as an object.
+    /// added blocks, and iterations of a usage and models of a cost state that could not
+    /// be read.
     pub mismatched_fields: u64,
     /// Items read of the content list of a message that are blocks of a type this
     /// version does not know; the items of a tool result list are not counted.
@@ -186,8 +194,9 @@ pub struct ParseCounters {
     /// Items read of the iteration list of a usage whose type is missing, is no string
     /// or is not known to this version.
     pub unknown_iteration_types: u64,
-    /// Items after the first [`MAX_ITERATIONS`] of the iteration list of a usage, which
-    /// are skipped without being read.
+    /// Items after the first [`MAX_ITERATIONS`] of the iteration list of a usage, and
+    /// models of a cost state past the [`MAX_COST_STATE_MODELS`] that are kept, all
+    /// skipped without being read.
     pub dropped_usage_entries: u64,
 }
 
@@ -202,8 +211,10 @@ impl ParseCounters {
             Ok(Some(record)) => {
                 self.read += 1;
                 self.add_tally(record.field_tally());
-                if let Record::Assistant(line) = record {
-                    self.add_iterations(line);
+                match record {
+                    Record::Assistant(line) => self.add_iterations(line),
+                    Record::CostState(line) => self.add_models(line),
+                    _ => {}
                 }
             }
         }
@@ -260,6 +271,13 @@ impl ParseCounters {
         if let Some(list) = line.iterations() {
             self.unknown_iteration_types += list.unknown_types();
             self.dropped_usage_entries += list.dropped();
+        }
+    }
+
+    /// Adds the number of the models of one cost state that were skipped.
+    fn add_models(&mut self, line: &CostStateLine) {
+        if let Some(models) = &line.model_usage {
+            self.dropped_usage_entries += models.dropped();
         }
     }
 

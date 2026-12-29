@@ -249,8 +249,8 @@ impl RowMapper {
             Ok(Some(Record::User(line))) => Some(self.user_row(position, *line)),
             Ok(Some(Record::Assistant(line))) => Some(self.assistant_row(position, *line)),
             Ok(Some(Record::Title(kind, line))) => Some(title_row(position, kind, &line)),
-            // System lines, attachments and links between sessions give no row, though the
-            // first two are part of the tree.
+            // System lines, attachments, links between sessions and cost states give no row,
+            // though the first two are part of the tree.
             Ok(
                 None
                 | Some(
@@ -259,6 +259,7 @@ impl RowMapper {
                     | Record::Attachment(_)
                     | Record::ContinuedIn(_)
                     | Record::ForkContext(_)
+                    | Record::CostState(_)
                     | Record::Unread(_)
                     | Record::Unknown,
                 ),

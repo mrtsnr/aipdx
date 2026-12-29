@@ -13,7 +13,7 @@ use super::records::TitleKind;
 
 /// Known record types that this version does not read into a struct. A line of one
 /// of them is counted as known, not as unknown.
-pub const UNREAD_TYPES: [&str; 24] = [
+pub const UNREAD_TYPES: [&str; 23] = [
     "api-request",
     "api-request-blob",
     "api-request-route",
@@ -23,7 +23,6 @@ pub const UNREAD_TYPES: [&str; 24] = [
     "atis-latch",
     "bridge-session",
     "call-started",
-    "cost-state",
     "data-flow-incomplete",
     "data-flow-records",
     "derived-from",
@@ -122,6 +121,8 @@ pub enum RecordKind {
     ContinuedIn,
     /// The conversation that a subagent started with (`fork-context-ref`).
     ForkContext,
+    /// What the session has cost so far (`cost-state`).
+    CostState,
     /// A known type that this version does not read; the name is from
     /// [`UNREAD_TYPES`].
     Unread(&'static str),
@@ -144,6 +145,7 @@ impl RecordKind {
             "attachment" => Self::Attachment,
             "continued-in" => Self::ContinuedIn,
             "fork-context-ref" => Self::ForkContext,
+            "cost-state" => Self::CostState,
             other => UNREAD_TYPES
                 .iter()
                 .copied()

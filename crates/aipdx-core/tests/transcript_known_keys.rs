@@ -16,7 +16,7 @@ use common::parse_buffer;
 const CANARY: &str = "secret canary 7c1f";
 
 /// The record types that are known but not read.
-const KNOWN_UNREAD: [&str; 24] = [
+const KNOWN_UNREAD: [&str; 23] = [
     "api-request",
     "api-request-blob",
     "api-request-route",
@@ -26,7 +26,6 @@ const KNOWN_UNREAD: [&str; 24] = [
     "atis-latch",
     "bridge-session",
     "call-started",
-    "cost-state",
     "data-flow-incomplete",
     "data-flow-records",
     "derived-from",
