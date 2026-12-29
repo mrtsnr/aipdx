@@ -123,8 +123,10 @@ class DirectWorker {
     this.#worker.addEventListener('message', (event) => this.#onMessage(event.data))
   }
 
+  /** Renders the whole of `markdown`, also when a client would cut it. */
   async render(markdown: string, highlightLimit: HighlightLimit = DEFAULT_HIGHLIGHT_LIMIT): Promise<Timed<ResultMessage>> {
-    const [answer, ms] = await this.#send((id) => ({ type: 'render', id, markdown, highlightLimit }))
+    const source = { markdown, sourceLimit: markdown.length, lineBreaks: false }
+    const [answer, ms] = await this.#send((id) => ({ type: 'render', id, ...source, highlightLimit }))
     return [answer?.type === 'result' ? answer : null, ms]
   }
 
@@ -261,9 +263,10 @@ export async function cancelCheck(): Promise<CheckResult> {
 
 /**
  * The 2 000-line block, asked to be highlighted whatever its size, and a short block of the same
- * language, in turn through one client. The long block runs past the budget once and stays plain
- * text; later blocks as long are sent without highlighting, the short block still ends
- * highlighted every time, and the worker restarts at most once.
+ * language, in turn through one client. The part of the long block one render shows runs past the
+ * budget once and stays plain text; later blocks as long are sent without highlighting, the short
+ * block still ends highlighted every time, and the worker restarts at most once. An engine fast
+ * enough to stay within the budget gives more tags than a block may have, which is as good here.
  */
 export async function longBlockFallbackCheck(): Promise<CheckResult> {
   const reportsBefore = reportedErrors().length
@@ -284,17 +287,20 @@ export async function longBlockFallbackCheck(): Promise<CheckResult> {
   counted.client.dispose()
   const codes = reportedErrors().slice(reportsBefore).map((report) => report.code)
   const budgetReports = codes.filter((code) => code === MARKDOWN_ERRORS.budgetExceeded).length
+  const sizeReports = codes.filter((code) => code === MARKDOWN_ERRORS.outputTooLarge).length
+  const otherReports = codes.length - budgetReports - sizeReports
   const bounded = restartsBounded(startsAfterSettle, FALLBACK_RESTARTS) && startsAfterSettle === startsAfterBlocks
   return {
     id: 'markdown-long-block-fallback',
-    status: passIf(bounded && shortHighlighted === FALLBACK_ROUNDS && budgetReports === codes.length),
+    status: passIf(bounded && shortHighlighted === FALLBACK_ROUNDS && otherReports === 0),
     facts: {
       rounds: FALLBACK_ROUNDS,
       longShown: shown.join(LIST_SEPARATOR),
       shortHighlighted,
       workerStarts: startsAfterSettle,
       budgetReports,
-      otherReports: codes.length - budgetReports,
+      sizeReports,
+      otherReports,
     },
   }
 }
@@ -481,8 +487,9 @@ async function highlightLimitCheck(worker: DirectWorker): Promise<CheckResult> {
 }
 
 /**
- * The 2 000-line block through a client with its language prepared: it is past the default
- * limit, so it comes back at once, plain for its size, with no update and no worker restart.
+ * The 2 000-line block through a client with its language prepared: it is longer than one render
+ * shows and past the default highlight limit, so its first part comes back at once, plain for its
+ * size, with no update and no worker restart.
  */
 async function largeBlockCheck(): Promise<CheckResult> {
   const counted = countingClient()
@@ -492,13 +499,15 @@ async function largeBlockCheck(): Promise<CheckResult> {
   const workerStarts = counted.starts()
   counted.client.dispose()
   const plainForSize = !highlighted(large.first) && oversized(large.first)
+  const inPart = large.first.rest !== undefined
   return {
     id: 'markdown-large-block',
-    status: passIf(plainForSize && large.update === null && large.firstMs < BLOCK_BUDGET_MS && workerStarts === 1),
+    status: passIf(plainForSize && inPart && large.update === null && large.firstMs < BLOCK_BUDGET_MS && workerStarts === 1),
     facts: {
       lines: LONG_BLOCK_LINES,
       languagePrepared: shownAs(short) === SHOWN_HIGHLIGHTED,
       shown: shownAs(large),
+      shownInPart: inPart,
       firstMs: large.firstMs,
       update: large.update !== null,
       budgetMs: BLOCK_BUDGET_MS,

@@ -20,8 +20,12 @@
  * Highlighting time grows with the amount of code, many times faster for some grammars than for
  * others, so a block highlights at most a fixed amount of code by default; code past it is shown
  * plain without being tokenized, and the caller can tell from the result.
+ *
+ * A block longer than `MAX_RENDERED_SOURCE` is cut, whether it is shown as HTML or as text, and the
+ * result holds the rest for the caller to render when it is asked for.
  */
 import { reportError, type ErrorCode, type ErrorComponent } from '../ipc'
+import { openFencePrefix } from './fences'
 import type { EmbeddedImage } from './images'
 import {
   parseWorkerMessage,
@@ -33,11 +37,17 @@ import {
   type WorkerRequest,
 } from './protocol'
 import { sanitizeMarkdown, type SanitizedHtml, type SanitizedMarkdown } from './sanitize'
+import { textPieceLength } from './split'
 import { ShikiStyleSheet } from './styles'
 import './markdown.css'
 
 export { NO_HIGHLIGHT_LIMIT, type HighlightLimit } from './protocol'
 
+/**
+ * Length of the source one render shows, in UTF-16 code units (string length, not bytes). Embedded
+ * images in it do not count: their payloads are not laid out. In code or in a text they are, and count.
+ */
+export const MAX_RENDERED_SOURCE = 65_536
 /** Time one render of a block may take in the worker. */
 export const BLOCK_BUDGET_MS = 500
 /** Time the worker may take to load and compile one grammar. */
@@ -55,6 +65,15 @@ export const MAX_SESSION_OVERRUNS = 4
  * code is over this limit (measured in the renderer tests).
  */
 export const MAX_WORKER_HTML_LENGTH = 1_048_576
+/**
+ * Most tags, opening and closing, in the worker HTML cleaned on this thread; a block with more is
+ * shown as text. The block budget does not cover cleaning and layout, and a few characters of
+ * Markdown can make an element: 64 KB of short table cells or list items is over this limit.
+ * An estimate, not measured in WebKit yet.
+ */
+export const MAX_WORKER_TAGS = 20_000
+/** Text in worker HTML has this character escaped, so each one begins a tag. */
+const TAG_START = '<'
 /**
  * Code one block highlights by default, summed over its code blocks, in UTF-16 code units. In
  * WebKit, highlighting this much C++ (the slowest grammar measured) took under half the block
@@ -93,15 +112,33 @@ const WORKER_ERRORS: Record<WorkerErrorCode, ErrorCode> = {
   highlight_failed: MARKDOWN_ERRORS.highlightFailed,
 }
 
+/** The part of a long source its result does not show. */
+export interface MarkdownRest {
+  /**
+   * What to render for the next part. When a code block was cut in two this begins with its opening
+   * line again; the source itself goes on at `start`.
+   */
+  readonly markdown: string
+  /** How much of the source is shown, in UTF-16 code units. */
+  readonly start: number
+}
+
 /**
  * Sanitized HTML for `{@html}`, or the source to show as text (`textContent`). `oversizedCode`, set
  * only when above zero, counts the code blocks left plain because they were past the highlight limit.
  * `images`, set only when there are any, holds the images that may be shown: the nth belongs to the
- * nth `.markdown-image-embedded` in `html`.
+ * nth `.markdown-image-embedded` in `html`. `rest`, set only when the source was cut, holds what is
+ * not in the result; link targets defined in one part are not known in the other.
  */
 export type RenderedMarkdown =
-  | { kind: 'html'; html: SanitizedHtml; images?: readonly EmbeddedImage[]; oversizedCode?: number }
-  | { kind: 'text'; text: string }
+  | {
+      kind: 'html'
+      html: SanitizedHtml
+      images?: readonly EmbeddedImage[]
+      oversizedCode?: number
+      rest?: MarkdownRest
+    }
+  | { kind: 'text'; text: string; rest?: MarkdownRest }
 
 /** Receives a block rendered again once the grammars it lacked are prepared. */
 export type RenderUpdate = (result: RenderedMarkdown) => void
@@ -117,6 +154,11 @@ export interface RenderOptions {
    * a block at least as long as one that ran past it is not highlighted whatever the limit.
    */
   highlightLimit?: HighlightLimit
+  /**
+   * Shows a single line break in a paragraph as one, for text whose author did not write for
+   * standard Markdown, where it is a space.
+   */
+  lineBreaks?: boolean
 }
 
 /** The part of `Worker` the client uses. */
@@ -139,6 +181,7 @@ interface BlockJob {
   /** Empty for the first render; for a render again, the languages it waits for. */
   readonly languages: readonly string[]
   readonly highlightLimit: HighlightLimit
+  readonly lineBreaks: boolean
   readonly deliver: (result: RenderedMarkdown) => void
   readonly onUpdate?: RenderUpdate
   readonly signal?: AbortSignal
@@ -191,7 +234,7 @@ export class MarkdownClient {
    * delivers anything, and the block's queued work is dropped.
    */
   render(markdown: string, options: RenderOptions = {}): Promise<RenderedMarkdown> {
-    const { onUpdate, signal, highlightLimit = DEFAULT_HIGHLIGHT_LIMIT } = options
+    const { onUpdate, signal, highlightLimit = DEFAULT_HIGHLIGHT_LIMIT, lineBreaks = false } = options
     return new Promise((resolve, reject) => {
       if (signal?.aborted === true) {
         reject(signal.reason)
@@ -202,7 +245,7 @@ export class MarkdownClient {
         return
       }
       signal?.addEventListener('abort', () => this.#cancel(signal, reject), { once: true })
-      this.#blocks.push({ kind: 'block', markdown, languages: [], highlightLimit, deliver: resolve, onUpdate, signal })
+      this.#blocks.push({ kind: 'block', markdown, languages: [], highlightLimit, lineBreaks, deliver: resolve, onUpdate, signal })
       this.#pump()
     })
   }
@@ -253,7 +296,8 @@ export class MarkdownClient {
   #request(id: number, job: Job): WorkerRequest {
     if (job.kind === 'prepare') return { type: 'prepare', id, language: job.language }
     const highlightLimit = this.#mayHighlight(job) ? job.highlightLimit : PLAIN_CODE_LIMIT
-    return { type: 'render', id, markdown: job.markdown, highlightLimit }
+    const { markdown, lineBreaks } = job
+    return { type: 'render', id, markdown, highlightLimit, sourceLimit: MAX_RENDERED_SOURCE, lineBreaks }
   }
 
   #mayHighlight(job: BlockJob): boolean {
@@ -333,7 +377,7 @@ export class MarkdownClient {
   }
 
   #onResult(job: BlockJob, message: ResultMessage): void {
-    const result = this.#accept(message)
+    const result = this.#accept(job.markdown, message)
     if (job.languages.length === 0) {
       this.#deliver(job, result ?? asText(job.markdown))
       if (result !== null) this.#catchUpOn(job, message.missingLanguages)
@@ -348,8 +392,8 @@ export class MarkdownClient {
     for (const language of languages) this.#queuePreparation(language)
     // Without a listener the preparations still serve later blocks; the block is not rendered again.
     if (languages.length === 0 || block.onUpdate === undefined || block.signal?.aborted === true) return
-    const { markdown, highlightLimit, onUpdate: deliver, signal } = block
-    this.#catchUp.push({ kind: 'block', markdown, languages, highlightLimit, deliver, signal })
+    const { markdown, highlightLimit, lineBreaks, onUpdate: deliver, signal } = block
+    this.#catchUp.push({ kind: 'block', markdown, languages, highlightLimit, lineBreaks, deliver, signal })
   }
 
   #queuePreparation(language: string): void {
@@ -388,10 +432,14 @@ export class MarkdownClient {
     this.#pump()
   }
 
-  /** The cleaned HTML of a result; null when it is too long to clean on this thread or cleaning it fails. */
-  #accept(message: ResultMessage): RenderedMarkdown | null {
+  /** The cleaned HTML of a result; null when it is too much to clean on this thread, cleaning it fails or its rest is not one. */
+  #accept(markdown: string, message: ResultMessage): RenderedMarkdown | null {
     for (const code of message.errors) report(WORKER_ERRORS[code])
-    if (message.html.length > MAX_WORKER_HTML_LENGTH) {
+    if (!isRestOf(markdown, message)) {
+      report(MARKDOWN_ERRORS.unexpectedMessage)
+      return null
+    }
+    if (message.html.length > MAX_WORKER_HTML_LENGTH || hasTooManyTags(message.html)) {
       report(MARKDOWN_ERRORS.outputTooLarge)
       return null
     }
@@ -409,6 +457,7 @@ export class MarkdownClient {
       html,
       ...(images.length > 0 && { images }),
       ...(message.oversizedCode > 0 && { oversizedCode: message.oversizedCode }),
+      ...(message.restStart !== null && { rest: restOf(markdown, message.restStart, message.restPrefix) }),
     }
   }
 
@@ -425,7 +474,8 @@ export class MarkdownClient {
     const job = this.#current?.job
     if (job?.kind === 'block') {
       report(MARKDOWN_ERRORS.budgetExceeded)
-      this.#plainFromLength = Math.min(this.#plainFromLength, job.markdown.length)
+      // Of two sources past the limit the longer one is not more work: as much of each is rendered.
+      this.#plainFromLength = Math.min(this.#plainFromLength, job.markdown.length, MAX_RENDERED_SOURCE)
     } else {
       report(MARKDOWN_ERRORS.languageBudgetExceeded)
     }
@@ -504,7 +554,31 @@ function budgetOf(job: Job): number {
 }
 
 function asText(markdown: string): RenderedMarkdown {
-  return { kind: 'text', text: markdown }
+  const length = textPieceLength(markdown, MAX_RENDERED_SOURCE)
+  if (length === markdown.length) return { kind: 'text', text: markdown }
+  const text = markdown.slice(0, length)
+  const prefix = openFencePrefix(text)
+  // As for a result of the worker: a rest as long as its source would never come to an end.
+  return { kind: 'text', text, rest: restOf(markdown, length, prefix.length < length ? prefix : '') }
+}
+
+function restOf(markdown: string, start: number, prefix = ''): MarkdownRest {
+  return { markdown: prefix + markdown.slice(start), start }
+}
+
+/** Whether the rest a result tells is a part of the source, and shorter than it so that asking for more comes to an end. */
+function isRestOf(markdown: string, { restStart, restPrefix }: ResultMessage): boolean {
+  if (restStart === null) return restPrefix === ''
+  return restStart < markdown.length && restPrefix.length < restStart
+}
+
+function hasTooManyTags(html: string): boolean {
+  let tags = 0
+  for (let at = html.indexOf(TAG_START); at !== -1; at = html.indexOf(TAG_START, at + 1)) {
+    tags += 1
+    if (tags > MAX_WORKER_TAGS) return true
+  }
+  return false
 }
 
 /** The cleaned HTML and its images, or null when the sanitizer throws; the error can quote the content, so it is not read. */

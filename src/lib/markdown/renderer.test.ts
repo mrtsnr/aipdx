@@ -55,6 +55,32 @@ describe('markdown-it settings', () => {
   })
 })
 
+describe('the length of the source', () => {
+  it('has no limit when the caller gives none', () => {
+    const source = 'word '.repeat(30_000).trimEnd()
+    expect(render(source)).toMatchObject({ html: `<p>${source}</p>\n`, restStart: null, restPrefix: '' })
+  })
+})
+
+describe('single line breaks', () => {
+  const lineBreaks = true
+
+  it('are kept only in the render that asks for them', () => {
+    expect(render('a\nb').html).toBe('<p>a\nb</p>\n')
+    expect(render('a\nb', undefined, { lineBreaks }).html).toBe('<p>a<br>\nb</p>\n')
+    expect(render('a\nb', undefined, { lineBreaks: false }).html).toBe('<p>a\nb</p>\n')
+    expect(render('a\nb').html).toBe('<p>a\nb</p>\n')
+  })
+
+  it('are kept in lists and quotes, and change nothing in code or between blocks', () => {
+    expect(render('- a\n  b\n\n> c\r\n> d', undefined, { lineBreaks }).html).toBe(
+      '<ul>\n<li>a<br>\nb</li>\n</ul>\n<blockquote>\n<p>c<br>\nd</p>\n</blockquote>\n',
+    )
+    const other = `# t\n\n${fence('', 'a\nb')}\n|a|\n|-|\n|1|\n\n- x\n- y\n`
+    expect(render(other, undefined, { lineBreaks }).html).toBe(render(other).html)
+  })
+})
+
 describe('code blocks', () => {
   it('highlights a prepared language with classes, never inline styles', async () => {
     const output = await render(fence('ts', 'const a = "<b>"'))
