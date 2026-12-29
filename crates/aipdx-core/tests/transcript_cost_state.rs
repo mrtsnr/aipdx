@@ -135,21 +135,24 @@ fn a_cost_state_is_read_with_its_models_by_name() {
 #[test]
 fn a_cost_state_counts_as_read() {
     let models = distinct_models(MAX_COST_STATE_MODELS + 3);
+    let more_models = distinct_models(MAX_COST_STATE_MODELS + 2);
     let lines = [
         RECORD.to_owned(),
         r#"{"type":"cost-state"}"#.to_owned(),
         r#"{"type":"cost-state","later":1,"totalCostUSD":"1","modelUsage":{"m":{"later":1},"n":5}}"#
             .to_owned(),
+        // The skipped models of two records add up.
         format!(r#"{{"type":"cost-state","modelUsage":{models}}}"#),
+        format!(r#"{{"type":"cost-state","modelUsage":{more_models}}}"#),
     ];
     let buffer = lines.join("\n") + "\n";
     let pass = parse_buffer(buffer.as_bytes());
     assert_eq!((pass.consumed, pass.unconsumed), (buffer.len(), 0));
     let expected = ParseCounters {
-        read: 4,
+        read: 5,
         unknown_fields: 2,
         mismatched_fields: 2,
-        dropped_usage_entries: 3,
+        dropped_usage_entries: 5,
         ..ParseCounters::default()
     };
     assert_eq!(pass.counters, expected);
@@ -380,13 +383,14 @@ fn a_fixed_number_of_models_is_kept_and_the_rest_counted() {
     // skipped whatever its value is.
     let models = distinct_models(MAX_COST_STATE_MODELS);
     let models = format!(
-        r#"{},"x":5,"m-0":{{"inputTokens":7}},"x":{{"later":1}}}}"#,
+        r#"{},"x":5,"m-0":{{"inputTokens":7}},"x":{{"later":1}},"m-31":{{"inputTokens":8}}}}"#,
         models.trim_end_matches('}').to_owned() + "}"
     );
     let line = with_models(&models);
     let kept = inputs(&line).expect("models");
     assert_eq!(kept.len(), MAX_COST_STATE_MODELS);
     assert_eq!(kept[0], ("m-0", Some(7)));
+    assert_eq!(kept[MAX_COST_STATE_MODELS - 1], ("m-31", Some(8)));
     assert_eq!(dropped(&line), 2);
     assert_eq!(line.field_tally(), tally(0, 0));
 }
