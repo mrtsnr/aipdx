@@ -85,6 +85,8 @@ export const MARKDOWN_ERRORS = {
   highlightFailed: 'markdown.highlight_failed',
   languageLoadFailed: 'markdown.language_load_failed',
   outputTooLarge: 'markdown.output_too_large',
+  sanitizeFailed: 'markdown.sanitize_failed',
+  updateHandlerFailed: 'markdown.update_handler_failed',
 } as const satisfies Record<string, ErrorCode>
 
 const WORKER_ERRORS: Record<WorkerErrorCode, ErrorCode> = {
@@ -356,8 +358,14 @@ export class MarkdownClient {
     this.#catchUp.push({ kind: 'prepare', language })
   }
 
+  /** An error of the caller's `onUpdate` must not stop the queue; it can quote the content, so it is not read. */
   #deliver(job: BlockJob, result: RenderedMarkdown): void {
-    if (job.signal?.aborted !== true) job.deliver(result)
+    if (job.signal?.aborted === true) return
+    try {
+      job.deliver(result)
+    } catch {
+      report(MARKDOWN_ERRORS.updateHandlerFailed)
+    }
   }
 
   /** Drops the queued work of a cancelled render; a request already sent is answered and ignored. */
@@ -387,12 +395,12 @@ export class MarkdownClient {
       report(MARKDOWN_ERRORS.outputTooLarge)
       return null
     }
-    if (message.css.length > MAX_WORKER_CSS_LENGTH || !this.#styles.add(message.css)) {
+    if (message.css.length > MAX_WORKER_CSS_LENGTH || !this.#addStyles(message.css)) {
       report(MARKDOWN_ERRORS.styleRejected)
     }
     const clean = cleaned(message.html)
     if (clean === null) {
-      report(MARKDOWN_ERRORS.renderFailed)
+      report(MARKDOWN_ERRORS.sanitizeFailed)
       return null
     }
     const { html, images } = clean
@@ -401,6 +409,15 @@ export class MarkdownClient {
       html,
       ...(images.length > 0 && { images }),
       ...(message.oversizedCode > 0 && { oversizedCode: message.oversizedCode }),
+    }
+  }
+
+  /** False when the sheet refuses the rules or the engine throws; the block is then shown without its colours. */
+  #addStyles(css: string): boolean {
+    try {
+      return this.#styles.add(css)
+    } catch {
+      return false
     }
   }
 

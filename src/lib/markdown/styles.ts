@@ -25,7 +25,7 @@ const RULES = new RegExp(RULE, 'gu')
 
 export class ShikiStyleSheet {
   readonly #host: StyleSheetHost
-  readonly #rules = new Set<string>()
+  #rules: ReadonlySet<string> = new Set()
   #sheet: CSSStyleSheet | null = null
 
   constructor(host: StyleSheetHost = document) {
@@ -36,11 +36,12 @@ export class ShikiStyleSheet {
   add(css: string): boolean {
     const rules = parseRules(css)
     if (rules === null) return false
-    const fresh = rules.filter((rule) => !this.#rules.has(rule))
-    if (fresh.length === 0) return true
-    for (const rule of fresh) this.#rules.add(rule)
+    if (rules.every((rule) => this.#rules.has(rule))) return true
+    const all = new Set([...this.#rules, ...rules])
     this.#sheet ??= this.#adoptSheet()
-    this.#sheet.replaceSync([...this.#rules].join('\n'))
+    this.#sheet.replaceSync([...all].join('\n'))
+    // Kept only now: after an error above, a later block with the same rules adds them again.
+    this.#rules = all
     return true
   }
 

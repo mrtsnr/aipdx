@@ -249,7 +249,7 @@ describe('MarkdownClient: a block whose HTML cannot be cleaned', () => {
     workers[0].ready()
     workers[0].answer(UNCLEANABLE)
     expect(await resultNow(result)).toEqual({ kind: 'text', text: CANARY })
-    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.renderFailed, component: 'markdown' }]])
+    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.sanitizeFailed, component: 'markdown' }]])
     expect(consoleError).not.toHaveBeenCalled()
   })
 
@@ -277,6 +277,54 @@ describe('MarkdownClient: a block whose HTML cannot be cleaned', () => {
     expect(await resultNow(result)).toEqual({ kind: 'html', html: '<p>code</p>' })
     expect(await resultNow(next)).toEqual({ kind: 'html', html: '<p>b</p>' })
     expect(onUpdate).not.toHaveBeenCalled()
+  })
+})
+
+describe('MarkdownClient: errors outside the pipeline', () => {
+  const COLOURS = '.__shiki_a{--shiki-light:#000;--shiki-dark:#fff}'
+
+  it('shows a block without colours when its style sheet throws, and goes on with the next one', async () => {
+    const consoleError = vi.spyOn(console, 'error')
+    const replaceSync = vi.spyOn(CSSStyleSheet.prototype, 'replaceSync').mockImplementationOnce(() => {
+      throw new Error(CANARY)
+    })
+    const client = createClient()
+    const first = client.render('a')
+    const next = client.render('b')
+    const [worker] = workers
+    worker.ready()
+    expect(() => worker.answer('<p>a</p>', COLOURS)).not.toThrow()
+    expect(requests(worker)).toEqual(['render a', 'render b'])
+    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.styleRejected, component: 'markdown' }]])
+    worker.answer('<p>b</p>', COLOURS)
+    await expect(first).resolves.toEqual({ kind: 'html', html: '<p>a</p>' })
+    await expect(next).resolves.toEqual({ kind: 'html', html: '<p>b</p>' })
+    // The rules that got lost with the error come with the next block that has them.
+    expect(host.adoptedStyleSheets.flatMap((sheet) => [...sheet.cssRules])).toHaveLength(1)
+    expect(reportedCodes()).toHaveLength(1)
+    expect(consoleError).not.toHaveBeenCalled()
+    replaceSync.mockRestore()
+  })
+
+  it('goes on with the next block when onUpdate throws, and reports only a code', async () => {
+    const consoleError = vi.spyOn(console, 'error')
+    const client = createClient()
+    const onUpdate = vi.fn(() => {
+      throw new Error(CANARY)
+    })
+    void client.render('code', { onUpdate })
+    const [worker] = workers
+    worker.ready()
+    worker.answer('<p>code</p>', '', [], ['zig'])
+    worker.prepared()
+    const next = client.render('b')
+    expect(() => worker.answer('<p>colours</p>')).not.toThrow()
+    expect(onUpdate).toHaveBeenCalledOnce()
+    expect(requests(worker).at(-1)).toBe('render b')
+    worker.answer('<p>b</p>')
+    await expect(next).resolves.toEqual({ kind: 'html', html: '<p>b</p>' })
+    expect(vi.mocked(reportError).mock.calls).toEqual([[{ code: MARKDOWN_ERRORS.updateHandlerFailed, component: 'markdown' }]])
+    expect(consoleError).not.toHaveBeenCalled()
   })
 })
 
