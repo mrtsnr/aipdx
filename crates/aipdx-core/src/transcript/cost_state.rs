@@ -59,8 +59,8 @@ impl ModelUsages {
     /// The models by their names as written, in the order in which they first come: a
     /// name with a suffix for the long context is another one than the name without it.
     /// When a name repeats, its last value counts. An entry is left out and counted as
-    /// mismatched when its value is no object or has a key too long to be a name, or when
-    /// its own name is that long or escapes an unpaired surrogate.
+    /// mismatched when its value is no object, or when its own name or a key of its value
+    /// is too long to be a name or escapes an unpaired surrogate.
     pub fn entries(&self) -> &[(String, ModelUsage)] {
         &self.entries
     }
